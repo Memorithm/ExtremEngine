@@ -98,7 +98,9 @@ impl DrsController {
             };
         }
 
-        let pressure = assessment.gpu_ratio.unwrap_or(assessment.cpu_ratio);
+        let pressure = assessment
+            .cpu_ratio
+            .max(assessment.gpu_ratio.unwrap_or(0.0));
         if pressure >= self.config.down_threshold {
             self.over_streak = self.over_streak.saturating_add(1);
             self.under_streak = 0;
@@ -191,6 +193,15 @@ mod tests {
         let mut controller = DrsController::new(DrsConfig::default(), 1.0).unwrap();
         for _ in 0..3 {
             controller.observe(assessment(0.5, Some(1.2)));
+        }
+        assert!(controller.scale() < 1.0);
+    }
+
+    #[test]
+    fn fast_gpu_does_not_hide_cpu_overruns() {
+        let mut controller = DrsController::new(DrsConfig::default(), 1.0).unwrap();
+        for _ in 0..3 {
+            controller.observe(assessment(1.2, Some(0.5)));
         }
         assert!(controller.scale() < 1.0);
     }

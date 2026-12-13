@@ -4,23 +4,18 @@ use crate::{Parent, Visibility};
 
 /// True when the entity is visible and no ancestor is `Visibility(false)`.
 pub fn is_hierarchically_visible(world: &World, entity: Entity) -> bool {
-    use std::collections::HashSet;
-
-    if !world.contains(entity) {
-        return false;
-    }
-    let mut current = Some(entity);
-    let mut visited = HashSet::new();
-    while let Some(node) = current {
-        if !visited.insert(node) {
-            break;
-        }
-        if world.get::<Visibility>(node).is_some_and(|value| !value.0) {
+    // A valid path has at most one edge per Parent component.
+    let mut node = entity;
+    for _ in 0..=world.component_count::<Parent>() {
+        if !world.contains(node) || world.get::<Visibility>(node).is_some_and(|v| !v.0) {
             return false;
         }
-        current = world.get::<Parent>(node).map(|parent| parent.0);
+        let Some(parent) = world.get::<Parent>(node) else {
+            return true;
+        };
+        node = parent.0;
     }
-    true
+    false
 }
 
 #[cfg(test)]

@@ -1,6 +1,10 @@
 use extrem_ecs::Entity;
 use extrem_math::{Mat4, Vec3};
 use std::fmt;
+use std::sync::Arc;
+
+mod preparation;
+pub use preparation::{RenderPlanPreparation, RenderPlanPreparationStats};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FrameInfo {
@@ -13,6 +17,8 @@ pub enum RenderCommand {
     SetCamera {
         entity: Entity,
         view_projection: Mat4,
+        /// World-space camera origin for specular view vectors.
+        world_position: Vec3,
     },
     Transform {
         entity: Entity,
@@ -59,7 +65,7 @@ pub struct CompiledRenderGraph {
 pub struct RenderGraph {
     passes: Vec<RenderPass>,
     version: u64,
-    cached_plan: Option<CompiledRenderGraph>,
+    cached_plan: Option<Arc<CompiledRenderGraph>>,
 }
 
 impl RenderGraph {
@@ -100,31 +106,134 @@ impl RenderGraph {
         Ok(())
     }
 
+    /// Removes one dependency, allowing an invalid graph to be repaired in place.
+    ///
+    /// Returns false when both passes exist but the edge does not. Only an actual
+    /// removal invalidates the cached plan and advances the topology version.
+    ///
+    /// # Errors
+    /// Returns `MissingPass` without mutation if either ID is outside this graph.
+    /// IDs are graph-local indices; an equal in-range ID from another graph is not
+    /// distinguishable. Use IDs obtained from the graph being edited.
+    ///
+    /// # Examples
+    /// ```
+    /// use extrem_render::{RenderGraph, RenderGraphError};
+    /// let mut graph = RenderGraph::new();
+    /// let a = graph.add_pass("a");
+    /// graph.add_dependency(a, a)?;
+    /// assert!(matches!(graph.compile(), Err(RenderGraphError::Cycle(_))));
+    /// assert!(graph.remove_dependency(a, a)?);
+    /// assert_eq!(graph.compile()?.execution_order, vec![a]);
+    /// assert!(!graph.remove_dependency(a, a)?);
+    /// # Ok::<(), RenderGraphError>(())
+    /// ```
+    pub fn remove_dependency(
+        &mut self,
+        pass: RenderPassId,
+        dependency: RenderPassId,
+    ) -> Result<bool, RenderGraphError> {
+        if self.passes.get(pass.0).is_none() {
+            return Err(RenderGraphError::MissingPass(pass));
+        }
+        if self.passes.get(dependency.0).is_none() {
+            return Err(RenderGraphError::MissingPass(dependency));
+        }
+        match self.passes[pass.0].dependencies.binary_search(&dependency) {
+            Ok(index) => {
+                self.passes[pass.0].dependencies.remove(index);
+                self.invalidate();
+                Ok(true)
+            }
+            Err(_) => Ok(false),
+        }
+    }
+
     pub fn pass_name(&self, pass: RenderPassId) -> Option<&str> {
         self.passes.get(pass.0).map(|pass| pass.name.as_str())
     }
 
     pub fn cached_plan(&self) -> Option<&CompiledRenderGraph> {
-        self.cached_plan.as_ref()
+        self.cached_plan.as_deref()
     }
 
+    /// Returns an independently owned plan, preserving the original API.
+    ///
+    /// The execution-order vector is copied even on a cache hit. Use
+    /// `compile_shared` when retaining an immutable snapshot is sufficient.
+    ///
+    /// # Errors
+    /// Propagates the same cycle/missing-pass errors as `compile_shared`.
     pub fn compile(&mut self) -> Result<CompiledRenderGraph, RenderGraphError> {
+        self.compile_shared().map(|plan| (*plan).clone())
+    }
+
+    /// Compiles iteratively and returns a shared immutable plan snapshot.
+    ///
+    /// Cache hits clone an Arc, not the execution-order vector. Every actual
+    /// topology mutation invalidates the cache, including version wrap. Old
+    /// snapshots remain readable and do not validate a subsequently edited graph.
+    /// Graph clones can share a plan until either graph is changed. Returned
+    /// snapshots cannot mutate the cached plan: Arc::make_mut detaches a copy.
+    ///
+    /// # Errors
+    /// Returns the first Cycle or MissingPass in the existing DFS traversal order.
+    /// No partial plan is cached. Allocation failure is not intercepted.
+    ///
+    /// # Examples
+    /// ```
+    /// use extrem_render::{RenderGraph, RenderGraphError};
+    /// use std::sync::Arc;
+    /// let mut graph = RenderGraph::new();
+    /// let a = graph.add_pass("a");
+    /// let first = graph.compile_shared()?;
+    /// assert!(Arc::ptr_eq(&first, &graph.compile_shared()?));
+    /// graph.add_pass("b");
+    /// assert_eq!(first.execution_order, vec![a]);
+    /// assert!(!Arc::ptr_eq(&first, &graph.compile_shared()?));
+    /// # Ok::<(), RenderGraphError>(())
+    /// ```
+    pub fn compile_shared(&mut self) -> Result<Arc<CompiledRenderGraph>, RenderGraphError> {
         if let Some(plan) = &self.cached_plan {
             if plan.version == self.version {
-                return Ok(plan.clone());
+                return Ok(Arc::clone(plan));
             }
         }
-
+        // A stale internal cache is not a fallback if compilation fails.
+        self.cached_plan = None;
         let mut states = vec![0_u8; self.passes.len()];
         let mut order = Vec::with_capacity(self.passes.len());
+        let mut pending = Vec::new();
         for index in 0..self.passes.len() {
-            visit_pass(index, self, &mut states, &mut order)?;
+            if states[index] != 0 {
+                continue;
+            }
+            states[index] = 1;
+            pending.push((index, 0));
+            while let Some((current, next_dependency)) = pending.pop() {
+                let next = self.passes[current].dependencies.get(next_dependency);
+                if let Some(&dependency) = next {
+                    pending.push((current, next_dependency + 1));
+                    match states.get(dependency.0) {
+                        None => return Err(RenderGraphError::MissingPass(dependency)),
+                        Some(1) => return Err(RenderGraphError::Cycle(dependency)),
+                        Some(2) => {}
+                        Some(_) => {
+                            states[dependency.0] = 1;
+                            pending.push((dependency.0, 0));
+                        }
+                    }
+                } else {
+                    states[current] = 2;
+                    order.push(RenderPassId(current));
+                }
+            }
         }
-        let plan = CompiledRenderGraph {
+        let plan = Arc::new(CompiledRenderGraph {
             version: self.version,
             execution_order: order,
-        };
-        self.cached_plan = Some(plan.clone());
+        });
+        self.cached_plan = Some(Arc::clone(&plan));
         Ok(plan)
     }
 
@@ -132,29 +241,6 @@ impl RenderGraph {
         self.version = self.version.wrapping_add(1);
         self.cached_plan = None;
     }
-}
-
-fn visit_pass(
-    index: usize,
-    graph: &RenderGraph,
-    states: &mut [u8],
-    order: &mut Vec<RenderPassId>,
-) -> Result<(), RenderGraphError> {
-    match states[index] {
-        1 => return Err(RenderGraphError::Cycle(RenderPassId(index))),
-        2 => return Ok(()),
-        _ => {}
-    }
-    states[index] = 1;
-    for dependency in &graph.passes[index].dependencies {
-        if graph.passes.get(dependency.0).is_none() {
-            return Err(RenderGraphError::MissingPass(*dependency));
-        }
-        visit_pass(dependency.0, graph, states, order)?;
-    }
-    states[index] = 2;
-    order.push(RenderPassId(index));
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -307,6 +393,9 @@ impl RenderBackend for CpuRenderer {
         self.last_stats
     }
 }
+
+#[cfg(test)]
+mod graph_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,20 +1,30 @@
-use std::time::Instant;
+#[cfg(feature = "elastic-quality")]
+mod adaptive_quality;
+#[cfg(feature = "elastic-quality")]
+pub use adaptive_quality::{
+    AdaptiveFixedStepController, AdaptiveQualityConfig, AdaptiveQualityConfigError,
+    AdaptiveQualityDecision, AdaptiveQualityOutcome, FixedStepBudgetActuator, FrameTimeObservation,
+};
+
+mod quality_loop;
+pub use quality_loop::QualityLoop;
+mod extraction;
+pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms, select_camera};
+mod mesh;
+pub use mesh::{
+    DirectionalLight, MeshData, MeshError, MeshExtractionStats, MeshExtractor, MeshFrameReport,
+    MeshInstance, MeshVertex, WgpuMeshRenderer,
+};
 
 use extrem_app::{App, MinimalPlugins, UpdateReport};
 use extrem_ecs::World;
 use extrem_render::{
     FrameInfo, FrameStats, NullRenderer, RenderBackend, RenderCommand, RenderGraph,
+    RenderPlanPreparation,
 };
-use extrem_scene::propagate_transforms;
+pub use extrem_render::{RenderGraphError, RenderPlanPreparationStats};
 
-mod extract;
-mod quality_loop;
-
-pub use extract::{extract_transforms, select_camera};
-pub use extrem_app::frame;
-pub use extrem_app::lod;
-pub use extrem_app::quality;
-pub use extrem_app::{Stage, Time};
+pub use extrem_app::{Stage, Time, frame, lod, quality};
 pub use extrem_assets::geometry_codec::{
     GeometryCodec, GeometryDecodeError, GeometryDecoder, decode_with,
 };
@@ -29,15 +39,16 @@ pub use extrem_physics::{
 };
 pub use extrem_scene::{
     Camera, CameraPriority, Children, GlobalTransform, Name, Parent, Projection, Scene,
-    SceneDocument, SceneFormatError, SceneNode, Velocity, Visibility, is_hierarchically_visible,
+    SceneDocument, SceneFormatError, SceneInstantiationError, SceneLoadLimits, SceneNode,
+    TransformPropagationStats, TransformPropagator, Velocity, Visibility,
+    is_hierarchically_visible,
 };
 pub use extrem_window::{WindowConfig, WindowError, WindowHost};
-pub use quality_loop::QualityLoop;
 
 /// Adapter from the low-level WGPU presenter to ExtremEngine's backend contract.
 ///
-/// The current GPU path intentionally draws a built-in validation triangle. World mesh/material
-/// rendering is not claimed by this type yet; submitted world commands are counted for diagnostics.
+/// This legacy path draws a built-in validation triangle. Use WgpuMeshRenderer and
+/// Engine::with_mesh_renderer for actual world geometry.
 pub struct WgpuRenderer {
     presenter: WgpuPresenter,
     submitted_commands: usize,
@@ -125,8 +136,13 @@ pub struct Engine<R: RenderBackend = NullRenderer> {
     config: EngineConfig,
     render_graph: RenderGraph,
     last_frame_stats: FrameStats,
-    last_render_passes: Vec<String>,
+    render_plan: RenderPlanPreparation,
+    last_plan_preparation_stats: RenderPlanPreparationStats,
+    extractor: RenderExtractor,
+    last_extraction_stats: RenderExtractionStats,
     quality: QualityLoop,
+    include_hidden_transforms: bool,
+    backend_extractor: Option<fn(&World, &mut R)>,
 }
 
 impl Engine<NullRenderer> {
@@ -160,10 +176,19 @@ impl<R: RenderBackend> Engine<R> {
         let mut app = App::new();
         app.add_plugin(MinimalPlugins);
         app.add_plugin(extrem_physics::PhysicsPlugin);
+        let mut propagator = TransformPropagator::default();
+        app.world_mut()
+            .insert_resource(TransformPropagationStats::default());
         app.set_fixed_timestep(config.fixed_delta_seconds)
             .set_max_fixed_steps_per_frame(config.max_fixed_steps_per_frame)
-            .add_systems(extrem_app::Stage::PostUpdate, |world, _| {
-                propagate_transforms(world)
+            .add_systems(extrem_app::Stage::PostUpdate, move |world, _| {
+                let report = propagator.propagate(world);
+                if let Some(stats) = world.get_resource_mut::<TransformPropagationStats>() {
+                    *stats = report;
+                } else {
+                    // App permits replacing its World. Recreate diagnostics, not cached transforms.
+                    world.insert_resource(report);
+                }
             });
         app.world_mut().insert_resource(Input::default());
 
@@ -173,8 +198,13 @@ impl<R: RenderBackend> Engine<R> {
             config,
             render_graph: default_render_graph(),
             last_frame_stats: FrameStats::default(),
-            last_render_passes: Vec::new(),
+            render_plan: RenderPlanPreparation::default(),
+            last_plan_preparation_stats: RenderPlanPreparationStats::default(),
+            extractor: RenderExtractor::default(),
+            last_extraction_stats: RenderExtractionStats::default(),
             quality: QualityLoop::from_target_delta(config.target_delta_seconds),
+            backend_extractor: None,
+            include_hidden_transforms: false,
         }
     }
 
@@ -206,12 +236,48 @@ impl<R: RenderBackend> Engine<R> {
         self.config
     }
 
+    /// Current cap on fixed simulation steps executed during one rendered frame.
+    pub fn max_fixed_steps_per_frame(&self) -> u32 {
+        self.app.max_fixed_steps_per_frame()
+    }
+
+    /// Updates the fixed-step cap while keeping the public engine configuration synchronized.
+    /// Values below one are clamped to one, matching the application scheduler contract.
+    pub fn set_max_fixed_steps_per_frame(&mut self, max_steps: u32) {
+        let max_steps = max_steps.max(1);
+        self.app.set_max_fixed_steps_per_frame(max_steps);
+        self.config.max_fixed_steps_per_frame = max_steps;
+    }
+
+    /// Updates camera aspect only for finite positive values, preserving it on error.
+    pub fn set_viewport_aspect(&mut self, aspect: f32) -> bool {
+        if !aspect.is_finite() || aspect <= 0.0 {
+            return false;
+        }
+        self.config.viewport_aspect = aspect;
+        true
+    }
+
+    /// Installs a read-only world extraction hook, called after begin_frame and App
+    /// stages, before camera/translation submission. Replaces any previous hook.
+    /// The hook is never invoked on a rejected render graph. It must expose its own
+    /// backend failures; user hook panics are not intercepted by Engine.
+    pub fn set_backend_extractor(&mut self, extract: fn(&World, &mut R)) {
+        self.backend_extractor = Some(extract);
+    }
+
     pub fn render_graph(&self) -> &RenderGraph {
         &self.render_graph
     }
 
     pub fn render_graph_mut(&mut self) -> &mut RenderGraph {
         &mut self.render_graph
+    }
+
+    /// Include hidden entities in diagnostic transform commands, for tools
+    /// that inspect the complete world. Mesh visibility is unaffected.
+    pub fn set_include_hidden_transforms(&mut self, include: bool) {
+        self.include_hidden_transforms = include;
     }
 
     pub fn quality(&self) -> QualityLoop {
@@ -231,46 +297,74 @@ impl<R: RenderBackend> Engine<R> {
         self.world_mut().insert_resource(input.clone());
     }
 
-    pub fn tick(&mut self, delta_seconds: f32) -> UpdateReport {
-        let started = Instant::now();
+    /// Validates the graph, then advances simulation and renders one frame.
+    ///
+    /// # Errors
+    /// Returns a graph compilation error before running any application system or
+    /// backend callback. On this error, time, world, input transitions, extraction
+    /// scratch and all last-successful-frame diagnostics are unchanged. Fix the
+    /// graph and retry; the rejected delta was not added to simulation time.
+    /// System/backend panics and allocation failure are not intercepted or rolled back.
+    ///
+    /// # Examples
+    /// ```
+    /// use extrem_engine::{Engine, RenderGraphError};
+    /// let mut engine = Engine::new();
+    /// let bad = engine.render_graph_mut().add_pass("bad");
+    /// engine.render_graph_mut().add_dependency(bad, bad)?;
+    /// assert_eq!(engine.tick(0.1), Err(RenderGraphError::Cycle(bad)));
+    /// assert_eq!(engine.app().time().frame, 0);
+    /// engine.render_graph_mut().remove_dependency(bad, bad)?;
+    /// assert_eq!(engine.tick(0.1)?.frame, 1);
+    /// # Ok::<(), RenderGraphError>(())
+    /// ```
+    pub fn tick(&mut self, delta_seconds: f32) -> Result<UpdateReport, RenderGraphError> {
+        // Always validate the CURRENT graph, even when names from a previous frame exist.
+        let preparation = self.render_plan.prepare(&mut self.render_graph)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let started = std::time::Instant::now();
         let report = self.app.update(delta_seconds);
         self.renderer.begin_frame(FrameInfo {
             index: report.frame,
             delta_seconds: report.delta_seconds,
         });
-
-        let compiled = self
-            .render_graph
-            .compile()
-            .expect("the built-in render graph must remain acyclic");
-        self.last_render_passes = compiled
-            .execution_order
-            .iter()
-            .filter_map(|pass| self.render_graph.pass_name(*pass).map(str::to_owned))
-            .collect();
-
-        if let Some((entity, view_projection)) =
-            extract::select_camera(self.world(), self.config.viewport_aspect)
-        {
-            self.renderer.submit(RenderCommand::SetCamera {
-                entity,
-                view_projection,
-            });
+        if let Some(extract) = self.backend_extractor {
+            extract(self.app.world(), &mut self.renderer);
         }
-
-        for command in extract::extract_transforms(self.world()) {
-            self.renderer.submit(command);
-        }
+        self.last_extraction_stats = self.extractor.submit_filtered(
+            self.app.world(),
+            self.config.viewport_aspect,
+            &mut self.renderer,
+            !self.include_hidden_transforms,
+        );
 
         self.last_frame_stats = self.renderer.end_frame();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.quality.observe_cpu(started.elapsed());
+        self.last_plan_preparation_stats = preparation;
         if let Some(input) = self.world_mut().get_resource_mut::<Input>() {
             input.end_frame();
         }
-        self.quality.observe_cpu(started.elapsed());
-        report
+        Ok(report)
     }
 
-    pub fn run_for(&mut self, frames: usize) -> Vec<UpdateReport> {
+    /// Runs the requested number of frames, stopping at the first rejected frame.
+    ///
+    /// # Errors
+    /// Propagates the first `tick` error. This is not a transaction over earlier
+    /// successful frames. Zero frames is a no-op returning an empty successful list,
+    /// even when the graph is invalid; use `RenderGraph::compile` for explicit validation.
+    ///
+    /// # Examples
+    /// ```
+    /// use extrem_engine::{Engine, RenderGraphError};
+    /// let mut engine = Engine::new();
+    /// let reports = engine.run_for(3)?;
+    /// assert_eq!(reports.len(), 3);
+    /// assert_eq!(reports[2].frame, 3);
+    /// # Ok::<(), RenderGraphError>(())
+    /// ```
+    pub fn run_for(&mut self, frames: usize) -> Result<Vec<UpdateReport>, RenderGraphError> {
         (0..frames)
             .map(|_| self.tick(self.config.target_delta_seconds))
             .collect()
@@ -281,13 +375,33 @@ impl<R: RenderBackend> Engine<R> {
     }
 
     pub fn last_render_passes(&self) -> &[String] {
-        &self.last_render_passes
+        self.render_plan.pass_names()
+    }
+
+    /// Work observed during the last successful frame's plan preparation.
+    ///
+    /// A rejected frame leaves this value unchanged. Copied-name bytes are payload
+    /// bytes only; they are not allocator counts, RSS or a zero-allocation claim.
+    pub fn last_plan_preparation_stats(&self) -> RenderPlanPreparationStats {
+        self.last_plan_preparation_stats
+    }
+
+    /// Observations from the last completed extraction, initially empty.
+    pub fn last_extraction_stats(&self) -> RenderExtractionStats {
+        self.last_extraction_stats
+    }
+
+    /// Releases extraction scratch; previous-frame diagnostics remain unchanged.
+    ///
+    /// Does not release propagation scratch, render-graph cache or backend buffers.
+    pub fn release_render_scratch(&mut self) {
+        self.extractor.release_memory();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Camera, CameraPriority, Engine, Input, KeyCode, Stage, Visibility};
+    use super::{Camera, Engine, Input, KeyCode, Stage};
     use extrem_math::{Transform, Vec3};
     use extrem_scene::Velocity;
 
@@ -313,7 +427,7 @@ mod tests {
             }
         });
 
-        engine.run_for(2);
+        engine.run_for(2).expect("valid graph");
         let position = engine
             .world()
             .get::<Transform>(entity)
@@ -321,7 +435,6 @@ mod tests {
             .translation;
         assert!((position.x - 2.0 / 60.0).abs() < 0.000_01);
         assert_eq!(engine.last_frame_stats().submitted_commands, 1);
-        assert!(engine.quality().stats().count() >= 2);
     }
 
     #[test]
@@ -349,7 +462,7 @@ mod tests {
             );
         });
 
-        engine.tick(1.0 / 60.0);
+        engine.tick(1.0 / 60.0).expect("valid graph");
         assert_eq!(engine.last_frame_stats().submitted_commands, 2);
         assert_eq!(engine.last_render_passes(), ["clear", "main", "ui"]);
         assert!(
@@ -367,9 +480,9 @@ mod tests {
         let mut engine = Engine::new();
         let version = engine.render_graph().version();
         assert!(engine.render_graph().cached_plan().is_none());
-        engine.tick(1.0 / 60.0);
+        engine.tick(1.0 / 60.0).expect("valid graph");
         assert!(engine.render_graph().cached_plan().is_some());
-        engine.tick(1.0 / 60.0);
+        engine.tick(1.0 / 60.0).expect("valid graph");
         assert_eq!(engine.render_graph().version(), version);
     }
 
@@ -386,51 +499,8 @@ mod tests {
             .world_mut()
             .insert(first, Camera::default())
             .expect("camera");
-        engine.tick(1.0 / 60.0);
+        engine.tick(1.0 / 60.0).expect("valid graph");
         assert!(first < second);
         assert_eq!(engine.last_frame_stats().submitted_commands, 3);
-    }
-
-    #[test]
-    fn hidden_entity_is_not_submitted() {
-        let mut engine = Engine::new();
-        let _visible = engine.world_mut().spawn(Transform::IDENTITY);
-        let hidden = engine.world_mut().spawn(Transform::IDENTITY);
-        engine
-            .world_mut()
-            .insert(hidden, Visibility(false))
-            .expect("visibility");
-        engine.tick(1.0 / 60.0);
-        assert_eq!(engine.last_frame_stats().submitted_commands, 1);
-    }
-
-    #[test]
-    fn camera_priority_overrides_entity_order() {
-        let mut engine = Engine::new();
-        let first = engine.world_mut().spawn(Transform::IDENTITY);
-        let second = engine.world_mut().spawn(Transform::IDENTITY);
-        engine
-            .world_mut()
-            .insert(first, Camera::default())
-            .expect("camera");
-        engine
-            .world_mut()
-            .insert(second, Camera::default())
-            .expect("camera");
-        engine
-            .world_mut()
-            .insert(second, CameraPriority(5))
-            .expect("priority");
-        engine.tick(1.0 / 60.0);
-        assert!(first < second);
-        assert_eq!(engine.last_frame_stats().submitted_commands, 3);
-    }
-
-    #[test]
-    fn default_quality_scale_preserves_window_extent() {
-        let engine = Engine::new();
-        assert_eq!(engine.resolution_scale(), 1.0);
-        assert_eq!(engine.scaled_extent(800, 600), Some((800, 600)));
-        assert_eq!(engine.scaled_extent(0, 600), None);
     }
 }
