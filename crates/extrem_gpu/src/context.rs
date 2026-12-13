@@ -84,7 +84,9 @@ impl GpuContext {
         height: u32,
         options: GpuContextOptions,
     ) -> Result<(Self, SurfaceTarget), GpuError> {
-        pollster::block_on(Self::for_surface_async(target, width, height, options, false))
+        pollster::block_on(Self::for_surface_async(
+            target, width, height, options, false,
+        ))
     }
 
     /// The browser must await adapter and device selection on its event loop.
