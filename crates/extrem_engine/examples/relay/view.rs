@@ -1,6 +1,8 @@
 use super::puzzle::{Cell, Puzzle};
 use extrem_ecs::World;
-use extrem_engine::{Camera, DirectionalLight, Entity, MeshData, MeshInstance, Projection, Visibility};
+use extrem_engine::{
+    Camera, DirectionalLight, Entity, MeshData, MeshInstance, Projection, Visibility,
+};
 use extrem_math::{Quat, Transform, Vec3};
 use std::error::Error;
 use std::sync::Arc;
@@ -220,7 +222,9 @@ impl View {
     pub fn refresh(&self, world: &mut World, game: &Puzzle) {
         for &(cell, parts) in &self.walls {
             for id in parts {
-                world.insert(id, Visibility(game.level().blocked(cell))).unwrap();
+                world
+                    .insert(id, Visibility(game.level().blocked(cell)))
+                    .unwrap();
             }
         }
         for (i, pad) in self.pads.iter().enumerate() {
@@ -237,7 +241,13 @@ impl View {
         }
         for (i, id) in self.lights.iter().enumerate() {
             let lit = i < game.stage || (game.won() && i == game.stage);
-            let color = if lit { MINT } else if i == game.stage { CYAN } else { INK };
+            let color = if lit {
+                MINT
+            } else if i == game.stage {
+                CYAN
+            } else {
+                INK
+            };
             world.get_mut::<MeshInstance>(*id).unwrap().color = tint(color);
         }
     }

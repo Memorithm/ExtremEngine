@@ -39,19 +39,21 @@ fn install<R: RenderBackend>(engine: &mut Engine<R>) -> Result<()> {
     let mut scene = View::new(engine.world_mut())?;
     let mut game = Puzzle::new(0);
     let mut first = true;
-    engine.app_mut().add_systems(Stage::Update, move |world, time| {
-        let changed = game.handle(world.get_resource::<Input>().expect("engine input"));
-        let window = world.get_resource_mut::<GameWindow>().expect("game window");
-        let aspect = window.aspect();
-        if first || changed {
-            window.title = caption(&game);
-            scene.refresh(world, &game);
-        }
-        let snap = first || (changed && game.moves == 0);
-        let dt = if snap { 0.0 } else { time.delta_seconds };
-        scene.animate(world, &game, aspect, dt);
-        first = false;
-    });
+    engine
+        .app_mut()
+        .add_systems(Stage::Update, move |world, time| {
+            let changed = game.handle(world.get_resource::<Input>().expect("engine input"));
+            let window = world.get_resource_mut::<GameWindow>().expect("game window");
+            let aspect = window.aspect();
+            if first || changed {
+                window.title = caption(&game);
+                scene.refresh(world, &game);
+            }
+            let snap = first || (changed && game.moves == 0);
+            let dt = if snap { 0.0 } else { time.delta_seconds };
+            scene.animate(world, &game, aspect, dt);
+            first = false;
+        });
     Ok(())
 }
 
@@ -104,7 +106,11 @@ fn qualify(path: &str) -> Result<()> {
     engine.tick(0.0)?;
     let gpu = engine.renderer().gpu();
     println!("{}", gpu.adapter_description());
-    let report = engine.renderer().last_mesh_result().ok_or("no frame")?.clone()?;
+    let report = engine
+        .renderer()
+        .last_mesh_result()
+        .ok_or("no frame")?
+        .clone()?;
     assert!(report.submitted && report.encoded_draw_calls == 1);
     let initial = gpu.read_rgba()?;
     let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
@@ -114,7 +120,11 @@ fn qualify(path: &str) -> Result<()> {
     std::fs::write(path, ppm)?;
     for key in route(FIRST) {
         press(&mut engine, key)?;
-        let frame = engine.renderer().last_mesh_result().ok_or("no replay")?.clone()?;
+        let frame = engine
+            .renderer()
+            .last_mesh_result()
+            .ok_or("no replay")?
+            .clone()?;
         assert!(frame.submitted && frame.uploaded_meshes == 0);
     }
     let title = &engine.world().get_resource::<GameWindow>().unwrap().title;
