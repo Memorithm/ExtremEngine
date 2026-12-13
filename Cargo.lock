@@ -529,6 +529,7 @@ dependencies = [
  "extrem_physics",
  "extrem_render",
  "extrem_scene",
+ "extrem_web",
  "extrem_window",
 ]
 
@@ -588,9 +589,12 @@ version = "0.1.0"
 name = "extrem_web"
 version = "0.1.0"
 dependencies = [
+ "extrem_gpu",
  "js-sys",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
+ "wgpu",
 ]
 
 [[package]]

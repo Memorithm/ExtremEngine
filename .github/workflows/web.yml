@@ -1,0 +1,40 @@
+name: WebAssembly
+
+on:
+  push:
+    branches: [main, "agent/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wasm:
+    name: Browser WebGPU host (wasm32)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - name: Native canvas sizing and lifecycle tests
+        run: cargo test --locked -p extrem_web
+      - name: Check browser-only paths
+        run: cargo clippy --locked --target wasm32-unknown-unknown -p extrem_web --no-deps -- -D warnings
+      - name: Link WebAssembly module
+        run: cargo build --locked --target wasm32-unknown-unknown -p extrem_web --lib
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: extrem-web-wasm-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/wasm32-unknown-unknown/debug/extrem_web.wasm
+          if-no-files-found: error
+          retention-days: 14

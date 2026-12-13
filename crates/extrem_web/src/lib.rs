@@ -1,5 +1,12 @@
 #![forbid(unsafe_code)]
 
+mod surface;
+pub use surface::{WebLifecycle, WebSurfaceConfig, WebSurfaceError, WebVisibility};
+#[cfg(target_arch = "wasm32")]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+pub use browser::{WebRuntime, webgl2_exposed};
+
 mod bootstrap;
 
 pub use bootstrap::{
@@ -57,8 +64,12 @@ pub fn probe_web_runtime() -> Result<WebRuntimeCapabilities, WebProbeError> {
         .unwrap_or(false);
 
     let navigator_value = JsValue::from(window.navigator());
-    let webgpu_available = Reflect::has(&navigator_value, &JsValue::from_str("gpu"))
+    let gpu = Reflect::get(&navigator_value, &JsValue::from_str("gpu"))
         .map_err(|_| WebProbeError::JavaScriptReflection)?;
+    let webgpu_available = gpu.is_object()
+        && Reflect::get(&gpu, &JsValue::from_str("requestAdapter"))
+            .map_err(|_| WebProbeError::JavaScriptReflection)?
+            .is_function();
 
     Ok(WebRuntimeCapabilities {
         secure_context,

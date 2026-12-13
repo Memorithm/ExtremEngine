@@ -2,7 +2,7 @@
 
 **Branche commune [main](https://github.com/Memorithm/ExtremEngine/tree/main)**
 
-Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le module Web prépare les capacités du navigateur. Le rendu Web complet reste à intégrer.
+Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
 ```sh
 git clone --branch main https://github.com/Memorithm/ExtremEngine.git
@@ -34,7 +34,7 @@ Pour Windows x64, télécharger l’archive `relay-windows-x64-debug` dans les a
 - `extrem_window` : boucle `winit`; les événements natifs sont effectivement injectés dans l'état `Input` avant chaque callback de frame.
 - `extrem_gpu` : contexte et surface `wgpu`, rendu natif de maillages indexés opaques avec profondeur, normales, éclairage directionnel Lambert, géométrie partagée et lecture hors écran. Le presenter de triangle reste un outil de validation distinct.
 - `extrem_render` : contrat de backend, renderer nul/CPU, render graph itératif avec plans immuables partagés, réemploi des noms de passes et suppression de dépendances pour réparation.
-- `extrem_web` : détection et validation des capacités d'exécution Web/WebGPU en contexte sécurisé.
+- `extrem_web` : détection des capacités, acquisition asynchrone du canvas WebGPU et gestion du cycle de vie dans le navigateur.
 - `extrem_animation` : squelette, clips validés, sampling, nlerp/slerp, blending de poses, palette LBS et contrats transactionnels EEFP/VPAE expérimentaux.
 - `extrem_physics` : **solveur de référence minimal** (gravité, sol, amortissement et contacts AABB sans parent), avec validation des données. Ce n'est pas encore un solveur rigid-body général.
 - `extrem_science` : Euler/RK4 avec validation numérique et workspace RK4 réutilisable.

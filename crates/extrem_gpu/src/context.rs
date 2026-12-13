@@ -84,17 +84,32 @@ impl GpuContext {
         height: u32,
         options: GpuContextOptions,
     ) -> Result<(Self, SurfaceTarget), GpuError> {
+        pollster::block_on(Self::for_surface_async(target, width, height, options, false))
+    }
+
+    /// The browser must await adapter and device selection on its event loop.
+    /// Both hosts share the same surface capabilities and device policy.
+    pub async fn for_surface_async(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        options: GpuContextOptions,
+        force_fallback_adapter: bool,
+    ) -> Result<(Self, SurfaceTarget), GpuError> {
         let instance = wgpu::Instance::default();
         let surface = instance
             .create_surface(target)
             .map_err(|error| GpuError::Surface(error.to_string()))?;
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: options.power_preference,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|error| GpuError::Adapter(error.to_string()))?;
-        let (device, queue) = request_device(&adapter)?;
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: options.power_preference,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter,
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| GpuError::Adapter(error.to_string()))?;
+        let (device, queue) = request_device_async(&adapter).await?;
         let surface_target =
             SurfaceTarget::from_surface(surface, &adapter, &device, width, height)?;
         Ok((
@@ -130,13 +145,21 @@ impl GpuContext {
 }
 
 fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
-    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("ExtremEngine device"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::default(),
-        ..Default::default()
-    }))
-    .map_err(|error| GpuError::Device(error.to_string()))
+    pollster::block_on(request_device_async(adapter))
+}
+
+async fn request_device_async(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
+    adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            label: Some("ExtremEngine device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| GpuError::Device(error.to_string()))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -186,6 +209,10 @@ impl SurfaceTarget {
         width: u32,
         height: u32,
     ) -> Result<Self, GpuError> {
+        let limit = device.limits().max_texture_dimension_2d;
+        if width > limit || height > limit {
+            return Err(GpuError::Surface("extent exceeds device limits".into()));
+        }
         let capabilities = surface.get_capabilities(adapter);
         let format = capabilities
             .formats
