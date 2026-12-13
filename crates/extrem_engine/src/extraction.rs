@@ -66,16 +66,7 @@ impl RenderExtractor {
         self.submit_filtered(world, aspect, renderer, false)
     }
 
-    pub(crate) fn submit_visible<R: RenderBackend>(
-        &mut self,
-        world: &World,
-        aspect: f32,
-        renderer: &mut R,
-    ) -> RenderExtractionStats {
-        self.submit_filtered(world, aspect, renderer, true)
-    }
-
-    fn submit_filtered<R: RenderBackend>(
+    pub(crate) fn submit_filtered<R: RenderBackend>(
         &mut self,
         world: &World,
         aspect: f32,

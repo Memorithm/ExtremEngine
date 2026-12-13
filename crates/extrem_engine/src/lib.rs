@@ -40,7 +40,8 @@ pub use extrem_physics::{
 pub use extrem_scene::{
     Camera, CameraPriority, Children, GlobalTransform, Name, Parent, Projection, Scene,
     SceneDocument, SceneFormatError, SceneInstantiationError, SceneLoadLimits, SceneNode,
-    TransformPropagationStats, TransformPropagator, Velocity, Visibility, is_hierarchically_visible,
+    TransformPropagationStats, TransformPropagator, Velocity, Visibility,
+    is_hierarchically_visible,
 };
 pub use extrem_window::{WindowConfig, WindowError, WindowHost};
 
@@ -140,6 +141,7 @@ pub struct Engine<R: RenderBackend = NullRenderer> {
     extractor: RenderExtractor,
     last_extraction_stats: RenderExtractionStats,
     quality: QualityLoop,
+    include_hidden_transforms: bool,
     backend_extractor: Option<fn(&World, &mut R)>,
 }
 
@@ -202,6 +204,7 @@ impl<R: RenderBackend> Engine<R> {
             last_extraction_stats: RenderExtractionStats::default(),
             quality: QualityLoop::from_target_delta(config.target_delta_seconds),
             backend_extractor: None,
+            include_hidden_transforms: false,
         }
     }
 
@@ -271,6 +274,12 @@ impl<R: RenderBackend> Engine<R> {
         &mut self.render_graph
     }
 
+    /// Include hidden entities in diagnostic transform commands, for tools
+    /// that inspect the complete world. Mesh visibility is unaffected.
+    pub fn set_include_hidden_transforms(&mut self, include: bool) {
+        self.include_hidden_transforms = include;
+    }
+
     pub fn quality(&self) -> QualityLoop {
         self.quality
     }
@@ -322,10 +331,11 @@ impl<R: RenderBackend> Engine<R> {
         if let Some(extract) = self.backend_extractor {
             extract(self.app.world(), &mut self.renderer);
         }
-        self.last_extraction_stats = self.extractor.submit_visible(
+        self.last_extraction_stats = self.extractor.submit_filtered(
             self.app.world(),
             self.config.viewport_aspect,
             &mut self.renderer,
+            !self.include_hidden_transforms,
         );
 
         self.last_frame_stats = self.renderer.end_frame();

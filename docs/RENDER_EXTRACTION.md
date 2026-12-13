@@ -31,14 +31,16 @@ Every call rereads the World. There is no cached topology, visibility decision,
 camera result or command buffer. Switching worlds with identical world-local IDs,
 removing components and recycling an entity slot cannot reuse a previous command.
 
-The following existing semantics are deliberately preserved:
+The public `RenderExtractor::submit` and its parity benchmark retain the following contract.
 
-- Select the lowest active camera with a global OR local transform; prefer global.
+- Select the highest active CameraPriority (default zero) with a transform. The lowest Entity ID breaks ties. Prefer GlobalTransform.
 - Submit the camera first, then exactly one translation command per global/local
   union member in ascending generational Entity order. Global-only nodes count.
-- Do not apply Visibility filtering: that requires a separate rendering contract.
+- Include hidden nodes in this low-level diagnostic command stream.
 - Preserve numeric bit patterns/fallback behavior; no new numeric sanitizer.
 - Do not begin/end a frame inside the extractor: Engine retains that lifecycle.
+
+The unified `Engine::tick` filters translation commands using hierarchical visibility. Mesh extraction applies the same rule to geometry. A missing ancestor or cycle hides its descendants. Camera activation remains separate from geometry visibility. Tools can call `set_include_hidden_transforms(true)` to retain the complete diagnostic command stream without revealing hidden meshes.
 
 This is not mesh/material rendering, culling, instancing, GPU upload or a full-frame
 optimization claim. The later graph-recovery increment makes tick fallible and

@@ -6,7 +6,9 @@ fn shared_engine_applies_scene_policy_and_records_successful_frames() {
     let mut engine = Engine::new();
     let world = engine.world_mut();
     let mut scene = Scene::new("visibility");
-    let root = scene.spawn_entity(world, "root", Transform::IDENTITY).unwrap();
+    let root = scene
+        .spawn_entity(world, "root", Transform::IDENTITY)
+        .unwrap();
     let child = scene
         .spawn_child(world, root, "child", Transform::IDENTITY)
         .unwrap();

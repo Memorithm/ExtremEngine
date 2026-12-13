@@ -25,9 +25,9 @@ rgb_out = clamp(base_rgb * (ambient + light_rgb * diffuse), 0, 1)
 
 ## Data flow
 
-`MeshInstance` points at immutable `Arc<MeshData>` geometry and an opaque linear RGBA tint. `Engine::with_mesh_renderer` installs the backend extraction hook into the validated frame loop. After application stages it reads the current transforms (`GlobalTransform` before local `Transform`), respects `Visibility(false)`, selects the directional light and sorts visible instances by full Entity ID. Invalid selected lighting, transforms or materials reject the mesh batch; partial/stale draws are not submitted.
+`MeshInstance` points at immutable `Arc<MeshData>` geometry and an opaque linear RGBA tint. `Engine::with_mesh_renderer` installs the backend extraction hook into the validated frame loop. After application stages it reads the current transforms (`GlobalTransform` before local `Transform`), respects `Visibility(false)` on the instance and its ancestors, selects the directional light and sorts visible instances by full Entity ID. Invalid selected lighting, transforms or materials reject the mesh batch; partial/stale draws are not submitted.
 
-The ordinary camera extractor still selects the lowest eligible active camera. A nonempty mesh frame without a camera fails explicitly. The same pipeline serves a window surface or readable offscreen target. It uses real vertex/index buffers, one distinct model/tint instance record per draw, `Depth32Float`, `draw_indexed`, and cached uploads by live geometry identity. Alpha must equal one.
+The ordinary camera extractor selects the highest active priority and breaks ties by lowest eligible entity ID. A nonempty mesh frame without a camera fails explicitly. The same pipeline serves a window surface or readable offscreen target. It uses real vertex/index buffers, one distinct model/tint instance record per draw, `Depth32Float`, `draw_indexed`, and cached uploads by live geometry identity. Alpha must equal one.
 
 ```bash
 cargo run -p extrem_engine --example mesh_scene --locked

@@ -139,3 +139,22 @@ fn visible_draw_limit_rejects_without_retaining_partial_output() {
     assert!(extractor.draws().is_empty());
     assert_eq!(extractor.extract(&World::new()).unwrap().visible, 0);
 }
+
+#[test]
+fn parent_visibility_is_rechecked_when_the_same_mesh_is_reused() {
+    let mut world = World::new();
+    let mut scene = extrem_scene::Scene::new("nest");
+    let parent = scene
+        .spawn_entity(&mut world, "p", Transform::IDENTITY)
+        .unwrap();
+    let child = scene
+        .spawn_child(&mut world, parent, "c", Transform::IDENTITY)
+        .unwrap();
+    world.insert(child, instance()).unwrap();
+    let mut extractor = MeshExtractor::default();
+    for visible in [true, false, true] {
+        world.insert(parent, Visibility(visible)).unwrap();
+        let stats = extractor.extract(&world).unwrap();
+        assert_eq!(stats.visible, usize::from(visible));
+    }
+}

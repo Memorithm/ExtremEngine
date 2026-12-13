@@ -197,6 +197,7 @@ fn scratch_reuse_release_and_world_replacement_never_cache_results() {
 fn actual_engine_submits_late_render_stage_edits_in_the_same_order() {
     let config = EngineConfig::default();
     let mut engine = Engine::with_renderer(Capture::default(), config);
+    engine.set_include_hidden_transforms(true);
     let (world, ids) = fixture(Profile::Global, 16).unwrap();
     engine.app_mut().world = world;
     let id = ids[3];

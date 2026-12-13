@@ -98,7 +98,9 @@ impl DrsController {
             };
         }
 
-        let pressure = assessment.cpu_ratio.max(assessment.gpu_ratio.unwrap_or(0.0));
+        let pressure = assessment
+            .cpu_ratio
+            .max(assessment.gpu_ratio.unwrap_or(0.0));
         if pressure >= self.config.down_threshold {
             self.over_streak = self.over_streak.saturating_add(1);
             self.under_streak = 0;
