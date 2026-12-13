@@ -14,6 +14,8 @@ pub enum KeyCode {
     E,
     Escape,
     Q,
+    R,
+    Backspace,
     S,
     Shift,
     Space,
@@ -59,6 +61,14 @@ impl<T: Eq + Hash + Copy> ButtonInput<T> {
         if self.pressed.remove(&button) {
             self.just_released.insert(button);
         }
+    }
+
+    /// Returns one action per snapshot in binding order, independent of OS
+    /// key repeat or hash iteration. Multiple keys may map to one action.
+    pub fn first_just_pressed<A: Copy>(&self, bindings: &[(T, A)]) -> Option<A> {
+        bindings
+            .iter()
+            .find_map(|&(key, action)| self.just_pressed(key).then_some(action))
     }
 
     pub fn pressed(&self, button: T) -> bool {
@@ -133,6 +143,20 @@ impl Input {
 #[cfg(test)]
 mod tests {
     use super::{Input, KeyCode};
+
+    #[test]
+    fn bindings_respect_priority_and_do_not_repeat_on_hold() {
+        let mut input = Input::default();
+        let bindings = [(KeyCode::R, 1), (KeyCode::A, 2), (KeyCode::ArrowLeft, 2)];
+        input.keys.press(KeyCode::A);
+        input.keys.press(KeyCode::R);
+        assert_eq!(input.keys.first_just_pressed(&bindings), Some(1));
+        input.end_frame();
+        input.keys.press(KeyCode::A);
+        assert_eq!(input.keys.first_just_pressed(&bindings), None);
+        input.keys.press(KeyCode::ArrowLeft);
+        assert_eq!(input.keys.first_just_pressed(&bindings), Some(2));
+    }
 
     #[test]
     fn edges_last_for_one_frame() {

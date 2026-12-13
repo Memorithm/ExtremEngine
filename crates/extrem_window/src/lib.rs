@@ -34,11 +34,13 @@ impl Default for WindowConfig {
 pub enum WindowError {
     EventLoop(EventLoopError),
     Create(OsError),
+    Frame(Box<dyn Error>),
 }
 
 impl Display for WindowError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Frame(error) => write!(formatter, "frame failed: {error}"),
             Self::EventLoop(error) => write!(formatter, "window event loop failed: {error}"),
             Self::Create(error) => write!(formatter, "window creation failed: {error}"),
         }
@@ -99,6 +101,8 @@ fn map_winit_key(key: WinitKeyCode) -> KeyCode {
         WinitKeyCode::KeyE => KeyCode::E,
         WinitKeyCode::Escape => KeyCode::Escape,
         WinitKeyCode::KeyQ => KeyCode::Q,
+        WinitKeyCode::KeyR => KeyCode::R,
+        WinitKeyCode::Backspace => KeyCode::Backspace,
         WinitKeyCode::KeyS => KeyCode::S,
         WinitKeyCode::ShiftLeft | WinitKeyCode::ShiftRight => KeyCode::Shift,
         WinitKeyCode::Space => KeyCode::Space,
@@ -130,7 +134,18 @@ impl WindowHost {
     /// Provides an owned `Arc<Window>` so a renderer may safely retain a WGPU surface target.
     pub fn run_with_input(
         config: WindowConfig,
-        on_frame: impl FnMut(&Arc<Window>, &mut Input) + 'static,
+        mut on_frame: impl FnMut(&Arc<Window>, &mut Input) + 'static,
+    ) -> Result<(), WindowError> {
+        Self::try_run_with_input(config, move |window, input| {
+            on_frame(window, input);
+            Ok(())
+        })
+    }
+
+    /// Ends the event loop on the first frame error and returns it to the caller.
+    pub fn try_run_with_input(
+        config: WindowConfig,
+        on_frame: impl FnMut(&Arc<Window>, &mut Input) -> Result<(), Box<dyn Error>> + 'static,
     ) -> Result<(), WindowError> {
         let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
         let mut application = WindowApplication {
@@ -147,7 +162,7 @@ impl WindowHost {
     }
 }
 
-type WindowFrameCallback = Box<dyn FnMut(&Arc<Window>, &mut Input)>;
+type WindowFrameCallback = Box<dyn FnMut(&Arc<Window>, &mut Input) -> Result<(), Box<dyn Error>>>;
 
 struct WindowApplication {
     config: WindowConfig,
@@ -191,7 +206,11 @@ impl ApplicationHandler for WindowApplication {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::RedrawRequested => {
-                (self.on_frame)(window, &mut self.input);
+                if let Err(error) = (self.on_frame)(window, &mut self.input) {
+                    self.error = Some(WindowError::Frame(error));
+                    event_loop.exit();
+                    return;
+                }
                 self.input.end_frame();
                 window.request_redraw();
             }

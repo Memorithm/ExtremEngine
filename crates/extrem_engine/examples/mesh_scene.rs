@@ -1,69 +1,14 @@
 //! Actual ECS cubes using the same lit mesh pipeline in a window or offscreen.
 use extrem_engine::{
-    Camera, DirectionalLight, Engine, EngineConfig, MeshData, MeshInstance, MeshVertex, Stage,
-    WgpuMeshRenderer, WindowConfig, WindowHost,
+    Camera, DirectionalLight, Engine, EngineConfig, MeshData, MeshInstance, Stage,
+    WgpuMeshRenderer, WindowConfig, run_mesh_game,
 };
 use extrem_gpu::MeshRenderer;
 use extrem_math::{Quat, Transform, Vec3};
 use std::error::Error;
 use std::sync::Arc;
-use std::time::Instant;
 
 type MeshEngine = Engine<WgpuMeshRenderer>;
-
-fn cube() -> Result<Arc<MeshData>, Box<dyn Error>> {
-    let faces = [
-        [
-            [-0.5, -0.5, 0.5],
-            [0.5, -0.5, 0.5],
-            [0.5, 0.5, 0.5],
-            [-0.5, 0.5, 0.5],
-        ],
-        [
-            [0.5, -0.5, -0.5],
-            [-0.5, -0.5, -0.5],
-            [-0.5, 0.5, -0.5],
-            [0.5, 0.5, -0.5],
-        ],
-        [
-            [-0.5, -0.5, -0.5],
-            [-0.5, -0.5, 0.5],
-            [-0.5, 0.5, 0.5],
-            [-0.5, 0.5, -0.5],
-        ],
-        [
-            [0.5, -0.5, 0.5],
-            [0.5, -0.5, -0.5],
-            [0.5, 0.5, -0.5],
-            [0.5, 0.5, 0.5],
-        ],
-        [
-            [-0.5, 0.5, 0.5],
-            [0.5, 0.5, 0.5],
-            [0.5, 0.5, -0.5],
-            [-0.5, 0.5, -0.5],
-        ],
-        [
-            [-0.5, -0.5, -0.5],
-            [0.5, -0.5, -0.5],
-            [0.5, -0.5, 0.5],
-            [-0.5, -0.5, 0.5],
-        ],
-    ];
-    let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for positions in faces {
-        let base = vertices.len() as u32;
-        for position in positions {
-            vertices.push(MeshVertex {
-                position,
-                color: [1.0; 3],
-            });
-        }
-        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-    }
-    Ok(MeshData::new(vertices, indices)?)
-}
 
 fn scene(gpu: MeshRenderer, aspect: f32) -> Result<MeshEngine, Box<dyn Error>> {
     println!("adapter={}", gpu.adapter_description());
@@ -74,7 +19,7 @@ fn scene(gpu: MeshRenderer, aspect: f32) -> Result<MeshEngine, Box<dyn Error>> {
             ..EngineConfig::default()
         },
     );
-    let mesh = cube()?;
+    let mesh = MeshData::unit_cube()?;
     for (index, color) in [
         [0.10, 0.50, 0.55, 1.0],
         [0.85, 0.27, 0.08, 1.0],
@@ -163,52 +108,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("mesh_scene_passed: 3 lit instances, 36 triangles, nonwhite_pixels={changed}");
         return Ok(());
     }
-    let mut engine: Option<MeshEngine> = None;
-    let mut failed = false;
-    let mut previous = Instant::now();
-    WindowHost::run_with_input(
+    run_mesh_game(
         WindowConfig {
             title: "ExtremEngine — lit indexed world meshes".into(),
             width: 960,
             height: 640,
         },
-        move |window, input| {
-            if failed {
-                return;
-            }
-            let result = (|| -> Result<(), Box<dyn Error>> {
-                let size = window.inner_size();
-                if engine.is_none() {
-                    if size.width == 0 || size.height == 0 {
-                        return Ok(());
-                    }
-                    let gpu =
-                        MeshRenderer::for_surface(Arc::clone(window), size.width, size.height)?;
-                    engine = Some(scene(gpu, size.width as f32 / size.height as f32)?);
-                }
-                let engine = engine.as_mut().ok_or("missing initialized engine")?;
-                engine
-                    .renderer_mut()
-                    .gpu_mut()
-                    .resize(size.width, size.height)?;
-                if size.width == 0 || size.height == 0 {
-                    previous = Instant::now();
-                    return Ok(());
-                }
-                engine.set_viewport_aspect(size.width as f32 / size.height as f32);
-                engine.set_input_snapshot(input);
-                let now = Instant::now();
-                let delta = now.duration_since(previous).as_secs_f32().min(0.1);
-                previous = now;
-                engine.tick(delta)?;
-                verify_frame(engine)
-            })();
-            if let Err(error) = result {
-                eprintln!("Mesh demo stopped: {error}. Close the window to exit.");
-                window.set_title("ExtremEngine — rendering error (see terminal)");
-                failed = true;
-            }
-        },
+        scene,
     )?;
     Ok(())
 }

@@ -49,6 +49,7 @@ jobs:
           } > evidence/environment.txt
           cargo run -p extrem_engine --example mesh_qualification --locked -- evidence/mesh-depth.ppm | tee evidence/pixel-checks.txt
           cargo run -p extrem_engine --example mesh_scene --locked -- --headless evidence/mesh-cubes.ppm | tee evidence/cube-scene.txt
+          cargo run -p extrem_engine --example relay --locked -- --headless evidence/relay.ppm | tee evidence/relay.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mesh-qualification-${{ github.run_id }}-${{ github.run_attempt }}
