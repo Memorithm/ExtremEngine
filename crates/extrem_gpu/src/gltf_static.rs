@@ -5,7 +5,7 @@
 //! - `TRIANGLES` primitives (mode 4 or omitted default)
 //! - `POSITION` (required), optional `NORMAL`, optional `TEXCOORD_0`, optional `COLOR_0`
 //! - Indexed or non-indexed primitives
-//! - Material `pbrMetallicRoughness.baseColorFactor` as linear RGB vertex tint when `COLOR_0` is absent
+//! - Material `pbrMetallicRoughness.baseColorFactor` multiplied by linear RGB vertex color
 //!
 //! Explicitly rejected: `.gltf`+external URI buffers, skins/`JOINTS_0`/`WEIGHTS_0`, morph targets,
 //! sparse accessors, required unknown extensions, Draco/Meshopt, non-triangle modes, textures,
@@ -440,11 +440,15 @@ impl Document {
             None => None,
         };
 
-        let base_color = primitive
-            .material
-            .and_then(|index| self.materials.get(index))
-            .map(|material| material.base_color_factor)
-            .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+        let base_color = match primitive.material {
+            None => [1.0; 4],
+            Some(index) => {
+                let material = self.materials.get(index).ok_or_else(|| {
+                    GltfImportError::Accessor("material index out of bounds".into())
+                })?;
+                material.base_color_factor
+            }
+        };
         if base_color[3] != 1.0 {
             return Err(GltfImportError::Unsupported(
                 "transparent baseColorFactor alpha",
@@ -452,7 +456,16 @@ impl Document {
         }
 
         let colors = match primitive.attributes.color_0 {
-            Some(index) => self.read_colors_rgb(bin, index, vertex_count, budget)?,
+            Some(index) => {
+                let mut colors = self.read_colors_rgb(bin, index, vertex_count, budget)?;
+                // glTF 2.0 §3.9.2: COLOR_0 is an additional linear multiplier.
+                for color in &mut colors {
+                    for (channel, factor) in color.iter_mut().zip(base_color) {
+                        *channel *= factor;
+                    }
+                }
+                colors
+            }
             None => {
                 let mut colors = budget.reserve_vec(vertex_count)?;
                 colors.resize(vertex_count, [base_color[0], base_color[1], base_color[2]]);
@@ -1118,6 +1131,37 @@ mod tests {
             imported[0].geometry,
             ImportedGeometry::Untextured(_)
         ));
+    }
+
+    #[test]
+    fn vertex_tint_multiplies_material_and_bad_references_fail() {
+        let mut bin = Vec::new();
+        for value in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&value.to_le_bytes());
+        }
+        for _ in 0..9 {
+            bin.extend_from_slice(&0.5_f32.to_le_bytes());
+        }
+        let json = r#"{
+          "asset":{"version":"2.0"},
+          "meshes":[{"primitives":[{"attributes":{"POSITION":0,"COLOR_0":1},"material":0}]}],
+          "accessors":[
+            {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+            {"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}
+          ],
+          "bufferViews":[
+            {"buffer":0,"byteLength":36},
+            {"buffer":0,"byteOffset":36,"byteLength":36}
+          ],
+          "buffers":[{"byteLength":72}],
+          "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.5,0.25,1.0,1.0]}}]
+        }"#;
+        let imported = import_static_glb(&build_glb(json, &bin)).unwrap();
+        for vertex in imported[0].geometry.mesh().vertices() {
+            assert_eq!(vertex.color, [0.25, 0.125, 0.5]);
+        }
+        let bad = json.replace(r#""material":0"#, r#""material":1"#);
+        assert!(import_static_glb(&build_glb(&bad, &bin)).is_err());
     }
 
     #[test]

@@ -83,6 +83,6 @@ Textures/samplers, UV0, consecutive instancing, conservative frustum AABB cullin
 
 ## Static GLB import
 
-`extrem_gpu::import_static_glb` decodes a glTF 2.0 binary (`.glb`) into one `ImportedStaticMesh` per supported `TRIANGLES` primitive. Geometry is validated through the existing `MeshData` / `TexturedGeometry` constructors. The importer accepts `POSITION`, optional `NORMAL`, optional `TEXCOORD_0`, optional `COLOR_0`, and opaque `baseColorFactor` when vertex colors are absent.
+`extrem_gpu::import_static_glb` decodes a glTF 2.0 binary (`.glb`) into one `ImportedStaticMesh` per supported `TRIANGLES` primitive. Geometry is validated through the existing `MeshData` / `TexturedGeometry` constructors. The importer accepts `POSITION`, optional `NORMAL`, optional `TEXCOORD_0`, optional `COLOR_0`, and opaque `baseColorFactor` multiplied by vertex RGB (white by default).
 
 It rejects skins, morph targets, sparse accessors, required extensions, external buffer URIs, non-triangle modes, material textures, and transparent base-color alpha. Node transforms, animations, cameras and `.gltf` JSON+URI packages are out of scope. Mesh-local space is preserved; callers apply engine transforms separately. See unit tests in `gltf_static.rs` for executed evidence.

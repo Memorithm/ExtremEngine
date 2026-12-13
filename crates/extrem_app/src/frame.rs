@@ -40,6 +40,9 @@ impl FrameBudget {
         }
         let target_hz_millihz = millihz as u64;
         let budget_ns = 1_000_000_000_000u128 / u128::from(target_hz_millihz);
+        if budget_ns == 0 {
+            return Err(FrameError::InvalidTargetHz);
+        }
         let budget_ns = u64::try_from(budget_ns).map_err(|_| FrameError::DurationOverflow)?;
         Ok(Self {
             target_hz_millihz,
@@ -64,7 +67,8 @@ impl FrameBudget {
         let gpu_ratio = sample
             .gpu_frame
             .map(|duration| duration.as_nanos() as f64 / budget_ns);
-        let over = sample.cpu_frame > self.budget;
+        let duration = sample.limiting_duration();
+        let over = duration > self.budget;
         FrameAssessment {
             state: if over {
                 BudgetState::OverBudget
@@ -73,8 +77,8 @@ impl FrameBudget {
             },
             cpu_ratio: cpu_ns / budget_ns,
             gpu_ratio,
-            slack: self.budget.saturating_sub(sample.cpu_frame),
-            overrun: sample.cpu_frame.saturating_sub(self.budget),
+            slack: self.budget.saturating_sub(duration),
+            overrun: duration.saturating_sub(self.budget),
         }
     }
 }
@@ -83,6 +87,16 @@ impl FrameBudget {
 pub struct FrameSample {
     pub cpu_frame: Duration,
     pub gpu_frame: Option<Duration>,
+}
+
+impl FrameSample {
+    /// Slowest measured stage. CPU and GPU can overlap, so this is not
+    /// presentation latency. Missing GPU time is never inferred.
+    #[must_use]
+    pub fn limiting_duration(self) -> Duration {
+        self.gpu_frame
+            .map_or(self.cpu_frame, |gpu| gpu.max(self.cpu_frame))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,13 +135,14 @@ impl Default for FrameStats {
 
 impl FrameStats {
     pub fn observe(&mut self, budget: FrameBudget, sample: FrameSample) {
-        let value_ms = sample.cpu_frame.as_secs_f64() * 1000.0;
+        let duration = sample.limiting_duration();
+        let value_ms = duration.as_secs_f64() * 1000.0;
         self.count += 1;
         let delta = value_ms - self.mean_ms;
         self.mean_ms += delta / self.count as f64;
         let delta2 = value_ms - self.mean_ms;
         self.m2_ms2 += delta * delta2;
-        if sample.cpu_frame > budget.duration() {
+        if duration > budget.duration() {
             self.over_budget += 1;
         }
     }
@@ -204,6 +219,24 @@ mod tests {
         assert_eq!(assessment.state, BudgetState::OverBudget);
         assert!(assessment.overrun > Duration::ZERO);
         assert!(assessment.gpu_ratio.unwrap() < 1.0);
+    }
+
+    #[test]
+    fn gpu_pressure_counts_without_double_counting_parallel_work() {
+        let budget = FrameBudget::from_hz(50.0).unwrap();
+        let sample = FrameSample {
+            cpu_frame: Duration::from_millis(8),
+            gpu_frame: Some(Duration::from_millis(22)),
+        };
+        let report = budget.assess(sample);
+        assert_eq!(report.state, BudgetState::OverBudget);
+        assert_eq!(report.overrun, Duration::from_millis(2));
+        assert_eq!(report.slack, Duration::ZERO);
+        let mut stats = FrameStats::default();
+        stats.observe(budget, sample);
+        assert_eq!(stats.mean_ms(), 22.0);
+        assert_eq!(stats.over_budget_fraction(), 1.0);
+        assert!(FrameBudget::from_hz(2.0e9).is_err());
     }
 
     #[test]

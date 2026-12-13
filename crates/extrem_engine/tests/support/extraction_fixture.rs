@@ -78,7 +78,7 @@ impl RenderBackend for Capture {
 }
 
 /// All matrix/translation bits and order, not a lossy numerical tolerance or hash.
-pub fn fingerprint(commands: &[RenderCommand]) -> Vec<(u8, Entity, [u32; 16])> {
+pub fn fingerprint(commands: &[RenderCommand]) -> Vec<(u8, Entity, [u32; 19])> {
     commands
         .iter()
         .map(|command| match *command {
@@ -87,18 +87,18 @@ pub fn fingerprint(commands: &[RenderCommand]) -> Vec<(u8, Entity, [u32; 16])> {
                 view_projection,
                 world_position,
             } => {
-                let mut bits = view_projection.data.map(f32::to_bits);
-                // Fold translation into the fingerprint so position regressions fail closed.
-                bits[0] ^= world_position.x.to_bits();
-                bits[1] ^= world_position.y.to_bits();
-                bits[2] ^= world_position.z.to_bits();
+                let mut bits = [0; 19];
+                bits[..16].copy_from_slice(&view_projection.data.map(f32::to_bits));
+                bits[16] = world_position.x.to_bits();
+                bits[17] = world_position.y.to_bits();
+                bits[18] = world_position.z.to_bits();
                 (0, entity, bits)
             }
             RenderCommand::Transform {
                 entity,
                 translation,
             } => {
-                let mut bits = [0; 16];
+                let mut bits = [0; 19];
                 bits[..3].copy_from_slice(
                     &[translation.x, translation.y, translation.z].map(f32::to_bits),
                 );

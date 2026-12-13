@@ -6,7 +6,7 @@
 
 - Imports `TRIANGLES` primitives into validated `MeshData`, with optional `TexturedGeometry` when `TEXCOORD_0` is present.
 - Uses authored `NORMAL` when provided; otherwise derives area-weighted normals via `MeshData::new`.
-- Applies opaque `pbrMetallicRoughness.baseColorFactor` as vertex RGB when `COLOR_0` is absent.
+- Applies opaque `pbrMetallicRoughness.baseColorFactor` as a linear multiplier of vertex RGB (white by default).
 - Rejects skins, morphs, sparse accessors, required extensions, external URIs, textures, non-triangle modes and transparent base-color alpha.
 
 ## Non-claims

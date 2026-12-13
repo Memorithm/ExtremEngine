@@ -463,6 +463,7 @@ impl Scene {
         Ok(entity)
     }
 
+    /// Best-effort hierarchy preview. Use try_document for persistence.
     pub fn document(&self, world: &World) -> SceneDocument {
         let mut visited = HashSet::new();
         SceneDocument {
@@ -476,9 +477,58 @@ impl Scene {
         }
     }
 
+    /// Exports the complete declared forest or fails before returning any data.
+    /// Other scenes in this World are independent. Version 1 stores only the
+    /// hierarchy, names, local transforms and visibility.
+    pub fn try_document(&self, world: &World) -> Result<SceneDocument, SceneFormatError> {
+        let mut seen = HashSet::new();
+        let mut pending = Vec::new();
+        for &root in &self.roots {
+            pending.push((root, None, 0usize));
+        }
+        while let Some((entity, parent, depth)) = pending.pop() {
+            if depth > MAX_SCENE_DEPTH || seen.len() >= MAX_SCENE_NODES || !seen.insert(entity) {
+                return Err(SceneFormatError::Invalid(format!(
+                    "duplicate or over-limit scene node {entity}"
+                )));
+            }
+            if world.get::<Name>(entity).is_none()
+                || world.get::<Transform>(entity).is_none()
+                || world.get::<Parent>(entity).copied() != parent
+            {
+                return Err(SceneFormatError::Invalid(format!(
+                    "missing component or inconsistent parent at {entity}"
+                )));
+            }
+            if let Some(children) = world.get::<Children>(entity) {
+                for &child in &children.0 {
+                    pending.push((child, Some(Parent(entity)), depth + 1));
+                }
+            }
+        }
+        for (child, parent) in world.iter::<Parent>() {
+            if seen.contains(&parent.0) && !seen.contains(&child) {
+                return Err(SceneFormatError::Invalid(format!(
+                    "unlisted child {child} of {}",
+                    parent.0
+                )));
+            }
+        }
+        let document = self.document(world);
+        document.validate()?;
+        Ok(document)
+    }
+
     pub fn to_ron(&self, world: &World) -> Result<String, SceneFormatError> {
-        ron::ser::to_string_pretty(&self.document(world), PrettyConfig::default())
-            .map_err(|error| SceneFormatError::Encode(error.to_string()))
+        let document = self.try_document(world)?;
+        let text = ron::ser::to_string_pretty(&document, PrettyConfig::default())
+            .map_err(|error| SceneFormatError::Encode(error.to_string()))?;
+        if text.len() > MAX_SCENE_BYTES {
+            return Err(SceneFormatError::Invalid(
+                "scene exceeds encoded byte limit".to_owned(),
+            ));
+        }
+        Ok(text)
     }
 
     pub fn from_ron(text: &str, world: &mut World) -> Result<Self, SceneFormatError> {
@@ -1317,6 +1367,31 @@ mod tests {
         assert!(!world.contains(e1));
         assert!(!world.contains(e2));
         assert!(!world.contains(e3));
+    }
+
+    #[test]
+    fn save_rejects_partial_or_ambiguous_forests() {
+        let mut world = World::new();
+        let mut scene = Scene::new("workshop");
+        let root = scene
+            .spawn_entity(&mut world, "room", Transform::IDENTITY)
+            .unwrap();
+        let door = scene
+            .spawn_child(&mut world, root, "door", Transform::IDENTITY)
+            .unwrap();
+        let initial = scene.to_ron(&world).unwrap();
+        scene.roots.push(root);
+        assert!(scene.to_ron(&world).is_err());
+        scene.roots.pop();
+        let children = world.remove::<Children>(root).unwrap().unwrap();
+        assert!(scene.try_document(&world).is_err());
+        world.insert(root, children).unwrap();
+        let name = world.remove::<Name>(door).unwrap().unwrap();
+        assert!(scene.to_ron(&world).is_err());
+        world.insert(door, name).unwrap();
+        assert_eq!(scene.to_ron(&world).unwrap(), initial);
+        world.remove::<Transform>(door).unwrap();
+        assert!(scene.to_ron(&world).is_err());
     }
 
     #[test]
