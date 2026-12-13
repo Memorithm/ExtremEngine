@@ -22,6 +22,7 @@ extrem_physics = { path = "../extrem_physics" }
 extrem_render = { path = "../extrem_render" }
 extrem_scene = { path = "../extrem_scene" }
 extrem_gpu = { path = "../extrem_gpu" }
+extrem_web = { path = "../extrem_web" }
 extrem_window = { path = "../extrem_window" }
 elastic = { git = "https://github.com/Memorithm/ElasticXxx.git", rev = "8441991feea3a2aae19f62a8e51c89e7f0d6f969", package = "elastic", optional = true }
 

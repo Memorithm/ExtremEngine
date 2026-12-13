@@ -45,6 +45,10 @@ pub use extrem_scene::{
     TransformPropagationStats, TransformPropagator, Velocity, Visibility,
     is_hierarchically_visible,
 };
+pub use extrem_web as web;
+pub use extrem_web::{
+    WebProbeError, WebRuntimeCapabilities, probe_web_runtime as web_capabilities,
+};
 pub use extrem_window::{WindowConfig, WindowError, WindowHost};
 
 /// Adapter from the low-level WGPU presenter to ExtremEngine's backend contract.

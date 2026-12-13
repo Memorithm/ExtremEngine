@@ -6,10 +6,19 @@ rust-version.workspace = true
 license.workspace = true
 description = "Browser and WebGPU capability probing for ExtremEngine"
 
+[lib]
+crate-type = ["rlib", "cdylib"]
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+extrem_gpu = { path = "../extrem_gpu" }
+wgpu = "30"
 js-sys = "0.3"
 wasm-bindgen = "0.2"
-web-sys = { version = "0.3", features = ["Navigator", "Window"] }
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Navigator", "Window", "Document", "Element", "HtmlCanvasElement",
+    "HtmlElement", "Performance", "VisibilityState",
+] }
 
 [lints]
 workspace = true

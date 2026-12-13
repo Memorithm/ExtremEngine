@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 mod extras;
-pub use extras::is_hierarchically_visible;
+pub use extras::{VisibilityScratch, is_hierarchically_visible};
 mod propagation;
 pub use propagation::{TransformPropagationStats, TransformPropagator, propagate_transforms};
 mod validation;
