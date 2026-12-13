@@ -117,6 +117,62 @@ pub struct MeshData {
 }
 
 impl MeshData {
+    /// Centered unit cube with independent face normals and white linear colors.
+    /// Share the returned geometry across instances to allow consecutive batching.
+    pub fn unit_cube() -> Result<Arc<Self>, MeshError> {
+        let faces = [
+            [
+                [-0.5, -0.5, 0.5],
+                [0.5, -0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+            ],
+            [
+                [0.5, -0.5, -0.5],
+                [-0.5, -0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+                [0.5, 0.5, -0.5],
+            ],
+            [
+                [-0.5, -0.5, -0.5],
+                [-0.5, -0.5, 0.5],
+                [-0.5, 0.5, 0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+            [
+                [0.5, -0.5, 0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, 0.5, -0.5],
+                [0.5, 0.5, 0.5],
+            ],
+            [
+                [-0.5, 0.5, 0.5],
+                [0.5, 0.5, 0.5],
+                [0.5, 0.5, -0.5],
+                [-0.5, 0.5, -0.5],
+            ],
+            [
+                [-0.5, -0.5, -0.5],
+                [0.5, -0.5, -0.5],
+                [0.5, -0.5, 0.5],
+                [-0.5, -0.5, 0.5],
+            ],
+        ];
+        let mut vertices = Vec::new();
+        let mut indices = Vec::new();
+        for positions in faces {
+            let base = vertices.len() as u32;
+            for position in positions {
+                vertices.push(MeshVertex {
+                    position,
+                    color: [1.0; 3],
+                });
+            }
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        Self::new(vertices, indices)
+    }
+
     /// Constructs finite triangle-list geometry and derives vertex normals.
     ///
     /// # Examples

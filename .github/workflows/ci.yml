@@ -79,3 +79,13 @@ jobs:
         run: cargo test -p extrem_editor --locked
       - name: Frame and Graph Recovery Tests
         run: cargo test -p extrem_engine -p extrem_render --all-targets --locked
+      - name: Build native Relay demo
+        if: runner.os == 'Windows'
+        run: cargo build -p extrem_engine --example relay --locked
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: runner.os == 'Windows'
+        with:
+          name: relay-windows-x64-debug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/debug/examples/relay.exe
+          if-no-files-found: error
+          retention-days: 30

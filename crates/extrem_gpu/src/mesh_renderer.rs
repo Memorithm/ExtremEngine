@@ -57,6 +57,7 @@ pub struct MeshRenderer {
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
     has_frame: bool,
+    clear: wgpu::Color,
 }
 
 impl MeshRenderer {
@@ -190,7 +191,18 @@ impl MeshRenderer {
             instance_bytes: Vec::new(),
             cached: Vec::new(),
             has_frame: false,
+            clear: wgpu::Color::WHITE,
         })
+    }
+
+    /// Sets the opaque linear background for both offscreen and surface frames.
+    pub fn set_background(&mut self, rgb: [f32; 3]) -> Result<(), MeshError> {
+        if rgb.iter().any(|v| !(0.0..=1.0).contains(v)) {
+            return Err(MeshError::InvalidColor);
+        }
+        let [r, g, b] = rgb.map(f64::from);
+        self.clear = wgpu::Color { r, g, b, a: 1.0 };
+        Ok(())
     }
 
     /// Describes the adapter actually selected, including backend and device type.
@@ -391,7 +403,7 @@ impl MeshRenderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                    load: wgpu::LoadOp::Clear(self.clear),
                     store: wgpu::StoreOp::Store,
                 },
             })];

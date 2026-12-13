@@ -7,12 +7,20 @@ Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent
 ```sh
 git clone --branch main https://github.com/Memorithm/ExtremEngine.git
 cd ExtremEngine
-cargo run --locked -p extrem_engine --example mesh_scene
+cargo run --release --locked -p extrem_engine --example relay
 ```
 
 La fusion réunit les historiques de `main` et de `agent/initial-engine`. Citer le SHA et le matériel pour toute mesure. Les politiques CPU de niveau de détail et de résolution dynamique exposent des décisions. Leur application aux contenus et aux dimensions de rendu reste explicite. Les interfaces de codecs ne livrent aucun décodeur Draco ou Meshopt.
 
 ExtremEngine est un moteur de jeu Rust modulaire **en construction**. Le dépôt privilégie des contrats explicites de sûreté, de validation numérique et d'ordre d'exécution là où le résultat dépend de l'ordre. Il ne revendique pas encore une sûreté universelle, un déterminisme inter-plateforme complet ni un niveau de production AAA.
+
+## Jouer à Relay
+
+Déplace le robot blanc avec les **flèches** pour pousser les deux batteries orange sur les bornes marquées **+**. Une batterie correctement placée devient verte. **Retour arrière** annule un déplacement, **R** réinitialise le quai, **Espace** ouvre le quai suivant après la victoire. La barre de titre affiche le score et les consignes. Trois quais sont inclus.
+
+Pour Windows x64, télécharger l’archive `relay-windows-x64-debug` dans les artefacts du workflow CI, la décompresser puis lancer `relay.exe`. C’est un binaire de développement. Une surface graphique compatible wgpu est nécessaire. Le jeu ne télécharge aucun contenu.
+
+[Guide de développement et de vérification](docs/RELAY.md)
 
 ## Modules du workspace
 

@@ -10,6 +10,8 @@ mod quality_loop;
 pub use quality_loop::QualityLoop;
 mod extraction;
 pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms, select_camera};
+mod game;
+pub use game::{GameWindow, run_mesh_game};
 mod mesh;
 pub use mesh::{
     DirectionalLight, MeshData, MeshError, MeshExtractionStats, MeshExtractor, MeshFrameReport,
