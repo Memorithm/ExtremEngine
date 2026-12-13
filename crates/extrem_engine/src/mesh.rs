@@ -4,7 +4,7 @@ use extrem_ecs::{Entity, World};
 use extrem_gpu::{MAX_FRAME_DRAWS, MeshDraw, MeshLight, MeshRenderer};
 use extrem_math::{Transform, Vec3};
 use extrem_render::{FrameInfo, FrameStats, RenderBackend, RenderCommand};
-use extrem_scene::{GlobalTransform, is_hierarchically_visible};
+use extrem_scene::{GlobalTransform, VisibilityScratch};
 use std::sync::Arc;
 
 pub use extrem_gpu::{MeshData, MeshError, MeshFrameReport, MeshVertex};
@@ -74,6 +74,7 @@ pub struct MeshExtractionStats {
 pub struct MeshExtractor {
     items: Vec<(Entity, MeshDraw)>,
     draws: Vec<MeshDraw>,
+    visibility: VisibilityScratch,
 }
 
 impl MeshExtractor {
@@ -82,8 +83,9 @@ impl MeshExtractor {
         self.items.clear();
         self.draws.clear();
         let mut stats = MeshExtractionStats::default();
+        let mut visible = self.visibility.query(world);
         for (entity, instance) in world.iter::<MeshInstance>() {
-            if !is_hierarchically_visible(world, entity) {
+            if !visible(entity) {
                 stats.hidden += 1;
                 continue;
             }

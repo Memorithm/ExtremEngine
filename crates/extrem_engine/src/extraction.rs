@@ -2,7 +2,7 @@
 use extrem_ecs::{Entity, World};
 use extrem_math::{Mat4, Transform, Vec3};
 use extrem_render::{RenderBackend, RenderCommand};
-use extrem_scene::{Camera, CameraPriority, GlobalTransform, is_hierarchically_visible};
+use extrem_scene::{Camera, CameraPriority, GlobalTransform, VisibilityScratch};
 use std::cmp::Reverse;
 
 /// Work observed during one extraction, not elapsed time or allocator telemetry.
@@ -48,6 +48,7 @@ pub struct RenderExtractionStats {
 #[derive(Debug, Default)]
 pub struct RenderExtractor {
     translations: Vec<(Entity, Vec3)>,
+    visibility: VisibilityScratch,
 }
 
 impl RenderExtractor {
@@ -99,8 +100,8 @@ impl RenderExtractor {
                 .map(|(entity, local)| (entity, local.translation)),
         );
         if visible_only {
-            self.translations
-                .retain(|(entity, _)| is_hierarchically_visible(world, *entity));
+            let mut visible = self.visibility.query(world);
+            self.translations.retain(|(entity, _)| visible(*entity));
         }
         // Each component map has unique Entity keys, and the two sets are disjoint.
         self.translations
@@ -123,7 +124,7 @@ impl RenderExtractor {
 
     /// Drops retained scratch, without promising an operating-system RSS reduction.
     pub fn release_memory(&mut self) {
-        self.translations = Vec::new();
+        *self = Self::default();
     }
 }
 
@@ -161,6 +162,8 @@ pub fn select_camera(world: &World, aspect: f32) -> Option<(Entity, Mat4)> {
 
 /// Returns the visible command stream without requiring a graphics device.
 pub fn extract_transforms(world: &World) -> Vec<RenderCommand> {
+    let mut scratch = VisibilityScratch::default();
+    let mut visible = scratch.query(world);
     let mut commands: Vec<_> = world
         .iter::<GlobalTransform>()
         .map(|(id, global)| (id, global.0.translation))
@@ -170,7 +173,7 @@ pub fn extract_transforms(world: &World) -> Vec<RenderCommand> {
                 .filter(|(id, _)| world.get::<GlobalTransform>(*id).is_none())
                 .map(|(id, local)| (id, local.translation)),
         )
-        .filter(|(id, _)| is_hierarchically_visible(world, *id))
+        .filter(|(id, _)| visible(*id))
         .collect();
     commands.sort_unstable_by_key(|(id, _)| *id);
     commands

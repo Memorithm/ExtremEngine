@@ -27,9 +27,10 @@ constructions, translation-command count and retained entry capacity.
 It does not release propagation, backend or render-graph allocations and does not
 change previous-frame statistics. Standalone callers use `release_memory()`.
 
-Every call rereads the World. There is no cached topology, visibility decision,
-camera result or command buffer. Switching worlds with identical world-local IDs,
+Every call rereads the World. No topology, visibility decision, camera result or command buffer is reused across calls. Switching worlds with identical world-local IDs,
 removing components and recycling an entity slot cannot reuse a previous command.
+
+For a chain of n visible nodes, independent walks from every node require n(n+1)/2 node visits. The shared scene query now resolves each distinct ancestor at most once per pass using a temporary map. A provisional hidden value terminates cycles. Only allocations survive the immutable world borrow. A flat world uses direct component checks. A 20,000-entity regression test checks masking, cycles, stale parents and world replacement. These are structural checks, not frame timings.
 
 The public `RenderExtractor::submit` and its parity benchmark retain the following contract.
 
