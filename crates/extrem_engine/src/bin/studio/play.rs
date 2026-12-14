@@ -356,7 +356,7 @@ impl Session {
             sun,
             original_light,
             yaw: -0.32,
-            pitch: 0.228,
+            pitch: 0.31,
             distance: 5.85,
             accumulator: 0.,
             jump: false,
@@ -570,7 +570,7 @@ mod tests {
             },
         )?;
         input.keys.press(KeyCode::ArrowUp);
-        // Allow time to drop 20 cm from the coping and land on the pool floor.
+        // Allow time to drop 30 cm from the coping and land on the pool floor.
         for _ in 0..80 {
             run.update(&mut w, &input, STEP, false)
         }

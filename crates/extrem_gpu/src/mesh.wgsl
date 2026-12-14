@@ -322,7 +322,7 @@ fn shade_pool(input:VertexOutput)->vec4f{
     var foam=0.0;
     if frame.volume.z>0.0 {
         let bubbles=smooth_noise(p.xz*72.0+wave*0.6);
-        foam=smoothstep(0.07,0.82,state.a*(0.6+0.85*bubbles));
+        foam=smoothstep(0.03,0.62,state.a*(0.6+0.85*bubbles));
     }
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
     let clear=mix(pool,reflected_light,fresnel)+vec3f(sun)+fire;
