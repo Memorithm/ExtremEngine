@@ -1,4 +1,4 @@
-# Extrem Studio 5 · contrat de simulation
+# Extrem Studio 6 · contrat de simulation
 
 ## Cycle de vie
 
@@ -10,9 +10,11 @@ Le personnage est un assemblage de maillages articulés. Sa boîte mesure 0,50 �
 
 - La boucle avance par pas de 1/120 s, avec au plus 12 pas par image. Au-delà de 100 ms le retard est abandonné et l’indicateur de trames limitées augmente. Le rythme de simulation ne mesure pas le nombre d’images rendues par seconde.
 - Le solveur de référence de `extrem_physics` traite la gravité, un sol à Y = 0 et les boîtes alignées sur les axes du monde. Les rotations agrandissent l’enveloppe. Les contacts discrets permettent encore des traversées à grande vitesse. Pas de rotation dynamique, de déformation, de friction réaliste ni de résolution exacte des empilements.
-- La surface du premier bassin est discrétisée sur une grille 128 × 64. L’équation des ondes amortie utilise des bords réfléchissants, une profondeur de référence de 0,22 m et une limite de stabilité sur le carré de la célérité. Les gouttes, les objets en immersion et le déplacement du personnage donnent des impulsions locales. Les pentes calculées perturbent la réflexion et le motif du fond. Les reflets utilisent les boîtes des 48 premiers objets admissibles. Le fond est synthétique. Le bassin ne creuse pas les autres volumes et ne remplit pas une cavité.
+- La surface du premier bassin est discrétisée sur une grille 128 × 64. L’équation des ondes amortie utilise des bords réfléchissants, une profondeur de référence de 0,22 m et une limite de stabilité sur le carré de la célérité. Les gouttes, les objets en immersion et le déplacement du personnage donnent des impulsions locales. Les pentes calculées perturbent la réflexion et le motif du fond. La caméra réfléchie dessine les maillages opaques et le ciel dans une cible à demi-résolution sur chaque axe. Le shader écarte les fragments sous le plan moyen et la surface du bassin. Les particules transparentes ne figurent pas dans cette passe. Les ondulations déforment la lecture de cette image. Lorsque la caméra passe sous le plan, si le bassin est hors champ ou si Reflets est désactivé, cette passe est omise. Le fond est synthétique. Le bassin ne creuse pas les autres volumes et ne remplit pas une cavité.
 - Pour chaque corps mobile dont le centre tombe dans l’emprise du bassin, la poussée verticale par unité de masse est égale à la gravité multipliée par la fraction de hauteur immergée divisée par la densité relative. Une traînée verticale est ajoutée. Les densités choisies sont 0,36 et 2,4. Le personnage marche sur les solides, il ne nage pas.
 - Les gouttes accélèrent sous la gravité jusqu’à 12 m/s. La pluie considère les sommets des boîtes fixes comme des abris. Le panache est formé de particules chaudes qui refroidissent, s’élèvent et dérivent. Les flammes, la lumière locale et leur atténuation par la pluie suivent un modèle visuel. Le gaz ne résout ni pression, ni confinement, ni chimie, ni toxicité. Les volumes ne prennent pas feu.
+- Le mode Volume reconstruit la densité et la chaleur des particules du panache dans 48 × 40 × 32 cellules de 12,5 cm centrées horizontalement sur le foyer. La grille mesure 6 × 5 × 4 m. Les bords sont ouverts. Le rendu intègre l’extinction et l’éclairage jusqu’à la première surface visible, avec un maximum de 56 échantillons par rayon. En désactivant Volume, les mêmes particules redeviennent des quadrilatères orientés vers la caméra. Le modèle ne simule pas le confinement des gaz.
+- L’humidité est un coefficient global de 0 à 1. La pluie le fait croître, le vent accélère sa décroissance par temps sec. Les normales et un motif spatial modulent son effet sur la rugosité et les reflets. L’abri des surfaces et l’écoulement ne sont pas modélisés pour ce coefficient.
 - Les particules sont triées par distance et rendues avec test de profondeur dans le pipeline WGPU. La limite est de 4 096 particules par image, dont 1 800 gouttes au plus. Les réglages de météo sont réinitialisés à chaque session.
 
 ## Reproduire les contrôles
@@ -23,7 +25,7 @@ cargo test --locked -p extrem_engine --bin studio
 cargo run --release --locked -p extrem_engine --bin studio -- --headless studio.ppm
 ```
 
-La dernière commande requiert un adaptateur WGPU. Elle produit les deux captures à partir du programme. Elle compare les pixels pendant la pause, contrôle le compteur après un pas, teste la reprise et le saut puis vérifie la restitution de la scène et de l’image après l’arrêt. Les tests CPU couvrent notamment l’amortissement, l’équilibre, la gravité, le transport du gaz, les collisions et la cadence. Ces essais ne qualifient pas les performances d’un GPU physique.
+La dernière commande requiert un adaptateur WGPU. Elle produit les deux captures à partir du programme. Elle compare les pixels pendant la pause, contrôle le compteur après un pas, teste la reprise et le saut puis vérifie la restitution de la scène et de l’image après l’arrêt. La qualification compare les pixels de chaque mode avant et après sa désactivation en pause. Elle contrôle aussi le retour à l’image d’origine après un redimensionnement à 1 213 × 753. Les tests CPU couvrent notamment l’amortissement, l’équilibre, la gravité, le transport du gaz, les collisions et la cadence. Ces essais ne qualifient pas les performances d’un GPU physique.
 
 ## Vidéo de vérification
 

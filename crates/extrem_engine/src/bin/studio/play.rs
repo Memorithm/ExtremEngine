@@ -363,6 +363,8 @@ impl Session {
                 3 => self.climate.fire = !self.climate.fire,
                 4 => self.climate.gas = !self.climate.gas,
                 5 => self.panel = !self.panel,
+                6 => self.climate.reflections = !self.climate.reflections,
+                7 => self.climate.volumetric = !self.climate.volumetric,
                 _ => {}
             },
             _ => {}
@@ -577,6 +579,33 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn rain_wets_then_drains_and_pause_preserves_volume() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        let input = Input::default();
+        for _ in 0..80 {
+            run.update(&mut w, &input, STEP, false)
+        }
+        let wet = run.climate.wetness;
+        assert!(wet > 0.1);
+        run.weather(&w);
+        let field = run.climate.gas_field.clone();
+        assert_eq!(field.len(), 48 * 40 * 32 * 2);
+        run.control(Action::Pause);
+        run.control(Action::Weather(1, -1));
+        run.update(&mut w, &input, 0.5, false);
+        run.weather(&w);
+        assert_eq!(field, run.climate.gas_field);
+        assert_eq!(wet, run.climate.wetness);
+        run.control(Action::Weather(7, 1));
+        run.weather(&w);
+        assert!(run.climate.gas_field.is_empty());
+        run.control(Action::Pause);
+        run.update(&mut w, &input, STEP, false);
+        assert!(run.climate.wetness > 0. && run.climate.wetness < wet);
+        Ok(())
+    }
+
     #[test]
     fn storm_quenches_uncovered_flame_and_density_is_bounded() -> Result<()> {
         let (mut run, mut w) = sample()?;

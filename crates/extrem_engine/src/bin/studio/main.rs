@@ -660,6 +660,11 @@ impl App {
                     .map(|img| Arc::clone(&img.texture)),
                 self.studio.sun_settings(&run.edit).shadows,
             )?;
+            gpu.set_environment(
+                run.climate.reflections,
+                run.climate.wetness,
+                &run.climate.gas_field,
+            )?;
             gpu.set_weather(Some(weather), &run.climate.field, &run.climate.sprites)?;
             gpu.set_overlay(&self.ui.rects)?;
             return Ok(());
@@ -830,6 +835,29 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
     std::fs::write(std::path::Path::new(path).with_extension("play.ppm"), ppm)?;
     click(app, 661., 30., Action::Pause)?;
     let frozen = get(app)?;
+    // Compare the world, excluding both HUD panels and the transport bar.
+    for (x, index, label) in [(1252., 6, "mirror"), (1355., 7, "volume")] {
+        click(app, x, 585., Action::Weather(index, 1))?;
+        let alt = get(app)?;
+        let changes = frozen
+            .chunks_exact(4)
+            .zip(alt.chunks_exact(4))
+            .enumerate()
+            .filter(|(i, (a, b))| {
+                let x = i % WIDTH as usize;
+                let y = i / WIDTH as usize;
+                (250..1188).contains(&x) && (64..845).contains(&y) && a != b
+            })
+            .count();
+        println!("Studio 6: {label} changes {changes} scene pixels");
+        assert!(changes > 200, "{label} had no visible effect");
+        click(app, x, 585., Action::Weather(index, 1))?;
+        assert!(viewport(&get(app)?) == viewport(&frozen));
+    }
+    // Exercise odd reflection dimensions, resource replacement and restore.
+    app.advance(1213, 753, &input, 0.)?;
+    app.advance(WIDTH, HEIGHT, &input, 0.)?;
+    assert!(viewport(&get(app)?) == viewport(&frozen));
     app.advance(WIDTH, HEIGHT, &input, 1.)?;
     assert_eq!(app.session.as_ref().unwrap().tick, 240);
     assert!(viewport(&frozen) == viewport(&get(app)?));
@@ -1015,7 +1043,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 5   /   Éditeur 3D".into(),
+            title: "Extrem Studio 6   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },

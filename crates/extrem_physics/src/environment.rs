@@ -184,3 +184,95 @@ mod tests {
         assert_eq!(old, gas);
     }
 }
+
+/// Reconstruct a local optical field from moving thermal parcels. The origin
+/// is at the centre of the base. Cells are cubic with an edge of 0.125 m.
+/// Components store optical density and density-weighted excess heat.
+pub struct Plume {
+    cells: Vec<[f32; 2]>,
+}
+impl Default for Plume {
+    fn default() -> Self {
+        Self {
+            cells: vec![[0.; 2]; 48 * 40 * 32],
+        }
+    }
+}
+impl Plume {
+    pub fn clear(&mut self) {
+        self.cells.fill([0.; 2])
+    }
+    /// Compact polynomial kernel, cropped at the open boundary.
+    pub fn deposit(&mut self, local: Vec3, radius: f32, amount: f32, heat: f32) {
+        if !local.is_finite()
+            || !(0.06..=1.5).contains(&radius)
+            || !(0.0..=1.0).contains(&amount)
+            || !(0.0..=1.0).contains(&heat)
+        {
+            return;
+        }
+        let center = local * 8. + Vec3::new(23.5, -0.5, 15.5);
+        let r = radius * 8.;
+        let inv = 1. / (r * r);
+        let range = |c: f32, n: usize| {
+            ((c - r).ceil() as usize).min(n)..((c + r + 1.).floor() as usize).min(n)
+        };
+        for z in range(center.z, 32) {
+            let dz = (z as f32 - center.z).powi(2);
+            for y in range(center.y, 40) {
+                let dy = dz + (y as f32 - center.y).powi(2);
+                for x in range(center.x, 48) {
+                    let w = 1. - (dy + (x as f32 - center.x).powi(2)) * inv;
+                    if w <= 0. {
+                        continue;
+                    }
+                    let a = w * w * amount;
+                    let cell = &mut self.cells[(z * 40 + y) * 48 + x];
+                    cell[0] += a;
+                    cell[1] += heat * a;
+                }
+            }
+        }
+    }
+    /// RG8, X fastest. Empty output disables the volume pass.
+    pub fn encode(&self, bytes: &mut Vec<u8>) {
+        bytes.clear();
+        if !self.cells.iter().any(|c| c[0] > 0.002) {
+            return;
+        }
+        bytes.reserve(self.cells.len() * 2);
+        for &[density, heat] in &self.cells {
+            let compression = 255. / (1. + density);
+            bytes.extend_from_slice(&[
+                (density * compression).round() as u8,
+                (heat * compression).round() as u8,
+            ])
+        }
+    }
+}
+
+#[cfg(test)]
+mod plume_tests {
+    use super::*;
+    #[test]
+    fn bounded_interleaved_field_and_clear() {
+        let mut field = Plume::default();
+        let mut out = vec![42];
+        field.deposit(Vec3::Y, 0.2, 1., f32::NAN);
+        field.deposit(Vec3::X * 100., 0.4, 1., 1.);
+        field.encode(&mut out);
+        assert!(out.is_empty());
+        let p = Vec3::new(0.0625, 1.0625, 0.0625);
+        field.deposit(p, 0.4, 1., 0.25);
+        field.deposit(p, 0.4, 1., 0.75);
+        field.encode(&mut out);
+        let i = 2 * ((16 * 40 + 8) * 48 + 24);
+        assert_eq!(out.len(), 48 * 40 * 32 * 2);
+        assert_eq!(&out[i..i + 2], &[170, 85]);
+        assert_eq!(out[i - 2], out[i + 2]);
+        assert_eq!(out[i - 2], out[i + 2 * 48]);
+        field.clear();
+        field.encode(&mut out);
+        assert!(out.is_empty());
+    }
+}

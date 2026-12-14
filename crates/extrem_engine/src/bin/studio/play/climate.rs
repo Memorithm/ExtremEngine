@@ -73,6 +73,11 @@ pub(crate) struct Climate {
     pub fire: bool,
     pub gas: bool,
     pub heat: f32,
+    pub reflections: bool,
+    pub volumetric: bool,
+    pub wetness: f32,
+    plume: extrem_physics::environment::Plume,
+    pub gas_field: Vec<u8>,
     pub hits: u64,
     pub drops: usize,
     pub gas_count: usize,
@@ -93,6 +98,11 @@ impl Climate {
             fire: true,
             gas: true,
             heat: 1.,
+            reflections: true,
+            volumetric: true,
+            wetness: 0.,
+            plume: Default::default(),
+            gas_field: Vec::new(),
             hits: 0,
             drops: 0,
             gas_count: 0,
@@ -123,6 +133,11 @@ impl Climate {
             ));
         }
         self.drops = self.falling.len();
+        // Saturation is gradual. Clearing the sky leaves a wet terrace.
+        let rain = self.rain as f32 / 3.;
+        let rate = rain * (1. - self.wetness) * 0.82
+            - (1. - rain) * (0.03 + wind.abs() * 0.012) * self.wetness;
+        self.wetness = (self.wetness + STEP * rate).clamp(0., 1.);
         self.splashes.retain_mut(|f| {
             f.age += STEP;
             f.body.velocity.y -= STEP * g;
@@ -252,6 +267,21 @@ impl Climate {
             pool.field.encode(&mut self.field)
         }
         self.sprites.clear();
+        self.gas_field.clear();
+        if self.volumetric {
+            self.plume.clear();
+            for f in &self.clouds {
+                if !matches!(f.kind, ParticleKind::Smoke) {
+                    continue;
+                }
+                let t = f.age / f.life;
+                let local = f.body.position - self.hearth;
+                let density = (1. - t).powi(2) * (t * 12.).min(1.) * (0.39 + 0.29 * f.phase);
+                self.plume
+                    .deposit(local, f.radius * (0.83 + 2.35 * t), density, f.body.heat);
+            }
+            self.plume.encode(&mut self.gas_field);
+        }
         for (p, speed) in &self.falling {
             self.sprites.push(Particle {
                 position: xyz(*p),
@@ -264,6 +294,9 @@ impl Climate {
         }
         for f in self.clouds.iter().chain(&self.splashes) {
             let t = f.age / f.life;
+            if self.volumetric && matches!(f.kind, ParticleKind::Smoke) {
+                continue;
+            }
             let (radius, opacity) = match f.kind {
                 ParticleKind::Smoke => (
                     f.radius * (0.55 + 1.94 * t),
