@@ -33,7 +33,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO  6", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO  7", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -120,6 +120,28 @@ impl Ui {
             );
 
             let climate = &s.climate;
+            if climate.pool.is_some() {
+                self.glass([20., 284., 216., 161.]);
+                self.rect([20., 284., 216., 2.], MINT);
+                self.text(36., 300., "SURFACE DU BASSIN", MINT);
+                self.button(
+                    [36., 330., 105., 32.],
+                    "Réfraction",
+                    Action::Weather(8, 1),
+                    climate.refraction,
+                );
+                self.button(
+                    [147., 330., 73., 32.],
+                    "Écume",
+                    Action::Weather(9, 1),
+                    climate.foam,
+                );
+                self.text(36., 378., "Turbidité", DIM);
+                self.text(36., 400., &format!("{} %", climate.turbidity), INK);
+                self.button([147., 384., 32., 32.], "-", Action::Weather(10, -1), false);
+                self.button([188., 384., 32., 32.], "+", Action::Weather(10, 1), false);
+                self.meter(36., 428., climate.turbidity as f32 / 100., MINT);
+            }
             let x = w - 244.;
             self.glass([x, 83., 224., 590.]);
             self.rect([x, 83., 224., 2.], SKY);

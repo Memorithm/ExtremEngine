@@ -73,6 +73,9 @@ pub(crate) struct Climate {
     pub fire: bool,
     pub gas: bool,
     pub heat: f32,
+    pub refraction: bool,
+    pub foam: bool,
+    pub turbidity: i32,
     pub reflections: bool,
     pub volumetric: bool,
     pub wetness: f32,
@@ -98,6 +101,9 @@ impl Climate {
             fire: true,
             gas: true,
             heat: 1.,
+            refraction: true,
+            foam: true,
+            turbidity: 20,
             reflections: true,
             volumetric: true,
             wetness: 0.,
@@ -264,7 +270,7 @@ impl Climate {
     pub fn render(&mut self, eye: Vec3, tick: u64) -> Weather {
         let seconds = tick as f32 * STEP;
         if let Some(pool) = &self.pool {
-            pool.field.encode(&mut self.field)
+            pool.field.encode_foam(&mut self.field)
         }
         self.sprites.clear();
         self.gas_field.clear();

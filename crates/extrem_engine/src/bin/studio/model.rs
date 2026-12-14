@@ -73,7 +73,7 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
         Ok(())
     };
     add(6, [0.0, -0.26, 0.0], [13.0, 0.5, 10.0])?;
-    add(0, [0.0, 0.11, 0.0], [11.3, 0.22, 8.5])?;
+    add(0, [0.0, 0.16, -1.3125], [11.3, 0.32, 5.875])?;
     add(1, [-0.4, 0.37, -1.3], [9.4, 0.3, 4.7])?;
     add(2, [-0.4, 1.67, -1.5], [8.6, 2.3, 3.8])?;
     add(0, [-0.4, 2.98, -1.3], [9.8, 0.32, 5.1])?;
@@ -81,7 +81,7 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     add(3, [-3.92, 1.69, 0.54], [1.5, 2.33, 0.33])?;
     add(1, [-0.4, 2.77, -1.3], [9.58, 0.12, 4.96])?;
     add(4, [-1.2, 0.25, 2.8], [7.9, 0.07, 2.35])?;
-    add(3, [4.1, 0.26, 2.8], [2.4, 0.08, 2.35])?;
+    add(3, [4.1, 0.36, 2.8], [2.4, 0.08, 2.35])?;
     for i in 0..5 {
         add(1, [-3.0 + i as f32 * 1.14, 1.65, 0.44], [0.06, 2.33, 0.08])?;
     }
@@ -99,6 +99,30 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     ] {
         add(3, [x, 0.85, z], [0.18, 1.4, 0.18])?;
         add(5, [x, h * 0.5 + 1.0, z], [1.12, h, 1.1])?;
+    }
+    // Leave the original root order intact. Four slabs surround the pool
+    // instead of one large collider intersecting the entire water volume.
+    // All four edges must stand above the mean level to seal grazing views.
+    add(0, [0., 0.16, 4.1125], [11.3, 0.32, 0.275])?;
+    add(0, [-5.4, 0.16, 2.8], [0.5, 0.32, 2.35])?;
+    add(0, [4.2, 0.16, 2.8], [2.9, 0.32, 2.35])?;
+    // The bottom and the three treads are ordinary editable tiled solids.
+    add(0, [-1.2, 0.005, 2.8], [7.9, 0.03, 2.35])?;
+    for (x, top) in [(1.25, 0.09), (1.85, 0.15), (2.45, 0.21)] {
+        add(0, [x, (top + 0.02) * 0.5, 2.8], [0.6, top - 0.02, 2.35])?;
+    }
+    for (i, &id) in scene.roots[38..].iter().enumerate() {
+        let finish = Finish {
+            rgb: if i == 0 {
+                [141, 213, 218]
+            } else {
+                [198, 233, 228]
+            },
+            repeat: 32,
+            roughness: 67,
+            ..lighting::preset(0)
+        };
+        world.insert(id, Appearance::Surface(finish))?;
     }
     Ok(scene)
 }

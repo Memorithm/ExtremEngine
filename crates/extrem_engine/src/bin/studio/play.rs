@@ -130,6 +130,11 @@ fn body(w: &mut World, id: Entity, half: Vec3) -> Result<()> {
     w.insert(id, Velocity::default())?;
     Ok(())
 }
+struct Immersion {
+    id: Entity,
+    density: f32,
+    wet: bool,
+}
 pub(super) struct Session {
     pub edit: World,
     pub paused: bool,
@@ -144,7 +149,7 @@ pub(super) struct Session {
     pub panel: bool,
     player: Entity,
     avatar: avatar::Pilot,
-    props: Vec<(Entity, f32)>,
+    props: Vec<Immersion>,
     cover: Vec<Bounds>,
     camera: Entity,
     sky: Entity,
@@ -215,7 +220,11 @@ impl Session {
             }
             if matches!(role, BodyRole::Heavy | BodyRole::Floating) {
                 body(w, id, b.half)?;
-                props.push((id, if role == BodyRole::Heavy { 2.4 } else { 0.36 }));
+                props.push(Immersion {
+                    id,
+                    density: if role == BodyRole::Heavy { 2.4 } else { 0.36 },
+                    wet: false,
+                });
             } else {
                 w.insert(
                     id,
@@ -276,7 +285,7 @@ impl Session {
         };
         // A small floating sample makes the water response observable on launch.
         if let Some(p) = &pool {
-            if p.size.x > 1.3 && p.size.z > 0.65 && !props.iter().any(|&(_, rho)| rho < 1.) {
+            if p.size.x > 1.3 && p.size.z > 0.65 && !props.iter().any(|body| body.density < 1.) {
                 let buoy = prop(
                     w,
                     &buoy_mesh()?,
@@ -285,7 +294,11 @@ impl Session {
                     0xffffff,
                 )?;
                 body(w, buoy, Vec3::new(0.30, 0.055, 0.30))?;
-                props.push((buoy, 0.36));
+                props.push(Immersion {
+                    id: buoy,
+                    density: 0.36,
+                    wet: false,
+                });
             }
         }
         let mut pos = start.unwrap_or(Vec3::new(-0.35, 0., 4.18));
@@ -343,7 +356,7 @@ impl Session {
             sun,
             original_light,
             yaw: -0.32,
-            pitch: 0.228,
+            pitch: 0.31,
             distance: 5.85,
             accumulator: 0.,
             jump: false,
@@ -365,6 +378,9 @@ impl Session {
                 5 => self.panel = !self.panel,
                 6 => self.climate.reflections = !self.climate.reflections,
                 7 => self.climate.volumetric = !self.climate.volumetric,
+                8 => self.climate.refraction = !self.climate.refraction,
+                9 => self.climate.foam = !self.climate.foam,
+                10 => self.climate.turbidity = (self.climate.turbidity + d * 10).clamp(0, 100),
                 _ => {}
             },
             _ => {}
@@ -393,17 +409,22 @@ impl Session {
         }
         self.jump = false;
         if let Some(pool) = &mut self.climate.pool {
-            for &(id, rho) in &self.props {
+            for prop in &mut self.props {
+                let id = prop.id;
+                let was_wet = std::mem::take(&mut prop.wet);
                 let p = w.get::<Transform>(id).unwrap().translation;
                 let half = w.get::<BoxCollider>(id).unwrap().half_extents.y;
                 if let Some((u, v)) = pool.coords(p) {
                     let surface = pool.center.y + pool.field.height(u, v).unwrap();
                     let immersed = ((surface - p.y + half) / (2. * half)).clamp(0., 1.);
                     let vel = &mut w.get_mut::<Velocity>(id).unwrap().0;
-                    if immersed > 0. && vel.y.abs() > 0.14 {
+                    // A splash occurs on entry, not on every submerged solver step.
+                    // Continuous impulses excite the same wave under the floating body.
+                    prop.wet = immersed > 0.;
+                    if prop.wet && !was_wet && vel.y < -0.14 {
                         pool.field.impact(u, v, -vel.y * 0.23)
                     }
-                    vel.y += STEP * buoyancy(immersed, rho, g, vel.y).unwrap_or(0.);
+                    vel.y += STEP * buoyancy(immersed, prop.density, g, vel.y).unwrap_or(0.);
                 }
             }
         }
@@ -549,10 +570,16 @@ mod tests {
             },
         )?;
         input.keys.press(KeyCode::ArrowUp);
-        for _ in 0..40 {
+        // Allow time to drop 30 cm from the coping and land on the pool floor.
+        for _ in 0..80 {
             run.update(&mut w, &input, STEP, false)
         }
         assert!(run.grounded);
+        assert!(
+            (run.height - 0.02).abs() < 0.002,
+            "feet at {} m",
+            run.height
+        );
         assert!((w.get::<Transform>(run.player).unwrap().translation.z - 3.71).abs() < 0.001);
         input.keys.press(KeyCode::Space);
         run.update(&mut w, &input, STEP, false);
@@ -563,13 +590,38 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn optical_controls_do_not_mutate_physics() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        run.update(&mut w, &Input::default(), 1. / 60., false);
+        run.weather(&w);
+        let field = run.climate.field.clone();
+        let tick = run.tick;
+        run.control(Action::Pause);
+        run.control(Action::Weather(8, 1));
+        run.control(Action::Weather(9, 1));
+        for _ in 0..15 {
+            run.control(Action::Weather(10, 1));
+        }
+        assert!(!run.climate.foam && !run.climate.refraction);
+        assert_eq!(run.climate.turbidity, 100);
+        for _ in 0..15 {
+            run.control(Action::Weather(10, -1));
+        }
+        assert_eq!(run.climate.turbidity, 0);
+        run.update(&mut w, &Input::default(), 1., false);
+        run.weather(&w);
+        assert_eq!(run.climate.field, field);
+        assert_eq!(run.tick, tick);
+        Ok(())
+    }
+    #[test]
     fn buoy_clears_the_bottom_and_stays_partly_submerged() -> Result<()> {
         let (mut run, mut w) = sample()?;
         run.climate.rain = 0;
         for _ in 0..330 {
             run.update(&mut w, &Input::default(), STEP, false)
         }
-        let id = run.props[0].0;
+        let id = run.props[0].id;
         let y = w.get::<Transform>(id).unwrap().translation.y;
         let bottom = y - w.get::<BoxCollider>(id).unwrap().half_extents.y;
         let water = run.climate.pool.as_ref().unwrap().center.y;
@@ -577,6 +629,18 @@ mod tests {
             bottom > 0.224 && bottom < water && y > water,
             "bottom={bottom}, center={y}"
         );
+        // A deeper basin must allow the buoy to reach hydrostatic equilibrium
+        // without ever relying on the floor as a support.
+        for _ in 330..720 {
+            run.update(&mut w, &Input::default(), STEP, false)
+        }
+        let center = w.get::<Transform>(id).unwrap().translation.y;
+        let fraction = (water - center + 0.055) / 0.11;
+        assert!(
+            (fraction - run.props[0].density).abs() < 0.01,
+            "fraction={fraction}"
+        );
+        assert!(w.get::<Velocity>(id).unwrap().0.y.abs() < 0.01);
         Ok(())
     }
     #[test]
