@@ -385,7 +385,7 @@ impl Ui {
                 0x64abff,
             );
         }
-        self.text(56.0, 22.0, "EXTREM  /  STUDIO 10", INK);
+        self.text(56.0, 22.0, "EXTREM  /  STUDIO 11", INK);
         self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
         self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
         self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);

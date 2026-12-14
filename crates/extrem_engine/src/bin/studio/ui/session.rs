@@ -37,7 +37,7 @@ impl Ui {
             ("Aube", C::SetHour(7), false),
             ("Midi", C::SetHour(12), false),
             ("Soir", C::SetHour(17), false),
-            ("Nuit", C::SetHour(0), false),
+            ("Nuit", C::SetHour(20), false),
             ("Horloge", C::Clock, a.clock.running),
             ("Cycle", C::Year, a.clock.seasons),
             ("Printemps", C::Season(Spring), a.clock.season == Spring),
@@ -108,6 +108,9 @@ impl Ui {
         self.rects.clear();
         self.hits.clear();
         self.mouse = mouse;
+        if s.photo {
+            return;
+        }
         let (w, h) = (size.x, size.y);
         let tone = if s.paused { AMBER } else { MINT };
         self.rect([0., 0., w, 60.], BG);
@@ -123,7 +126,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO 10", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO 11", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -194,45 +197,93 @@ impl Ui {
             self.glass(area);
             self.rect([20., 83., 3., 185.], tone);
             let x = 39.;
-            self.text(x, 98., "PERSONNAGE", DIM);
-            self.text(
-                x,
-                127.,
-                if s.diving {
-                    "Plongée"
-                } else if s.swimming {
-                    "Nage"
-                } else if s.grounded {
-                    "Au sol"
-                } else {
-                    "En l'air"
-                },
-                tone,
-            );
-            self.text(x + 107., 127., &format!("{:.1} m/s", s.speed), INK);
-            self.meter(x, 154., s.speed / 5.6, tone);
-            self.text(
-                x,
-                170.,
-                if s.swimming { "Immersion" } else { "Hauteur" },
-                DIM,
-            );
-            self.text(
-                x + 100.,
-                170.,
-                &format!("{:.2} m", if s.swimming { s.depth } else { s.height }),
-                INK,
-            );
-            self.text(x, 201., "Corps actifs", DIM);
-            self.text(x + 144., 201., &s.contact.simulated_bodies.to_string(), INK);
-            self.text(x, 230., "Contacts", DIM);
-            self.text(
-                x + 144.,
-                230.,
-                &(s.contact.contacts_with_bodies + s.contact.contacts_with_ground).to_string(),
-                INK,
-            );
-
+            if s.climate.sky.open {
+                use play::sky::Control as C;
+                let sky = &s.climate.sky;
+                let phase = [
+                    "Nouvelle",
+                    "Croissant +",
+                    "Quartier +",
+                    "Gibbeuse +",
+                    "Pleine",
+                    "Gibbeuse -",
+                    "Quartier -",
+                    "Croissant -",
+                ][sky.phase as usize];
+                self.text(
+                    x,
+                    95.,
+                    &format!("LUNE    {:.0} %", 100. * sky.fraction()),
+                    SKY,
+                );
+                self.text(x, 129., phase, INK);
+                for (offset, label, delta) in [(111., "-", -1), (148., "+", 1)] {
+                    self.button(
+                        [x + offset, 122., 32., 30.],
+                        label,
+                        Action::Sky(C::Phase(delta)),
+                        false,
+                    );
+                }
+                self.button(
+                    [x, 161., 86., 30.],
+                    "Auto",
+                    Action::Sky(C::LunarCycle),
+                    sky.enabled && sky.lunar_cycle,
+                );
+                self.button(
+                    [x + 93., 161., 87., 30.],
+                    "Étoiles",
+                    Action::Sky(C::Stars),
+                    sky.enabled && sky.stars,
+                );
+                self.button(
+                    [x, 199., 180., 30.],
+                    "Reflets des astres",
+                    Action::Sky(C::Glints),
+                    sky.enabled && sky.glints,
+                );
+                self.text(x, 236., "R    Vue photo", DIM);
+            } else {
+                self.text(x, 98., "PERSONNAGE", DIM);
+                self.text(
+                    x,
+                    127.,
+                    if s.diving {
+                        "Plongée"
+                    } else if s.swimming {
+                        "Nage"
+                    } else if s.grounded {
+                        "Au sol"
+                    } else {
+                        "En l'air"
+                    },
+                    tone,
+                );
+                self.text(x + 107., 127., &format!("{:.1} m/s", s.speed), INK);
+                self.meter(x, 154., s.speed / 5.6, tone);
+                self.text(
+                    x,
+                    170.,
+                    if s.swimming { "Immersion" } else { "Hauteur" },
+                    DIM,
+                );
+                self.text(
+                    x + 100.,
+                    170.,
+                    &format!("{:.2} m", if s.swimming { s.depth } else { s.height }),
+                    INK,
+                );
+                self.text(x, 201., "Corps actifs", DIM);
+                self.text(x + 144., 201., &s.contact.simulated_bodies.to_string(), INK);
+                self.text(x, 230., "Contacts", DIM);
+                self.text(
+                    x + 144.,
+                    230.,
+                    &(s.contact.contacts_with_bodies + s.contact.contacts_with_ground).to_string(),
+                    INK,
+                );
+            }
             let climate = &s.climate;
             if climate.pool.is_some() {
                 self.glass([20., 284., 216., 161.]);

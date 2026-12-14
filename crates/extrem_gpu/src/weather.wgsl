@@ -6,6 +6,8 @@ struct Frame {
     air:vec4f, // fog, shafts, storm, lightning pulse
     vortex:vec4f, // centre XZ, enabled, prevailing Z
     season:vec4f, // season, soil moisture, snow, drought
+    lunar:vec4f, // direction, phase index
+    optics:vec4f, // celestial glints, stars, reserved
 }
 @group(0) @binding(0) var<uniform> frame:Frame;
 struct Sprite {

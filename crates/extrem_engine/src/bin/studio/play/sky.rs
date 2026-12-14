@@ -3,6 +3,10 @@ use extrem_physics::climate::{Calendar, Front, Ground, Regime, Season};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Control {
+    Phase(i32),
+    LunarCycle,
+    Glints,
+    Stars,
     Panel,
     Enable,
     Time(i32),
@@ -17,6 +21,10 @@ pub(crate) enum Control {
 }
 
 pub(crate) struct Sky {
+    pub phase: u8,
+    pub lunar_cycle: bool,
+    pub glints: bool,
+    pub stars: bool,
     pub open: bool,
     pub enabled: bool,
     pub clock: Calendar,
@@ -32,6 +40,10 @@ pub(crate) struct Sky {
 impl Sky {
     pub fn new(anchor: Vec3) -> Self {
         Self {
+            phase: 4,
+            lunar_cycle: true,
+            glints: true,
+            stars: true,
             open: false,
             enabled: false,
             clock: Calendar::default(),
@@ -55,6 +67,10 @@ impl Sky {
         }
         self.enabled = true;
         match c {
+            Control::Phase(d) => self.phase = (self.phase as i32 + d).rem_euclid(8) as u8,
+            Control::LunarCycle => self.lunar_cycle = !self.lunar_cycle,
+            Control::Glints => self.glints = !self.glints,
+            Control::Stars => self.stars = !self.stars,
             Control::Time(d) => self.clock.set_minutes(self.clock.minutes() as i32 + d),
             Control::SetHour(h) => self.clock.set_minutes(h * 60),
             Control::Season(s) => self.clock.season = s,
@@ -86,8 +102,15 @@ impl Sky {
     pub fn step(&mut self) {
         if self.enabled {
             self.age = self.age.wrapping_add(1);
+            let before = self.clock.minutes();
             self.clock.step();
+            if self.lunar_cycle && before == 719 && self.clock.minutes() == 720 {
+                self.phase = (self.phase + 1) % 8;
+            }
         }
+    }
+    pub fn fraction(&self) -> f32 {
+        0.5 - 0.5 * (self.phase as f32 * std::f32::consts::FRAC_PI_4).cos()
     }
     pub fn freezing(&self) -> bool {
         self.enabled && self.clock.season == Season::Winter && self.regime != Regime::Drought
@@ -95,6 +118,10 @@ impl Sky {
     pub fn atmosphere(&self, f: Front) -> Option<extrem_gpu::Atmosphere> {
         self.enabled.then(|| extrem_gpu::Atmosphere {
             sun: xyz(self.clock.sun()),
+            moon: xyz(self.clock.moon()),
+            phase: self.phase,
+            glints: self.glints,
+            stars: self.stars,
             fog: self.fog as f32 / 5.,
             shafts: self.shafts,
             storm: matches!(f.regime, Regime::Storm | Regime::Cyclone),
@@ -121,11 +148,41 @@ impl Sky {
             light.color = [1., 0.36 + 0.59 * k, 0.12 + 0.76 * k];
             light.intensity *= (sun.y * 5.).clamp(0., 1.).sqrt();
         } else {
-            light.direction_to_light = sun * -1.;
-            light.color = [0.35, 0.53, 1.];
-            light.intensity *= 0.105 * (-sun.y * 4.).min(1.);
+            let moon = self.clock.moon();
+            light.direction_to_light = moon;
+            light.color = [0.48, 0.69, 1.];
+            light.intensity *=
+                0.19 * self.fraction() * (moon.y * 5.).clamp(0., 1.) * (-sun.y * 8.).min(1.);
         }
-        light.ambient = (light.ambient * (0.14 + 0.86 * day) + 0.23 * f.flash).min(1.);
+        let lunar = self.fraction() * (self.clock.moon().y * 5.).clamp(0., 1.);
+        light.ambient = (light.ambient * (0.055 + 0.945 * day + 0.12 * lunar * (1. - day))
+            + 0.23 * f.flash)
+            .min(1.);
         light
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn phase_changes_at_noon_and_can_be_locked() {
+        let mut a = Sky::new(Vec3::ZERO);
+        a.control(Control::SetHour(0));
+        assert_eq!(a.fraction(), 1.);
+        a.control(Control::Phase(4));
+        assert_eq!(a.fraction(), 0.);
+        a.control(Control::Phase(-1));
+        assert_eq!(a.phase, 7);
+        a.clock.set_minutes(719);
+        for _ in 0..10 {
+            a.step();
+        }
+        assert_eq!(a.phase, 0);
+        a.control(Control::LunarCycle);
+        for _ in 0..14400 {
+            a.step();
+        }
+        assert_eq!(a.phase, 0);
     }
 }
