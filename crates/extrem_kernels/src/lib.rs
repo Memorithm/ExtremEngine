@@ -76,9 +76,9 @@ mod tests {
             let mut x = z;
             x.0[i] = 65535;
             let y = Backend::Native.transport(&x, &z, &z);
-            for j in 0..N {
+            for (j, value) in y.0.into_iter().enumerate() {
                 assert_eq!(
-                    y.0[j],
+                    value,
                     match i.abs_diff(j) {
                         0 => 63489,
                         1 => 1023,
