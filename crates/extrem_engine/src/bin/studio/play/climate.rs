@@ -281,6 +281,8 @@ impl Climate {
                 pool.field
                     .impact(0.5 + 0.39 * phase.cos(), z, v.z.abs() * 0.11);
             }
+            let wind = front.wind_at(pool.center);
+            pool.field.wind(wind.x, wind.z, tick);
             pool.field.advance(g)
         }
         let exposed = !cover

@@ -128,6 +128,31 @@ impl Water {
         }
     }
 
+    /// Oscillating wind stress on adjacent cells. Every impulse has a
+    /// compensating neighbour. The signed direction sets wave travel.
+    pub fn wind(&mut self, x: f32, z: f32, tick: u64) {
+        let speed = x.hypot(z);
+        if !speed.is_finite() || speed < 0.25 {
+            return;
+        }
+        let amplitude = (speed / 9.).min(1.).powi(2) * 0.056;
+        let t = (tick as f64 * 1.23 * f64::from(STEP) % std::f64::consts::TAU) as f32;
+        let u = x / speed;
+        let v = z / speed;
+        let stride = if u.abs() > v.abs() { 1 } else { COLS };
+        for j in 0..ROWS - 1 {
+            for i in 0..COLS - 1 {
+                let p = i as f32 * self.dx;
+                let q = j as f32 * self.dz;
+                let a = 9. * (u * p + v * q) - 10. * t;
+                let b = 4. * (u * q - v * p);
+                let dv = amplitude * ((a + b).sin() + 0.53 * (a * 1.81 - b + 4.1 * t).cos());
+                let k = j * COLS + i;
+                self.v[k] += dv;
+                self.v[k + stride] -= dv;
+            }
+        }
+    }
     pub fn advance(&mut self, gravity: f32) {
         if !(0.0..=30.0).contains(&gravity) {
             return;
@@ -223,6 +248,19 @@ impl Parcel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wind_balances_impulses_and_changes_direction() {
+        let mut a = Water::new(4., 6.).unwrap();
+        let mut b = Water::new(4., 6.).unwrap();
+        a.wind(0., 0., 12);
+        assert!(a.v.iter().all(|v| *v == 0.));
+        for (x, z) in [(7., 1.), (1., 7.)] {
+            a.wind(x, z, 12);
+            b.wind(-x, -z, 12);
+            assert!(a.v.iter().copied().map(f64::from).sum::<f64>().abs() < 1e-5);
+            assert_ne!(a.v, b.v);
+        }
+    }
     #[test]
     fn slope_of_a_plane_at_center_and_clipped_corners() {
         let mut water = Water::new(4., 6.).unwrap();

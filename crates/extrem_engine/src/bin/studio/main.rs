@@ -1421,6 +1421,7 @@ fn main() -> Result<()> {
         Some("--lagon") => Demo::Lagoon,
         Some("--averse") => Demo::Courtyard,
         Some("--climat") => Demo::Twilight,
+        Some("--studies") => return play::studies::record(args.next()),
         Some("--negative") => return negative::export(args.next(), args.next()),
         Some("--exposure") => return forecast::exposure(args.next(), args.next()),
         Some("--inspect-yard") => return forecast::inspect(&args.next().ok_or("missing path")?),

@@ -907,6 +907,54 @@ fn celestial_trail(p:vec3f,n:vec3f,v:vec3f,shade:f32)->vec3f{
     return tint*(0.43*streak+1.24*glint)*energy*(1.0-0.78*frame.weather.y);
 }
 
+// Two nearest crystal seeds delimit a network of fissures. The warped
+// distance field is stationary, even as the cold front crosses the basin.
+fn ice_surface(p:vec2f,depth:f32)->vec3f{
+    let grain=smooth_noise(p*96.);
+    let drift=smooth_noise(p*5.)+.36*smooth_noise(p*27.);
+    let q=p*4.2+drift*.29+grain*.049;
+    var near=3.; var next=3.;var delta=vec2f(0);var seed=0.;
+    for(var i=-1;i<=1;i++){
+        for(var j=-1;j<=1;j++){
+            let id=floor(q)+vec2f(f32(i),f32(j));
+            let x=noise2(id);
+            let d=q-id-.12-.76*vec2f(x,noise2(id+7.13));
+            let r=length(d);
+            if r<near{next=near;near=r;delta=d;seed=x;}else{next=min(next,r);}
+        }
+    }
+    let crack=1.-smoothstep(.001,.024,next-near);
+    let star=abs(cos(3.*atan2(delta.y,delta.x)+seed*5.));
+    let frost=smoothstep(.72,1.08,star+grain*.28)*(1.-smoothstep(.07,.55,near));
+    let dust=.36*drift+.14*grain+.16*seed+.24*frost;
+    let base=mix(vec3f(.047,.154,.24),vec3f(.65,.85,.98),dust);
+    return base+vec3f(.43,.51,.55)*(crack*.78+.61*(1.-smoothstep(0.,.042,depth)));
+}
+
+// Each site cycles independently through growth, rupture and a receding ring.
+fn boil(uv:vec2f,t:f32,heat:f32)->vec4f{
+    var domes=vec4f(0);
+    for(var i=-1;i<=1;i++){
+        for(var j=-1;j<=1;j++){
+            let id=floor(uv)+vec2f(f32(i),f32(j));
+            let seed=noise2(id);
+            let rate=noise2(id+2.72);
+            let age=fract(t*(.67+rate*1.41)+seed);
+            let q=uv-id-vec2f(.16)-.68*vec2f(seed,rate)-.064*vec2f(sin(t*7.+seed*21.),cos(t*6.+rate*35.));
+            let r=length(q);
+            let power=smoothstep(0.,.22,heat-.78*noise2(id+3.1));
+            let size=.028+(.22+seed*.235)*smoothstep(0.,.75,age);
+            let d=r/size;
+            let cap=(1.-smoothstep(.9,1.04,d))*(1.-smoothstep(.71,.79,age))*power;
+            let ring=(1.-smoothstep(.002,.047,abs(r-size-(age-.74)*1.7)))*smoothstep(.72,.79,age)*(1.-age)*3.8*power;
+            let shine=pow(max(0.,1.-length(q/size-vec2f(-.29,-.47))),12.);
+            let rim=smoothstep(.68,.98,d);
+            domes+=vec4f(q/size*.41*cap+ring*q*.25,cap,(shine*3.2+rim*.59)*cap+.34*ring);
+        }
+    }
+    return domes;
+}
+
 fn shade_pool(input:VertexOutput)->vec4f{
     let p=input.world_position;
     let t=frame.weather.x;
@@ -917,7 +965,23 @@ fn shade_pool(input:VertexOutput)->vec4f{
                    sin(18.0*p.z-5.0*p.x+t*2.0)+cos(7.0*p.x+t*2.2));
     let drift=flow(p);
     let tiny=vec2f(smooth_noise(p.xz*12.0-drift*t*0.27),smooth_noise(p.zx*17.0-drift.yx*t*0.22))-0.5;
-    let ripple=wave*0.014+grad*1.6+tiny*min(0.055,length(drift)*0.006);
+    let phase=frame.optics.z;
+    let speed=length(drift);
+    let distance=2.*max(abs(uv.x-.5),abs(uv.y-.5));
+    let edge=distance+(.16*smooth_noise(p.xz*4.)+.06*smooth_noise(p.xz*22.)-.11);
+    let depth=edge-1.15-phase*1.32;
+    let frozen=smoothstep(-.017,.017,depth);
+    let along=drift/max(speed,.001);
+    let x=dot(p.xz,along);
+    let z=dot(p.xz,vec2f(-along.y,along.x));
+    let fetch=smoothstep(.1,8.,speed);
+    let chop=sin(14.*x+1.6*sin(z*3.)-10.*t)+.67*sin(28.*x-7.*z-14.*t)+.29*sin(53.*x+14.*z-18.*t);
+    var ripple=(grad*1.35+wave*.004+fetch*(tiny*.16+along*.063*chop))*(1.-frozen);
+    var peaks=vec4f(0.);
+    if phase>0. {
+        peaks=boil(p.xz*8.,t,phase)+boil(p.xz*18.7+3.,t*1.33,phase)*.72;
+        ripple+=peaks.xy+phase*(tiny*.18+wave*.045);
+    }
     let n=normalize(vec3f(-ripple.x,1.0,-ripple.y));
     let v=safe_unit(frame.camera_position_specular.xyz-p);
     if frame.landscape.w==2.0 {
@@ -947,7 +1011,10 @@ fn shade_pool(input:VertexOutput)->vec4f{
     }
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
     let clear=mix(pool*daylight(),reflected_light,fresnel)+specular+fire;
-    return output_rgb(mix(clear,vec3f(0.86,0.97,1)*(0.58+0.39*shade)*daylight(),foam*0.95));
+    var result=mix(clear,vec3f(0.86,0.97,1)*(0.58+0.39*shade)*daylight(),foam*0.95);
+    if frozen>0. {result=mix(result,ice_surface(p.xz,depth)*daylight()*(.65+.35*shade),frozen);}
+    if phase>0. {result=result*(1.-.4*min(1.,peaks.z))+peaks.w*vec3f(.83,.94,1.);}
+    return output_rgb(result);
 }
 
 // Fetch depth only for the upper receiver of each column. Never blend
@@ -995,6 +1062,7 @@ fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{
         let m=frame.marks[i];
         let delta=p-m.origin.xyz;
         let kind=m.response.y;
+        if kind==6. {continue;}
         let soot=kind==3.0;
         if abs(delta.y)>select(0.018,0.42,soot) || (soot && delta.y>0.02){continue;}
         let q=delta.xz/m.origin.w;
@@ -1114,6 +1182,21 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             albedo*=1.0+bark*(0.6*(xy.x+zy.x)-0.37*split);
             let slope=input.basis_x*xy.y+input.basis_z*zy.y;
             n=safe_unit(n-0.31*bark*(slope-n*dot(n,slope)));
+        }
+        let f=p;
+        let fibres=smooth_noise(f.xz*vec2f(61.,78.)+vec2f(6.,-5.)*f.y);
+        let pits=smooth_noise(f.xy*vec2f(159.,39.)+f.zy*vec2f(186.,14.));
+        let furrow=smoothstep(.22,.48,fibres+.20*(pits-.5));
+        let mask=(1.-green)*(1.-smoothstep(1.6,3.,distance(frame.camera_position_specular.xyz,input.world_position)));
+        albedo*=mix(1.,(.52+1.6*furrow)*(.55+1.15*pits),mask);
+        for(var i=0u;i<frame.history.x;i++){
+            let m=frame.marks[i];
+            if m.response.y==6. {
+                let v0=(input.world_position-m.origin.xyz)/m.origin.w;
+                let grain=smooth_noise(input.world_position.xz*160.+input.world_position.y*8.);
+                let d=length(v0*vec3f(.75,.56,1.))+.38*grain+.13*smooth_noise(input.world_position.xy*80.);
+                albedo=mix(albedo,mix(vec3f(.092,.038,.016),vec3f(.95,.52,.193)*(.45+grain),1.-smoothstep(.78,.93,d)),1.-smoothstep(.94,1.09,d));
+            }
         }
         let ndl=dot(l,n);
         let light=visibility(input.world_position,abs(ndl));
