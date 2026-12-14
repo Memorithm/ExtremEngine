@@ -1,0 +1,357 @@
+use super::*;
+use extrem_gpu::OverlayRect;
+use std::collections::HashMap;
+
+const BG: u32 = 0x141820;
+const PANEL: u32 = 0x1b202b;
+const BOX: u32 = 0x282f3e;
+const INK: u32 = 0xeaf0f9;
+const DIM: u32 = 0x9caec6;
+const BLUE: u32 = 0x3577ef;
+const ACTIVE: u32 = 0x203f72;
+const AXES: [u32; 3] = [0xff685e, 0x55df97, 0x509cff];
+
+struct Glyph {
+    advance: f32,
+    spans: Vec<[u8; 4]>,
+}
+
+pub struct Ui {
+    pub rects: Vec<OverlayRect>,
+    glyphs: HashMap<char, Glyph>,
+    hits: Vec<([f32; 4], Action)>,
+    pub scale: f32,
+    mouse: Vec3,
+}
+
+impl Ui {
+    pub fn new() -> Self {
+        let mut glyphs = HashMap::new();
+        for row in include_str!("studio.glyphs").lines() {
+            let mut chars = row.chars();
+            let ch = chars.next().unwrap();
+            let advance = (chars.next().unwrap() as u8 - b'A') as f32;
+            let mut spans = Vec::new();
+            for y in 0..19 {
+                let mut start = 0;
+                let mut last = 0;
+                for x in 0..=18 {
+                    let a = if x == 18 {
+                        0
+                    } else {
+                        chars.next().unwrap().to_digit(16).unwrap() as u8 * 17
+                    };
+                    if last != a {
+                        if last > 0 {
+                            spans.push([start, y, x - start, last])
+                        }
+                        start = x;
+                        last = a;
+                    }
+                }
+            }
+            glyphs.insert(ch, Glyph { advance, spans });
+        }
+        Self {
+            rects: Vec::new(),
+            hits: Vec::new(),
+            glyphs,
+            scale: 1.0,
+            mouse: Vec3::ZERO,
+        }
+    }
+
+    fn rect(&mut self, r: [f32; 4], color: u32) {
+        let [_, red, green, blue] = color.to_be_bytes();
+        self.rects.push(OverlayRect {
+            xywh: r.map(|v| v * self.scale),
+            rgba: [red, green, blue, 255],
+        });
+    }
+
+    fn text(&mut self, mut x: f32, y: f32, s: &str, color: u32) {
+        let [_, r, g, b] = color.to_be_bytes();
+        let k = self.scale;
+        for c in s.chars() {
+            let gl = self.glyphs.get(&c).unwrap_or(&self.glyphs[&'?']);
+            for &[dx, dy, w, a] in &gl.spans {
+                self.rects.push(OverlayRect {
+                    xywh: [
+                        (x + f32::from(dx)) * k,
+                        (y + f32::from(dy)) * k,
+                        f32::from(w) * k,
+                        k,
+                    ],
+                    rgba: [r, g, b, a],
+                });
+            }
+            x += gl.advance;
+        }
+    }
+
+    fn line(&mut self, a: Vec3, b: Vec3, color: u32, width: f32) {
+        let d = b - a;
+        let n = d.length().ceil().clamp(1.0, 2000.0) as usize;
+        for i in 0..=n {
+            let p = a + d * (i as f32 / n as f32);
+            self.rect([p.x - width * 0.5, p.y - width * 0.5, width, width], color);
+        }
+    }
+
+    pub fn hit(&self, p: Vec3) -> Option<Action> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| contains(*r, p))
+            .map(|(_, a)| *a)
+    }
+
+    fn button(&mut self, r: [f32; 4], s: &str, a: Action, active: bool) {
+        let col = if contains(r, self.mouse) {
+            0x435673
+        } else if active {
+            BLUE
+        } else {
+            BOX
+        };
+        self.rect(r, col);
+        self.text(r[0] + 9.0, r[1] + (r[3] - 18.0) * 0.5, s, INK);
+        self.hits.push((r, a));
+    }
+
+    fn gizmo(&mut self, orbit: &Orbit, t: Transform, size: Vec3) {
+        let point = |i: usize| {
+            let side = |n: usize| if i & (1usize << n) == 0 { -0.5 } else { 0.5 };
+            orbit.project(
+                t.transform_point(Vec3::new(side(0), side(1), side(2))),
+                size,
+            )
+        };
+        let mut budget = 12000.0;
+        for i in 0..8 {
+            for bit in [1, 2, 4] {
+                if i & bit == 0 {
+                    let (a, b) = (point(i), point(i | bit));
+                    budget -= (b - a).length();
+                    if budget > 0.0 {
+                        self.line(a, b, 0xffbb50, 1.7)
+                    }
+                }
+            }
+        }
+        let c = orbit.project(t.translation, size);
+        for (i, axis) in AXIS.iter().enumerate() {
+            let dir = orbit.project(t.translation + *axis, size) - c;
+            if dir.length() < 0.05 {
+                continue;
+            }
+            let end = c + dir.normalized() * 82.0;
+            self.line(c, end, AXES[i], 3.0);
+            let area = [end.x - 11.0, end.y - 11.0, 22.0, 22.0];
+            self.rect(area, AXES[i]);
+            self.text(end.x - 5.0, end.y - 9.0, ["X", "Y", "Z"][i], BG);
+            self.hits.push((area, Action::Drag(i)));
+        }
+        self.rect([c.x - 4.0, c.y - 4.0, 8.0, 8.0], INK);
+    }
+
+    pub fn paint(&mut self, app: &Studio, world: &World, size: Vec3, mouse: Vec3) {
+        self.rects.clear();
+        self.hits.clear();
+        self.mouse = mouse;
+        let (w, h) = (size.x, size.y);
+        let right = w - 238.0;
+        if let Some(id) = app.editor.selection {
+            if visible(world, id) {
+                self.gizmo(&app.orbit, *world.get::<Transform>(id).unwrap(), size)
+            }
+        }
+        for r in [
+            [0.0, 0.0, w, 64.0],
+            [0.0, 64.0, 238.0, h],
+            [right, 64.0, 238.0, h],
+            [0.0, h - 40.0, w, 40.0],
+        ] {
+            self.rect(r, PANEL);
+            self.hits.push((r, Action::Idle));
+        }
+        self.rect([0.0, 0.0, w, 64.0], BG);
+        for i in 0..3 {
+            self.rect(
+                [
+                    19.0,
+                    17.0 + i as f32 * 10.0,
+                    if i == 1 { 16.0 } else { 25.0 },
+                    6.0,
+                ],
+                0x64abff,
+            );
+        }
+        self.text(56.0, 22.0, "EXTREM  /  STUDIO", INK);
+        self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
+        self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
+        self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
+        self.button(
+            [533.0, 15.0, 90.0, 34.0],
+            "Pas 0.25",
+            Action::Snap,
+            app.snap,
+        );
+        self.button(
+            [629.0, 15.0, 106.0, 34.0],
+            "Vue initiale",
+            Action::Home,
+            false,
+        );
+        self.button(
+            [right + 10.0, 15.0, 85.0, 34.0],
+            "Recharger",
+            Action::Load,
+            false,
+        );
+        self.button(
+            [right + 101.0, 15.0, 122.0, 34.0],
+            "Enregistrer",
+            Action::Save,
+            true,
+        );
+        self.text(17.0, 81.0, "SCÈNE", DIM);
+        self.text(174.0, 81.0, &format!("{:02}", app.scene.roots.len()), DIM);
+        self.text(17.0, 111.0, "Pavillon  /  Objets", INK);
+        let rows = capacity(h);
+        for (i, &id) in app
+            .scene
+            .roots
+            .iter()
+            .skip(app.scroll)
+            .take(rows)
+            .enumerate()
+        {
+            let y = 145.0 + 31.0 * i as f32;
+            let area = [8.0, y, 222.0, 29.0];
+            let name = &world.get::<Name>(id).unwrap().0;
+            if Some(id) == app.editor.selection {
+                self.rect(area, ACTIVE)
+            } else if contains(area, mouse) {
+                self.rect(area, BOX)
+            }
+            self.hits.push((area, Action::Select(id)));
+            self.rect([20.0, y + 9.0, 10.0, 10.0], MATERIALS[material(name)].1);
+            let on = visible(world, id);
+            self.text(
+                40.0,
+                y + 5.0,
+                &name.chars().take(15).collect::<String>(),
+                if on { INK } else { DIM },
+            );
+            self.text(
+                199.0,
+                y + 5.0,
+                if on { "o" } else { "-" },
+                if on { INK } else { DIM },
+            );
+            self.hits.push(([188.0, y, 40.0, 29.0], Action::Show(id)));
+        }
+        if app.scene.roots.len() > rows {
+            let step = rows as f32 * 31.0 / app.scene.roots.len() as f32;
+            self.rect(
+                [
+                    233.0,
+                    145.0 + step * app.scroll as f32,
+                    3.0,
+                    step * rows as f32,
+                ],
+                DIM,
+            );
+        }
+        self.text(17.0, h - 183.0, "AJOUTER UN VOLUME", DIM);
+        for (i, &(s, c)) in MATERIALS.iter().enumerate() {
+            let x = 15.0 + (i % 2) as f32 * 105.0;
+            let y = h - 156.0 + (i / 2) as f32 * 28.0;
+            self.button([x, y, 100.0, 25.0], s, Action::Add(i), false);
+            self.rect([x, y, 3.0, 25.0], c);
+        }
+        let x = right + 17.0;
+        self.text(x, 81.0, "PROPRIÉTÉS", DIM);
+        if let Some(id) = app.editor.selection {
+            let snap = app.editor.inspect(world, id).unwrap();
+            let t = snap.transform.unwrap();
+            self.text(x, 116.0, &snap.name.unwrap(), INK);
+            self.button(
+                [x, 152.0, 204.0, 30.0],
+                if visible(world, id) {
+                    "Visible   /   Masquer"
+                } else {
+                    "Masqué   /   Afficher"
+                },
+                Action::Show(id),
+                false,
+            );
+            for (g, (label, v)) in [("POSITION", t.translation), ("DIMENSIONS", t.scale)]
+                .into_iter()
+                .enumerate()
+            {
+                let y = 205.0 + g as f32 * 154.0;
+                self.text(x, y, label, DIM);
+                for (i, value) in [v.x, v.y, v.z].into_iter().enumerate() {
+                    let yy = y + 27.0 + i as f32 * 36.0;
+                    self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
+                    self.rect([x + 22.0, yy, 108.0, 29.0], BG);
+                    self.text(x + 32.0, yy + 5.0, &format!("{value:.2}"), INK);
+                    self.button(
+                        [x + 136.0, yy, 31.0, 29.0],
+                        "-",
+                        Action::Step(g, i, -1),
+                        false,
+                    );
+                    self.button(
+                        [x + 172.0, yy, 31.0, 29.0],
+                        "+",
+                        Action::Step(g, i, 1),
+                        false,
+                    );
+                }
+            }
+            self.text(x, 512.0, "ROTATION  Y", DIM);
+            self.button([x, 539.0, 99.0, 30.0], "- 15°", Action::Turn(-1), false);
+            self.button(
+                [x + 105.0, 539.0, 99.0, 30.0],
+                "+ 15°",
+                Action::Turn(1),
+                false,
+            );
+            self.button([x, 594.0, 99.0, 32.0], "Cadrer", Action::Frame, false);
+            self.button(
+                [x + 105.0, 594.0, 99.0, 32.0],
+                "Dupliquer",
+                Action::Copy,
+                false,
+            );
+            self.button(
+                [x, 635.0, 204.0, 32.0],
+                if app.confirm == Some(Action::Delete) {
+                    "Confirmer la suppression"
+                } else {
+                    "Supprimer"
+                },
+                Action::Delete,
+                false,
+            );
+        } else {
+            self.text(x, 119.0, "Aucune sélection", DIM)
+        }
+        self.rect([251.0, 78.0, 158.0, 29.0], BG);
+        self.text(261.0, 83.0, "3D  /  Orthographique", INK);
+        self.rect([0.0, h - 40.0, w, 40.0], BG);
+        self.text(15.0, h - 30.0, &app.status, 0x89d7cc);
+        self.text(w-646.0,h-30.0,"Clic droit : orbite     Molette : zoom     Clic milieu : panoramique     X Y Z : glisser",DIM);
+    }
+}
+
+pub fn capacity(h: f32) -> usize {
+    (((h - 340.0) / 31.0) as usize).min(20)
+}
+
+fn contains([x, y, w, h]: [f32; 4], p: Vec3) -> bool {
+    p.x >= x && p.y >= y && p.x < x + w && p.y < y + h
+}

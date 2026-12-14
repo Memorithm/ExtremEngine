@@ -89,3 +89,17 @@ jobs:
           path: target/debug/examples/relay.exe
           if-no-files-found: error
           retention-days: 30
+      - name: Build native Extrem Studio
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --locked -p extrem_engine --bin studio
+          Copy-Item crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt target/debug/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: runner.os == 'Windows'
+        with:
+          name: studio-windows-x64-debug-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/debug/studio.exe
+            target/debug/FONT-LICENSE.txt
+          if-no-files-found: error
+          retention-days: 30

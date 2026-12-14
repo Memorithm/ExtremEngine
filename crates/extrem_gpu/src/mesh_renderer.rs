@@ -58,6 +58,7 @@ pub struct MeshRenderer {
     cached: Vec<UploadedMesh>,
     has_frame: bool,
     clear: wgpu::Color,
+    overlay: Option<crate::overlay::Overlay>,
 }
 
 impl MeshRenderer {
@@ -192,7 +193,23 @@ impl MeshRenderer {
             cached: Vec::new(),
             has_frame: false,
             clear: wgpu::Color::WHITE,
+            overlay: None,
         })
+    }
+
+    /// Replaces the retained overlay. Supply new pixel positions after resize.
+    /// Empty input disables it. Mesh statistics exclude the optional overlay.
+    pub fn set_overlay(&mut self, rects: &[crate::OverlayRect]) -> Result<(), MeshError> {
+        if self.overlay.is_none() && !rects.is_empty() {
+            self.overlay = Some(crate::overlay::Overlay::new(
+                self.context.device(),
+                self.format,
+            )?);
+        }
+        if let Some(layer) = &mut self.overlay {
+            layer.upload(self.context.queue(), self.width, self.height, rects)?;
+        }
+        Ok(())
     }
 
     /// Sets the opaque linear background for both offscreen and surface frames.
@@ -431,6 +448,9 @@ impl MeshRenderer {
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
             });
+            if let Some(layer) = &self.overlay {
+                layer.draw(&mut pass);
+            }
         }
         self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
