@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 368;
+const FRAME_UNIFORM_BYTES: usize = 400;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -64,7 +64,7 @@ pub struct MeshRenderer {
     optics: pool::Optics,
     bounce: bool,
     sway: bool,
-    atmosphere: [f32; 16],
+    atmosphere: [f32; 24],
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
@@ -262,7 +262,7 @@ impl MeshRenderer {
             optics,
             bounce: false,
             sway: true,
-            atmosphere: [0.; 16],
+            atmosphere: [0.; 24],
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
@@ -289,7 +289,7 @@ impl MeshRenderer {
         self.atmosphere = state
             .map(crate::Atmosphere::packed)
             .transpose()?
-            .unwrap_or([0.; 16]);
+            .unwrap_or([0.; 24]);
         Ok(())
     }
     /// Opt in to one diffuse bounce from the sun map and vegetation sway.
@@ -391,7 +391,7 @@ impl MeshRenderer {
             self.mirror.active = false;
             self.mirror.wet = 0.;
             self.mirror.mapping = None;
-            self.atmosphere = [0.; 16];
+            self.atmosphere = [0.; 24];
             self.mirror.current = None;
             self.optics.current = None;
         }

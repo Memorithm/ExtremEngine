@@ -1,10 +1,22 @@
-# Extrem Studio 10 · contrat de simulation
+# Extrem Studio 11 · contrat de simulation
 
 ## Cycle de vie
 
 **Jouer** construit un monde ECS temporaire à partir des racines visibles, de leurs transformations, des matériaux et de la lumière. Les géométries immuables sont partagées. L’éditeur conserve son monde, ses identifiants, ses commandes et sa caméra. Deux départs ou deux foyers visibles bloquent la création avant l'échange des mondes. Le jeu ne lit ni n’écrit de fichier de scène. L’arrêt rend le monde original à l’éditeur.
 
 Le personnage est un assemblage de maillages articulés. Sa boîte mesure 0,50 × 1,72 × 0,50 m. Le recul de la caméra est limité par les boîtes fixes. Un marqueur Départ ne produit pas de géométrie jouable. En son absence, le personnage démarre près du bassin du pavillon à X = −0,35 et Z = 4,18, au-dessus des obstacles fixes. Sans foyer, le mode jeu ajoute un brasero temporaire à droite du bassin ou aux coordonnées de démonstration en l’absence de bassin. Un flotteur temporaire est ajouté aux bassins de plus de 1,3 × 0,65 m sans objet flottant.
+
+## La baie de nuit
+
+Le lancement avec `--lune` ouvre un ponton et un plan d’eau de 36 × 24 m. F5 démarre à 20 h au printemps, pleine lune, horloge arrêtée. Le temps physique continue. Le panneau **Climat** donne accès aux réglages lunaires dans toutes les scènes. Le bouton **Nuit** place l’horloge à 20 h. **R** masque l’interface et le personnage, sans supprimer son corps physique. En vue photo, le clic droit permet de regarder plus haut. Une seconde pression sur **R** rétablit les commandes.
+
+**Soir** règle l’heure à 17 h. Avec **Horloge** activée, le disque solaire descend derrière les montagnes, le ciel s’assombrit, les étoiles deviennent visibles et la lune se lève. Les deux astres suivent des arcs distincts. La lumière directionnelle passe à la lune quand le soleil est sous l’horizon. L’intensité nocturne dépend de la hauteur, des précipitations et de la fraction éclairée. Les ombres utilisent la même carte de profondeur que le jour.
+
+Le panneau **Lune** sélectionne huit phases. Pour l’indice k de 0 à 7, la fraction éclairée vaut (1 − cos(kπ/4)) / 2. La limite d’ombre résulte de l’éclairage d’une sphère, avec un relief apparent procédural. **Auto** avance d’une phase à chaque passage automatique de midi, indépendamment du cycle des saisons. Les changements manuels d’heure ne modifient pas la phase. Les trajectoires, les tailles apparentes et la durée du cycle de huit jours sont des choix artistiques. Le ciel ne reproduit pas une éphéméride ou un catalogue stellaire.
+
+**Reflets des astres** contrôle la présence des disques dans le miroir et la traînée lumineuse sur l’eau. Les normales simulées et des rides plus fines dispersent le reflet. La traînée tient compte des ombres locales et de la ligne des crêtes. Le réglage conserve l’éclairage des matériaux, les reflets des bâtiments et le feu. **Étoiles** contrôle le champ d’étoiles et sa bande diffuse.
+
+La qualification hors écran compare le même instant avec et sans reflets des astres. Elle compte les pixels dont la composante bleue change de plus de huit niveaux sur 255 dans le ciel (y < 350) et dans un rectangle d’eau libre (755 ≤ x < 981 et 520 ≤ y < 635) à 1 440 × 900. Le rendu doit redevenir identique après chaque changement annulé. La vérification inclut également les étoiles, le crépuscule, plusieurs phases, le chemin sans miroir et le retour de la vue photo.
 
 ## Ciel et saisons
 
@@ -63,7 +75,7 @@ La dernière commande requiert un adaptateur WGPU. Elle produit quatre captures 
 
 ## Vidéo de vérification
 
-Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionne Studio, la qualification enregistre huit secondes de la scène Climat en six séquences accélérées à partir d’entrées prédéfinies et contrôle les 192 images décodées. Le flux RGBA est calculé hors écran à temps simulé. La cadence d’encodage ne constitue pas un relevé de performances. Remplacez `--reel-rgba` par `--reel-averse-rgba` pour retrouver Averse ou par `--reel-lagon-rgba` pour enregistrer la plongée.
+Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionne Studio, la qualification enregistre huit secondes du coucher du soleil et des phases lunaires sur la baie à partir d’entrées prédéfinies et contrôle les 192 images décodées. Le flux RGBA est calculé hors écran à temps simulé. La cadence d’encodage ne constitue pas un relevé de performances. Remplacez `--reel-rgba` par `--reel-climat-rgba` pour retrouver les saisons, par `--reel-averse-rgba` pour retrouver Averse ou par `--reel-lagon-rgba` pour enregistrer la plongée.
 
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio -- --reel-rgba | ffmpeg -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - -c:v libx264 -crf 16 -pix_fmt yuv420p studio.mp4

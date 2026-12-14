@@ -18,6 +18,8 @@ struct FrameUniforms {
     air:vec4f, // fog, shafts, storm, lightning pulse
     vortex:vec4f, // centre XZ, enabled, prevailing Z
     season:vec4f, // season, soil moisture, snow, drought
+    lunar:vec4f, // direction, phase index
+    optics:vec4f, // celestial glints, stars, reserved
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -274,21 +276,72 @@ fn vegetation()->vec3f{
     if frame.season.x==3.0 {hue=vec3f(0.74,0.59,0.95);}
     return mix(vec3f(2.3,0.79,0.34),hue,smoothstep(0.0,0.4,frame.season.y));
 }
-fn atmosphere(dir:vec3f)->vec3f{
+// Direction-space star field. Project on the upper hemisphere, independent
+// of the camera position, so a moving observer sees no parallax.
+fn starlight(dir:vec3f)->vec3f{
+    let uv=dir.xz/(1.0+abs(dir.y));
+    let cell=uv*108.0;
+    let id=floor(cell);
+    let seed=noise2(id);
+    let offset=vec2f(noise2(id+9.7),noise2(id-7.1))*0.72+0.14;
+    let delta=fract(cell)-offset;
+    let d2=dot(delta,delta);
+    let point=exp(-d2*410.0)+0.085*exp(-d2*49.0);
+    let flicker=0.86+0.14*sin(frame.weather.x*1.6+seed*300.0);
+    let color=mix(vec3f(0.55,0.75,1),vec3f(1,0.86,0.56),noise2(id+2.0));
+    let dust=smooth_noise(uv*16.0)*0.7+smooth_noise(uv*68.0)*0.3;
+    let band=dir.x+0.58*dir.y+0.13*dir.z+0.16*(dust-0.5);
+    return color*point*pow(seed,7.0)*flicker+vec3f(0.055,0.067,0.12)*exp(-band*band*40.0)*dust*dust;
+}
+
+fn phase_fraction()->f32{return 0.5-0.5*cos(frame.lunar.w*0.78539816);}
+
+// Orthographic projection of a lit sphere. Signed phase distinguishes
+// waxing from waning. Surface detail stays fixed as the terminator moves.
+fn moon_disc(dir:vec3f)->vec3f{
+    let moon=frame.lunar.xyz;
+    let cosine=clamp(dot(dir,moon),0.0,1.0);
+    let glow=phase_fraction()*(0.15*pow(cosine,75.0)+0.34*pow(cosine,420.0));
+    var rgb=vec3f(0.44,0.68,1)*glow;
+    if cosine>0.996 {
+        let east=safe_unit(cross(moon,vec3f(0,1,0)));
+        let uv=vec2f(dot(dir,east),dot(dir,cross(east,moon)))/0.052;
+        let r2=dot(uv,uv);
+        let z=sqrt(max(0.0,1.0-r2));
+        let phase=frame.lunar.w*0.78539816;
+        let incidence=uv.x*sin(phase)-z*cos(phase);
+        let detail=0.53*smooth_noise(uv*3.4)+0.28*smooth_noise(uv*11.0)+0.19*smooth_noise(uv*36.0);
+        let maria=mix(0.48,1.0,smoothstep(0.31,0.60,detail));
+        let lit=smoothstep(-0.02,0.02,incidence)*(0.71+0.36*max(0.0,incidence));
+        rgb=mix(rgb,vec3f(0.84,0.92,1.0)*maria*(0.018+lit),1.0-smoothstep(0.95,1.05,r2));
+    }
+    return rgb*smoothstep(-0.05,0.09,moon.y);
+}
+
+fn atmosphere(dir:vec3f,discs:bool)->vec3f{
     let t=frame.weather.x;
     let h=max(0.0,dir.y);
-    let dot_s=dot(dir,frame.solar.xyz);
-    let day=smoothstep(-0.18,0.18,frame.solar.y);
+    let dot_s=clamp(dot(dir,frame.solar.xyz),0.0,1.0);
+    let day=smoothstep(-0.19,0.29,frame.solar.y);
     let low=1.0-smoothstep(0.0,0.47,abs(frame.solar.y));
-    let haze=mix(vec3f(0.64,0.81,0.94),vec3f(1.0,0.32,0.08),max(low,frame.season.w*0.52));
-    let blue=mix(vec3f(0.042,0.24,0.61),vec3f(0.13,0.09,0.27),low);
-    var sky=mix(vec3f(0.003,0.009,0.036),mix(haze,blue,sqrt(h)),day);
-    let stars=noise2(floor(dir.xz*480.0));
-    sky+=vec3f(smoothstep(0.998,1.0,stars)*(1.0-day)*smoothstep(0.14,0.65,h));
-    let disc=pow(max(0.0,dot_s),19.0)*0.46+smoothstep(0.9991,0.9995,dot_s)*2.0;
-    sky+=vec3f(1,0.72,0.29)*disc*day+vec3f(0.65,0.79,1)*smoothstep(0.999,0.9994,-dot_s)*(1.0-day);
+    let dusk=low*smoothstep(-0.34,0.02,frame.solar.y);
+    let horizon=exp(-h*4.8);
+    let warm=pow(dot_s,5.0)*dusk;
+    let haze=mix(vec3f(0.58,0.77,0.97),vec3f(1.0,0.43,0.14),max(low,frame.season.w*0.52));
+    let blue=mix(vec3f(0.042,0.24,0.61),vec3f(0.09,0.074,0.24),low);
+    let night=vec3f(0.002,0.005,0.021)+vec3f(0.018,0.054,0.11)*horizon;
+    var sky=mix(night,mix(blue,haze,horizon),day);
+    sky+=vec3f(0.98,0.106,0.021)*warm*exp(-h*3.6)+vec3f(0.16,0.046,0.085)*horizon*dusk;
+    if frame.optics.y>0.0 && day<1.0{
+        sky+=starlight(dir)*(1.0-day)*smoothstep(0.07,0.29,h);
+    }
+    if discs {
+        let disc=0.37*pow(dot_s,49.0)+0.66*pow(dot_s,350.0)+2.4*smoothstep(0.9991,0.9994,dot_s);
+        sky+=vec3f(1,0.54,0.21)*disc*smoothstep(-0.05,0.05,frame.solar.y);
+        sky+=moon_disc(dir)*(1.0-day);
+    }
     let uv=dir.xz/(h+0.12);
-    let q=uv-vec2f(frame.weather.z,frame.vortex.w)*t*0.029;
+    let q=uv*vec2f(0.86,1.48)-vec2f(frame.weather.z,frame.vortex.w)*t*0.029;
     var cloud=0.56*smooth_noise(q)+0.29*smooth_noise(q*3.1)+0.15*smooth_noise(q*10.0);
     if frame.vortex.z>0.0 {
         let d=frame.camera_position_specular.xz+5.0*uv-frame.vortex.xy;
@@ -297,9 +350,10 @@ fn atmosphere(dir:vec3f)->vec3f{
         cloud=smoothstep(1.2,4.0,r)*(0.48+0.27*band+cloud*0.35);
     }
     let wet=frame.weather.y;
-    let cover=smoothstep(0.39-0.34*wet,0.81,cloud)*(1.0-0.83*frame.season.w);
+    let cover=smoothstep(0.47-0.42*wet,0.83,cloud)*(1.0-0.83*frame.season.w);
     let lit=mix(vec3f(1,0.98,0.94),vec3f(1.0,0.51,0.25),low);
-    let grey=mix(lit,vec3f(0.13,0.17,0.24),wet)*(1.24-cloud*0.58)*daylight();
+    let grey=mix(mix(vec3f(0.021,0.039,0.079),lit,day),vec3f(0.13,0.17,0.24)*daylight(),wet)*(1.24-cloud*0.58)
+        +vec3f(0.71,0.16,0.042)*warm*(1.0-wet)*(1.0-cloud);
     sky=mix(sky*(1.0-0.61*frame.air.z),grey,cover*0.94);
     if frame.air.w>0.0 && dir.z<0.0 {
         let x=dir.x-0.31+0.11*h+0.082*(smooth_noise(vec2f(h*34.0,4))-0.5)+0.018*sin(h*243.0);
@@ -311,7 +365,12 @@ fn atmosphere(dir:vec3f)->vec3f{
     return sky;
 }
 
-fn sky_color(dir:vec3f)->vec3f{
+fn ridge_height(dir:vec3f,layer:f32)->f32{
+    let x=dir.xz*(5.0+layer*2.7)+vec2f(13.71*layer);
+    return 0.024-0.058*layer+0.155*smooth_noise(x)+0.054*smooth_noise(x*3.1)+0.011*smooth_noise(x*17.0);
+}
+
+fn clear_sky(dir:vec3f)->vec3f{
     let t=frame.weather.x;
     let wet=frame.weather.y;
     let sun=normalize(frame.light_direction_intensity.xyz);
@@ -322,12 +381,19 @@ fn sky_color(dir:vec3f)->vec3f{
     let cloud=smooth_noise(uv)*0.6+smooth_noise(uv*3.1)*0.3+smooth_noise(uv*9.3)*0.1;
     sky=mix(sky,vec3f(1.0,0.95,0.88)-wet*vec3f(0.68,0.58,0.46),smoothstep(0.37-wet*0.31,0.78,cloud));
     sky+=vec3f(1.0,0.76,0.49)*(pow(d,28.0)*0.47+smoothstep(0.9993,0.9997,d))*(1.0-wet);
-    if frame.solar.w>0.0 {sky=atmosphere(dir);}
+    return sky;
+}
+
+fn landscape_color(dir:vec3f,discs:bool)->vec3f{
+    var sky:vec3f;
+    if frame.solar.w>0.0 {sky=atmosphere(dir,discs);} else {sky=clear_sky(dir);}
     for(var i=0;i<3;i++){
         let layer=f32(i);
-        let x=dir.xz*(5.0+layer*2.7)+vec2f(13.71*layer);
-        let peak=0.024-0.058*layer+0.155*smooth_noise(x)+0.054*smooth_noise(x*3.1)+0.011*smooth_noise(x*17.0);
-        let ridge=mix(vec3f(0.40,0.51,0.56),vec3f(0.058,0.154,0.18),layer*0.49);
+        let peak=ridge_height(dir,layer);
+        var ridge=mix(vec3f(0.40,0.51,0.56),vec3f(0.058,0.154,0.18),layer*0.49);
+        if frame.solar.w>0.0 {
+            ridge=mix(ridge,vec3f(0.18,0.12,0.23),0.63*(1.0-smoothstep(0.0,0.4,abs(frame.solar.y))));
+        }
         sky=mix(sky,(ridge+vec3f(max(0.0,peak-dir.y)*0.72))*daylight(),1.0-smoothstep(peak-0.003,peak+0.002,dir.y));
     }
     if dir.y<0.0{
@@ -338,6 +404,10 @@ fn sky_color(dir:vec3f)->vec3f{
         sky=mix(sky,meadow*(0.7+0.3*smooth_noise(ground*15.0)),smoothstep(0.0,0.14,-dir.y));
     }
     return sky;
+}
+
+fn sky_color(dir:vec3f)->vec3f{
+    return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);
 }
 
 fn output_rgb(rgb:vec3f)->vec4f {
@@ -367,7 +437,7 @@ fn smoke_layer(point:vec3f,background:vec4f)->vec4f{
         let filaments=sin(q.x+t)+cos(q.y-t*1.25)+0.4*sin(dot(q,vec2f(0.51,0.87))+t*1.1);
         let bands=exp(-5.0*abs(filaments))*max(0.0,frame.light_direction_intensity.w*0.17);
         let scatter=mix(vec3f(0.016,0.23,0.27),vec3f(0.08,0.19,0.12),murk);
-        return output_rgb(base*trans*(0.79+bands)+scatter*(vec3f(1)-trans));
+        return output_rgb(base*trans*(0.79+bands)+scatter*daylight()*(vec3f(1)-trans));
     }
     if frame.volume.x==0.0 {return background;}
     let extent=vec3f(6,5,4);
@@ -518,6 +588,26 @@ fn underwater(p:vec3f,dir:vec3f,tint:vec3f,shade:f32)->vec3f{
     return bed*trans+scatter*(vec3f(1)-trans);
 }
 
+// Specular trail on the live water normals. Resolve sub-grid capillary
+// waves in world space. Visibility is queried at the water receiver.
+fn celestial_trail(p:vec3f,n:vec3f,v:vec3f,shade:f32)->vec3f{
+    if frame.optics.x==0.0 {return vec3f(0);}
+    let t=frame.weather.x;
+    let l=frame.light_direction_intensity.xyz;
+    let capillary=vec2f(sin(dot(p.xz,vec2f(31,83))+t*4.9),cos(dot(p.xz,vec2f(19,-103))+t*6.8));
+    let micro=normalize(n+vec3f(capillary.x,0,capillary.y)*0.024);
+    let ray=reflect(-v,micro);
+    let delta=ray-l;
+    let lateral=dot(delta.xz,vec2f(-l.z,l.x));
+    let streak=exp(-lateral*lateral*570.0-delta.y*delta.y*58.0);
+    let glint=exp(-dot(delta,delta)*468.0);
+    let ridge=max(ridge_height(l,0.0),max(ridge_height(l,1.0),ridge_height(l,2.0)));
+    let exposure=smoothstep(ridge-0.04,ridge+0.04,l.y);
+    let energy=min(1.0,frame.light_direction_intensity.w*2.7)*shade*exposure;
+    let tint=select(vec3f(0.54,0.78,1),mix(vec3f(1,0.42,0.11),vec3f(1,0.97,0.9),smoothstep(0.20,0.7,l.y)),frame.solar.y>=0.0);
+    return tint*(0.43*streak+1.24*glint)*energy*(1.0-0.78*frame.weather.y);
+}
+
 fn shade_pool(input:VertexOutput)->vec4f{
     let p=input.world_position;
     let t=frame.weather.x;
@@ -532,8 +622,8 @@ fn shade_pool(input:VertexOutput)->vec4f{
     if frame.landscape.w==2.0 {
         // Approximate the sky window and the dark region at grazing angles.
         let up=refract(-v,-n,1.333);
-        if dot(up,up)<0.001{return output_rgb(vec3f(0.024,0.24,0.31));}
-        return output_rgb(sky_color(up)*0.84+vec3f(0.02,0.12,0.13));
+        if dot(up,up)<0.001{return output_rgb(vec3f(0.024,0.24,0.31)*daylight());}
+        return output_rgb(sky_color(up)*0.84+vec3f(0.02,0.12,0.13)*daylight());
     }
     let r=reflect(-v,n);
     let l=normalize(frame.light_direction_intensity.xyz);
@@ -545,14 +635,17 @@ fn shade_pool(input:VertexOutput)->vec4f{
         pool=underwater(p,dir,input.color.rgb,shade);
     }
     let reflected_light=reflection_color(input.clip_position.xy,ripple,r);
-    let sun=pow(max(0.0,dot(r,l)),320.0)*shade*frame.light_direction_intensity.w;
+    var specular=vec3f(pow(max(0.0,dot(r,l)),320.0)*shade*frame.light_direction_intensity.w);
+    if frame.solar.w>0.0 {
+        specular=celestial_trail(p,n,v,shade);
+    }
     var foam=0.0;
     if frame.volume.z>0.0 {
         let bubbles=smooth_noise(p.xz*72.0+wave*0.6);
         foam=smoothstep(0.03,0.62,state.a*(0.6+0.85*bubbles));
     }
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
-    let clear=mix(pool*daylight(),reflected_light,fresnel)+vec3f(sun)+fire;
+    let clear=mix(pool*daylight(),reflected_light,fresnel)+specular+fire;
     return output_rgb(mix(clear,vec3f(0.86,0.97,1)*(0.58+0.39*shade)*daylight(),foam*0.95));
 }
 

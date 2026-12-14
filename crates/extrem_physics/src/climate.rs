@@ -70,6 +70,14 @@ impl Calendar {
             }
         }
     }
+    /// Stylised night arc for the stage. Phase changes the lit area,
+    /// independently of the position, so shots can be compared at fixed time.
+    pub fn moon(self) -> Vec3 {
+        let angle = (self.seconds as f32 / 3600. - 18.) * std::f32::consts::PI / 12.;
+        let (s, c) = angle.sin_cos();
+        Vec3::new(0.35 * c - 0.09 * s, 0.65 * s, -0.94 * c - 0.31 * s).normalized()
+    }
+
     /// Artistic solar arc. Summer and winter extend or shorten daylight.
     pub fn sun(self) -> Vec3 {
         let hour = self.seconds as f32 / 3600.;
@@ -186,6 +194,20 @@ impl Ground {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lunar_arc_is_continuous_across_midnight() {
+        let mut clock = Calendar::default();
+        for m in 0..1440 {
+            clock.set_minutes(m);
+            let dir = clock.moon();
+            assert!((dir.length() - 1.).abs() < 1e-5);
+            if m != 360 && m != 1080 {
+                assert_eq!(dir.y > 0., !(360..1080).contains(&m));
+            }
+            clock.set_minutes(m + 1);
+            assert!((clock.moon() - dir).length() < 0.02);
+        }
+    }
     #[test]
     fn year_rolls_exactly_and_manual_time_does_not_change_season() {
         let mut c = Calendar::default();

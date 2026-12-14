@@ -151,6 +151,7 @@ pub(super) struct Session {
     pub speed: f32,
     pub height: f32,
     pub missed: u64,
+    pub photo: bool,
     pub panel: bool,
     pub bounce: bool,
     pub sway: bool,
@@ -367,6 +368,7 @@ impl Session {
             speed: 0.,
             height: pos.y - HALF,
             missed: 0,
+            photo: false,
             panel: true,
             bounce: true,
             sway: true,
@@ -386,6 +388,15 @@ impl Session {
         })
     }
 
+    pub fn moonlit(&mut self) {
+        self.twilight();
+        self.climate.sky.control(sky::Control::SetHour(20));
+        self.climate.sky.fog = 1;
+        self.climate.sky.clock.running = false;
+        self.distance = 3.35;
+        self.pitch = 0.01;
+        self.yaw = -0.08;
+    }
     pub fn courtyard(&mut self) {
         self.climate.rain = 2;
         self.yaw = 0.035;
@@ -548,7 +559,7 @@ impl Session {
         self.depth = level.map_or(0., |h| (h - p.y).max(0.));
         let diving = self.swimming && self.depth > if self.diving { 0.67 } else { 0.84 };
         if diving != self.diving {
-            self.avatar.show(w, !diving);
+            self.avatar.show(w, !diving && !self.photo);
             self.diving = diving;
         }
         if let Some(pool) = &mut self.climate.pool {
@@ -566,11 +577,21 @@ impl Session {
     }
 
     pub fn update(&mut self, w: &mut World, input: &Input, dt: f32, single: bool) {
+        if input.keys.just_pressed(KeyCode::R) {
+            self.photo = !self.photo;
+            self.avatar.show(w, !self.photo && !self.diving);
+        }
         if !self.paused {
             if input.mouse_buttons.pressed(MouseButton::Right) {
                 self.yaw -= input.mouse.delta.0 * 0.005;
-                self.pitch = (self.pitch + input.mouse.delta.1 * 0.004)
-                    .clamp(if self.diving { -1.2 } else { -0.08 }, 1.2);
+                self.pitch = (self.pitch + input.mouse.delta.1 * 0.004).clamp(
+                    if self.diving || self.photo {
+                        -1.4
+                    } else {
+                        -0.08
+                    },
+                    1.2,
+                );
             }
             self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
             self.jump |= input.keys.just_pressed(KeyCode::Space);
@@ -591,7 +612,7 @@ impl Session {
         let p = w.get::<Transform>(self.player).unwrap().translation;
         self.avatar.pose(w, p);
         let focus = p + Vec3::Y * 0.38;
-        if !self.diving {
+        if !self.diving && !self.photo {
             self.pitch = self.pitch.max(-0.08);
         }
         let r = Quat::from_euler(-self.pitch, self.yaw, 0.);

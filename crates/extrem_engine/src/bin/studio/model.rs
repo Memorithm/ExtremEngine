@@ -286,3 +286,51 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
     }
     Ok((world, scene))
 }
+
+/// A long open sightline across water, with a timber jetty and two banks.
+pub fn bay(world: &mut World) -> Result<Scene> {
+    let mut scene = Scene::new("Baie");
+    let mut add = |m: usize, [x, y, z]: [f32; 3], [w, h, d]: [f32; 3]| -> Result<Entity> {
+        let name = format!("{} {:02}", MATERIALS[m].0, scene.roots.len() + 1);
+        Ok(scene.spawn_entity(
+            world,
+            name,
+            Transform {
+                translation: Vec3::new(x, y, z),
+                scale: Vec3::new(w, h, d),
+                ..Transform::IDENTITY
+            },
+        )?)
+    };
+    add(6, [0., -0.18, -8.], [44., 0.36, 34.])?;
+    add(4, [0., 1.24, -9.], [36., 0.12, 24.])?;
+    add(6, [0., 0.65, 6.], [40., 1.3, 6.])?;
+    for side in [-1., 1.] {
+        add(6, [side * 19., 0.66, -9.], [2., 1.32, 24.])?;
+        for i in 0..5 {
+            let z = 1. - i as f32 * 4.8;
+            let h = 3.1 + (i as f32 * 2.7 + side).sin();
+            add(7, [side * 19., 1.32 + h * 0.5, z], [h, h, h])?;
+        }
+        for z in [2., 5., 8.] {
+            add(3, [side * 1.95, 1.3, z], [0.2, 1.48, 0.2])?;
+            add(1, [side * 1.95, 1.94, z], [0.22, 0.09, 0.22])?;
+        }
+        let x = side * 5.;
+        add(7, [x, 3.8, 3.95], [4.4, 5., 4.4])?;
+    }
+    for i in 0..18 {
+        add(3, [0., 1.36, 1.89 + 0.38 * i as f32], [3.75, 0.12, 0.37])?;
+    }
+    add(6, [0., 0.66, -22.], [40., 1.32, 2.])?;
+    for i in 0..9 {
+        let x = i as f32 * 1.5 - 15.;
+        let h = 2.1 + (i as f32 * 2.4).cos();
+        add(7, [x, 1.32 + h * 0.5, -22.], [h, h, h])?;
+    }
+    let fire = add(1, [-1.38, 1.59, 2.45], [0.68, 0.34, 0.68])?;
+    let start = add(1, [0., 1.42, 3.27], [0.3, 0.04, 0.3])?;
+    world.insert(fire, BodyRole::Hearth)?;
+    world.insert(start, BodyRole::Start)?;
+    Ok(scene)
+}

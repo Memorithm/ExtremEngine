@@ -529,6 +529,7 @@ impl Studio {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Demo {
     Pavilion,
+    Moon,
     Lagoon,
     Courtyard,
     Twilight,
@@ -551,6 +552,7 @@ impl App {
             Engine::with_mesh_renderer(WgpuMeshRenderer::new(gpu), EngineConfig::default());
         let w = engine.world_mut();
         let scene = match demo {
+            Demo::Moon => model::bay(w)?,
             Demo::Lagoon => model::lagoon(w)?,
             Demo::Twilight | Demo::Courtyard => model::courtyard(w)?,
             Demo::Pavilion => model::pavilion(w)?,
@@ -560,6 +562,11 @@ impl App {
             .ok_or("dossier")?
             .join("Scenes");
         let mut studio = Studio::install(w, scene, dir)?;
+        if demo == Demo::Moon {
+            studio.orbit.center.z = -3.;
+            studio.orbit.zoom = 0.53;
+            studio.status = "Baie   /   F5 pour jouer   /   R pour la vue photo".into();
+        }
         if demo == Demo::Lagoon {
             studio.orbit.center.y += 2.4;
             studio.status = "Lagon   /   F5 puis avancez dans le bassin et maintenez Ctrl".into();
@@ -665,6 +672,9 @@ impl App {
                 Ok(mut run) => {
                     if self.demo == Demo::Courtyard {
                         run.courtyard();
+                    }
+                    if self.demo == Demo::Moon {
+                        run.moonlit();
                     }
                     if self.demo == Demo::Twilight {
                         run.twilight();
@@ -1182,6 +1192,7 @@ fn verify_courtyard(path: &str) -> Result<()> {
 }
 
 fn capture(path: String) -> Result<()> {
+    forecast::moon_checks(&path)?;
     forecast::verify(&path)?;
     verify_courtyard(&path)?;
     verify_lagoon(&path)?;
@@ -1379,11 +1390,13 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let demo = match mode.as_deref() {
+        Some("--lune") => Demo::Moon,
         Some("--lagon") => Demo::Lagoon,
         Some("--averse") => Demo::Courtyard,
         Some("--climat") => Demo::Twilight,
         Some("--headless") => return capture(args.next().ok_or("missing path")?),
-        Some("--reel-rgba") => return forecast::reel(),
+        Some("--reel-rgba") => return forecast::moon_reel(),
+        Some("--reel-climat-rgba") => return forecast::reel(),
         Some("--reel-averse-rgba") => return courtyard_reel(),
         Some("--reel-lagon-rgba") => return lagoon_reel(),
         _ => Demo::Pavilion,
@@ -1391,7 +1404,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 10   /   Éditeur 3D".into(),
+            title: "Extrem Studio 11   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
