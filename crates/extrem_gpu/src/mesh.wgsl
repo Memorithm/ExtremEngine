@@ -27,6 +27,7 @@ struct FrameUniforms {
     history:vec4u,
     marks:array<Mark,88>,
     column:array<vec4f,16>,
+    strike:vec4f,event:vec4f,potential:array<vec4u,64>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -34,6 +35,7 @@ struct FrameUniforms {
 @group(2) @binding(0) var mirror_map:texture_2d<f32>;
 @group(2) @binding(1) var edge_sampler:sampler;
 @group(2) @binding(2) var plume:texture_3d<f32>;
+@group(2) @binding(4) var reactor:texture_3d<f32>;
 @group(2) @binding(3) var rain_film:texture_2d<f32>;
 @group(3) @binding(0) var bed_color:texture_2d<f32>;
 @group(3) @binding(1) var bed_depth:texture_depth_2d;
@@ -693,6 +695,100 @@ fn incandescent(u:f32)->vec3f{
     return mix(gold,vec3f(7.5,4.1,1.32),smoothstep(.77,1.,u));
 }
 
+// Display relative temperature by integrating the actual three-dimensional grid.
+fn gas_uv(q:vec3f)->vec3f{
+    let span=select(vec3f(2.1,1.96,2.1),vec3f(4.5,6.1,4.5),burning_tree());
+    return q/span+vec3f(.5,0,.5);
+}
+fn thermal_pass(p:vec3f,bg:vec4f)->vec4f{
+    let eye=frame.camera_position_specular.xyz;
+    let ray=p-eye;
+    let dir=safe_unit(ray);
+    let at=eye-frame.flame.xyz;
+    let near=max(0.,-dot(at,dir)-1.48);
+    let far=min(length(ray),near+3.4);
+    if far<=near{return bg;}
+    let ds=(far-near)/42.;
+    var glow=vec3f(0.);
+    var tau=1.;
+    for(var i=0;i<42;i++){
+        let uv=gas_uv(at+dir*(near+ds*(f32(i)+.5)));
+        let f=textureSampleLevel(reactor,edge_sampler,uv,0.);
+        let slice=1.-smoothstep(.012,.065,abs(uv.z-.5));
+        let heat=max(f.r,f.b*.54);
+        if heat<.006 {continue;}
+        let tint=mix(vec3f(.018,.1,.86),vec3f(.77,.028,.37),smoothstep(.0,.13,heat));
+        let color=mix(tint,vec3f(2.8,.34,.018),smoothstep(.13,.41,heat));
+        let hot=mix(color,vec3f(2.6,1.6,.64),smoothstep(.48,1.,heat+.17*f.g));
+        let edge=1.-smoothstep(.012,.064,abs(fract(heat*8.)-.5));
+        let weight=1.-exp(-ds*(.63+slice*26.)*pow(heat,.70));
+        glow+=tau*weight*(hot+edge*slice*.77);
+        tau*=1.-weight;
+    }
+    return output_rgb(glow+bg.rgb*tau*.46);
+}
+fn potential_cell(v:vec2i)->f32{
+    let q=clamp(v,vec2i(0),vec2i(31));
+    let i=u32(q.y*32+q.x);
+    let word=frame.potential[i/16u][(i/4u)%4u];
+    return f32((word>>(8u*(i%4u))) & 255u)/255.;
+}
+fn wet_display(p:vec3f)->vec3f{
+    let grid=(p.xz-frame.strike.xz)/.16+16.;
+    if abs(p.y-frame.event.x)>.025 || any(grid<vec2f(0.)) || any(grid>vec2f(31.)){return vec3f(0);}
+    let i=vec2i(floor(grid));
+    let f=fract(grid);
+    let a=mix(potential_cell(i),potential_cell(i+vec2i(1,0)),f.x);
+    let b=mix(potential_cell(i+vec2i(0,1)),potential_cell(i+vec2i(1)),f.x);
+    let v=mix(a,b,f.y);
+    let contour=1.-smoothstep(.015,.095,abs(fract(v*10.)-.5));
+    let tint=mix(vec3f(.014,.24,1.4),vec3f(.02,1.2,.89),smoothstep(.035,.42,v));
+    let core=mix(tint,vec3f(2.1,.64,.04),smoothstep(.41,.84,v));
+    return core*smoothstep(.005,.098,v)*(.15+.72*v+.53*contour);
+}
+fn bolt_offset(h:f32)->f32{
+    return min(1.,h*3.)*(.92*(smooth_noise(vec2f(h*1.6,12.))-.5)+
+        .31*(smooth_noise(vec2f(5.2*h,47.))-.5)+.154*(smooth_noise(vec2f(h*15.,2.))-.5)+.048*(smooth_noise(vec2f(h*53.,7.))-.5));
+}
+fn discharge(p:vec3f,bg:vec4f)->vec4f{
+    let power=frame.strike.w;
+    var c=bg.rgb;
+    if frame.event.y<8.{c+=wet_display(p);}
+    if power<=0.{return output_rgb(c);}
+    let eye=frame.camera_position_specular.xyz;
+    let line=p-eye;
+    let toward=frame.strike.xz-eye.xz;
+    let depth=length(toward);
+    let normal=toward/max(.001,depth);
+    let hit=depth/max(.0001,dot(line.xz,normal));
+    let d=p-frame.strike.xyz;
+    let tint=vec3f(.40,.64,1.);
+    c+=power*(.08+1.6*bg.rgb+1.26/(.35+dot(d,d)))*tint;
+    if hit>1.045 || depth<.01{return output_rgb(c);}
+    let q=eye+line*hit-frame.strike.xyz;
+    if q.y<0. {
+        if burning_tree() && p.y>frame.event.x && length(d.xz)<.5 {
+            let streak=abs(d.x-.12-.11*sin(d.y*4.)-.12*bolt_offset(-d.y));
+            c+=power*vec3f(3.,1.7,.74)*exp(-streak*31.);
+        }
+        return output_rgb(c);
+    }
+    let u=dot(q.xz,vec2f(-normal.y,normal.x));
+    let h=q.y;
+    let dist=abs(u-bolt_offset(h));
+    var arc=12.*exp(-dist*72.)+1.53*exp(-dist*10.)+.27*exp(-dist*2.7);
+    for(var i=0;i<6;i++){
+        let root=.84+f32(i)*.67;
+        let y=root-h;
+        if y<=0. || y>1.24 {continue;}
+        let side=select(-1.,1.,i%2==0);
+        let lateral=bolt_offset(root)+side*y*(.76+.15*f32(i))+.54*bolt_offset(y*1.23);
+        let gap=abs(u-lateral);
+        arc+=(1.-smoothstep(.0,1.24,y))*(3.*exp(-gap*95.)+.23*exp(-gap*14.));
+    }
+    return output_rgb(c+power*arc*tint);
+}
+
 fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let heat=frame.flame.w;
     if heat<.018 || frame.options.z==0. {return background;}
@@ -772,9 +868,12 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
         let sheet=exp(-abs(edge-.008)*59.);
         let inside=smoothstep(-.012,.025,edge);
         let density=(sheet+.18*inside)*mask*(.21+1.24*fine)*select(1.,.80,tree);
-        let hot=clamp(.66+.53*(fine-.5)+.33*(lace-.5)+.17*sheet-.59*h+.12*band.w+.08*pulse,0.,1.);
+        let hot=clamp(.63+.53*(fine-.5)+.33*(lace-.5)+.17*sheet-.59*h+.12*band.w+.08*pulse,0.,1.);
         let absorb=1.-exp(-density*ds*7.1/breadth);
-        let source=incandescent(hot)*(.08+.52*heat+.4*band.z);
+        let local_gas=textureSampleLevel(reactor,edge_sampler,gas_uv(eye+axis*(near+(f32(i)+shift)*ds)-frame.flame.xyz),0.);
+        let reaction=clamp(.65*local_gas.r+.61*local_gas.g+.12*local_gas.a,0.,1.);
+        let factor=mix(1.,.57+.76*reaction,frame.event.w);
+        let source=incandescent(hot+frame.event.w*(reaction-.31)*.28)*(.08+.52*heat+.4*band.z)*factor;
         light+=trans*absorb*source;
         trans*=1.-absorb;
     }
@@ -844,7 +943,8 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
 
 // Single scattering. Evaluate shadow visibility along the ray in linear light.
 fn through_gas(point:vec3f,background:vec4f)->vec4f{
-    let bg=smoke_layer(point,background);
+    if frame.event.z>0. && frame.event.w>0. {return thermal_pass(point,background);}
+    let bg=discharge(point,smoke_layer(point,background));
     if frame.solar.w==0.0 || frame.options.w!=0.0 || frame.landscape.w==2.0 || (frame.air.x==0.0 && frame.vortex.z==0.0) {return bg;}
     let eye=frame.camera_position_specular.xyz;
     let ray=safe_unit(point-eye);
@@ -1339,6 +1439,13 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let dead=mix(albedo,vec3f(.33,.096,.014),smoothstep(.0,.31,damage));
         albedo=mix(dead,charred,smoothstep(.2,.82,damage));
         let residual=frame.optics.w;
+        if frame.event.y<99. && burning_tree() && input.color.a<2. {
+            let at=input.world_position-frame.strike.xyz;
+            let split=abs(at.x-.095-.082*sin(at.y*4.)-.13*(smooth_noise(at.xy*11.)-.5));
+            let stripe=(1.-smoothstep(.013,.052,split))*step(length(at.xz),.52)*step(at.y,.6);
+            albedo=mix(albedo,vec3f(.007,.005,.003),stripe);
+            albedo+=stripe*vec3f(4.,.55,.09)*exp(-1.6*frame.event.y);
+        }
         let ember=vec3f(1.62,.098,.002)*residual*damage*(1.-smoothstep(.15,.26,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));
         return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember);

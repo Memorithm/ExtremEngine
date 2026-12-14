@@ -6,6 +6,11 @@ pub(super) const FILM: wgpu::Extent3d = wgpu::Extent3d {
     height: 128,
     depth_or_array_layers: 1,
 };
+pub(super) const REACTOR: wgpu::Extent3d = wgpu::Extent3d {
+    width: 18,
+    height: 26,
+    depth_or_array_layers: 18,
+};
 pub(super) const VOLUME: wgpu::Extent3d = wgpu::Extent3d {
     width: 48,
     height: 40,
@@ -23,6 +28,7 @@ pub(super) struct Mirror {
     pub bind: wgpu::BindGroup,
     pub blank: Target,
     pub current: Option<Target>,
+    pub reactor: wgpu::Texture,
     pub volume: wgpu::Texture,
     pub film: wgpu::Texture,
     pub mapping: Option<[f32; 3]>,
@@ -38,6 +44,7 @@ impl Target {
         size: (u32, u32),
         volume: &wgpu::Texture,
         film: &wgpu::Texture,
+        reactor: &wgpu::Texture,
     ) -> Self {
         let view = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -64,6 +71,7 @@ impl Target {
             ..Default::default()
         });
         let field = volume.create_view(&Default::default());
+        let reaction = reactor.create_view(&Default::default());
         let rain = film.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Environment textures"),
@@ -84,6 +92,10 @@ impl Target {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&rain),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&reaction),
                 },
             ],
         });
@@ -135,11 +147,22 @@ impl Mirror {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let blank = Target::new(device, pipeline, format, (1, 1), &volume, &film);
+        let reactor = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Gas heat, reaction, solid heat, vapour"),
+            size: REACTOR,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let blank = Target::new(device, pipeline, format, (1, 1), &volume, &film, &reactor);
         Self {
             camera,
             bind,
             blank,
+            reactor,
             current: None,
             volume,
             film,
@@ -165,6 +188,7 @@ impl Mirror {
                 size,
                 &self.volume,
                 &self.film,
+                &self.reactor,
             ));
         }
     }

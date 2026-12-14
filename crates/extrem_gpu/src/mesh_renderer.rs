@@ -14,7 +14,8 @@ use std::time::Duration;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
 const COLUMN_OFFSET: usize = 400 + crate::wear::WEAR_BYTES;
-const FRAME_UNIFORM_BYTES: usize = COLUMN_OFFSET + 16 * 16;
+const STORM_OFFSET: usize = COLUMN_OFFSET + 16 * 16;
+const FRAME_UNIFORM_BYTES: usize = STORM_OFFSET + 1056;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -79,6 +80,7 @@ pub struct MeshRenderer {
     bounce: bool,
     sway: bool,
     atmosphere: [f32; 24],
+    storm: [u8; 1056],
     column: [[f32; 4]; 16],
     wear: [u8; crate::wear::WEAR_BYTES],
     instances: wgpu::Buffer,
@@ -290,6 +292,7 @@ impl MeshRenderer {
             bounce: false,
             sway: true,
             atmosphere: [0.; 24],
+            storm: [0; 1056],
             column: [[0.; 4]; 16],
             wear: [0; crate::wear::WEAR_BYTES],
             instances,
@@ -359,6 +362,56 @@ impl MeshRenderer {
         }
         self.column = *rows;
         self.atmosphere[23] = residual;
+        Ok(())
+    }
+
+    /// Impact XYZ, flash intensity, ground elevation, elapsed seconds,
+    /// thermal display and presence of a volume. The map stores sqrt(potential).
+    pub fn set_reactive_scene(
+        &mut self,
+        gas: Option<&[u8]>,
+        strike: [f32; 4],
+        floor: f32,
+        age: f32,
+        thermal: bool,
+        map: &[u8; 1024],
+    ) -> Result<(), MeshError> {
+        if !strike.iter().all(|v| v.abs() <= 1e5)
+            || !(0.0..=1.).contains(&strike[3])
+            || !(0.0..=100.).contains(&age)
+            || !(-1e5..=1e5).contains(&floor)
+        {
+            return Err(MeshError::InvalidColor);
+        }
+        if let Some(data) = gas {
+            if data.len() != 18 * 26 * 18 * 4 {
+                return Err(MeshError::Capacity);
+            }
+            self.context.queue().write_texture(
+                self.mirror.reactor.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(72),
+                    rows_per_image: Some(26),
+                },
+                reflection::REACTOR,
+            );
+        }
+        let params = [
+            strike[0],
+            strike[1],
+            strike[2],
+            strike[3],
+            floor,
+            age,
+            f32::from(thermal),
+            f32::from(gas.is_some()),
+        ];
+        for (dst, n) in self.storm.chunks_exact_mut(4).zip(params) {
+            dst.copy_from_slice(&n.to_le_bytes());
+        }
+        self.storm[32..].copy_from_slice(map);
         Ok(())
     }
 
@@ -463,6 +516,7 @@ impl MeshRenderer {
             self.mirror.mapping = None;
             self.atmosphere = [0.; 24];
             self.wear.fill(0);
+            self.storm.fill(0);
             self.column.fill([0.; 4]);
             self.mirror.current = None;
             self.optics.current = None;
@@ -831,6 +885,7 @@ impl MeshRenderer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         if let Some(w) = self.weather {
+            frame_bytes[STORM_OFFSET..].copy_from_slice(&self.storm);
             frame_bytes[400..COLUMN_OFFSET].copy_from_slice(&self.wear);
             for (dst, v) in frame_bytes[COLUMN_OFFSET..]
                 .chunks_exact_mut(4)
