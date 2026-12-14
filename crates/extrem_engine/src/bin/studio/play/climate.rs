@@ -44,6 +44,20 @@ struct Puff {
     phase: f32,
     kind: ParticleKind,
 }
+// The interval is closed at both ends to catch a crossing on the very
+// first integration step. The first intersecting surface is the highest.
+fn rain_surface(cover: &[Bounds], p: Vec3, last: f32) -> f32 {
+    let start = cover.partition_point(|b| b.top > last);
+    for b in &cover[start..] {
+        if b.top < p.y || b.top <= 0. {
+            break;
+        }
+        if b.contains(p) {
+            return b.top;
+        }
+    }
+    0.
+}
 struct Noise(u32);
 impl Noise {
     fn next(&mut self) -> f32 {
@@ -92,7 +106,7 @@ impl Climate {
     }
     // Static rain cover, including roofs. Downwind precipitation uses the
     // column at the new position. No per-triangle precipitation tests.
-    pub fn step(&mut self, tick: u64, g: f32, cover: &[Bounds], player: Vec3) {
+    pub(super) fn step(&mut self, tick: u64, g: f32, cover: &[Bounds], player: Vec3) {
         let rng = &mut self.seed;
         let wind = self.wind as f32 * 0.5;
         let count = [0, 420, 970, 1800][self.rain as usize];
@@ -120,12 +134,7 @@ impl Climate {
             *speed = (*speed - STEP * g).max(-12.);
             p.y += STEP * *speed;
             p.x += wind * STEP;
-            let mut level = 0.;
-            for b in cover {
-                if b.top > level && b.top <= last && b.top >= p.y && b.contains(*p) {
-                    level = b.top
-                }
-            }
+            let mut level = rain_surface(cover, *p, last);
             if let Some(pool) = &mut self.pool {
                 if pool.center.y > level && pool.center.y <= last && p.y <= pool.center.y {
                     if let Some((u, v)) = pool.coords(*p) {
@@ -284,5 +293,23 @@ impl Climate {
             intensity: self.heat
                 * (0.84 + 0.10 * (seconds * 19.).sin() + 0.055 * (seconds * 37.).sin()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn swept_rain_chooses_first_intersected_roof() {
+        let slab = |top| Bounds {
+            center: Vec3::Y * top,
+            half: Vec3::ONE,
+            top,
+        };
+        let roofs = [slab(3.), slab(2.8), slab(1.)];
+        assert_eq!(rain_surface(&roofs, Vec3::Y * 2.7, 3.01), 3.);
+        assert_eq!(rain_surface(&roofs, Vec3::Y * 2.7, 2.95), 2.8);
+        assert_eq!(rain_surface(&roofs, Vec3::Y * 3., 3.), 3.);
+        assert_eq!(rain_surface(&roofs, Vec3::X * 2., 3.1), 0.);
     }
 }

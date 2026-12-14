@@ -961,10 +961,54 @@ fn capture(path: String) -> Result<()> {
     );
     Ok(())
 }
+// Stream frames directly so the qualification runner needs no temporary
+// raw video file. This exercises the same input and rendering paths as F5.
+fn reel() -> Result<()> {
+    use std::io::Write;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?)?;
+    let mut pipe = std::io::stdout().lock();
+    for frame in 0..192 {
+        let mut input = Input::default();
+        let click = |input: &mut Input, x: f32, y: f32| {
+            input.mouse.position = (x, y);
+            input.mouse_buttons.press(MouseButton::Left);
+        };
+        match frame {
+            18 => input.keys.press(KeyCode::F5),
+            53 => click(&mut input, 1210., 30.),
+            58 => input.keys.press(KeyCode::Space),
+            129 => click(&mut input, 1210., 30.),
+            135 | 146 => click(&mut input, 1380., 210.),
+            169 => input.keys.press(KeyCode::P),
+            181 => input.keys.press(KeyCode::Escape),
+            _ => {}
+        }
+        if (57..69).contains(&frame) {
+            input.keys.press(KeyCode::W)
+        }
+        if (89..110).contains(&frame) {
+            input.keys.press(KeyCode::D)
+        }
+        if (30..53).contains(&frame) || (110..129).contains(&frame) {
+            input.mouse_buttons.press(MouseButton::Right);
+            input.mouse.delta = if frame < 53 {
+                (2.4, 0.28)
+            } else {
+                (-3.8, 0.44)
+            };
+        }
+        app.advance(WIDTH, HEIGHT, &input, 1. / 24.)?;
+        pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
+    }
+    assert!(app.session.is_none());
+    Ok(())
+}
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--headless") {
-        return capture(args.next().ok_or("missing path")?);
+    match args.next().as_deref() {
+        Some("--headless") => return capture(args.next().ok_or("missing path")?),
+        Some("--reel-rgba") => return reel(),
+        _ => {}
     }
     let mut app = None;
     WindowHost::try_run_with_input(

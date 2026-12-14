@@ -262,6 +262,10 @@ fn shade_surface(input:VertexOutput) -> vec4f {
     if frame.options.z>0.0 {
         let wet=frame.weather.y*max(n.y,0.0);
         rgb=rgb*(1.0-wet*0.24)+wet*vec3f(0.34,0.48,0.61)*pow(1.0-nv,3.0);
+        if rough<0.25 && input.surface.w==0.0 {
+            let env=sky_color(reflect(-v,n));
+            rgb=mix(rgb,env,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
+        }
         rgb+=fire_light(input.world_position,n)*(0.12+base);
     }
     if frame.options.y == 0.0 {rgb = pow(rgb,vec3f(1.0/2.2));}

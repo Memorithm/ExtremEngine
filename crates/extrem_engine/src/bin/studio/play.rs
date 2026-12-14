@@ -90,6 +90,40 @@ fn bounds(t: Transform) -> Result<Bounds> {
         top: t.translation.y + half.y,
     })
 }
+// Outer radius 0.30 m and 0.11 m high. Each band has independent
+// vertices to keep the colour boundary sharp without hardening the normals.
+fn buoy_mesh() -> Result<Arc<MeshData>> {
+    use extrem_engine::MeshVertex;
+    let (mut vertices, mut normals, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    let turn = std::f32::consts::TAU;
+    for k in 0..64 {
+        let color = if k % 16 < 4 {
+            [0.98, 0.96, 0.82]
+        } else {
+            [1., 0.105, 0.008]
+        };
+        let base = vertices.len() as u32;
+        for i in [k, k + 1] {
+            let (s, c) = (turn * i as f32 / 64.).sin_cos();
+            let axis = Vec3::new(s, 0., c);
+            for j in 0..16 {
+                let (y, r) = (turn * j as f32 / 16.).sin_cos();
+                let n = axis * r + Vec3::Y * y;
+                vertices.push(MeshVertex {
+                    position: xyz(axis * 0.245 + n * 0.055),
+                    color,
+                });
+                normals.push(xyz(n));
+            }
+        }
+        for j in 0..16 {
+            let a = base + j;
+            let b = base + (j + 1) % 16;
+            indices.extend([a, a + 16, b, b, a + 16, b + 16]);
+        }
+    }
+    Ok(MeshData::new_with_normals(vertices, normals, indices)?)
+}
 fn body(w: &mut World, id: Entity, half: Vec3) -> Result<()> {
     w.insert(id, BoxCollider { half_extents: half })?;
     w.insert(id, RigidBody::default())?;
@@ -242,15 +276,15 @@ impl Session {
         };
         // A small floating sample makes the water response observable on launch.
         if let Some(p) = &pool {
-            if p.size.x > 1. && p.size.z > 0.6 && !props.iter().any(|&(_, rho)| rho < 1.) {
+            if p.size.x > 1.3 && p.size.z > 0.65 && !props.iter().any(|&(_, rho)| rho < 1.) {
                 let buoy = prop(
                     w,
-                    &round,
-                    p.center + Vec3::new(-0.26 * p.size.x, 0.52, 0.),
-                    Vec3::new(0.28, 0.28, 0.28),
-                    0xff8a30,
+                    &buoy_mesh()?,
+                    p.center + Vec3::new(-0.23 * p.size.x, 0.52, 0.),
+                    Vec3::ONE,
+                    0xffffff,
                 )?;
-                body(w, buoy, Vec3::ONE * 0.14)?;
+                body(w, buoy, Vec3::new(0.30, 0.055, 0.30))?;
                 props.push((buoy, 0.36));
             }
         }
@@ -285,6 +319,8 @@ impl Session {
         let sun = w.try_spawn(original_light)?;
         let sky = prop(w, &studio.cube, pos, Vec3::ONE * 800., 0xffffff)?;
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
+        // Descending heights let every droplet skip unrelated roofs.
+        cover.sort_by(|a, b| b.top.total_cmp(&a.top));
         let edit = std::mem::replace(original, scene);
         Ok(Self {
             edit,
@@ -306,9 +342,9 @@ impl Session {
             sky,
             sun,
             original_light,
-            yaw: -0.09,
-            pitch: 0.195,
-            distance: 5.25,
+            yaw: -0.32,
+            pitch: 0.228,
+            distance: 5.85,
             accumulator: 0.,
             jump: false,
         })
@@ -522,6 +558,23 @@ mod tests {
         assert!(y > 4.);
         run.update(&mut w, &input, STEP, false);
         assert!(w.get::<Velocity>(run.player).unwrap().0.y < y);
+        Ok(())
+    }
+    #[test]
+    fn buoy_clears_the_bottom_and_stays_partly_submerged() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        run.climate.rain = 0;
+        for _ in 0..330 {
+            run.update(&mut w, &Input::default(), STEP, false)
+        }
+        let id = run.props[0].0;
+        let y = w.get::<Transform>(id).unwrap().translation.y;
+        let bottom = y - w.get::<BoxCollider>(id).unwrap().half_extents.y;
+        let water = run.climate.pool.as_ref().unwrap().center.y;
+        assert!(
+            bottom > 0.224 && bottom < water && y > water,
+            "bottom={bottom}, center={y}"
+        );
         Ok(())
     }
     #[test]

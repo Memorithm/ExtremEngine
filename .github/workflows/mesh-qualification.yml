@@ -51,6 +51,16 @@ jobs:
           cargo run -p extrem_engine --example mesh_scene --locked -- --headless evidence/mesh-cubes.ppm | tee evidence/cube-scene.txt
           cargo run -p extrem_engine --example relay --locked -- --headless evidence/relay.ppm | tee evidence/relay.txt
           cargo run -p extrem_engine --bin studio --locked -- --headless evidence/studio.ppm | tee evidence/studio.txt
+      - name: Record actual Studio gameplay and check the decoded frame count
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, 'Studio')
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/mesh-xdg"
+          target/debug/studio --reel-rgba | ffmpeg -loglevel error -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - \
+            -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p -movflags +faststart evidence/studio.mp4
+          test "$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 evidence/studio.mp4)" = 192
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mesh-qualification-${{ github.run_id }}-${{ github.run_attempt }}

@@ -30,7 +30,7 @@ fn fs(p:Sprite)->@location(0) vec4f {
     let a=p.attr;
     var q=p.uv;
     var c=vec3f(0.75,0.89,1);
-    var k=1.0;
+    var k=smoothstep(0.45,1.75,1.0/p.pos.w);
     if a.x>0.5 && a.x<1.5 {
         q.x+=0.19*sin(q.y*4.0+a.z*22.0+a.y*6.0);
         q.x*=1.1+q.y*0.38;
@@ -39,7 +39,7 @@ fn fs(p:Sprite)->@location(0) vec4f {
     } else if a.x>=1.5 && a.x<2.5 {
         q+=0.12*vec2f(sin(q.y*7.0+a.z*35.0),sin(q.x*8.0+a.z*49.0));
         c=mix(vec3f(0.19,0.21,0.25),vec3f(0.68,0.72,0.77),a.y*0.72+q.y*0.11);
-        k=0.42;
+        k*=0.42;
     } else if a.x>=2.5 && a.x<3.5 {
         c=vec3f(1.0,0.72,0.15);
     }

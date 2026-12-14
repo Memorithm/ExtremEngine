@@ -91,7 +91,7 @@ impl Ui {
             },
         );
         self.rect([w - 135., 25., 10., 10.], 0xff8a91);
-        self.text(w - 116., 20., "Arrêter  Échap", 0xffc3bc);
+        self.text(w - 116., 20., "Stop   Échap", 0xffc3bc);
         self.hits.push((stop, Action::Stop));
         if s.panel {
             let area = [20., 83., 216., 185.];
