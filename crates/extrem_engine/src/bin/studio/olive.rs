@@ -262,22 +262,46 @@ impl Tree {
     }
 }
 
+fn point(v: MeshVertex) -> Vec3 {
+    let [x, y, z] = v.position;
+    Vec3::new(x, y, z)
+}
+
+fn midpoint(ring: &[MeshVertex]) -> Vec3 {
+    let sum = ring.iter().fold(Vec3::ZERO, |p, v| p + point(*v));
+    sum * (1. / ring.len() as f32)
+}
+
 // The first eleven 24-sided rings belong to the trunk. Split the front seam,
 // sharing the two lips with the bark, and bridge them via a recessed heart.
 // Rebuild only during extraction, always from the intact mesh.
-pub(super) fn cleave(rest: &MeshData, gaps: &[u8; 32]) -> Result<Arc<MeshData>> {
+pub(super) fn cleave(rest: &MeshData, gaps: &[u8; 32], yaw: Quat) -> Result<Arc<MeshData>> {
     const SIDES: usize = 24;
-    const SEAM: usize = 17;
     const RINGS: usize = 11;
+    // The local scar material faces world +Z. Rotate that direction back
+    // into the model, independent of the current camera or mirror.
+    let x = yaw.rotate_vec3(Vec3::X).z;
+    let z = yaw.rotate_vec3(Vec3::Z).z;
+    let outward = Vec3::new(x, 0., z).normalized();
+    let across = Vec3::Y.cross(outward);
+    let waist = &rest.vertices()[5 * SIDES..6 * SIDES];
+    let center = midpoint(waist);
+    let facing = |i: usize| {
+        let v = point(waist[i]) - center;
+        Vec3::new(v.x, 0., v.z).normalized().dot(outward)
+    };
+    let seam = (0..SIDES)
+        .max_by(|&a, &b| facing(a).total_cmp(&facing(b)))
+        .unwrap();
     let mut vertices = rest.vertices().to_vec();
     let mut normals = rest.normals().to_vec();
     let mut indices = rest.indices().to_vec();
     let extra = vertices.len() as u32;
     for ring in 0..RINGS {
-        let k = ring * SIDES + SEAM;
+        let k = ring * SIDES + seam;
         let mut right = vertices[k];
-        let [x, y, z] = right.position;
-        let sample = ((y + 0.5) * 31.).round().clamp(0., 31.) as usize;
+        let origin = point(right);
+        let sample = ((origin.y + 0.5) * 31.).round().clamp(0., 31.) as usize;
         let taper = if ring == 0 || ring == RINGS - 1 {
             0.
         } else {
@@ -285,17 +309,19 @@ pub(super) fn cleave(rest: &MeshData, gaps: &[u8; 32]) -> Result<Arc<MeshData>> 
         };
         let width = f32::from(gaps[sample]) * taper / 255.;
         let jitter = [0.82, 1., 0.77, 0.94][ring % 4];
-        let offset = 0.018 * width * jitter;
-        // Move neighbours with each lip to preserve the winding of the flutes.
+        let offset = across * (0.021 * width * jitter);
+        // Keep both neighbours on this ring when the seam wraps through zero.
         for d in 1..=4 {
-            let dx = offset * (5 - d) as f32 * 0.2;
-            vertices[k - d].position[0] -= dx;
-            vertices[k + d].position[0] += dx;
+            let dx = offset * ((5 - d) as f32 * 0.2);
+            let l = ring * SIDES + (seam + SIDES - d) % SIDES;
+            let r = ring * SIDES + (seam + d) % SIDES;
+            vertices[l].position = xyz(point(vertices[l]) - dx);
+            vertices[r].position = xyz(point(vertices[r]) + dx);
         }
-        vertices[k].position[0] -= offset;
-        right.position[0] += offset;
+        vertices[k].position = xyz(origin - offset);
+        right.position = xyz(origin + offset);
         let mut core = right;
-        core.position = [x, y, z - width * 0.037];
+        core.position = xyz(origin - outward * (width * 0.037));
         core.color = [0.026, 0.012, 0.005];
         let pale = [0.81 * jitter, 0.49 * jitter, 0.21 * jitter];
         let mut left_face = vertices[k];
@@ -305,15 +331,15 @@ pub(super) fn cleave(rest: &MeshData, gaps: &[u8; 32]) -> Result<Arc<MeshData>> 
         vertices.extend([right, left_face, core, right_face]);
         normals.extend([
             normals[k],
-            [0.88, 0., 0.47],
-            [0., 0., 1.],
-            [-0.88, 0., 0.47],
+            xyz(outward * 0.47 + across * 0.88),
+            xyz(outward),
+            xyz(outward * 0.47 - across * 0.88),
         ]);
         if ring == 0 {
             continue;
         }
         // Only the quad immediately to the right references the duplicated lip.
-        let q = ((ring - 1) * SIDES + SEAM) * 6;
+        let q = ((ring - 1) * SIDES + seam) * 6;
         let end = extra + 4 * ring as u32;
         indices[q] = end - 4;
         indices[q + 3] = end - 4;
@@ -379,16 +405,34 @@ mod tests {
     #[test]
     fn split_exposes_two_faces_without_moving_roots_or_crown() -> Result<()> {
         let rest = mesh()?;
-        let split = cleave(&rest, &[255; 32])?;
+        let split = cleave(&rest, &[255; 32], Quat::IDENTITY)?;
         assert_eq!(&rest.vertices()[..24], &split.vertices()[..24]);
         let n = rest.vertices().len();
         assert_eq!(&rest.vertices()[264..], &split.vertices()[264..n]);
         assert_eq!(split.indices().len(), rest.indices().len() + 120);
-        let left = split.vertices()[5 * 24 + 17].position;
+        let left = split.vertices()[n + 21].position;
         let right = split.vertices()[n + 20].position;
         let core = split.vertices()[n + 22].position;
         assert!(right[0] - left[0] > 0.02 && core[2] < left[2]);
-        assert_eq!(split.indices()[(4 * 24 + 17) * 6 + 5], (n + 20) as u32);
+        assert!(split.indices()[576..720].contains(&((n + 20) as u32)));
+        Ok(())
+    }
+
+    #[test]
+    fn split_follows_the_world_contact_on_rotated_instances() -> Result<()> {
+        let rest = mesh()?;
+        let center = midpoint(&rest.vertices()[120..144]);
+        let n = rest.vertices().len();
+        let workshop = -5.3 * 2.7 - 1.2 * 0.92;
+        for angle in [workshop, 0., 0.7, 1.54, -1.92, 3.15] {
+            let yaw = Quat::from_axis_angle(Vec3::Y, angle);
+            let mesh = cleave(&rest, &[255; 32], yaw)?;
+            let pos = |i: usize| yaw.rotate_vec3(point(mesh.vertices()[n + i]) - center);
+            let rim = (pos(20) + pos(21)) * 0.5;
+            assert!(rim.z > 0. && rim.x.abs() < rim.z * 0.3);
+            assert!(pos(20).x - pos(21).x > 0.03);
+            assert!(pos(22).z < rim.z - 0.03);
+        }
         Ok(())
     }
 
