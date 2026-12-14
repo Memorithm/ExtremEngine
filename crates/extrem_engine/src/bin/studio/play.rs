@@ -365,6 +365,9 @@ impl Session {
                 5 => self.panel = !self.panel,
                 6 => self.climate.reflections = !self.climate.reflections,
                 7 => self.climate.volumetric = !self.climate.volumetric,
+                8 => self.climate.refraction = !self.climate.refraction,
+                9 => self.climate.foam = !self.climate.foam,
+                10 => self.climate.turbidity = (self.climate.turbidity + d * 10).clamp(0, 100),
                 _ => {}
             },
             _ => {}
@@ -549,10 +552,12 @@ mod tests {
             },
         )?;
         input.keys.press(KeyCode::ArrowUp);
-        for _ in 0..40 {
+        // Allow time to drop 20 cm from the coping and land on the pool floor.
+        for _ in 0..80 {
             run.update(&mut w, &input, STEP, false)
         }
         assert!(run.grounded);
+        assert!((run.height - 0.02).abs() < 0.002);
         assert!((w.get::<Transform>(run.player).unwrap().translation.z - 3.71).abs() < 0.001);
         input.keys.press(KeyCode::Space);
         run.update(&mut w, &input, STEP, false);
@@ -560,6 +565,31 @@ mod tests {
         assert!(y > 4.);
         run.update(&mut w, &input, STEP, false);
         assert!(w.get::<Velocity>(run.player).unwrap().0.y < y);
+        Ok(())
+    }
+    #[test]
+    fn optical_controls_do_not_mutate_physics() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        run.update(&mut w, &Input::default(), 1. / 60., false);
+        run.weather(&w);
+        let field = run.climate.field.clone();
+        let tick = run.tick;
+        run.control(Action::Pause);
+        run.control(Action::Weather(8, 1));
+        run.control(Action::Weather(9, 1));
+        for _ in 0..15 {
+            run.control(Action::Weather(10, 1));
+        }
+        assert!(!run.climate.foam && !run.climate.refraction);
+        assert_eq!(run.climate.turbidity, 100);
+        for _ in 0..15 {
+            run.control(Action::Weather(10, -1));
+        }
+        assert_eq!(run.climate.turbidity, 0);
+        run.update(&mut w, &Input::default(), 1., false);
+        run.weather(&w);
+        assert_eq!(run.climate.field, field);
+        assert_eq!(run.tick, tick);
         Ok(())
     }
     #[test]

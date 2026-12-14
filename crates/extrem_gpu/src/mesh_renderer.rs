@@ -13,11 +13,13 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 256;
+const FRAME_UNIFORM_BYTES: usize = 272;
+#[path = "pool.rs"]
+mod pool;
 #[path = "reflection.rs"]
 mod reflection;
 const IDENTITY: [f32; 16] = [
-    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
 /// Submission observations, not GPU elapsed time or completed-on-screen evidence.
@@ -59,6 +61,7 @@ pub struct MeshRenderer {
     sun_bind: wgpu::BindGroup,
     maps: crate::surface_light::Maps,
     mirror: reflection::Mirror,
+    optics: pool::Optics,
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
@@ -210,6 +213,7 @@ impl MeshRenderer {
         });
         let maps =
             crate::surface_light::Maps::create(device, context.queue(), &pipeline, None, false);
+        let optics = pool::Optics::new(device, &pipeline, format);
         let mirror = reflection::Mirror::new(device, &pipeline, format);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
@@ -237,6 +241,7 @@ impl MeshRenderer {
             sun_bind,
             maps,
             mirror,
+            optics,
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
@@ -324,8 +329,28 @@ impl MeshRenderer {
             self.mirror.active = false;
             self.mirror.wet = 0.;
             self.mirror.current = None;
+            self.optics.current = None;
         }
         self.weather = weather;
+        Ok(())
+    }
+    /// Colour and depth transmission from the first horizontal pool. Turbidity
+    /// is an artistic coefficient in [0,1], independent of the wave simulation.
+    pub fn set_pool_optics(
+        &mut self,
+        refraction: bool,
+        foam: bool,
+        turbidity: f32,
+    ) -> Result<(), MeshError> {
+        if !(0.0..=1.0).contains(&turbidity) {
+            return Err(MeshError::InvalidColor);
+        }
+        self.optics.enabled = refraction;
+        self.optics.foam = foam;
+        self.optics.turbidity = turbidity;
+        if !refraction {
+            self.optics.current = None;
+        }
         Ok(())
     }
     /// One horizontal pool, accumulated surface wetness, and an optional
@@ -486,26 +511,30 @@ impl MeshRenderer {
                     .flatten()
                     .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
             });
-        let level = kept_indices
-            .iter()
-            .copied()
-            .find(|&i| {
-                materials
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .is_some_and(|m| m.pattern == crate::SurfacePattern::Pool)
+        let pool_index = kept_indices.iter().copied().find(|&i| {
+            materials
+                .get(i)
+                .copied()
+                .flatten()
+                .is_some_and(|m| m.pattern == crate::SurfacePattern::Pool)
+        });
+        let level = pool_index.map(|i| draws[i].model[13]);
+        let bed = pool_index
+            .filter(|&i| {
+                self.weather.is_some()
+                    && self.optics.enabled
+                    && camera_position[1] > draws[i].model[13]
             })
-            .map(|i| draws[i].model[13]);
+            .and_then(|i| pool::Projection::from_model(&draws[i].model));
         let reflected = level
             .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
             .map(|h| reflection::reflect(camera, h));
-        if shadows || reflected.is_some() {
+        if shadows || reflected.is_some() || bed.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
             }
-            if let Some(vp) = reflected {
+            for vp in reflected.into_iter().chain(bed.map(|p| p.matrix)) {
                 for i in crate::frustum::retain_draws_in_frustum(&vp, draws)? {
                     if !visible[i] {
                         kept_indices.push(i);
@@ -624,6 +653,9 @@ impl MeshRenderer {
                 if reflected.is_some() { 1.0 } else { 0.0 },
                 self.mirror.wet,
                 if self.mirror.active { 1.0 } else { 0.0 },
+                self.optics.turbidity,
+                if self.optics.foam { 1.0 } else { 0.0 },
+                if bed.is_some() { 1.0 } else { 0.0 },
             ];
             for (dst, n) in frame_bytes[224..].chunks_exact_mut(4).zip(scene) {
                 dst.copy_from_slice(&n.to_le_bytes());
@@ -642,6 +674,11 @@ impl MeshRenderer {
                 dst.copy_from_slice(&n.to_le_bytes());
             }
             frame_bytes[120..124].copy_from_slice(&1f32.to_le_bytes());
+        }
+        if let Some(p) = bed {
+            for (dst, n) in frame_bytes[256..].chunks_exact_mut(4).zip(p.bounds) {
+                dst.copy_from_slice(&n.to_le_bytes());
+            }
         }
         let light_values = [
             light.direction_to_light[0],
@@ -681,6 +718,18 @@ impl MeshRenderer {
                 .queue()
                 .write_buffer(&self.mirror.camera, 0, &bytes);
         }
+        if let Some(p) = bed {
+            self.optics
+                .prepare(self.context.device(), &self.pipeline, self.format, p);
+            let mut bytes = frame_bytes;
+            for (dst, n) in bytes[..64].chunks_exact_mut(4).zip(p.matrix) {
+                dst.copy_from_slice(&n.to_le_bytes());
+            }
+            bytes[124..128].copy_from_slice(&(-1f32).to_le_bytes());
+            self.context
+                .queue()
+                .write_buffer(&self.optics.camera, 0, &bytes);
+        }
         if !kept.is_empty() {
             self.context
                 .queue()
@@ -719,26 +768,36 @@ impl MeshRenderer {
             });
         }
         let mut encoded_draw_calls = 0;
-        // The reflection pass uses the same opaque pipeline and shadow atlas,
-        // with a different camera and a non-aliasing dummy reflection texture.
+        // The two auxiliary cameras use disjoint placeholder textures so no
+        // attachment can ever be sampled in the pass producing it.
         let mirror = self.mirror.current.as_ref().filter(|_| reflected.is_some());
-        for reverse in [true, false] {
-            let (color, depth, uniforms, group, draw_slots) = if reverse {
-                let Some(t) = mirror else { continue };
+        let bottom = self.optics.current.as_ref().filter(|_| bed.is_some());
+        let passes = [
+            mirror.map(|t| ("Pool reflection", &t.view, &t.depth, &self.mirror.bind)),
+            bottom.map(|t| ("Submerged surfaces", &t.color, &t.depth, &self.optics.bind)),
+            Some((
+                "ExtremEngine lit opaque meshes",
+                &view,
+                &depth_view,
+                &self.frame_bind,
+            )),
+        ];
+        for (index, entry) in passes.into_iter().enumerate() {
+            let Some((label, color, depth, uniforms)) = entry else {
+                continue;
+            };
+            let main = index == 2;
+            let (group, bed_group, draw_slots) = if main {
                 (
-                    &t.view,
-                    &t.depth,
-                    &self.mirror.bind,
-                    &self.mirror.blank.group,
-                    &slots[..],
+                    &mirror.unwrap_or(&self.mirror.blank).group,
+                    &bottom.unwrap_or(&self.optics.blank).group,
+                    &slots[..kept.len()],
                 )
             } else {
                 (
-                    &view,
-                    &depth_view,
-                    &self.frame_bind,
-                    &mirror.unwrap_or(&self.mirror.blank).group,
-                    &slots[..kept.len()],
+                    &self.mirror.blank.group,
+                    &self.optics.blank.group,
+                    &slots[..],
                 )
             };
             let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -751,7 +810,7 @@ impl MeshRenderer {
                 },
             })];
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("ExtremEngine lit opaque meshes"),
+                label: Some(label),
                 color_attachments: &attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: depth,
@@ -768,6 +827,7 @@ impl MeshRenderer {
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, uniforms, &[]);
             pass.set_bind_group(2, group, &[]);
+            pass.set_bind_group(3, bed_group, &[]);
             pass.set_bind_group(1, &self.maps.group, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));
             let calls = visit_consecutive_batches(draw_slots, |slot, instances| {
@@ -776,7 +836,7 @@ impl MeshRenderer {
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
             });
-            if reverse {
+            if !main {
                 continue;
             }
             encoded_draw_calls = calls;

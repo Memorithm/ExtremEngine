@@ -660,6 +660,11 @@ impl App {
                     .map(|img| Arc::clone(&img.texture)),
                 self.studio.sun_settings(&run.edit).shadows,
             )?;
+            gpu.set_pool_optics(
+                run.climate.refraction,
+                run.climate.foam,
+                run.climate.turbidity as f32 / 100.,
+            )?;
             gpu.set_environment(
                 run.climate.reflections,
                 run.climate.wetness,
@@ -836,24 +841,67 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
     click(app, 661., 30., Action::Pause)?;
     let frozen = get(app)?;
     // Compare the world, excluding both HUD panels and the transport bar.
-    for (x, index, label) in [(1252., 6, "mirror"), (1355., 7, "volume")] {
-        click(app, x, 585., Action::Weather(index, 1))?;
-        let alt = get(app)?;
-        let changes = frozen
-            .chunks_exact(4)
-            .zip(alt.chunks_exact(4))
+    let changed = |a: &[u8], b: &[u8]| {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
             .enumerate()
             .filter(|(i, (a, b))| {
                 let x = i % WIDTH as usize;
                 let y = i / WIDTH as usize;
                 (250..1188).contains(&x) && (64..845).contains(&y) && a != b
             })
-            .count();
-        println!("Studio 6: {label} changes {changes} scene pixels");
+            .count()
+    };
+    for (x, y, index, label) in [
+        (1252., 585., 6, "mirror"),
+        (1355., 585., 7, "volume"),
+        (80., 344., 8, "refraction"),
+        (181., 344., 9, "foam"),
+        (204., 399., 10, "turbidity"),
+    ] {
+        click(app, x, y, Action::Weather(index, 1))?;
+        let alt = get(app)?;
+        let changes = changed(&frozen, &alt);
+        println!("Studio 7: {label} changes {changes} scene pixels");
         assert!(changes > 200, "{label} had no visible effect");
-        click(app, x, 585., Action::Weather(index, 1))?;
+        if index == 10 {
+            click(app, 162., 399., Action::Weather(10, -1))?;
+        } else {
+            click(app, x, y, Action::Weather(index, 1))?;
+        }
         assert!(viewport(&get(app)?) == viewport(&frozen));
     }
+    // A fake grid in the water shader cannot pass this control. Only recolour
+    // the deeply submerged floor and compare both paths at the same tick.
+    let floor = app
+        .engine
+        .world()
+        .iter::<Transform>()
+        .find(|(_, t)| t.translation == Vec3::new(-1.2, 0.01, 2.8))
+        .map(|(id, _)| id)
+        .ok_or("pool floor absent")?;
+    let original = app.engine.world().get::<MeshInstance>(floor).unwrap().color;
+    let recolor = |app: &mut App, color: [f32; 4]| -> Result<Vec<u8>> {
+        app.engine
+            .world_mut()
+            .get_mut::<MeshInstance>(floor)
+            .unwrap()
+            .color = color;
+        app.advance(WIDTH, HEIGHT, &input, 0.)?;
+        Ok(get(app)?)
+    };
+    let red = recolor(app, [1., 0.01, 0.02, 1.])?;
+    let transmitted = changed(&red, &frozen);
+    click(app, 80., 344., Action::Weather(8, 1))?;
+    let opaque_red = get(app)?;
+    let opaque = recolor(app, original)?;
+    let leakage = changed(&opaque_red, &opaque);
+    println!(
+        "Studio 7: recolouring floor changes {transmitted} pixels through water, {leakage} with transmission disabled"
+    );
+    assert!(transmitted > 5000 && leakage < transmitted / 100);
+    click(app, 80., 344., Action::Weather(8, 1))?;
+    assert!(viewport(&get(app)?) == viewport(&frozen));
     // Exercise odd reflection dimensions, resource replacement and restore.
     app.advance(1213, 753, &input, 0.)?;
     app.advance(WIDTH, HEIGHT, &input, 0.)?;
@@ -969,7 +1017,7 @@ fn capture(path: String) -> Result<()> {
         input.mouse_buttons.release(MouseButton::Left);
         input.end_frame();
     }
-    assert_eq!(app.studio.scene.roots.len(), 38);
+    assert_eq!(app.studio.scene.roots.len(), 45);
     assert_eq!(app.studio.sun_settings(app.engine.world()).azimuth, -31);
     assert_eq!(
         lighting::surface(app.engine.world(), app.studio.editor.selection.unwrap()).roughness,
@@ -1021,11 +1069,7 @@ fn reel() -> Result<()> {
         }
         if (30..53).contains(&frame) || (110..129).contains(&frame) {
             input.mouse_buttons.press(MouseButton::Right);
-            input.mouse.delta = if frame < 53 {
-                (2.4, 0.28)
-            } else {
-                (-3.8, 0.44)
-            };
+            input.mouse.delta = if frame < 53 { (2.4, 2.6) } else { (-3.8, -1.6) };
         }
         app.advance(WIDTH, HEIGHT, &input, 1. / 24.)?;
         pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
@@ -1043,7 +1087,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 6   /   Éditeur 3D".into(),
+            title: "Extrem Studio 7   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
@@ -1323,7 +1367,7 @@ mod tests {
         assert!(!world.contains(id));
         assert_eq!(s.editor.selection, None);
         assert_eq!(s.editor.undo_len(), 0);
-        assert_eq!(s.scene.roots.len(), 34);
+        assert_eq!(s.scene.roots.len(), 41);
         s.scene.to_ron(&world)?;
         Ok(())
     }

@@ -8,6 +8,12 @@ ExtremEngine renders ECS geometry through the existing WGPU context/surface auth
 
 The directional depth pass fits a single orthographic projection to the authored bounds. Off-camera PBR objects still cast shadows. A 3×3 depth comparison filter softens the edges. Large scene extents reduce resolution and the grid is excluded. The Studio headless check changes tint, pattern, sun angle and shadows via UI clicks, verifies undo by pixel comparison and compares a saved and reloaded viewport.
 
+### Studio 7 submerged surfaces
+
+`set_pool_optics` controls refraction, foam and a normalized turbidity coefficient. An overhead orthographic pass captures the first horizontal pool's submerged meshes in colour and Depth32Float. The supported grid is a centred unit XZ plane scaled along world axes. Depth is measured from 10 cm above the mean level over 16 m. A fragment above the sampled wave height is rejected. Two independent cameras read placeholders in the auxiliary passes. The main view binds the resulting textures and combines refracted bed radiance, planar reflection, highlights and foam before gas integration.
+
+The pool map uses 128 texels/m clamped to 64–1024 texels per axis (at most 8 MiB for two four-byte formats). A bounded walk of up to 20 steps follows the refracted ray (index ratio 0.751) through the single layer of heights. Per-channel exponential attenuation depends on distance and artistic turbidity. The illuminated bands are procedural. There is no general transparency sorting or underwater camera. The opaque fallback skips the bed pass. `Water::encode_foam` replaces velocity magnitude in alpha with coverage for Studio. The original `Water::encode` remains available to other products.
+
 ### Studio 6 planar reflection and volume
 
 `set_environment` accepts a reflection toggle, finite wetness in [0,1] and either no gas or a 48 × 40 × 32 RG8 field (X contiguous). The camera mirror uses the first visible horizontal pool. Shadow and reflection visibility are independent of primary visibility. Both cameras share immutable meshes and instancing buffers. The reflection never samples its own attachment. At 1440 × 900 its 720 × 450 RGBA8 and Depth32Float attachments have 2,592,000 payload bytes before driver overhead. The gas field adds 122,880 bytes. The color pass statistics exclude auxiliary passes. These are size calculations, not device performance measurements.

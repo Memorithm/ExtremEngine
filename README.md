@@ -4,7 +4,7 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
-## Extrem Studio 6 · eau, surfaces mouillées et fumée volumétrique
+## Extrem Studio 7 · réfraction, profondeur et écume
 
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio
@@ -16,7 +16,7 @@ cargo run --release --locked -p extrem_engine --bin studio
 2. Marchez avec les flèches ou ZQSD (WASD sur clavier américain). Maintenez Maj pour courir et appuyez sur Espace au sol pour sauter. Le clic droit oriente la caméra et la molette règle son recul.
 3. Dans **Paramètres**, réglez la gravité, la pluie et le vent. Observez les impacts sur l’eau puis le déplacement du panache. Une forte pluie réduit progressivement la flamme exposée. Feu et Gaz contrôlent séparément le foyer et la source du panache. Les surfaces humides sèchent progressivement quand le ciel se dégage. Le vent accélère ce séchage.
 4. Appuyez sur **P** pour suspendre ou reprendre. **Pas suivant** avance de 1/120 s en pause. **Échap** revient à l’éditeur. Les déplacements et réglages de session sont temporaires.
-5. Sur une image en pause, comparez **Reflets** (scène reflétée ou ciel seul) et **Volume** (fumée intégrée dans l’espace ou particules). Les commandes agissent sur le rendu sans réinitialiser la simulation. Les paramètres et rôles de Studio 5 restent compatibles.
+5. Sur une image en pause, comparez **Reflets** (scène reflétée ou ciel seul) et **Volume** (fumée intégrée dans l’espace ou particules). À gauche, **Réfraction** montre le vrai fond et les trois marches sous la surface. Augmentez la **Turbidité** pour obscurcir les zones profondes ou désactivez **Écume** pour isoler les vaguelettes. Les commandes de rendu préservent l’état de la simulation. Le format de scène de Studio 5 et 6 est conservé.
 6. Pour changer le rôle d’un objet, ouvrez **Objet** et cliquez sur **Fixe** à côté de **Masquer**. Les rôles suivants sont **Lourd**, **Flottant**, **Foyer** et **Départ**. Les rôles participent à l’historique et à la sauvegarde. Un départ indique la position des pieds du personnage. Un foyer place la source au sommet de sa boîte. Gardez au plus un départ et un foyer visibles.
 
 Le premier volume fixe visible, non tourné, portant le motif **Eau** et mesurant au moins 0,25 m sur X et Z devient le bassin. Les autres surfaces d’eau gardent leur apparence statique. La simulation utilise des boîtes de collision et une surface d’eau à hauteur variable. Consultez les [modèles, limites et tests](docs/STUDIO_SIMULATION.md).
@@ -38,7 +38,7 @@ La palette accepte les 12 premiers noms de modèles triés parmi les 1 024 premi
 
 ### Éditer une scène
 
-Le pavillon de départ contient 35 volumes. Sélectionnez un objet dans la vue ou la liste.
+Le pavillon de départ contient 42 volumes. **Béton 39** est le fond du bassin. Les volumes **Béton 40** à **Béton 42** forment les marches. Essayez de changer leur couleur dans **Aspect** avant de jouer. Sélectionnez un objet dans la vue ou la liste.
 Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les boutons de droite modifient sa position, ses dimensions locales et sa rotation par pas de 15° autour des axes X, Y ou Z du monde. Les angles affichés sont une décomposition d’Euler Y-X-Z de l’orientation. À la verticale, plusieurs triplets sont équivalents et le roulis affiché vaut zéro. Le pas de 0,25 s'applique au déplacement relatif. Désactivez-le pour glisser librement et ajuster par pas de 0,1. Le clic droit fait tourner la vue, le bouton milieu la déplace et la molette règle le zoom ou défile dans la liste.
 
 **Perspective** bascule vers la vue orthographique et inversement. **Vol libre** active la perspective et permet de regarder autour de soi avec le bouton droit. Utilisez les flèches ou ZQSD (WASD sur clavier américain), Espace pour monter, Ctrl pour descendre et Maj pour accélérer. La molette avance ou recule. La caméra traverse les volumes. Cliquez à nouveau sur **Vol libre** pour revenir en orbite, sur **Cadrer** pour prendre la sélection comme pivot ou sur **Vue initiale** pour retrouver le pavillon. La caméra reste indépendante des sauvegardes RON.

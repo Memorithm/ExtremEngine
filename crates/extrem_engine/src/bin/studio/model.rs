@@ -73,7 +73,7 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
         Ok(())
     };
     add(6, [0.0, -0.26, 0.0], [13.0, 0.5, 10.0])?;
-    add(0, [0.0, 0.11, 0.0], [11.3, 0.22, 8.5])?;
+    add(0, [0.0, 0.11, -1.3125], [11.3, 0.22, 5.875])?;
     add(1, [-0.4, 0.37, -1.3], [9.4, 0.3, 4.7])?;
     add(2, [-0.4, 1.67, -1.5], [8.6, 2.3, 3.8])?;
     add(0, [-0.4, 2.98, -1.3], [9.8, 0.32, 5.1])?;
@@ -99,6 +99,29 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     ] {
         add(3, [x, 0.85, z], [0.18, 1.4, 0.18])?;
         add(5, [x, h * 0.5 + 1.0, z], [1.12, h, 1.1])?;
+    }
+    // Leave the original root order intact. Four slabs surround the pool
+    // instead of one large collider intersecting the entire water volume.
+    add(0, [0., 0.11, 4.1125], [11.3, 0.22, 0.275])?;
+    add(0, [-5.4, 0.11, 2.8], [0.5, 0.22, 2.35])?;
+    add(0, [4.2, 0.11, 2.8], [2.9, 0.22, 2.35])?;
+    // The bottom and the three treads are ordinary editable tiled solids.
+    add(0, [-1.2, 0.01, 2.8], [7.9, 0.02, 2.35])?;
+    for (x, top) in [(1.25, 0.09), (1.85, 0.15), (2.45, 0.21)] {
+        add(0, [x, (top + 0.02) * 0.5, 2.8], [0.6, top - 0.02, 2.35])?;
+    }
+    for (i, &id) in scene.roots[38..].iter().enumerate() {
+        let finish = Finish {
+            rgb: if i == 0 {
+                [141, 213, 218]
+            } else {
+                [198, 233, 228]
+            },
+            repeat: 32,
+            roughness: 67,
+            ..lighting::preset(0)
+        };
+        world.insert(id, Appearance::Surface(finish))?;
     }
     Ok(scene)
 }

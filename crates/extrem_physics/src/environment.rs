@@ -11,6 +11,7 @@ const LEN: usize = COLS * ROWS;
 pub struct Water {
     h: Vec<f32>,
     v: Vec<f32>,
+    foam: Vec<f32>,
     dx: f32,
     dz: f32,
 }
@@ -23,6 +24,7 @@ impl Water {
         Some(Self {
             h: vec![0.; LEN],
             v: vec![0.; LEN],
+            foam: vec![0.; LEN],
             dx: width / (COLS - 1) as f32,
             dz: depth / (ROWS - 1) as f32,
         })
@@ -51,8 +53,11 @@ impl Water {
         let z = (i / COLS).clamp(1, ROWS - 2);
         let i = z * COLS + x;
         self.v[i] -= dv;
+        let bubbles = (dv.abs() - 0.35).max(0.) * 0.9;
+        self.foam[i] = (self.foam[i] + bubbles).min(1.);
         for j in [i - 1, i + 1, i - COLS, i + COLS] {
-            self.v[j] += 0.25 * dv
+            self.v[j] += 0.25 * dv;
+            self.foam[j] = (self.foam[j] + 0.48 * bubbles).min(1.);
         }
     }
     pub fn advance(&mut self, gravity: f32) {
@@ -71,10 +76,20 @@ impl Water {
                     - 2. * self.h[i];
                 let hz = self.h[above + x] + self.h[below + x] - 2. * self.h[i];
                 self.v[i] = ((self.v[i] + STEP * c2 * (hx * ax + hz * az)) * 0.988).clamp(-3., 3.);
+                // Foam persists after the impact. It does not feed back into wave energy.
+                let breaking = (self.v[i].abs() - 0.36).max(0.);
+                self.foam[i] = (self.foam[i] * 0.979 + breaking * STEP * 2.4).min(1.);
             }
         }
         for (h, v) in self.h.iter_mut().zip(&self.v) {
             *h = (*h + STEP * v).clamp(-0.09, 0.09)
+        }
+    }
+    /// Same RGB as `encode`, with decaying foam coverage in the alpha channel.
+    pub fn encode_foam(&self, pixels: &mut Vec<u8>) {
+        self.encode(pixels);
+        for (texel, &coverage) in pixels.chunks_exact_mut(4).zip(&self.foam) {
+            texel[3] = (coverage * 255.).round() as u8;
         }
     }
     /// Encodes displacement, X/Z gradients and velocity for one filtered GPU field.
@@ -163,6 +178,36 @@ mod tests {
         }
         assert!(pool.h.iter().all(|x| x.abs() <= 0.09));
         assert_eq!(pool.height(-0.1, 1.), None);
+    }
+    #[test]
+    fn foam_tracks_impacts_then_decays_without_changing_height_encoding() {
+        let mut water = Water::new(7.9, 2.35).unwrap();
+        let mut raw = Vec::new();
+        let mut optical = Vec::new();
+        water.impact(0.5, 0.5, f32::NAN);
+        water.impact(0.5, 0.5, 0.1);
+        assert!(water.foam.iter().all(|&f| f == 0.));
+        for _ in 0..4 {
+            water.impact(0.5, 0.5, 2.);
+        }
+        for _ in 0..20 {
+            water.advance(9.81);
+        }
+        water.encode(&mut raw);
+        water.encode_foam(&mut optical);
+        assert_eq!(optical.len(), LEN * 4);
+        assert!(
+            raw.chunks_exact(4)
+                .zip(optical.chunks_exact(4))
+                .all(|(a, b)| a[..3] == b[..3])
+        );
+        assert!(water.foam.iter().all(|f| (0.0..=1.0).contains(f)));
+        assert!(optical.chunks_exact(4).any(|p| p[3] > 100));
+        for _ in 0..600 {
+            water.advance(9.81);
+        }
+        water.encode_foam(&mut optical);
+        assert!(optical.chunks_exact(4).all(|p| p[3] == 0));
     }
     #[test]
     fn float_equilibrium_and_hot_gas_transport() {

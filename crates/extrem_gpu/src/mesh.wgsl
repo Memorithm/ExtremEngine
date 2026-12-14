@@ -10,7 +10,8 @@ struct FrameUniforms {
     weather:vec4f,
     flame:vec4f,
     viewport:vec4f,
-    volume:vec4f,
+    volume:vec4f, // plume enabled, turbidity, foam enabled, bed available
+    pool:vec4f, // centre XZ, reciprocal extents
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -18,6 +19,8 @@ struct FrameUniforms {
 @group(2) @binding(0) var mirror_map:texture_2d<f32>;
 @group(2) @binding(1) var edge_sampler:sampler;
 @group(2) @binding(2) var plume:texture_3d<f32>;
+@group(3) @binding(0) var bed_color:texture_2d<f32>;
+@group(3) @binding(1) var bed_depth:texture_depth_2d;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -30,6 +33,12 @@ struct VertexOutput {
 };
 
 @group(1) @binding(3) var water_map:texture_2d<f32>;
+
+// Align the wave grid's endpoints with the first and last texel centres.
+fn water_uv(uv:vec2f)->vec2f{
+    let size=vec2f(textureDimensions(water_map));
+    return (clamp(uv,vec2f(0),vec2f(1))*(size-1.0)+0.5)/size;
+}
 
 @vertex
 fn vs_main(
@@ -58,7 +67,7 @@ fn vs_main(
     );
     var world_position = model * vec4<f32>(position, 1.0);
     if material.w==6.0 {
-        let uv=clamp(position.xz+0.5,vec2f(0.004,0.008),vec2f(0.996,0.992));
+        let uv=water_uv(position.xz+0.5);
         let height=textureSampleLevel(water_map,albedo_sampler,uv,0.0).x;
         world_position.y+=(height*255.0-128.0)/1200.0;
     }
@@ -242,11 +251,57 @@ fn reflection_color(pixel:vec2f,distortion:vec2f,ray:vec3f)->vec3f{
     return c;
 }
 
+fn pool_uv(xz:vec2f)->vec2f {
+    return (xz-frame.pool.xy)*frame.pool.zw+0.5;
+}
+fn bottom_depth(uv:vec2f)->f32{
+    let dims=vec2i(textureDimensions(bed_depth));
+    let texel=clamp(vec2i(uv*vec2f(dims)),vec2i(0),dims-1);
+    return textureLoad(bed_depth,texel,0)*16.0-0.1;
+}
+
+// March along a refracted ray in metres. Only the highest solid at each
+// horizontal position is represented. Limit the path at the pool walls.
+fn underwater(p:vec3f,dir:vec3f,tint:vec3f,shade:f32)->vec3f{
+    let uv=pool_uv(p.xz);
+    let offset=p.y-frame.weather.w;
+    let down=max(0.12,-dir.y);
+    let drift=dir.xz*frame.pool.zw;
+    let remaining=select(uv,vec2f(1)-uv,drift>vec2f(0));
+    let wall=remaining/max(abs(drift),vec2f(0.000001));
+    let limit=max(0.0,min(6.0,min(wall.x,wall.y)));
+    let deep=mix(vec3f(0.006,0.12,0.17),tint*vec3f(0.10,0.22,0.28),0.52);
+    var travel=0.0;
+    var at=uv;
+    var hit=false;
+    for(var i=0u;i<20u;i++){
+        let gap=(bottom_depth(at)+offset)/down-travel;
+        if gap<=0.001 || travel>=limit {hit=true;break;}
+        travel=min(limit,travel+min(gap,0.031+0.28*travel));
+        at=uv+drift*travel;
+    }
+    if !hit || bottom_depth(at)>15.8 {return deep;}
+    var bed=textureSampleLevel(bed_color,edge_sampler,at,0.0).rgb;
+    if frame.options.y==0.0 {bed=pow(bed,vec3f(2.2));}
+    let t=frame.weather.x;
+    let floor_pos=p.xz+dir.xz*travel;
+    // Moving light bands are anchored to the bed, independent of the eye.
+    let phase=floor_pos*13.0+vec2f(sin(6.0*floor_pos.y+t),cos(8.0*floor_pos.x-t));
+    let bands=sin(phase.x+t*1.1)+sin(phase.y-t*1.3)+0.6*cos(dot(phase,vec2f(0.8,0.66))+t);
+    let caustic=exp(-6.0*abs(bands))*shade*min(frame.light_direction_intensity.w*0.42,1.0);
+    bed*=0.86+0.58*caustic;
+    let murk=frame.volume.y;
+    let extinction=vec3f(4.4,1.05,0.63)+vec3f(7.5,6.0,5.1)*murk*murk;
+    let trans=exp(-extinction*travel);
+    let scatter=mix(deep,vec3f(0.075,0.19,0.155),murk);
+    return bed*trans+scatter*(vec3f(1)-trans);
+}
+
 fn shade_pool(input:VertexOutput)->vec4f{
     let p=input.world_position;
     let t=frame.weather.x;
     let uv=input.local_normal.xy;
-    let state=textureSampleLevel(water_map,albedo_sampler,clamp(uv,vec2f(0.004,0.008),vec2f(0.996,0.992)),0.0);
+    let state=textureSampleLevel(water_map,albedo_sampler,water_uv(uv),0.0);
     let grad=(state.yz*255.0-vec2f(128.0))/150.0;
     let wave=vec2f(sin(11.0*p.x+6.0*p.z+t*2.5)+cos(16.0*p.z-t*3.7),
                    sin(18.0*p.z-5.0*p.x+t*2.0)+cos(7.0*p.x+t*2.2));
@@ -256,18 +311,22 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let r=reflect(-v,n);
     let l=normalize(frame.light_direction_intensity.xyz);
     let fresnel=0.072+0.89*pow(1.0-clamp(dot(v,n),0.0,1.0),3.6);
-    let tile=(p.xz+refract(-v,n,0.751).xz*0.39)*2.65;
-    let seam=abs(fract(tile)-0.5);
-    let grout=1.0-0.31*smoothstep(0.46,0.5,max(seam.x,seam.y));
-    let caustic=pow(1.0-abs(sin(tile.x*3.2+t+wave.x*0.7)*cos(tile.y*3.5-t*0.7+wave.y*0.8)),7.0);
-    let depth=mix(vec3f(0.008,0.091,0.133),input.color.rgb,0.45);
     let shade=visibility(p,max(0.0,dot(n,l)));
-    let pool=depth*grout*(0.68+0.36*caustic)*(frame.light_color_ambient.w+0.23*frame.light_direction_intensity.w*shade);
+    var pool=mix(vec3f(0.008,0.091,0.133),input.color.rgb,0.32)*(0.55+0.3*shade);
+    if frame.volume.w>0.0{
+        let dir=refract(-v,n,0.751);
+        pool=underwater(p,dir,input.color.rgb,shade);
+    }
     let reflected_light=reflection_color(input.clip_position.xy,ripple,r);
     let sun=pow(max(0.0,dot(r,l)),320.0)*shade*frame.light_direction_intensity.w;
-    let foam=smoothstep(0.22,0.88,state.a)*0.56;
+    var foam=0.0;
+    if frame.volume.z>0.0 {
+        let bubbles=smooth_noise(p.xz*72.0+wave*0.6);
+        foam=smoothstep(0.07,0.82,state.a*(0.6+0.85*bubbles));
+    }
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
-    return output_rgb(mix(pool,reflected_light,fresnel)+vec3f(sun+foam)+fire);
+    let clear=mix(pool,reflected_light,fresnel)+vec3f(sun)+fire;
+    return output_rgb(mix(clear,vec3f(0.86,0.97,1)*(0.58+0.39*shade),foam*0.95));
 }
 
 fn shade_surface(input:VertexOutput) -> vec4f {
@@ -279,7 +338,7 @@ fn shade_surface(input:VertexOutput) -> vec4f {
     let nl = clamp(dot(n,l),0.0,1.0);
     let nh = clamp(dot(n,h),0.0,1.0);
     let vh = clamp(dot(v,h),0.0,1.0);
-    let wet=frame.viewport.w*smoothstep(0.1,0.96,n.y);
+    let wet=select(0.0,frame.viewport.w*smoothstep(0.1,0.96,n.y),frame.options.w>=0.0);
     let rough = mix(input.surface.y,max(0.085,input.surface.y*0.24),wet);
     let metal = input.surface.z;
     let p = input.local * input.surface.x;
@@ -320,6 +379,13 @@ fn shade_surface(input:VertexOutput) -> vec4f {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    if frame.options.w<0.0 {
+        if input.surface.w>=6.0 { discard; }
+        let uv=water_uv(pool_uv(input.world_position.xz));
+        let height=textureSampleLevel(water_map,albedo_sampler,uv,0.0).x;
+        if input.world_position.y>frame.weather.w+(height*255.0-128.0)/1200.0 { discard; }
+        if input.surface.y>0.0 {return shade_surface(input);}
+    }
     if frame.options.w>0.0 && (input.surface.w==6.0 || input.world_position.y<frame.weather.w){discard;}
     if input.surface.w==7.0 {return through_gas(input.world_position,output_rgb(sky_color(safe_unit(input.world_position-frame.camera_position_specular.xyz))));}
     if input.surface.w==6.0 {return through_gas(input.world_position,shade_pool(input));}
