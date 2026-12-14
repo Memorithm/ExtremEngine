@@ -158,13 +158,123 @@ impl Ui {
         self.rect([c.x - 4.0, c.y - 4.0, 8.0, 8.0], INK);
     }
 
+    fn library(&mut self, app: &Studio, w: f32, h: f32) {
+        let y = h - 155.0;
+        let area = [238.0, y, w - 476.0, 115.0];
+        self.rect(area, PANEL);
+        self.hits.push((area, Action::Idle));
+        self.rect([238.0, y, w - 476.0, 1.0], 0x384657);
+        self.text(
+            254.0,
+            y + 11.0,
+            if app.page == 0 {
+                "MODÈLES   /   Exemples"
+            } else {
+                "MODÈLES   /   Assets"
+            },
+            INK,
+        );
+        self.button(
+            [w - 568.0, y + 6.0, 160.0, 27.0],
+            "Actualiser Assets",
+            Action::Refresh,
+            false,
+        );
+        self.button(
+            [w - 399.0, y + 6.0, 30.0, 27.0],
+            "<",
+            Action::Page(-1),
+            false,
+        );
+        self.text(
+            w - 359.0,
+            y + 10.0,
+            &format!(
+                "{} / {}",
+                app.page + 1,
+                app.catalog.items.len().div_ceil(assets::PAGE)
+            ),
+            DIM,
+        );
+        self.button(
+            [w - 290.0, y + 6.0, 30.0, 27.0],
+            ">",
+            Action::Page(1),
+            false,
+        );
+        let width = (w - 498.0) / assets::PAGE as f32;
+        for (i, asset) in app
+            .catalog
+            .items
+            .iter()
+            .enumerate()
+            .skip(app.page * assets::PAGE)
+            .take(assets::PAGE)
+        {
+            let x = 252.0 + width * (i % assets::PAGE) as f32;
+            let r = [x, y + 40.0, width - 8.0, 63.0];
+            self.rect(
+                r,
+                if app.pending == Some(i) {
+                    ACTIVE
+                } else if contains(r, self.mouse) {
+                    0x374662
+                } else {
+                    BOX
+                },
+            );
+            self.hits.push((r, Action::Place(i)));
+            self.rect([x + 6.0, y + 45.0, 54.0, 53.0], BG);
+            for (row, colors) in asset.preview.chunks_exact(assets::SIDE).enumerate() {
+                let mut start = 0;
+                while start < colors.len() {
+                    let mut end = start + 1;
+                    while end < colors.len() && colors[start] == colors[end] {
+                        end += 1
+                    }
+                    if colors[start] != 0 {
+                        self.rect(
+                            [
+                                x + 9.0 + start as f32 * 1.2,
+                                y + 48.0 + row as f32 * 1.2,
+                                (end - start) as f32 * 1.2,
+                                1.2,
+                            ],
+                            colors[start],
+                        )
+                    }
+                    start = end;
+                }
+            }
+            let name = assets::label(&asset.key);
+            let limit = ((width - 95.0) / 9.0) as usize;
+            self.text(
+                x + 69.0,
+                y + 50.0,
+                &name.chars().take(limit).collect::<String>(),
+                INK,
+            );
+            self.text(
+                x + 69.0,
+                y + 74.0,
+                &format!("{} triangles", asset.geometry.indices().len() / 3),
+                DIM,
+            );
+        }
+    }
+
     pub fn paint(&mut self, app: &Studio, world: &World, size: Vec3, mouse: Vec3) {
         self.rects.clear();
         self.hits.clear();
         self.mouse = mouse;
         let (w, h) = (size.x, size.y);
         let right = w - 238.0;
-        if let Some(id) = app.editor.selection {
+        if app.pending.is_some() {
+            if let Some(t) = app.placement(mouse, size) {
+                self.gizmo(&app.orbit, t, size);
+                self.hits.clear();
+            }
+        } else if let Some(id) = app.editor.selection {
             if visible(world, id) {
                 self.gizmo(&app.orbit, *world.get::<Transform>(id).unwrap(), size)
             }
@@ -190,7 +300,7 @@ impl Ui {
                 0x64abff,
             );
         }
-        self.text(56.0, 22.0, "EXTREM  /  STUDIO  2", INK);
+        self.text(56.0, 22.0, "EXTREM  /  STUDIO  3", INK);
         self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
         self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
         self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
@@ -218,6 +328,12 @@ impl Ui {
             Action::Save,
             true,
         );
+        self.button(
+            [742.0, 15.0, 120.0, 34.0],
+            "Ressources",
+            Action::Shelf,
+            app.shelf,
+        );
         self.text(17.0, 81.0, "SCÈNE", DIM);
         self.text(174.0, 81.0, &format!("{:02}", app.scene.roots.len()), DIM);
         self.text(17.0, 111.0, "Pavillon  /  Objets", INK);
@@ -232,14 +348,22 @@ impl Ui {
         {
             let y = 145.0 + 31.0 * i as f32;
             let area = [8.0, y, 222.0, 29.0];
-            let name = &world.get::<Name>(id).unwrap().0;
+            let key = &world.get::<Name>(id).unwrap().0;
+            let name = assets::label(key);
             if Some(id) == app.editor.selection {
                 self.rect(area, ACTIVE)
             } else if contains(area, mouse) {
                 self.rect(area, BOX)
             }
             self.hits.push((area, Action::Select(id)));
-            self.rect([20.0, y + 9.0, 10.0, 10.0], MATERIALS[material(name)].1);
+            self.rect(
+                [20.0, y + 9.0, 10.0, 10.0],
+                if key.starts_with('@') {
+                    0x62c9ff
+                } else {
+                    MATERIALS[material(name)].1
+                },
+            );
             let on = visible(world, id);
             self.text(
                 40.0,
@@ -288,7 +412,15 @@ impl Ui {
         if let Some(id) = app.editor.selection {
             let snap = app.editor.inspect(world, id).unwrap();
             let t = snap.transform.unwrap();
-            self.text(x, 116.0, &snap.name.unwrap(), INK);
+            self.text(
+                x,
+                116.0,
+                &assets::label(&snap.name.unwrap())
+                    .chars()
+                    .take(21)
+                    .collect::<String>(),
+                INK,
+            );
             self.button(
                 [x, 152.0, 204.0, 30.0],
                 if visible(world, id) {
@@ -382,6 +514,9 @@ impl Ui {
             &format!("{mode}   /   x{:.2}", app.orbit.zoom),
             INK,
         );
+        if app.shelf {
+            self.library(app, w, h)
+        }
         self.rect([0.0, h - 40.0, w, 40.0], BG);
         self.text(15.0, h - 30.0, &app.status, 0x89d7cc);
         let help = if app.orbit.fly {

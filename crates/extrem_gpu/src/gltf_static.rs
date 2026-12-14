@@ -7,9 +7,10 @@
 //! - Indexed or non-indexed primitives
 //! - Material `pbrMetallicRoughness.baseColorFactor` multiplied by linear RGB vertex color
 //!
-//! Explicitly rejected: `.gltf`+external URI buffers, skins/`JOINTS_0`/`WEIGHTS_0`, morph targets,
+//! JSON glTF accepts one embedded buffer or a caller-resolved adjacent .bin file.
+//! Explicitly rejected: skins/`JOINTS_0`/`WEIGHTS_0`, morph targets,
 //! sparse accessors, required unknown extensions, Draco/Meshopt, non-triangle modes, textures,
-//! animations, cameras, and scene-graph node transforms (primitives are imported in mesh-local space).
+//! Scene transforms, cameras and animation channels are ignored. Mesh coordinates are local.
 use crate::{
     MAX_MESH_INDICES, MAX_MESH_VERTICES, MeshData, MeshError, MeshVertex, TextureError,
     TexturedGeometry,
@@ -122,6 +123,91 @@ pub fn import_static_glb(bytes: &[u8]) -> Result<Vec<ImportedStaticMesh>, GltfIm
     validate_root(&root)?;
     let document = Document::parse(&root)?;
     document.import_all(bin.as_deref())
+}
+
+/// Imports static glTF JSON with one embedded or adjacent binary buffer.
+/// The caller controls I/O. Only a simple ASCII .bin filename reaches resolve.
+pub fn import_static_gltf(
+    json: &[u8],
+    resolve: impl FnOnce(&str) -> Option<Vec<u8>>,
+) -> Result<Vec<ImportedStaticMesh>, GltfImportError> {
+    if json.len() > MAX_GLB_BYTES {
+        return Err(GltfImportError::Capacity);
+    }
+    let mut root: Value =
+        serde_json::from_slice(json).map_err(|e| GltfImportError::Json(e.to_string()))?;
+    validate_root(&root)?;
+    let Some([buffer]) = root
+        .get_mut("buffers")
+        .and_then(Value::as_array_mut)
+        .map(Vec::as_mut_slice)
+    else {
+        return Err(GltfImportError::Unsupported("one buffer required"));
+    };
+    let Some(Value::String(uri)) = buffer.as_object_mut().and_then(|b| b.remove("uri")) else {
+        return Err(GltfImportError::Unsupported("missing buffer URI"));
+    };
+    let doc = Document::parse(&root)?;
+    let expected = doc.buffers[0].byte_length;
+    if expected == 0 || expected > MAX_GLB_BYTES {
+        return Err(GltfImportError::Capacity);
+    }
+    let bytes = if let Some(data) = uri
+        .strip_prefix("data:application/octet-stream;base64,")
+        .or_else(|| uri.strip_prefix("data:application/gltf-buffer;base64,"))
+    {
+        embedded(data, expected)?
+    } else {
+        if uri.len() > 128
+            || !uri
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !uri
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            || !uri.to_ascii_lowercase().ends_with(".bin")
+        {
+            return Err(GltfImportError::Unsupported("expected adjacent .bin"));
+        }
+        resolve(&uri).ok_or(GltfImportError::Truncated)?
+    };
+    if bytes.len() != expected {
+        return Err(GltfImportError::Accessor("buffer length mismatch".into()));
+    }
+    doc.import_all(Some(&bytes))
+}
+
+// Decode canonical padded base64 only. Check the declared length before reserving.
+fn embedded(data: &str, expected: usize) -> Result<Vec<u8>, GltfImportError> {
+    let error = GltfImportError::Unsupported("invalid base64 buffer");
+    let digits = data.trim_end_matches('=');
+    if data.len() != expected.div_ceil(3) * 4 || digits.len() != (expected * 8).div_ceil(6) {
+        return Err(error);
+    }
+    let mut out = Vec::with_capacity(expected);
+    let (mut value, mut bits) = (0u16, 0u32);
+    for c in digits.bytes() {
+        let d = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(error),
+        };
+        value = (value << 6) | u16::from(d);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((value >> bits) as u8);
+            value &= (1 << bits) - 1;
+        }
+    }
+    if value != 0 {
+        return Err(error);
+    }
+    Ok(out)
 }
 
 fn split_glb(bytes: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), GltfImportError> {
@@ -1063,7 +1149,8 @@ fn read_f32(bytes: &[u8], offset: usize) -> Result<f32, GltfImportError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DecodeBudget, GltfImportError, ImportedGeometry, import_static_glb, parse_primitive,
+        DecodeBudget, GltfImportError, ImportedGeometry, Value, embedded, import_static_glb,
+        import_static_gltf, parse_primitive, split_glb,
     };
     use std::io::Write;
 
@@ -1118,6 +1205,49 @@ mod tests {
         build_glb(json, &bin)
     }
 
+    #[test]
+    fn json_sibling_matches_glb_and_rejects_non_local_uris() {
+        let (json, bin) = split_glb(&triangle_glb()).unwrap();
+        let mut root: Value = serde_json::from_slice(&json).unwrap();
+        for uri in [
+            "../other.bin",
+            "a/b.bin",
+            "https://example.org/a.bin",
+            "C:disk.bin",
+            "a%2fb.bin",
+            "file.txt",
+        ] {
+            root["buffers"][0]["uri"] = Value::from(uri);
+            assert!(
+                import_static_gltf(root.to_string().as_bytes(), |_| panic!(
+                    "unexpected resolution"
+                ))
+                .is_err()
+            );
+        }
+        root["buffers"][0]["uri"] = Value::from("tri.bin");
+        let bytes = root.to_string();
+        let gltf = import_static_gltf(bytes.as_bytes(), |name| {
+            assert_eq!(name, "tri.bin");
+            Some(bin.unwrap()[..42].to_vec())
+        })
+        .unwrap();
+        let glb = import_static_glb(&triangle_glb()).unwrap();
+        assert_eq!(
+            gltf[0].geometry.mesh().vertices(),
+            glb[0].geometry.mesh().vertices()
+        );
+        assert!(import_static_gltf(bytes.as_bytes(), |_| Some(vec![0; 41])).is_err());
+    }
+    #[test]
+    fn embedded_requires_canonical_length_and_padding() {
+        assert_eq!(embedded("TQ==", 1).unwrap(), b"M");
+        assert_eq!(embedded("TWE=", 2).unwrap(), b"Ma");
+        assert_eq!(embedded("TWFu", 3).unwrap(), b"Man");
+        for bad in ["TQ", "TR==", "TQ=+", "$Q==", "TWFu"] {
+            assert!(embedded(bad, 1).is_err());
+        }
+    }
     #[test]
     fn imports_indexed_triangle_with_base_color() {
         let imported = import_static_glb(&triangle_glb()).unwrap();

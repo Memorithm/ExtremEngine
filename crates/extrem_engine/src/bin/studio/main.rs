@@ -1,4 +1,5 @@
 //! Native volume editor. Scene roots are the only authored objects.
+mod assets;
 mod camera;
 mod model;
 mod ui;
@@ -22,6 +23,10 @@ fn visible(w: &World, id: Entity) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Idle,
+    Shelf,
+    Refresh,
+    Page(i32),
+    Place(usize),
     Drag(usize),
     Undo,
     Redo,
@@ -51,6 +56,10 @@ struct Drag {
 }
 struct Studio {
     scene: Scene,
+    catalog: assets::Catalog,
+    shelf: bool,
+    page: usize,
+    pending: Option<usize>,
     editor: EditorState,
     orbit: Orbit,
     camera: Entity,
@@ -67,9 +76,18 @@ struct Studio {
 impl Studio {
     fn install(w: &mut World, scene: Scene, dir: PathBuf) -> Result<Self> {
         let cube = MeshData::unit_cube()?;
+        let path = dir.with_file_name("Assets");
+        let catalog = assets::Catalog::scan(&path)?;
+        catalog.verify(w)?;
         for &id in &scene.roots {
-            let m = material(&w.get::<Name>(id).unwrap().0);
-            model::mesh(w, id, &cube, MATERIALS[m].1)?;
+            let key = &w.get::<Name>(id).unwrap().0;
+            if key.starts_with('@') {
+                let asset = catalog.find(key)?;
+                model::mesh(w, id, &asset.geometry, 0xffffff)?;
+            } else {
+                let m = material(key);
+                model::mesh(w, id, &cube, MATERIALS[m].1)?;
+            }
         }
         let mut editor = EditorState::default();
         editor.selection = scene.roots.get(5).or(scene.roots.first()).copied();
@@ -95,6 +113,10 @@ impl Studio {
         }
         Ok(Self {
             scene,
+            catalog,
+            shelf: true,
+            page: 0,
+            pending: None,
             editor,
             camera,
             lines,
@@ -131,6 +153,35 @@ impl Studio {
         self.status = "Volume créé   /   Historique réinitialisé".into();
         Ok(())
     }
+    fn place(&mut self, w: &mut World, index: usize, t: Transform) -> Result<()> {
+        if self.scene.roots.len() >= MAX || !model::valid(t) {
+            return Err("limite".into());
+        }
+        let asset = &self.catalog.items[index];
+        let id = self.scene.spawn_entity(w, asset.key.clone(), t)?;
+        model::mesh(w, id, &asset.geometry, 0xffffff)?;
+        self.scene.name = "Studio 3".into();
+        self.editor.clear_history();
+        self.editor.selection = Some(id);
+        self.scroll = self.scene.roots.len() - 1;
+        self.status = format!("{}   /   Modèle placé", assets::label(&asset.key));
+        Ok(())
+    }
+    fn placement(&self, p: Vec3, size: Vec3) -> Option<Transform> {
+        let asset = &self.catalog.items[self.pending?];
+        let mut point = self.orbit.ground(p, size)?;
+        if self.snap {
+            point.x = (point.x * 4.0).round() * 0.25;
+            point.z = (point.z * 4.0).round() * 0.25;
+        }
+        point.y = asset.dimensions.y * 0.5;
+        let t = Transform {
+            translation: point,
+            scale: asset.dimensions,
+            ..Transform::IDENTITY
+        };
+        model::valid(t).then_some(t)
+    }
     fn set(&mut self, w: &mut World, entity: Entity, transform: Transform) -> Result<()> {
         if !model::valid(transform) {
             return Err("dimensions".into());
@@ -141,6 +192,7 @@ impl Studio {
     }
     fn action(&mut self, w: &mut World, a: Action) -> Result<()> {
         use Action::*;
+        self.pending = None;
         if self.confirm.take() != Some(a) && matches!(a, Load | Delete) {
             self.confirm = Some(a);
             self.status = if a == Load {
@@ -163,6 +215,31 @@ impl Studio {
                     self.status = "Rien à rétablir".into()
                 }
             }
+            Shelf => self.shelf = !self.shelf,
+            Page(step) => {
+                self.page = self
+                    .page
+                    .saturating_add_signed(step as isize)
+                    .min((self.catalog.items.len() - 1) / assets::PAGE)
+            }
+            Refresh => {
+                let path = self.dir.with_file_name("Assets");
+                std::fs::create_dir_all(&path)?;
+                let catalog = assets::Catalog::scan(&path)?;
+                catalog.verify(w)?;
+                self.page = usize::from(catalog.items.len() > assets::PAGE);
+                self.shelf = true;
+                self.status = format!(
+                    "Assets   /   {} fichiers chargés, {} ignorés",
+                    catalog.items.len() - assets::PAGE,
+                    catalog.skipped
+                );
+                self.catalog = catalog;
+            }
+            Place(i) => {
+                self.pending = Some(i);
+                self.status = "Cliquez au sol pour placer   /   Échap pour annuler".into()
+            }
             Home => self.orbit = Orbit::default(),
             View => {
                 self.orbit.perspective = !self.orbit.perspective;
@@ -180,6 +257,9 @@ impl Studio {
             }
             Snap => self.snap = !self.snap,
             Save => {
+                if self.scene.name == "Studio 3" {
+                    assets::Catalog::scan(&self.dir.with_file_name("Assets"))?.verify(w)?;
+                }
                 self.status = format!(
                     "Enregistré   /   Scenes/{}",
                     model::save(&self.dir, &self.scene, w)?
@@ -221,9 +301,19 @@ impl Studio {
                         self.status = "Volume supprimé   /   Historique réinitialisé".into()
                     }
                     Copy => {
-                        let m = material(&w.get::<Name>(id).unwrap().0);
+                        let key = &w.get::<Name>(id).unwrap().0;
                         t.translation += Vec3::X * 0.5;
-                        self.add(w, m, t)?
+                        if key.starts_with('@') {
+                            let index = self
+                                .catalog
+                                .items
+                                .iter()
+                                .position(|a| a.key == *key)
+                                .ok_or("référence")?;
+                            self.place(w, index, t)?
+                        } else {
+                            self.add(w, material(key), t)?
+                        }
                     }
                     Step(group, axis, sign) => {
                         let delta = AXIS[axis] * (sign as f32 * if self.snap { 0.25 } else { 0.1 });
@@ -282,6 +372,19 @@ impl Studio {
             }
             return Ok(());
         }
+        if let Some(i) = self.pending {
+            if input.keys.just_pressed(KeyCode::Escape) {
+                self.pending = None;
+                self.status = "Placement annulé".into();
+                return Ok(());
+            }
+            if buttons.just_pressed(left) && matches!(hit, None | Some(Action::Drag(_))) {
+                let t = self.placement(p, size).ok_or("sol hors champ")?;
+                self.place(w, i, t)?;
+                self.pending = None;
+                return Ok(());
+            }
+        }
         if buttons.just_pressed(left) {
             match hit {
                 Some(Action::Drag(i)) => {
@@ -313,9 +416,20 @@ impl Studio {
                         .copied()
                         .filter(|&id| visible(w, id))
                         .filter_map(|id| {
-                            self.orbit
-                                .pick(p, size, *w.get::<Transform>(id)?)
-                                .map(|z| (id, z))
+                            let t = *w.get::<Transform>(id)?;
+                            let depth = self.orbit.pick(p, size, t)?;
+                            let depth = if w.get::<Name>(id)?.0.starts_with('@') {
+                                let (eye, ray) = self.orbit.ray(p, size);
+                                assets::triangle_hit(
+                                    &w.get::<MeshInstance>(id)?.geometry,
+                                    t,
+                                    eye,
+                                    ray,
+                                )?
+                            } else {
+                                depth
+                            };
+                            Some((id, depth))
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                         .map(|pair| pair.0);
@@ -385,6 +499,7 @@ impl App {
             || self.extent != (width, height)
             || self.cursor != input.mouse.position
             || self.studio.drag.is_some()
+            || input.keys.just_pressed(KeyCode::Escape)
             || input.mouse.wheel != 0.0
             || input.mouse_buttons.just_pressed(MouseButton::Left)
             || input.mouse.delta != (0.0, 0.0)
@@ -432,8 +547,10 @@ impl App {
         logical.mouse.delta = (input.mouse.delta.0 / scale, input.mouse.delta.1 / scale);
         if let Err(err) = self.studio.input(world, &logical, p, size, hit) {
             eprintln!("Studio: {err}");
-            self.studio.status =
-                "Action impossible   /   Vérifiez les limites ou le dossier Scenes".into();
+            self.studio.status = format!(
+                "Erreur   /   {}",
+                err.to_string().chars().take(48).collect::<String>()
+            );
         }
         let orbit = &self.studio.orbit;
         let size = Vec3::new(x, y, unit * orbit.zoom);
@@ -505,6 +622,29 @@ fn capture(path: String) -> Result<()> {
     app.frame(WIDTH, HEIGHT, &input)?;
     assert!(before != viewport(&app.engine.renderer().gpu().read_rgba()?));
     println!("Studio 2: perspective, orthographic, XYZ edits, undo and free look verified");
+    input.mouse_buttons.release(MouseButton::Right);
+    input.end_frame();
+    // Drive the same shelf and ground hits as in an interactive session.
+    for (x, y) in [
+        (670.0, 30.0),
+        (400.0, 810.0),
+        (395.0, 504.0),
+        (985.0, 810.0),
+        (918.0, 575.0),
+        (400.0, 810.0),
+        (1021.0, 489.0),
+    ] {
+        input.mouse.move_to(x, y);
+        input.mouse_buttons.press(MouseButton::Left);
+        app.frame(WIDTH, HEIGHT, &input)?;
+        input.end_frame();
+        input.mouse_buttons.release(MouseButton::Left);
+        input.end_frame();
+    }
+    assert_eq!(app.studio.scene.roots.len(), 38);
+    let pixels = app.engine.renderer().gpu().read_rgba()?;
+    assert!(viewport(&pixels) != before);
+    println!("Studio 3: shelf and three placed static models verified");
     let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
     for pixel in pixels.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3])
@@ -524,7 +664,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 2   /   Éditeur 3D".into(),
+            title: "Extrem Studio 3   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
@@ -549,6 +689,100 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn assets_roundtrip_and_missing_or_changed_file_is_transactional() -> Result<()> {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!(
+            "studio-assets-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir(&root)?;
+        let folder = root.join("Assets");
+        fs::create_dir(&folder)?;
+        let path = folder.join("Arbre.gltf");
+        fs::write(&path, include_bytes!("Pin.gltf"))?;
+        fs::write(folder.join("Broken.glb"), b"broken")?;
+        let mut world = World::new();
+        let mut s = Studio::install(&mut world, Scene::new("Studio 1"), root.join("Scenes"))?;
+        assert_eq!(s.catalog.skipped, 1);
+        assert_eq!(s.catalog.items.len(), 4);
+        for item in &s.catalog.items {
+            assert!(item.preview.iter().any(|&p| p != 0))
+        }
+        let asset = &s.catalog.items[3];
+        let t = Transform {
+            scale: asset.dimensions,
+            translation: Vec3::new(1.0, 2.0, 3.0),
+            rotation: Quat::from_euler(0.1, 0.2, 0.3),
+        };
+        let vertices = asset.geometry.vertices().to_vec();
+        let key = asset.key.clone();
+        s.place(&mut world, 3, t)?;
+        s.action(&mut world, Action::Copy)?;
+        s.action(&mut world, Action::Save)?;
+        s.action(&mut world, Action::Load)?;
+        s.action(&mut world, Action::Load)?;
+        let first = s.scene.roots[0];
+        let other = s.scene.roots[1];
+        assert_eq!(world.get::<Name>(first).unwrap().0, key);
+        assert_eq!(world.get::<Transform>(first), Some(&t));
+        let geometry = &world.get::<MeshInstance>(first).unwrap().geometry;
+        assert_eq!(geometry.vertices(), vertices);
+        assert!(Arc::ptr_eq(
+            geometry,
+            &world.get::<MeshInstance>(other).unwrap().geometry
+        ));
+        fs::remove_file(&path)?;
+        for modified in [false, true] {
+            if modified {
+                fs::write(&path, include_bytes!("Vase.gltf"))?;
+            }
+            s.action(&mut world, Action::Load)?;
+            assert!(s.action(&mut world, Action::Load).is_err());
+            assert_eq!(
+                world
+                    .get::<MeshInstance>(first)
+                    .unwrap()
+                    .geometry
+                    .vertices(),
+                vertices
+            );
+            assert!(s.action(&mut world, Action::Save).is_err());
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn asset_selection_rejects_empty_corners_and_escape_cancels_placement() -> Result<()> {
+        let mut world = World::new();
+        let mut s = Studio::install(&mut world, Scene::new("Studio 1"), PathBuf::new())?;
+        let mesh = &s.catalog.items[0].geometry;
+        let ray = Vec3::new(0.0, 0.0, -1.0);
+        assert!(
+            assets::triangle_hit(mesh, Transform::IDENTITY, Vec3::new(0.45, 0.45, 1.0), ray)
+                .is_none()
+        );
+        assert!(
+            assets::triangle_hit(mesh, Transform::IDENTITY, Vec3::new(0.02, 0.0, 1.0), ray)
+                .is_some()
+        );
+        s.action(&mut world, Action::Place(0))?;
+        let mut input = Input::default();
+        input.keys.press(KeyCode::Escape);
+        s.input(
+            &mut world,
+            &input,
+            Vec3::ZERO,
+            Vec3::new(1440.0, 900.0, 50.0),
+            None,
+        )?;
+        assert!(s.pending.is_none());
+        assert!(s.scene.roots.is_empty());
+        Ok(())
+    }
     #[test]
     fn edit_roundtrip_and_failed_reload() -> Result<()> {
         let mut w = World::new();

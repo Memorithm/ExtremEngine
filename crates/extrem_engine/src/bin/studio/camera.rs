@@ -103,7 +103,7 @@ impl Orbit {
         (dir.length() > scale * 0.025).then_some((dir, k))
     }
 
-    pub fn pick(&self, cursor: Vec3, size: Vec3, t: Transform) -> Option<f32> {
+    pub fn ray(&self, cursor: Vec3, size: Vec3) -> (Vec3, Vec3) {
         let offset = Vec3::new(
             (cursor.x - size.x * 0.5) / size.z,
             (size.y * 0.5 - cursor.y) / size.z,
@@ -116,9 +116,24 @@ impl Orbit {
         } else {
             (offset + Vec3::Z * d, Vec3::Z * -1.0)
         };
+        (
+            self.center + self.basis().rotate_vec3(eye),
+            self.basis().rotate_vec3(ray),
+        )
+    }
+
+    pub fn ground(&self, cursor: Vec3, size: Vec3) -> Option<Vec3> {
+        let (start, dir) = self.ray(cursor, size);
+        let distance = -start.y / dir.y;
+        (NEAR..=FAR)
+            .contains(&distance)
+            .then_some(start + dir * distance)
+    }
+    pub fn pick(&self, cursor: Vec3, size: Vec3, t: Transform) -> Option<f32> {
+        let (eye, ray) = self.ray(cursor, size);
         let inv = t.rotation.inverse();
-        let start = inv.rotate_vec3(self.center + self.basis().rotate_vec3(eye) - t.translation);
-        let dir = inv.rotate_vec3(self.basis().rotate_vec3(ray));
+        let start = inv.rotate_vec3(eye - t.translation);
+        let dir = inv.rotate_vec3(ray);
         let (mut lo, mut hi) = (NEAR, FAR);
         for (p, d, s) in [
             (start.x, dir.x, t.scale.x),

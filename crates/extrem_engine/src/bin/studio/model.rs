@@ -131,14 +131,18 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
     let mut world = World::new();
     let limits = extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?;
     let scene = Scene::from_ron_with_limits(&data, &mut world, limits)?;
-    if scene.name != "Studio 1"
+    if !matches!(scene.name.as_str(), "Studio 1" | "Studio 3")
         || scene.roots.len() > MAX
         || world.entity_count() != scene.roots.len()
         || scene.roots.iter().any(|id| {
             !world.get::<Transform>(*id).is_some_and(|t| valid(*t))
-                || world
-                    .get::<Name>(*id)
-                    .is_none_or(|n| n.0.chars().count() > 22)
+                || world.get::<Name>(*id).is_none_or(|n| {
+                    if n.0.starts_with('@') {
+                        scene.name != "Studio 3" || n.0.len() > 88
+                    } else {
+                        n.0.chars().count() > 22
+                    }
+                })
         })
     {
         return Err("scène incompatible".into());
