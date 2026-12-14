@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
+mod appearance;
+pub use appearance::{Appearance, Finish, Sun};
 mod extras;
 pub use extras::{VisibilityScratch, is_hierarchically_visible};
 mod propagation;

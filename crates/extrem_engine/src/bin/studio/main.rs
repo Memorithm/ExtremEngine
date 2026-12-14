@@ -1,6 +1,8 @@
 //! Native volume editor. Scene roots are the only authored objects.
 mod assets;
 mod camera;
+mod lighting;
+use extrem_scene::{Appearance, Finish, Sun};
 mod model;
 mod ui;
 use camera::Orbit;
@@ -23,6 +25,8 @@ fn visible(w: &World, id: Entity) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Idle,
+    Inspector(bool),
+    Tune(usize, i32),
     Shelf,
     Refresh,
     Page(i32),
@@ -56,6 +60,9 @@ struct Drag {
 }
 struct Studio {
     scene: Scene,
+    sun: Entity,
+    image: Option<lighting::Image>,
+    shading: bool,
     catalog: assets::Catalog,
     shelf: bool,
     page: usize,
@@ -105,12 +112,10 @@ impl Studio {
         editor.selection = scene.roots.get(5).or(scene.roots.first()).copied();
         let camera = w.try_spawn(Transform::IDENTITY)?;
         w.insert(camera, Camera::default())?;
-        w.try_spawn(DirectionalLight {
-            direction_to_light: Vec3::new(-0.45, 0.85, 0.4),
-            intensity: 0.86,
-            ambient: 0.35,
-            ..Default::default()
-        })?;
+        let sun = w.try_spawn(DirectionalLight::default())?;
+        let settings = w.remove_resource::<Sun>().unwrap_or_default();
+        w.insert(sun, Appearance::Light(settings))?;
+        let image = w.remove_resource::<lighting::Image>();
         let mut lines = Vec::new();
         for i in -20..=20 {
             for (a, b) in [(Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X)] {
@@ -125,6 +130,9 @@ impl Studio {
         }
         Ok(Self {
             scene,
+            sun,
+            image,
+            shading: false,
             catalog,
             shelf: true,
             page: 0,
@@ -227,6 +235,8 @@ impl Studio {
                     self.status = "Rien à rétablir".into()
                 }
             }
+            Inspector(shading) => self.shading = shading,
+            Tune(field, d) => self.tune(w, field, d)?,
             Shelf => self.shelf = !self.shelf,
             Page(step) => {
                 self.page = self
@@ -279,10 +289,7 @@ impl Studio {
                 if self.scene.name == "Studio 3" {
                     assets::Catalog::scan(&self.dir.with_file_name("Assets"))?.verify(w)?;
                 }
-                self.status = format!(
-                    "Enregistré   /   Scenes/{}",
-                    model::save(&self.dir, &self.scene, w)?
-                );
+                self.status = format!("Enregistré   /   Scenes/{}", model::save(self, w)?);
             }
             Load => {
                 let (mut staged, scene) = model::latest(&self.dir)?;
@@ -333,6 +340,8 @@ impl Studio {
                         } else {
                             self.add(w, material(key), t)?
                         }
+                        let finish = lighting::surface(w, id);
+                        w.insert(self.editor.selection.unwrap(), Appearance::Surface(finish))?;
                     }
                     Step(group, axis, sign) => {
                         let delta = AXIS[axis] * (sign as f32 * if self.snap { 0.25 } else { 0.1 });
@@ -583,8 +592,17 @@ impl App {
                 .len()
                 .saturating_sub(ui::capacity(y)),
         );
+        self.studio.sync_lighting(world)?;
+        let shadows = self.studio.sun_settings(world).shadows;
         self.ui.paint(&self.studio, world, size, p);
         let gpu = self.engine.renderer_mut().gpu_mut();
+        gpu.set_surface_maps(
+            self.studio
+                .image
+                .as_ref()
+                .map(|img| Arc::clone(&img.texture)),
+            shadows,
+        )?;
         gpu.resize(width, height)?;
         gpu.set_overlay(&self.ui.rects)?;
         Ok(())
@@ -652,6 +670,16 @@ fn capture(path: String) -> Result<()> {
         (285.0, 30.0, Action::Undo, true),
         (1405.0, 565.0, Action::Turn(2, 1), false),
         (285.0, 30.0, Action::Undo, true),
+        (1390.0, 90.0, Action::Inspector(true), true),
+        (1405.0, 175.0, Action::Tune(0, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (1405.0, 350.0, Action::Tune(5, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (1405.0, 465.0, Action::Tune(7, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (1330.0, 619.0, Action::Tune(11, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (1250.0, 90.0, Action::Inspector(false), true),
         (462.0, 94.0, Action::Flight, true),
     ] {
         assert_eq!(app.ui.hit(Vec3::new(x, y, 0.0)), Some(action));
@@ -696,6 +724,9 @@ fn capture(path: String) -> Result<()> {
         (1367.0, 271.0),
         (400.0, 810.0),
         (988.0, 566.0),
+        (1390.0, 90.0),
+        (1405.0, 465.0),
+        (1367.0, 280.0),
     ] {
         input.mouse.move_to(x, y);
         input.mouse_buttons.press(MouseButton::Left);
@@ -705,6 +736,12 @@ fn capture(path: String) -> Result<()> {
         input.end_frame();
     }
     assert_eq!(app.studio.scene.roots.len(), 38);
+    assert_eq!(app.studio.sun_settings(app.engine.world()).azimuth, -31);
+    assert_eq!(
+        lighting::surface(app.engine.world(), app.studio.editor.selection.unwrap()).roughness,
+        55
+    );
+    println!("Studio 4: tint, texture, directional light, shadow toggle and exact undo verified");
     let pixels = app.engine.renderer().gpu().read_rgba()?;
     assert!(viewport(&pixels) != before);
     verify_saved_frame(&mut app, &viewport(&pixels))?;
@@ -728,7 +765,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 3   /   Éditeur 3D".into(),
+            title: "Extrem Studio 4   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },

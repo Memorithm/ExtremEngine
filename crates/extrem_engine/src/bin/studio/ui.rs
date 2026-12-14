@@ -263,6 +263,90 @@ impl Ui {
         }
     }
 
+    fn setting(&mut self, x: f32, y: f32, field: usize, name: &str, value: &str) {
+        self.text(x, y + 5.0, name, DIM);
+        self.text(x + 79.0, y + 5.0, value, INK);
+        for (dx, label, d) in [(136.0, "-", -1), (172.0, "+", 1)] {
+            self.button(
+                [x + dx, y, 31.0, 28.0],
+                label,
+                Action::Tune(field, d),
+                false,
+            );
+        }
+    }
+
+    fn appearance(&mut self, app: &Studio, w: &World, x: f32) {
+        if let Some(id) = app.editor.selection {
+            let f = lighting::surface(w, id);
+            let [r, g, b] = f.rgb;
+            self.rect([x, 122.0, 25.0, 21.0], u32::from_be_bytes([0, r, g, b]));
+            self.text(
+                x + 34.0,
+                123.0,
+                &assets::label(&w.get::<Name>(id).unwrap().0)
+                    .chars()
+                    .take(17)
+                    .collect::<String>(),
+                INK,
+            );
+            for (i, (name, n)) in [
+                ("Rouge", r),
+                ("Vert", g),
+                ("Bleu", b),
+                ("Rugosité", f.roughness),
+                ("Métal", f.metallic),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                self.setting(
+                    x,
+                    162.0 + 35.0 * i as f32,
+                    i,
+                    name,
+                    &if i < 3 {
+                        n.to_string()
+                    } else {
+                        format!("{n}%")
+                    },
+                );
+            }
+            self.setting(x, 337.0, 5, "Motif", lighting::NAMES[f.pattern as usize]);
+            self.setting(
+                x,
+                372.0,
+                6,
+                "Répétition",
+                &format!("{:.1}", f32::from(f.repeat) / 10.0),
+            );
+        } else {
+            self.text(x, 125.0, "Aucune sélection", DIM)
+        }
+        self.rect([x, 412.0, 203.0, 1.0], BOX);
+        self.text(x, 423.0, "SOLEIL", INK);
+        let sun = app.sun_settings(w);
+        self.setting(x, 452.0, 7, "Azimut", &format!("{}°", sun.azimuth));
+        self.setting(x, 487.0, 8, "Hauteur", &format!("{}°", sun.elevation));
+        self.setting(
+            x,
+            522.0,
+            9,
+            "Intensité",
+            &format!("{:.1}", f32::from(sun.intensity) / 10.0),
+        );
+        self.setting(x, 557.0, 10, "Ambiant", &format!("{}%", sun.ambient));
+        self.button(
+            [x, 603.0, 204.0, 32.0],
+            if sun.shadows {
+                "Ombres activées"
+            } else {
+                "Ombres désactivées"
+            },
+            Action::Tune(11, 1),
+            sun.shadows,
+        );
+    }
     pub fn paint(&mut self, app: &Studio, world: &World, size: Vec3, mouse: Vec3) {
         self.rects.clear();
         self.hits.clear();
@@ -300,7 +384,7 @@ impl Ui {
                 0x64abff,
             );
         }
-        self.text(56.0, 22.0, "EXTREM  /  STUDIO  3", INK);
+        self.text(56.0, 22.0, "EXTREM  /  STUDIO  4", INK);
         self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
         self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
         self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
@@ -408,8 +492,21 @@ impl Ui {
             self.rect([x, y, 3.0, 25.0], c);
         }
         let x = right + 17.0;
-        self.text(x, 81.0, "PROPRIÉTÉS", DIM);
-        if let Some(id) = app.editor.selection {
+        self.button(
+            [x, 77.0, 84.0, 30.0],
+            "Objet",
+            Action::Inspector(false),
+            !app.shading,
+        );
+        self.button(
+            [x + 90.0, 77.0, 114.0, 30.0],
+            "Aspect",
+            Action::Inspector(true),
+            app.shading,
+        );
+        if app.shading {
+            self.appearance(app, world, x)
+        } else if let Some(id) = app.editor.selection {
             let snap = app.editor.inspect(world, id).unwrap();
             let t = snap.transform.unwrap();
             self.text(

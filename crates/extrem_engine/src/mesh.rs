@@ -74,6 +74,7 @@ pub struct MeshExtractionStats {
 pub struct MeshExtractor {
     items: Vec<(Entity, MeshDraw)>,
     draws: Vec<MeshDraw>,
+    materials: Vec<Option<extrem_gpu::PbrMaterial>>,
     visibility: VisibilityScratch,
 }
 
@@ -82,6 +83,7 @@ impl MeshExtractor {
     pub fn extract(&mut self, world: &World) -> Result<MeshExtractionStats, MeshError> {
         self.items.clear();
         self.draws.clear();
+        self.materials.clear();
         let mut stats = MeshExtractionStats::default();
         let mut visible = self.visibility.query(world);
         for (entity, instance) in world.iter::<MeshInstance>() {
@@ -119,6 +121,11 @@ impl MeshExtractor {
         }
         self.items.sort_unstable_by_key(|(entity, _)| *entity);
         stats.visible = self.items.len();
+        self.materials.extend(
+            self.items
+                .iter()
+                .map(|(id, _)| world.get::<extrem_gpu::PbrMaterial>(*id).copied()),
+        );
         self.draws
             .extend(self.items.drain(..).map(|(_, draw)| draw));
         Ok(stats)
@@ -131,6 +138,7 @@ impl MeshExtractor {
     fn clear_draws(&mut self) {
         self.items.clear();
         self.draws.clear();
+        self.materials.clear();
     }
 }
 
@@ -242,11 +250,12 @@ impl RenderBackend for WgpuMeshRenderer {
     fn end_frame(&mut self) -> FrameStats {
         self.last_result = Some(match self.extraction_error.take() {
             Some(error) => Err(error),
-            None => self.gpu.render_lit(
+            None => self.gpu.render_materials(
                 self.camera,
                 self.camera_position,
                 self.light,
                 self.extractor.draws(),
+                &self.extractor.materials,
             ),
         });
         FrameStats {

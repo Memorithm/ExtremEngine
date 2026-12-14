@@ -531,6 +531,8 @@ dependencies = [
  "extrem_scene",
  "extrem_web",
  "extrem_window",
+ "ron",
+ "serde",
 ]
 
 [[package]]

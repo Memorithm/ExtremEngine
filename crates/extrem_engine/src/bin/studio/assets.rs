@@ -48,7 +48,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
 }
 
 // Stable change detector, not an authentication mechanism.
-fn fingerprint(mut hash: u64, data: &[u8]) -> u64 {
+pub(super) fn fingerprint(mut hash: u64, data: &[u8]) -> u64 {
     for b in data {
         hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3)
     }
