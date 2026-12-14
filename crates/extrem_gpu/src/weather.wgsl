@@ -38,13 +38,18 @@ fn vs(@builtin(vertex_index) i:u32,@location(0) origin:vec4f,@location(1) attr:v
         let h=q.y*0.5+0.5;
         let arc=4.0*age*(1.0-age);
         let direction=vec2f(cos(a),sin(a));
-        let rim=0.5+0.25*sin(8.0*a+1.6*sin(a*5.0)+age*4.0)+0.25*cos(15.0*a+age*7.0);
-        let flare=sin(a*23.0+sin(5.0*a))*0.035+0.061*sin(a*8.0+age);
-        let height=(0.22+0.79*strength)*arc*min(0.66,origin.w*1.63);
-        let radius=origin.w*(1.02+0.94*age+h*(0.39*arc+flare));
+        // Position seeds the lobes. Keep the angular sampling periodic so
+        // the endpoint of every wedge agrees with the next, including u=1.
+        let seed=origin.xz*1.72;
+        let lobe=billow(direction*2.7+seed+age*0.36)-0.5;
+        let fold=billow(direction*8.6+seed.yx-age*0.68)-0.5;
+        let finger=billow(direction*15.0-seed+age*0.44)-0.5;
+        let height=(0.24+0.78*strength)*arc*min(0.66,origin.w*1.63);
+        let flare=0.37+0.35*lobe-0.27*fold+0.08*finger;
+        let radius=origin.w*(0.95+0.63*age+0.31*lobe+0.14*fold+h*arc*flare);
         let wind=flow(origin.xyz)*h*age*age*0.058;
         let radial=direction*radius+wind;
-        let lift=mix(-0.073,height*(0.39+0.84*rim+flare*0.56),h);
+        let lift=mix(-0.119,height*max(0.27,0.91+1.02*lobe+0.74*fold+0.38*finger),h);
         let world=origin.xyz+vec3f(radial.x,lift,radial.y);
         return Sprite(frame.vp*vec4f(world,1),vec2f(u,h),attr,world);
     }
@@ -62,6 +67,10 @@ fn vs(@builtin(vertex_index) i:u32,@location(0) origin:vec4f,@location(1) attr:v
         let drift=flow(origin.xyz);
         let lean=clamp(dot(drift,right.xz)*0.14,-1.2,1.2);
         offset=right*(q.x*0.52+q.y*lean)+up*q.y*(1.3+attr.z);
+    } else if attr.x>3.5 && attr.x<4.5 {
+        // Leave space for secondary beads around the ballistic centre.
+        let lean=clamp(dot(flow(origin.xyz),right.xz)*0.043,-0.5,0.5);
+        offset=right*(q.x*1.24+lean*q.y)+up*q.y*(1.9-0.67*attr.y);
     } else if attr.x>=5.5 {
         let drift=flow(origin.xyz);
         let stretch=clamp(dot(drift,right.xz)*0.13,-1.0,1.0);
@@ -105,24 +114,70 @@ fn fs(p:Sprite)->@location(0) vec4f {
     if a.x>7.5 {
         if any(abs((p.world.xz-frame.pool.xy)*frame.pool.zw)>vec2f(0.5)){ discard; }
         let radial=vec2f(cos(q.x*6.2831853),sin(q.x*6.2831853));
-        let grainy=billow(radial*19.0+vec2f(q.y*4.0-a.y*7.0));
-        let holes=billow(radial*8.0+q.y*2.7-a.y*1.7);
-        let tear=smoothstep(0.18,0.49,holes+0.34*(1.0-q.y)-0.23*a.y);
-        let normal=normalize(vec3f(radial.x,0.28+0.33*grainy,radial.y));
-        let eye=normalize(frame.eye.xyz-p.world);
-        let rim=pow(1.0-abs(dot(normal,eye)),2.0);
-        let glint=smoothstep(0.58,0.9,grainy+0.33*rim+0.16*q.y);
-        let white=smoothstep(0.75,1.0,q.y)+0.78*glint;
-        c=mix(vec3f(0.18,0.63,0.72),vec3f(0.98,1,1),min(1.0,white))*daylight;
-        let alpha=tear*(0.21+0.57*min(1.0,white))*smoothstep(0.0,0.09,a.y)*(1.0-smoothstep(0.5,1.0,a.y));
+        // The sheet thins with age. Stretch the turbulent field towards
+        // the lip and form fluid filaments along the edges of the holes.
+        let h=q.y;
+        let age=a.y;
+        let drift=vec2f(h*1.3-age*2.2,-h*1.1-age*0.9);
+        let warp=billow(radial*6.1+drift);
+        let coord=radial*16.0+drift*1.9+warp;
+        let folds=billow(coord);
+        let veins=billow(coord*2.37+h*3.1);
+        // Keep the finest droplets attached as the sheet rises and falls.
+        let mist=billow(radial*(39.0+53.0*h)+drift*2.7);
+        // Irregular perforation and tiny beads remain fixed in sheet
+        // coordinates when the aperture is sampled from multiple positions.
+        let fibre=radial*129.0+vec2f(61.0*h,-87.0*h)+veins*2.7;
+        let grain0=billow(fibre+age*2.0);
+        let spraylet=billow(fibre*1.83-vec2f(5.3,1.4)*age);
+        let membrane=0.16*(grain0-0.5)+0.30*warp+0.40*folds+0.30*veins+0.33*(1.0-h)-0.44*age;
+        let breakup=smoothstep(0.24,0.70,h+0.18*age);
+        let edge=membrane-0.23-0.6*smoothstep(0.51,1.0,h)+0.29*breakup*(mist-0.5);
+        let filaments=smoothstep(-0.065,0.047,edge);
+        let spray=breakup*smoothstep(0.70,0.94,mist+0.28*edge);
+        let beads=smoothstep(0.82,0.98,spraylet)*breakup;
+        let coverage=max(filaments,max(beads,0.55*spray));
+        let rim=max(1.0-smoothstep(0.019,0.094,abs(edge)),spray);
+
+        // Two-sided water film. Approximate a broken sky reflection and
+        // a darker, transmitted underside without sampling the render target.
+        let ripple=0.88*(folds-0.5)+0.7*(veins-0.5)+0.42*(mist-0.5)+0.41*(grain0-0.5);
+        let axis=radial+vec2f(-radial.y,radial.x)*ripple;
+        let normal=normalize(vec3f(axis.x,-0.30+1.3*ripple+0.35*(warp-0.5),axis.y));
+        let ray=p.world-frame.eye.xyz;
+        let eye=ray*inverseSqrt(max(0.00001,dot(ray,ray)));
+        let reflected=reflect(eye,normal);
+        let fresnel=pow(1.0-clamp(abs(dot(normal,eye)),0.0,1.0),3.0);
+        let sky=smoothstep(-0.09,0.27,reflected.y);
+        let glint=pow(clamp(dot(reflected,frame.light.xyz),0.0,1.0),32.0);
+        let froth=smoothstep(0.29,0.62,0.53*mist+0.39*veins+0.25*folds-0.41*h)*frame.volume.z;
+        let white=clamp(0.65*rim+0.9*beads+0.49*fresnel+0.40*froth+1.8*glint,0.0,1.0);
+        let sheen=mix(vec3f(0.015,0.058,0.083),vec3f(0.55,0.68,0.72),sky);
+        c=mix(sheen,vec3f(0.98,1,1),white)*daylight;
+        let fade=smoothstep(0.0,0.07,age)*(1.0-smoothstep(0.50,1.0,age));
+        let alpha=coverage*(0.27+0.62*white)*fade;
         if frame.options.y>0.0 {c=pow(c,vec3f(2.2));}
-        let fringe=1.0-smoothstep(0.63+0.31*grainy,1.0,q.y);
-        return vec4f(c,alpha*k*fringe);
+        return vec4f(c,alpha*k);
     } else if a.x>3.5 && a.x<4.5 {
-        let r=dot(q,q);
-        let spot=1.0-smoothstep(0.0,0.12,dot(q-vec2f(-0.21,0.32),q-vec2f(-0.21,0.32)));
-        c=mix(vec3f(0.22,0.69,0.82),vec3f(1.0),clamp(spot+0.53*r+0.31,0.0,1.0))*daylight;
-        k*=0.69+0.31*spot;
+        // A rounded bead and two smaller beads pulling apart. All three
+        // ride the same simulated trajectory, with one contact on return.
+        let span=0.56+0.23*a.y;
+        let side=sin(a.z*37.0)*0.56;
+        let body=dot(q,q)/(0.079+0.096*a.z);
+        let tip=q-vec2f(side,span);
+        let tail=q+vec2f(side*0.74,span*0.96);
+        let r=min(body,min(dot(tip,tip)*36.0,dot(tail,tail)*84.0));
+        let axes=transpose(frame.vp);
+        let sun=vec2f(dot(normalize(axes[0].xyz),frame.light.xyz),
+                      dot(normalize(axes[1].xyz),frame.light.xyz));
+        let glare=q-sun*0.28;
+        let spot=1.0-smoothstep(0.0,0.090,dot(glare,glare));
+        let edge=smoothstep(0.26,0.79,r);
+        let shine=select(0.97,max(spot,edge),body<=r);
+        c=mix(vec3f(0.17,0.33,0.39),vec3f(1.0),shine)*daylight;
+        k*=0.74+0.24*shine;
+        if frame.options.y>0.0 {c=pow(c,vec3f(2.2));}
+        return vec4f(c,k*a.w*(1.0-smoothstep(0.58,1.12,r)));
     } else if a.x>0.5 && a.x<1.5 {
         // Optional isolated flame sprites. The hearth itself is volumetric.
         let shape=eddies(q,a.y,a.z);

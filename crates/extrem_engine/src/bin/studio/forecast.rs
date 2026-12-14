@@ -186,7 +186,7 @@ pub(super) fn moon_checks(path: &str) -> Result<()> {
                 && hot[0] > 175
         })
         .count();
-    println!("Studio 13: {flames} hot pixels at the hearth");
+    println!("Studio 14: {flames} hot pixels at the hearth");
     assert!(flames > 800);
     app.session.as_mut().unwrap().climate.heat = heat;
     assert!(pixels(&mut app)? == full);
@@ -318,7 +318,7 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     save(path, "impact", &impact)?;
     let run = app.session.as_ref().unwrap();
     println!(
-        "Studio 13 at tick {}: {} landings, {} entries, {} marks, {} airborne",
+        "Studio 14 at tick {}: {} landings, {} entries, {} marks, {} airborne",
         run.tick,
         run.impacts.landed,
         run.impacts.water,
@@ -336,7 +336,7 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     simulate(&mut app, 204);
     let returns = app.session.as_ref().unwrap().impacts.secondary;
     assert!(returns > 0);
-    println!("Studio 13: splash sheets {crown} pixels, {returns} secondary ripples");
+    println!("Studio 14: splash sheets {crown} pixels, {returns} secondary ripples");
     let wind = pixels(&mut app)?;
     save(path, "sand", &wind)?;
     app.session.as_mut().unwrap().airborne.show_wind = false;
@@ -347,7 +347,7 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     save(path, "clean", &bare)?;
     let dust = changed(&wind, &still);
     let scars = changed(&still, &bare);
-    println!("Studio 13: windborne particles {dust} pixels, surface history {scars} pixels");
+    println!("Studio 14: windborne particles {dust} pixels, surface history {scars} pixels");
     assert!(dust > 300 && scars > 150);
     let run = app.session.as_mut().unwrap();
     run.airborne.show_wind = true;
@@ -381,7 +381,7 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     let bare = pixels(&mut app)?;
     save(path, "smooth", &bare)?;
     let changed_pixels = changed(&track, &bare);
-    println!("Studio 13: {steps} footprints, {changed_pixels} pixels");
+    println!("Studio 14: {steps} footprints, {changed_pixels} pixels");
     assert!(changed_pixels > 500);
     app.session.as_mut().unwrap().hide_prints = false;
     assert!(pixels(&mut app)? == track);
@@ -398,7 +398,7 @@ pub(super) fn yard_reel() -> Result<()> {
             app.session
                 .as_mut()
                 .unwrap()
-                .drop_again(app.engine.world_mut());
+                .closeup(app.engine.world_mut());
         }
         if i == 105 {
             app = yard()?;
@@ -410,11 +410,6 @@ pub(super) fn yard_reel() -> Result<()> {
             photo(&mut app)?;
         }
         let mut input = Input::default();
-        if (52..105).contains(&i) {
-            input.mouse_buttons.press(MouseButton::Right);
-            input.mouse.delta = (1.39, 0.96);
-            input.mouse.wheel = 0.061;
-        }
         if (105..151).contains(&i) {
             input.keys.press(KeyCode::W);
         }
@@ -423,7 +418,7 @@ pub(super) fn yard_reel() -> Result<()> {
             input.mouse.delta = (-0.7, 0.17);
             input.mouse.wheel = 0.034;
         }
-        let dt = if (12..36).contains(&i) || (68..98).contains(&i) {
+        let dt = if (12..36).contains(&i) || (70..105).contains(&i) {
             1. / 60.
         } else {
             1. / 24.
@@ -431,5 +426,77 @@ pub(super) fn yard_reel() -> Result<()> {
         app.advance(WIDTH, HEIGHT, &input, dt)?;
         pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
     }
+    Ok(())
+}
+
+pub(super) fn inspect(path: &str) -> Result<()> {
+    let mut app = yard()?;
+    photo(&mut app)?;
+    simulate(&mut app, 104);
+    save(path, "impact", &pixels(&mut app)?)
+}
+
+/// Integrate finite-aperture views without moving simulation time. Average
+/// in display-linear space after the renderer's shoulder, not HDR radiance.
+pub(super) fn exposure(path: Option<String>, samples: Option<String>) -> Result<()> {
+    use std::io::Write;
+    let path = path.ok_or("missing output .ppm")?;
+    let count = samples.as_deref().unwrap_or("32").parse::<u32>()?;
+    if !(1..=128).contains(&count) {
+        return Err("expected 1..128 samples".into());
+    }
+    if std::path::Path::new(&path).exists() {
+        return Err("output exists".into());
+    }
+    let mut app = yard()?;
+    app.session
+        .as_mut()
+        .unwrap()
+        .closeup(app.engine.world_mut());
+    simulate(&mut app, 125);
+    app.update_view(WIDTH, HEIGHT, &Input::default(), 0.)?;
+    let id = app
+        .engine
+        .world()
+        .iter::<Camera>()
+        .find(|(_, camera)| camera.active)
+        .ok_or("no camera")?
+        .0;
+    let mut sum = vec![0f32; (WIDTH * HEIGHT * 3) as usize];
+    let linear: [f32; 256] = std::array::from_fn(|i| (i as f32 / 255.).powf(2.2));
+    for i in 0..count {
+        let (point, offset) = lens::sample(i, count);
+        *app.engine
+            .world_mut()
+            .get_mut::<Transform>(id)
+            .ok_or("no camera pose")? = lens::camera(point);
+        app.engine
+            .renderer_mut()
+            .gpu_mut()
+            .set_sensor_offset(offset)?;
+        app.engine.tick(0.)?;
+        app.engine
+            .renderer()
+            .last_mesh_result()
+            .ok_or("missing exposure")?
+            .clone()?;
+        let rgba = app.engine.renderer().gpu().read_rgba()?;
+        for (pixel, src) in sum.chunks_exact_mut(3).zip(rgba.chunks_exact(4)) {
+            for c in 0..3 {
+                pixel[c] += linear[src[c] as usize];
+            }
+        }
+        eprintln!("Studio 14  {}/{}", i + 1, count);
+    }
+    if app.session.as_ref().unwrap().tick != 125 {
+        return Err("shutter drift".into());
+    }
+    let bytes: Vec<u8> = sum
+        .into_iter()
+        .map(|value| ((value / count as f32).powf(1. / 2.2) * 255.).round() as u8)
+        .collect();
+    let mut file = std::fs::File::create_new(path)?;
+    write!(file, "P6\n{WIDTH} {HEIGHT}\n255\n")?;
+    file.write_all(&bytes)?;
     Ok(())
 }

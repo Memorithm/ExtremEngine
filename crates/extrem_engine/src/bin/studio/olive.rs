@@ -1,5 +1,5 @@
-//! Deterministic, shared olive mesh. Geometry stays within the editor's unit box.
-//! Leaves have two triangular facets. Branches use tapered, six-sided sections.
+//! One shared tree per scene. Continuous fluted wood, leaf sprays and undergrowth.
+//! Vertex colours separate the bark from the green seasonal foliage.
 use super::*;
 use extrem_engine::MeshVertex;
 use std::f32::consts::TAU;
@@ -31,58 +31,237 @@ impl Tree {
         });
         self.normals.push(xyz(n));
     }
-    fn branch(&mut self, a: Vec3, b: Vec3, base: f32, tip: f32) {
-        let d = (b - a).normalized();
-        let x = d
-            .cross(if d.x.abs() < 0.9 { Vec3::X } else { Vec3::Z })
-            .normalized();
-        let z = d.cross(x);
-        let start = self.vertices.len() as u32;
-        for i in 0..6 {
-            let t = TAU * i as f32 / 6.;
-            let n = x * t.cos() + z * t.sin();
-            let tone = 0.56 + self.rand() * 0.44;
-            let col = [0.185 * tone, 0.115 * tone, 0.064 * tone];
-            self.vertex(a + n * base, n, col);
-            self.vertex(b + n * tip, n, col);
-            let j = start + 2 * i;
-            let k = start + 2 * ((i + 1) % 6);
-            self.indices.extend([j, k, k + 1, j, k + 1, j + 1]);
+    // Carry a radial frame along the centreline. Adjacent spans share
+    // their rings, including the longitudinal grooves in the bark.
+    fn wood(&mut self, path: &[(Vec3, f32)], sides: u32) {
+        let phase = self.rand() * TAU;
+        let mut u = Vec3::X;
+        let mut start = self.vertices.len() as u32;
+        for (i, &(p, r)) in path.iter().enumerate() {
+            let prev = path[i.saturating_sub(1)].0;
+            let next = path[(i + 1).min(path.len() - 1)].0;
+            let axis = if p.y == -0.5 {
+                // All sides of the root ring must meet the ground plane.
+                Vec3::Y
+            } else {
+                (next - prev).normalized()
+            };
+            if u.dot(axis).abs() > 0.98 {
+                u = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+            }
+            let v = axis.cross(u).normalized();
+            u = v.cross(axis);
+            let spine = i as f32 / (path.len() - 1) as f32;
+            for k in 0..sides {
+                let t = TAU * k as f32 / sides as f32;
+                let twist = t + spine * 0.68;
+                let n = u * twist.cos() + v * twist.sin();
+                let groove = (5. * t + phase).sin() * 0.16 + (9. * t + phase + spine).cos() * 0.09;
+                let ridge = if sides >= 8 { groove } else { 0. };
+                let offset = (u * twist.sin() - v * twist.cos()) * ((5. * t + phase).cos() * 0.6);
+                let shade = (0.60 + 1.6 * ridge + 0.22 * self.rand()) * (0.66 + 0.34 * spine);
+                let bark = [0.166 * shade, 0.135 * shade, 0.098 * shade];
+                self.vertex(p + n * (r * (1. + ridge)), n + offset, bark);
+                if i > 0 {
+                    let a = start + k;
+                    let b = start + (k + 1) % sides;
+                    self.indices
+                        .extend([a - sides, b - sides, b, a - sides, b, a]);
+                }
+            }
+            start += sides;
+        }
+        // Keep the sawn end of the main stem closed from above.
+        if sides >= 8 {
+            let a = start - sides;
+            let tip = path[path.len() - 1].0;
+            self.vertex(tip, tip - path[path.len() - 2].0, [0.103, 0.07, 0.052]);
+            for k in 0..sides {
+                self.indices.extend([start, a + k, a + (k + 1) % sides]);
+            }
         }
     }
-    fn tuft(&mut self, p: Vec3, angle: f32) {
-        let axis = radial(angle);
-        let tip = p + axis * 0.058 + Vec3::Y * 0.044;
-        self.branch(p, tip, 0.0048, 0.0014);
-        for i in 0..22 {
-            let a = angle + i as f32 * 2.39996;
-            let outward = radial(a);
-            let side = Vec3::Y.cross(outward);
-            let start = p + (tip - p) * (i as f32 / 22.);
-            let length = 0.047 + 0.052 * self.rand();
-            let along = (outward + Vec3::Y * (1.55 * self.rand() - 0.63)) * length;
-            let bend = side * (0.012 + 0.011 * self.rand());
-            let center = start + along * 0.47 + Vec3::Y * 0.008;
-            let n = along.cross(side).normalized();
-            let shade = 0.55 + 0.45 * self.rand();
-            let c = if i % 4 == 0 {
-                [0.32, 0.40, 0.145]
+
+    fn spray(&mut self, p: Vec3, az: f32) {
+        let axis = radial(az);
+        let side = Vec3::Y.cross(axis);
+        let bend =
+            p + axis * (0.038 + 0.026 * self.rand()) + Vec3::Y * (0.062 * self.rand() - 0.016);
+        let end = bend
+            + axis * 0.039
+            + side * (self.rand() - 0.5) * 0.043
+            + Vec3::Y * (self.rand() * 0.102 - 0.037);
+        self.wood(&[(p, 0.0045), (bend, 0.0026), (end, 0.0007)], 3);
+        // Opposed leaves, with changing orientation along the twig. The
+        // silvery undersides and tips catch more light than the inner buds.
+        let exposure = (0.69 + p.y * 0.79 + 0.22 * self.rand()).clamp(0.44, 1.08);
+        for i in 0..23 {
+            let t = i as f32 / 23.;
+            let root = if t < 0.5 {
+                p.lerp(bend, t * 2.)
             } else {
-                [0.104, 0.237, 0.057]
+                bend.lerp(end, t * 2. - 1.)
+            };
+            let sign = if i % 2 == 0 { 1. } else { -1. };
+            let dir = radial(az + sign * (0.3 + 1.6 * self.rand()));
+            let across = Vec3::Y.cross(dir);
+            let reach = 0.048 + 0.041 * self.rand();
+            let along = (dir + Vec3::Y * (self.rand() * 1.69 - 0.91)) * reach;
+            let roll = self.rand() * 1.36 - 0.68;
+            let cross = (across + Vec3::Y * roll) * (0.008 + 0.006 * self.rand());
+            let mid = root + along * 0.43 + Vec3::Y * 0.009;
+            let n = along.cross(cross).normalized();
+            let shade = exposure * (0.43 + 0.48 * self.rand());
+            let c = if roll.abs() > 0.48 {
+                [0.25, 0.335, 0.205]
+            } else {
+                [0.109, 0.207, 0.073]
             };
             let j = self.vertices.len() as u32;
             for (pos, normal, gain) in [
-                (start, n, 0.43),
-                (center + bend, n + side * 0.43, 0.89),
-                (start + along, n + outward * 0.5, 1.22),
-                (center - bend, n - side * 0.43, 1.),
+                (root, n - dir * 0.32, 0.49),
+                (mid + cross, n + across * 0.48, 0.88),
+                (root + along, n + dir * 0.71, 1.23),
+                (mid - cross, n - across * 0.48, 1.02),
             ] {
                 self.vertex(pos, normal, c.map(|v| v * shade * gain));
             }
             self.indices.extend([j, j + 2, j + 1, j, j + 3, j + 2]);
         }
     }
+
+    fn crown(&mut self) {
+        // Root flare, bent waist and the thickened bases of the forks.
+        let trunk = [
+            (Vec3::new(0., -0.50, 0.), 0.099),
+            (Vec3::new(0.003, -0.477, 0.), 0.064),
+            (Vec3::new(0.012, -0.453, 0.006), 0.048),
+            (Vec3::new(0.026, -0.42, 0.003), 0.036),
+            (Vec3::new(0.035, -0.38, -0.006), 0.036),
+            (Vec3::new(0.031, -0.346, -0.008), 0.036),
+            (Vec3::new(0.018, -0.308, -0.003), 0.032),
+            (Vec3::new(0.014, -0.273, 0.008), 0.046),
+            (Vec3::new(0.012, -0.241, 0.015), 0.038),
+            (Vec3::new(-0.005, -0.216, 0.013), 0.032),
+            (Vec3::new(-0.024, -0.184, 0.006), 0.018),
+        ];
+        self.wood(&trunk, 24);
+        let mut shoots = Vec::new();
+        for i in 0..7 {
+            let az = i as f32 * 2.39996 + 0.22 * self.rand();
+            let dir = radial(az);
+            let side = Vec3::Y.cross(dir);
+            let root = trunk[6 + i * 4 / 7].0;
+            let elbow = root + dir * 0.081 + Vec3::Y * (0.028 + 0.068 * self.rand());
+            let reach = if i == 6 {
+                0.058
+            } else {
+                0.177 + 0.091 * self.rand()
+            };
+            let height = if i == 6 {
+                0.232
+            } else {
+                -0.018 + 0.179 * self.rand()
+            };
+            let tip = dir * reach + Vec3::Y * height;
+            let knee = elbow.lerp(tip, 0.42) + side * (self.rand() * 0.094 - 0.047);
+            let wrist = knee.lerp(tip, 0.52) + dir * 0.025;
+            if i != 2 && i != 6 {
+                shoots.push((elbow.lerp(knee, 0.42), az));
+            }
+            self.wood(
+                &[
+                    (root, 0.026),
+                    (root.lerp(elbow, 0.56) + side * 0.011, 0.022),
+                    (elbow, 0.018),
+                    (knee, 0.012),
+                    (wrist, 0.009),
+                    (tip, 0.005),
+                ],
+                8,
+            );
+            for k in 0..4 {
+                let from = [knee, wrist, wrist, tip][k];
+                let aim = az + [0.19, -1.43, 1.36, 2.77][k] + self.rand() * 0.42;
+                let y = if k == 0 { -0.057 } else { 0.055 };
+                let bud = tip
+                    + radial(aim) * (0.056 + 0.059 * self.rand())
+                    + Vec3::Y * (y + 0.11 * self.rand());
+                let crook = from.lerp(bud, 0.44) + Vec3::Y * 0.024 + side * 0.019;
+                self.wood(&[(from, 0.008), (crook, 0.0055), (bud, 0.003)], 5);
+                for j in 0..4 {
+                    let p = crook.lerp(bud, 0.24 + j as f32 * 0.25);
+                    let angle = aim + j as f32 * 2.39996 + self.rand() * 0.46;
+                    self.spray(p, angle);
+                }
+            }
+        }
+        // Young shoots break the exposed lower outline of the crown.
+        for (root, az) in shoots {
+            let angle = az + 1.6 * self.rand() - 0.8;
+            let knee = root + radial(angle) * 0.064 + Vec3::Y * 0.04;
+            let end = knee + radial(angle + 0.38) * 0.052 + Vec3::Y * (0.088 * self.rand() - 0.036);
+            self.wood(&[(root, 0.007), (knee, 0.005), (end, 0.002)], 4);
+            self.spray(end, angle);
+        }
+    }
+
+    fn ground(&mut self) {
+        for tuft in 0..23 {
+            let az = tuft as f32 * 2.39996;
+            let foot = radial(az) * (0.073 + self.rand() * 0.048) - Vec3::Y * 0.5;
+            let h = 0.015 + self.rand() * 0.053;
+            let dry = self.rand() < 0.34;
+            for blade in 0..17 {
+                let theta = blade as f32 * 2.39996 + self.rand() * 0.7;
+                let dir = radial(theta);
+                let across = dir.cross(Vec3::Y);
+                let a = foot + dir * (self.rand() * 0.021);
+                let length = h * (0.52 + 0.70 * self.rand());
+                let tip = a + Vec3::Y * length + dir * (length * self.rand() * 1.08);
+                let knee = a.lerp(tip, 0.53) + Vec3::Y * length * 0.19;
+                let width = across * (0.0012 + 0.0019 * self.rand());
+                let shade = 0.46 + 0.52 * self.rand();
+                let color = if dry {
+                    [0.46, 0.35, 0.139]
+                } else {
+                    [0.175, 0.269, 0.075]
+                };
+                let normal = (dir + Vec3::Y * 0.6).normalized();
+                let i = self.vertices.len() as u32;
+                for x in [-1., 1.] {
+                    self.vertex(a + width * x, normal, [0.026, 0.036, 0.011]);
+                }
+                for x in [-1., 1.] {
+                    self.vertex(
+                        knee + width * x * 0.67,
+                        normal + across * x * 0.41,
+                        color.map(|v| v * shade * 0.64),
+                    );
+                }
+                self.vertex(tip, Vec3::Y, color.map(|v| v * shade * 1.35));
+                self.indices
+                    .extend([i, i + 1, i + 2, i + 1, i + 3, i + 2, i + 2, i + 3, i + 4]);
+            }
+        }
+        // Small bent leaves on the ground, above the root plane.
+        for _ in 0..116 {
+            let dir = radial(self.rand() * TAU);
+            let p = dir * (0.071 + self.rand() * 0.038) - Vec3::Y * 0.4997;
+            let u = radial(self.rand() * TAU);
+            let side = Vec3::Y.cross(u) * 0.004;
+            let tip = p + u * (0.017 + 0.021 * self.rand());
+            let mid = p.lerp(tip, 0.48) + Vec3::Y * 0.0017;
+            let tone = self.rand() * 0.44 + 0.51;
+            let i = self.vertices.len() as u32;
+            for pos in [p, mid + side, tip, mid - side] {
+                self.vertex(pos, Vec3::Y, [0.26 * tone, 0.134 * tone, 0.044 * tone]);
+            }
+            self.indices.extend([i, i + 2, i + 1, i, i + 3, i + 2]);
+        }
+    }
 }
+
 pub fn mesh() -> Result<Arc<MeshData>> {
     let mut t = Tree {
         seed: 84361,
@@ -90,29 +269,7 @@ pub fn mesh() -> Result<Arc<MeshData>> {
         normals: Vec::new(),
         indices: Vec::new(),
     };
-    let foot = Vec3::new(0., -0.50, 0.);
-    let fork = Vec3::new(0.026, -0.23, -0.018);
-    let trunk = Vec3::new(-0.02, 0.11, 0.);
-    t.branch(foot, fork, 0.048, 0.034);
-    t.branch(fork, trunk, 0.036, 0.023);
-    for i in 0..19 {
-        let tier = i as f32 / 19.;
-        let angle = i as f32 * 2.39996;
-        let root = fork + (trunk - fork) * tier;
-        let elbow = root + radial(angle + 0.22) * 0.111 + Vec3::Y * (0.115 + t.rand() * 0.08);
-        let end = radial(angle) * (0.274 - 0.162 * tier * tier)
-            + Vec3::Y * (0.036 + 0.247 * tier + t.rand() * 0.053);
-        t.branch(root, elbow, 0.017, 0.011);
-        t.branch(elbow, end, 0.012, 0.005);
-        for k in 0..6 {
-            let direction = angle + k as f32 * 2.39996;
-            let bud = end
-                + radial(direction) * (0.048 + t.rand() * 0.057)
-                + Vec3::Y * (t.rand() * 0.107 - 0.052);
-            t.branch(end, bud, 0.006, 0.0025);
-            t.tuft(bud, direction);
-        }
-    }
+    t.crown();
     // Normalise the crown around the anchored root. Keep margin for wind.
     let mut radius = 0.01_f32;
     let mut top = 0.01_f32;
@@ -130,39 +287,7 @@ pub fn mesh() -> Result<Arc<MeshData>> {
         ];
         *n = [n[0] * radius / 0.46, n[1] * top, n[2] * radius / 0.46];
     }
-    // Tapered grass blades in loose clumps, anchored in the same
-    // coordinates as the roots. Fold each blade along its growth axis.
-    for tuft in 0..19 {
-        let az = tuft as f32 * 2.39996;
-        let foot = radial(az) * (0.058 + t.rand() * 0.13) - Vec3::Y * 0.5;
-        let h = 0.023 + t.rand() * 0.069;
-        for blade in 0..18 {
-            let theta = blade as f32 * 2.39996 + t.rand() * 0.7;
-            let dir = radial(theta);
-            let across = dir.cross(Vec3::Y);
-            let a = foot + dir * (t.rand() * 0.029);
-            let length = h * (0.52 + 0.67 * t.rand());
-            let tip = a + Vec3::Y * length + dir * (length * t.rand() * 0.9);
-            let knee = a + (tip - a) * 0.51 + Vec3::Y * length * 0.13;
-            let width = across * (0.0015 + 0.0026 * t.rand());
-            let shade = 0.38 + 0.62 * t.rand();
-            let normal = (dir + Vec3::Y * 0.6).normalized();
-            let i = t.vertices.len() as u32;
-            for x in [-1., 1.] {
-                t.vertex(a + width * x, normal, [0.035, 0.045, 0.008]);
-            }
-            for x in [-1., 1.] {
-                t.vertex(
-                    knee + width * x * 0.73,
-                    normal,
-                    [0.19 * shade, 0.31 * shade, 0.05],
-                );
-            }
-            t.vertex(tip, normal, [0.59 * shade, 0.63 * shade, 0.18]);
-            t.indices
-                .extend([i, i + 1, i + 2, i + 1, i + 3, i + 2, i + 2, i + 3, i + 4]);
-        }
-    }
+    t.ground();
     Ok(MeshData::new_with_normals(
         t.vertices, t.normals, t.indices,
     )?)
@@ -172,11 +297,28 @@ pub fn mesh() -> Result<Arc<MeshData>> {
 mod tests {
     use super::*;
     #[test]
+    fn roots_and_litter_fit_the_smallest_planter() -> Result<()> {
+        let tree = mesh()?;
+        // 1.14 m of soil under the tallest 4.65 m courtyard olive.
+        let reach = 0.57 / (4.65 * 0.82);
+        let ring = &tree.vertices()[..24];
+        assert!(ring.iter().all(|v| v.position[1] == -0.5));
+        for v in tree.vertices() {
+            let [x, y, z] = v.position;
+            if y < -0.498 {
+                assert!(x * x + z * z < reach * reach);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn repeatable_bounded_tree() -> Result<()> {
         let a = mesh()?;
         let b = mesh()?;
         assert_eq!(a.vertices(), b.vertices());
         assert_eq!(a.indices(), b.indices());
+        assert_eq!(a.normals(), b.normals());
         assert!(a.payload_bytes() < 700_000);
         let bounds = a.local_aabb();
         assert_eq!(bounds.min[1], -0.5);
