@@ -7,14 +7,14 @@ pub(super) const FILM: wgpu::Extent3d = wgpu::Extent3d {
     depth_or_array_layers: 1,
 };
 pub(super) const REACTOR: wgpu::Extent3d = wgpu::Extent3d {
-    width: 18,
-    height: 26,
-    depth_or_array_layers: 18,
+    width: 36,
+    height: 52,
+    depth_or_array_layers: 36,
 };
 pub(super) const VOLUME: wgpu::Extent3d = wgpu::Extent3d {
-    width: 48,
-    height: 40,
-    depth_or_array_layers: 32,
+    width: 96,
+    height: 80,
+    depth_or_array_layers: 64,
 };
 
 pub(super) struct Target {

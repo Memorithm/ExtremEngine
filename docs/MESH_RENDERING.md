@@ -10,7 +10,7 @@ The directional depth pass fits a single orthographic projection to the authored
 
 ### Studio 8 lighting, wind and material details
 
-The shadow pass writes one additional RGBA8 target (9 MiB at 1536²). RGB stores vertex colour multiplied by diffuse tint and incident cosine. Alpha holds an octahedral normal with four bits per axis. The colour pass estimates a single diffuse bounce using eight nearby samples in the directional light projection. It reconstructs their world offsets, uses facing and distance terms, and cuts off contributions beyond 1.8 m. This is a local approximation without secondary visibility or texture sampling at emitters. Shadows use four blocker samples and a twelve-point disk. The shadow map and both other views use identical wind displacements. Culling reserves 16 cm horizontally for the canopy and 11 cm vertically for waves.
+The shadow pass writes one additional RGBA8 target (9 MiB at 1536²). RGB stores diffuse reflectance from vertex colour and tint. Alpha holds an octahedral normal with four bits per axis. The first exchange evaluates 20 neighbours per patch into a 384 × 384 RGBA16F target using the directional light, sky fill and fireplace. The main and reflected views gather 12 nearby patches, including their first exchange, for up to two diffuse bounces. Midpoint depth rejection reduces light leaks. Only the first layer visible from the directional light contributes. Occluded sources, texture detail at emitters and full secondary visibility are outside this approximation. Shadows use four blocker samples and a twelve-point disk. The shadow map and both other views use identical wind displacements. Culling reserves 16 cm horizontally for the canopy and 11 cm vertically for waves.
 
 `set_landscape` controls the bounce and wind. `set_material_maps` accepts an optional second linear RGBA8 texture matching the dimensions of the albedo. RG encodes signed X/Y of the tangent normal around 128, blue scales roughness. The positive Z component is reconstructed. The basis follows the object's box-projected local axes, not imported UV coordinates. The original `set_surface_maps` entry point remains available without detail.
 
@@ -22,7 +22,7 @@ The pool map uses 128 texels/m clamped to 64–1024 texels per axis (at most 8 M
 
 ### Studio 6 planar reflection and volume
 
-`set_environment` accepts a reflection toggle, finite wetness in [0,1] and either no gas or a 48 × 40 × 32 RG8 field (X contiguous). The camera mirror uses the first visible horizontal pool. Shadow and reflection visibility are independent of primary visibility. Both cameras share immutable meshes and instancing buffers. The reflection never samples its own attachment. At 1440 × 900 its 720 × 450 RGBA8 and Depth32Float attachments have 2,592,000 payload bytes before driver overhead. The gas field adds 122,880 bytes. The color pass statistics exclude auxiliary passes. These are size calculations, not device performance measurements.
+`set_environment` accepts a reflection toggle, finite wetness in [0,1] and either no gas or a 96 × 80 × 64 RG8 field (X contiguous). The camera mirror uses the first visible horizontal pool. Shadow and reflection visibility are independent of primary visibility. Both cameras share immutable meshes and instancing buffers. The reflection never samples its own attachment. At 1440 × 900 its 720 × 450 RGBA8 and Depth32Float attachments have 2,592,000 payload bytes before driver overhead. The gas field adds 983,040 bytes. The color pass statistics exclude auxiliary passes. These are size calculations, not device performance measurements.
 
 ## Geometry and normals
 
@@ -108,3 +108,6 @@ Textures/samplers, UV0, consecutive instancing, conservative frustum AABB cullin
 `extrem_gpu::import_static_glb` decodes a glTF 2.0 binary (`.glb`) into one `ImportedStaticMesh` per supported `TRIANGLES` primitive. Geometry is validated through the existing `MeshData` / `TexturedGeometry` constructors. The importer accepts `POSITION`, optional `NORMAL`, optional `TEXCOORD_0`, optional `COLOR_0`, and opaque `baseColorFactor` multiplied by vertex RGB (white by default).
 
 It rejects skins, morph targets, sparse accessors, required extensions, external buffer URIs, non-triangle modes, material textures, and transparent base-color alpha. Node transforms, animations, cameras and `.gltf` JSON+URI packages are out of scope. Mesh-local space is preserved; callers apply engine transforms separately. See unit tests in `gltf_static.rs` for executed evidence.
+
+
+The reactive upload expects 36 × 52 × 36 RGBA8 cells (269,568 bytes). Producers using the former dimensions must update both volume uploads. Mismatched lengths are rejected. The bundled [material maps](../crates/extrem_gpu/scans/README.md) are independent of the user-supplied maps and require about 21.33 MiB for the texture array including mip levels, with a matching CPU cache.

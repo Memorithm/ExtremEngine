@@ -10,6 +10,7 @@ description = "Isolated wgpu device initialization for ExtremEngine"
 pollster = "1"
 wgpu = "30"
 serde_json.workspace = true
+jpeg-decoder = { version = "0.3.2", default-features = false }
 
 [lints]
 workspace = true
