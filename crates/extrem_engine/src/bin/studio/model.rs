@@ -1,5 +1,4 @@
 use super::*;
-use extrem_math::Quat;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -145,66 +144,4 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
         return Err("scène incompatible".into());
     }
     Ok((world, scene))
-}
-
-pub struct Orbit {
-    pub center: Vec3,
-    pub yaw: f32,
-    pub pitch: f32,
-    pub zoom: f32,
-}
-
-impl Default for Orbit {
-    fn default() -> Self {
-        Self {
-            center: Vec3::new(0.0, 1.0, 0.0),
-            yaw: 0.54,
-            pitch: 0.54,
-            zoom: 1.0,
-        }
-    }
-}
-
-impl Orbit {
-    pub fn basis(&self) -> Quat {
-        Quat::from_euler(-self.pitch, self.yaw, 0.0)
-    }
-
-    pub fn project(&self, v: Vec3, size: Vec3) -> Vec3 {
-        let local = self.basis().inverse().rotate_vec3(v - self.center);
-        Vec3::new(
-            size.x * 0.5 + local.x * size.z,
-            size.y * 0.5 - local.y * size.z,
-            0.0,
-        )
-    }
-
-    pub fn pick(&self, cursor: Vec3, size: Vec3, t: Transform) -> Option<f32> {
-        let ray = Vec3::new(
-            (cursor.x - size.x * 0.5) / size.z,
-            (size.y * 0.5 - cursor.y) / size.z,
-            500.0,
-        );
-        let inv = t.rotation.inverse();
-        let start = inv.rotate_vec3(self.center + self.basis().rotate_vec3(ray) - t.translation);
-        let dir = inv.rotate_vec3(self.basis().rotate_vec3(Vec3::Z * -1.0));
-        let (mut lo, mut hi) = (0.1_f32, 1000.0_f32);
-        for (p, d, s) in [
-            (start.x, dir.x, t.scale.x),
-            (start.y, dir.y, t.scale.y),
-            (start.z, dir.z, t.scale.z),
-        ] {
-            if d.abs() < 1e-6 {
-                if p.abs() > s * 0.5 {
-                    return None;
-                }
-            } else {
-                let a = (-0.5 * s - p) / d;
-                let b = (0.5 * s - p) / d;
-                lo = lo.max(a.min(b));
-                hi = hi.min(a.max(b));
-            }
-        }
-        (lo <= hi).then_some(lo)
-    }
 }

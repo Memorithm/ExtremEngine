@@ -1,6 +1,8 @@
 //! Native volume editor. Scene roots are the only authored objects.
+mod camera;
 mod model;
 mod ui;
+use camera::Orbit;
 use extrem_ecs::World;
 use extrem_engine::{
     Camera, DirectionalLight, EditorCommand, EditorState, Engine, EngineConfig, Entity, Input,
@@ -9,7 +11,7 @@ use extrem_engine::{
 };
 use extrem_gpu::MeshRenderer;
 use extrem_math::{Quat, Transform, Vec3};
-use model::{MATERIALS, Orbit, material};
+use model::{MATERIALS, material};
 use std::{path::PathBuf, sync::Arc};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX: usize = 256;
@@ -32,7 +34,9 @@ enum Action {
     Show(Entity),
     Add(usize),
     Step(usize, usize, i32),
-    Turn(i32),
+    Turn(usize, i32),
+    View,
+    Flight,
     Frame,
     Copy,
     Delete,
@@ -43,6 +47,7 @@ struct Drag {
     axis: Vec3,
     origin: Vec3,
     dir: Vec3,
+    k: f32,
 }
 struct Studio {
     scene: Scene,
@@ -159,6 +164,14 @@ impl Studio {
                 }
             }
             Home => self.orbit = Orbit::default(),
+            View => {
+                self.orbit.perspective = !self.orbit.perspective;
+                self.orbit.fly = false;
+            }
+            Flight => {
+                self.orbit.fly = !self.orbit.fly;
+                self.orbit.perspective = true;
+            }
             Grid => {
                 self.grid = !self.grid;
                 for &id in &self.lines {
@@ -198,8 +211,9 @@ impl Studio {
                 let mut t = *w.get::<Transform>(id).unwrap();
                 match a {
                     Frame => {
+                        self.orbit.fly = false;
                         self.orbit.center = t.translation;
-                        self.orbit.zoom = (7.0 / t.scale.length()).clamp(0.25, 6.0)
+                        self.orbit.zoom = (7.0 / t.scale.length()).clamp(0.1, 10.0)
                     }
                     Delete => {
                         self.editor.apply(w, EditorCommand::Delete(id))?;
@@ -220,10 +234,11 @@ impl Studio {
                         }
                         self.set(w, id, t)?
                     }
-                    Turn(d) => {
-                        t.rotation = (Quat::from_euler(0.0, 15_f32.to_radians() * d as f32, 0.0)
-                            * t.rotation)
-                            .normalized();
+                    Turn(i, d) => {
+                        t.rotation =
+                            (Quat::from_axis_angle(AXIS[i], 15_f32.to_radians() * d as f32)
+                                * t.rotation)
+                                .normalized();
                         self.set(w, id, t)?
                     }
                     _ => {}
@@ -246,12 +261,14 @@ impl Studio {
             let cancel = input.keys.just_pressed(KeyCode::Escape)
                 || (!buttons.pressed(left) && !buttons.just_released(left));
             let mut t = d.start;
-            let mut length = (p - d.origin).dot(d.dir) / d.dir.length_squared();
+            let shift = (p - d.origin).dot(d.dir) / d.dir.length_squared();
+            let divisor = 1.0 + d.k * shift;
+            let mut length = if divisor > 0.0 { shift / divisor } else { 0.0 };
             if self.snap {
                 length = (length * 4.0).round() * 0.25
             }
             t.translation += d.axis * length;
-            if cancel || !model::valid(t) {
+            if cancel || !model::valid(t) || self.orbit.project(t.translation, size).is_none() {
                 t = d.start
             }
             if cancel || buttons.just_released(left) {
@@ -272,15 +289,17 @@ impl Studio {
                     let id = self.editor.selection.unwrap();
                     let start = *w.get::<Transform>(id).unwrap();
                     let axis = AXIS[i];
-                    let dir = self.orbit.project(start.translation + axis, size)
-                        - self.orbit.project(start.translation, size);
-                    if dir.length() > 0.05 && buttons.pressed(left) {
+                    let Some((dir, k)) = self.orbit.axis(start.translation, axis, size) else {
+                        return Ok(());
+                    };
+                    if buttons.pressed(left) {
                         self.drag = Some(Drag {
                             id,
                             start,
                             axis,
                             origin: p,
                             dir,
+                            k,
                         });
                     }
                 }
@@ -311,16 +330,7 @@ impl Studio {
                 }
             }
         } else if hit.is_none() || matches!(hit, Some(Action::Drag(_))) {
-            let (x, y) = input.mouse.delta;
-            if buttons.pressed(MouseButton::Right) {
-                self.orbit.yaw -= x * 0.006;
-                self.orbit.pitch = (self.orbit.pitch + y * 0.006).clamp(-1.48, 1.48)
-            }
-            if buttons.pressed(MouseButton::Middle) {
-                let offset = self.orbit.basis().rotate_vec3(Vec3::new(-x, y, 0.0)) * (1.0 / size.z);
-                self.orbit.center += offset
-            }
-            self.orbit.zoom = (self.orbit.zoom * 1.12_f32.powf(input.mouse.wheel)).clamp(0.25, 6.0);
+            self.orbit.navigate(input, size);
         } else if p.x < 238.0 && input.mouse.wheel != 0.0 {
             self.scroll = self
                 .scroll
@@ -336,6 +346,7 @@ struct App {
     ui: ui::Ui,
     extent: (u32, u32),
     cursor: (f32, f32),
+    last_frame: std::time::Instant,
 }
 impl App {
     fn new(mut gpu: MeshRenderer) -> Result<Self> {
@@ -355,11 +366,23 @@ impl App {
             ui: ui::Ui::new(),
             extent: (0, 0),
             cursor: (0.0, 0.0),
+            last_frame: std::time::Instant::now(),
         })
     }
     fn frame(&mut self, width: u32, height: u32, input: &Input) -> Result<()> {
+        let now = std::time::Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        let moving = self.studio.orbit.fly
+            && self.studio.drag.is_none()
+            && !input.mouse_buttons.just_pressed(MouseButton::Left)
+            && Orbit::movement(input) != Vec3::ZERO;
+        if moving {
+            self.studio.orbit.travel(input, dt)
+        }
         // The GPU retains the last UI batch. Only rebuild it for input or layout changes.
-        if self.extent != (width, height)
+        if moving
+            || self.extent != (width, height)
             || self.cursor != input.mouse.position
             || self.studio.drag.is_some()
             || input.mouse.wheel != 0.0
@@ -414,22 +437,9 @@ impl App {
         }
         let orbit = &self.studio.orbit;
         let size = Vec3::new(x, y, unit * orbit.zoom);
-        let rotation = orbit.basis();
         let camera = self.studio.camera;
-        world.insert(
-            camera,
-            Transform {
-                rotation,
-                translation: orbit.center + rotation.rotate_vec3(Vec3::Z * 500.0),
-                scale: Vec3::ONE,
-            },
-        )?;
-        world.get_mut::<Camera>(camera).unwrap().projection = Projection::Orthographic {
-            width: x / size.z,
-            height: y / size.z,
-            near: 0.1,
-            far: 1000.0,
-        };
+        world.insert(camera, orbit.transform())?;
+        world.get_mut::<Camera>(camera).unwrap().projection = orbit.projection(size);
         self.studio.scroll = self.studio.scroll.min(
             self.studio
                 .scene
@@ -462,16 +472,39 @@ fn capture(path: String) -> Result<()> {
     let before = viewport(&pixels);
     assert!(before.chunks_exact(4).any(|p| p[1] > 130 && p[2] > 130));
     assert_eq!(&pixels[..3], &[20, 24, 32]);
-    for (x, y) in [(1405.0, 246.0), (285.0, 30.0)] {
+    // Compare only the viewport, excluding button hover and status text.
+    for (x, y, action, restored) in [
+        (1405.0, 246.0, Action::Step(0, 0, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (310.0, 94.0, Action::View, false),
+        (310.0, 94.0, Action::View, true),
+        (1405.0, 497.0, Action::Turn(0, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (1405.0, 531.0, Action::Turn(1, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (1405.0, 565.0, Action::Turn(2, 1), false),
+        (285.0, 30.0, Action::Undo, true),
+        (462.0, 94.0, Action::Flight, true),
+    ] {
+        assert_eq!(app.ui.hit(Vec3::new(x, y, 0.0)), Some(action));
         input.mouse.move_to(x, y);
         input.mouse_buttons.press(MouseButton::Left);
         app.frame(WIDTH, HEIGHT, &input)?;
         let current = viewport(&app.engine.renderer().gpu().read_rgba()?);
-        assert_eq!(before == current, x < 300.0);
+        assert_eq!(before == current, restored, "viewport after {action:?}");
+        if action == Action::View {
+            assert_eq!(app.studio.orbit.perspective, restored)
+        }
         input.end_frame();
         input.mouse_buttons.release(MouseButton::Left);
         input.end_frame();
     }
+    assert!(app.studio.orbit.fly);
+    input.mouse.move_to(720.0, 450.0);
+    input.mouse_buttons.press(MouseButton::Right);
+    app.frame(WIDTH, HEIGHT, &input)?;
+    assert!(before != viewport(&app.engine.renderer().gpu().read_rgba()?));
+    println!("Studio 2: perspective, orthographic, XYZ edits, undo and free look verified");
     let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
     for pixel in pixels.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3])
@@ -491,7 +524,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio   /   Éditeur 3D".into(),
+            title: "Extrem Studio 2   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
@@ -531,7 +564,7 @@ mod tests {
         let mut s = Studio::install(&mut w, scene, dir.clone())?;
         let id = s.editor.selection.unwrap();
         let before = *w.get::<Transform>(id).unwrap();
-        s.action(&mut w, Action::Turn(1))?;
+        s.action(&mut w, Action::Turn(1, 1))?;
         s.action(&mut w, Action::Step(1, 0, 1))?;
         let after = *w.get::<Transform>(id).unwrap();
         assert_ne!(before.rotation, after.rotation);
@@ -566,7 +599,7 @@ mod tests {
         let id = s.editor.selection.unwrap();
         s.action(&mut world, Action::Delete)?;
         assert!(world.contains(id));
-        s.action(&mut world, Action::Turn(1))?;
+        s.action(&mut world, Action::Turn(1, 1))?;
         s.action(&mut world, Action::Delete)?;
         assert!(world.contains(id));
         s.action(&mut world, Action::Delete)?;
@@ -584,21 +617,22 @@ mod tests {
         let id = scene.spawn_entity(&mut w, "Bois 01", Transform::IDENTITY)?;
         let mut s = Studio::install(&mut w, scene, PathBuf::new())?;
         let size = Vec3::new(1440.0, 900.0, 50.0);
-        let p = s.orbit.project(Vec3::ZERO, size);
+        let p = s.orbit.project(Vec3::ZERO, size).unwrap();
         assert!(s.orbit.pick(p, size, Transform::IDENTITY).is_some());
         assert!(
             s.orbit
                 .pick(Vec3::ZERO, size, Transform::IDENTITY)
                 .is_none()
         );
-        let dir = s.orbit.project(Vec3::X, size) - p;
+        let one = s.orbit.project(Vec3::X, size).unwrap();
+        let two = s.orbit.project(Vec3::X * 2.0, size).unwrap();
         let mut input = Input::default();
         input.mouse_buttons.press(MouseButton::Left);
         s.input(&mut w, &input, p, size, Some(Action::Drag(0)))?;
         input.end_frame();
-        s.input(&mut w, &input, p + dir, size, None)?;
+        s.input(&mut w, &input, one, size, None)?;
         input.mouse_buttons.release(MouseButton::Left);
-        s.input(&mut w, &input, p + dir * 2.0, size, None)?;
+        s.input(&mut w, &input, two, size, None)?;
         assert_eq!(w.get::<Transform>(id).unwrap().translation, Vec3::X * 2.0);
         assert_eq!(s.editor.undo_len(), 1);
         s.action(&mut w, Action::Undo)?;

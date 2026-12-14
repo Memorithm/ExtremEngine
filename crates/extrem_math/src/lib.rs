@@ -213,6 +213,21 @@ impl Quat {
         qy * qx * qz
     }
 
+    /// Pitch X, yaw Y and roll Z in radians, in the convention of Self::from_euler.
+    /// At either pitch pole use the equivalent orientation with zero roll.
+    pub fn to_euler(self) -> Vec3 {
+        let forward = self.rotate_vec3(Vec3::Z);
+        let right = self.rotate_vec3(Vec3::X);
+        let cos_pitch = forward.x.hypot(forward.z);
+        let pitch = (-forward.y).atan2(cos_pitch);
+        if cos_pitch < 1e-5 {
+            Vec3::new(pitch, (-right.z).atan2(right.x), 0.0)
+        } else {
+            let up = self.rotate_vec3(Vec3::Y);
+            Vec3::new(pitch, forward.x.atan2(forward.z), right.y.atan2(up.y))
+        }
+    }
+
     pub fn dot(self, rhs: Self) -> f32 {
         self.x.mul_add(
             rhs.x,
@@ -540,6 +555,24 @@ mod tests {
         approx(a.x, b.x);
         approx(a.y, b.y);
         approx(a.z, b.z);
+    }
+
+    #[test]
+    fn euler_display_round_trips_even_at_pitch_poles() {
+        for pitch in [
+            -2.3,
+            -std::f32::consts::FRAC_PI_2,
+            0.2,
+            std::f32::consts::FRAC_PI_2,
+            2.1,
+        ] {
+            let q = Quat::from_euler(pitch, -0.73, 1.18);
+            let e = q.to_euler();
+            let restored = Quat::from_euler(e.x, e.y, e.z);
+            for v in [Vec3::X, Vec3::Y, Vec3::Z] {
+                approx_vec(q.rotate_vec3(v), restored.rotate_vec3(v));
+            }
+        }
     }
 
     #[test]

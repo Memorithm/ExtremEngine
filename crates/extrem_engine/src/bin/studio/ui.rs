@@ -131,7 +131,9 @@ impl Ui {
         for i in 0..8 {
             for bit in [1, 2, 4] {
                 if i & bit == 0 {
-                    let (a, b) = (point(i), point(i | bit));
+                    let (Some(a), Some(b)) = (point(i), point(i | bit)) else {
+                        continue;
+                    };
                     budget -= (b - a).length();
                     if budget > 0.0 {
                         self.line(a, b, 0xffbb50, 1.7)
@@ -139,12 +141,13 @@ impl Ui {
                 }
             }
         }
-        let c = orbit.project(t.translation, size);
+        let Some(c) = orbit.project(t.translation, size) else {
+            return;
+        };
         for (i, axis) in AXIS.iter().enumerate() {
-            let dir = orbit.project(t.translation + *axis, size) - c;
-            if dir.length() < 0.05 {
+            let Some((dir, _)) = orbit.axis(t.translation, *axis, size) else {
                 continue;
-            }
+            };
             let end = c + dir.normalized() * 82.0;
             self.line(c, end, AXES[i], 3.0);
             let area = [end.x - 11.0, end.y - 11.0, 22.0, 22.0];
@@ -187,7 +190,7 @@ impl Ui {
                 0x64abff,
             );
         }
-        self.text(56.0, 22.0, "EXTREM  /  STUDIO", INK);
+        self.text(56.0, 22.0, "EXTREM  /  STUDIO  2", INK);
         self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
         self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
         self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
@@ -300,10 +303,10 @@ impl Ui {
                 .into_iter()
                 .enumerate()
             {
-                let y = 205.0 + g as f32 * 154.0;
+                let y = 200.0 + g as f32 * 130.0;
                 self.text(x, y, label, DIM);
                 for (i, value) in [v.x, v.y, v.z].into_iter().enumerate() {
-                    let yy = y + 27.0 + i as f32 * 36.0;
+                    let yy = y + 25.0 + i as f32 * 33.0;
                     self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
                     self.rect([x + 22.0, yy, 108.0, 29.0], BG);
                     self.text(x + 32.0, yy + 5.0, &format!("{value:.2}"), INK);
@@ -321,17 +324,21 @@ impl Ui {
                     );
                 }
             }
-            self.text(x, 512.0, "ROTATION  Y", DIM);
-            let forward = t.rotation.rotate_vec3(Vec3::Z);
-            let angle = forward.x.atan2(forward.z).to_degrees().round() as i32;
-            self.text(x + 145.0, 512.0, &format!("{angle}°"), INK);
-            self.button([x, 539.0, 99.0, 30.0], "- 15°", Action::Turn(-1), false);
-            self.button(
-                [x + 105.0, 539.0, 99.0, 30.0],
-                "+ 15°",
-                Action::Turn(1),
-                false,
-            );
+            self.text(x, 460.0, "ROTATION   /   15°", DIM);
+            let e = t.rotation.to_euler();
+            for (i, a) in [e.x, e.y, e.z].into_iter().enumerate() {
+                let yy = 485.0 + i as f32 * 33.0;
+                self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
+                self.rect([x + 22.0, yy, 108.0, 29.0], BG);
+                self.text(
+                    x + 32.0,
+                    yy + 5.0,
+                    &format!("{}°", a.to_degrees().round() as i32),
+                    INK,
+                );
+                self.button([x + 136.0, yy, 31.0, 29.0], "-", Action::Turn(i, -1), false);
+                self.button([x + 172.0, yy, 31.0, 29.0], "+", Action::Turn(i, 1), false);
+            }
             self.button([x, 594.0, 99.0, 32.0], "Cadrer", Action::Frame, false);
             self.button(
                 [x + 105.0, 594.0, 99.0, 32.0],
@@ -352,11 +359,37 @@ impl Ui {
         } else {
             self.text(x, 119.0, "Aucune sélection", DIM)
         }
-        self.rect([251.0, 78.0, 178.0, 29.0], BG);
-        self.text(261.0, 83.0, "3D  /  Orthographique", INK);
+        self.button(
+            [251.0, 78.0, 163.0, 31.0],
+            if app.orbit.perspective {
+                "Perspective   ▾"
+            } else {
+                "Orthographique   ▾"
+            },
+            Action::View,
+            false,
+        );
+        self.button(
+            [421.0, 78.0, 114.0, 31.0],
+            "Vol libre",
+            Action::Flight,
+            app.orbit.fly,
+        );
+        let mode = if app.orbit.fly { "Vol libre" } else { "Orbite" };
+        self.text(
+            w - 427.0,
+            83.0,
+            &format!("{mode}   /   x{:.2}", app.orbit.zoom),
+            INK,
+        );
         self.rect([0.0, h - 40.0, w, 40.0], BG);
         self.text(15.0, h - 30.0, &app.status, 0x89d7cc);
-        self.text(w-646.0,h-30.0,"Clic droit : orbite     Molette : zoom     Clic milieu : panoramique     X Y Z : glisser",DIM);
+        let help = if app.orbit.fly {
+            "Flèches / ZQSD   /   Espace / Ctrl   /   Maj accélère   /   Clic droit pour regarder"
+        } else {
+            "Clic droit pour tourner     Molette pour zoomer     Clic milieu pour déplacer"
+        };
+        self.text(w - 625.0, h - 30.0, help, DIM);
     }
 }
 
