@@ -90,6 +90,47 @@ impl Ui {
         }
     }
 
+    pub(super) fn olive_panel(
+        &mut self,
+        case: extrem_physics::bark::Case,
+        trial: Option<&extrem_physics::bark::Trial>,
+        frame: usize,
+    ) {
+        use extrem_physics::bark::{Axis, Backend, Case};
+        let (title, tint) = match case {
+            Case::Split => ("A   Fissure", 0x7dc7ff),
+            Case::Local => ("B   Extinction", 0x60debf),
+            Case::Spread => ("C   Propagation", 0xffb76a),
+            Case::Isolated => ("D   Témoin", DIM),
+        };
+        let scale = self.scale;
+        self.scale = 1.;
+        self.rects.clear();
+        self.rect([0., 408., 384., 104.], BG);
+        self.rect([0., 408., 384., 3.], tint);
+        self.text(13., 417., title, tint);
+        let seconds = (frame + 1) as f32 / 20.;
+        let kernel = Backend::Native.name();
+        self.text(219., 417., &format!("{seconds:.2} s    {kernel}"), INK);
+
+        let gap = trial.map_or(0, |t| t.tree().opening()[6]);
+        let stem = trial.map_or(0, |t| t.response(Axis::Stem).flame);
+        let east = trial.map_or(0, |t| t.response(Axis::East).flame);
+        let used = trial.map_or(0, |t| t.east_used());
+        let stats = [("Fente", gap), ("Feu tronc", stem), ("Feu est", east)];
+        for (i, (name, value)) in stats.into_iter().enumerate() {
+            let x = 13. + 122. * i as f32;
+            self.text(x, 444., &format!("{name}  {value}"), INK);
+            self.rect([x, 466., 107., 4.], BOX);
+            if value > 0 {
+                self.rect([x, 466., 107. * f32::from(value) / 255., 4.], tint);
+            }
+        }
+        let note = format!("Indices 0-255     Bois est consommé  {used}");
+        self.text(13., 481., &note, DIM);
+        self.scale = scale;
+    }
+
     fn line(&mut self, a: Vec3, b: Vec3, color: u32, width: f32) {
         let d = b - a;
         let n = d.length().ceil().clamp(1.0, 2000.0) as usize;

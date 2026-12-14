@@ -18,6 +18,9 @@ jobs:
     name: Indexed world mesh pixel qualification
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      ENCODE: ffmpeg
+      PROBE: ffprobe
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -35,7 +38,9 @@ jobs:
           cargo run --locked -p extrem_physics --example olive_replay > evidence/olive-reference.csv
           test "$(wc -l < evidence/olive-reference.csv)" = 2161
           echo '9f6b30eb5317547aacb19239ff0b9c73c7736c97a156d334ef2a1ae213f908cd  evidence/olive-reference.csv' | sha256sum --check -
-          cargo run --locked -p extrem_physics --example olive_contacts > evidence/olive-contacts.csv
+          time cargo run --locked -p extrem_physics --example olive_contacts > evidence/olive-contacts.csv 2> evidence/olive-timing.txt
+          grep -E '^(backend=|Split |Local |Spread |Isolated )' evidence/olive-timing.txt | tee evidence/olive-events.txt
+          rm evidence/olive-timing.txt
           test "$(wc -l < evidence/olive-contacts.csv)" = 1441
       - name: CPU contracts and documentation
         run: |
@@ -66,16 +71,83 @@ jobs:
           mkdir -p target/debug/Assets
           cp crates/extrem_engine/src/bin/studio/Pin.gltf target/debug/Assets/Fixture.gltf
           cargo run -p extrem_engine --bin studio --locked -- --headless evidence/studio.ppm | tee evidence/studio.txt
+      - name: Prepare video capture
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, 'Studio') || contains(github.event.pull_request.title, 'olive')
+        run: sudo apt-get install -y --no-install-recommends "$ENCODE"
       - name: Record actual Studio gameplay and check the decoded frame count
         if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, 'Studio')
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get install -y --no-install-recommends ffmpeg
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/mesh-xdg"
-          target/debug/studio --reel-rgba | ffmpeg -loglevel error -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - \
+          target/debug/studio --reel-rgba | "$ENCODE" -loglevel error -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - \
             -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p -movflags +faststart evidence/studio.mp4
-          test "$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 evidence/studio.mp4)" = 192
+          test "$("$PROBE" -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 evidence/studio.mp4)" = 192
+      - name: Record synchronized olive studies
+        if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, 'olive')
+        shell: bash
+        env:
+          SOURCE_REVISION: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/mesh-xdg"
+          temp="$RUNNER_TEMP/olive"
+          mkdir -p "$temp"
+          {
+            echo "source=$SOURCE_REVISION"
+            echo "checkout=$(git rev-parse HEAD)"
+            echo "world_hz=120 material_hz=30 film_hz=10 frames=80 duration_s=8"
+            echo "panels=split,local,spread impact_tick=192 camera_cut_tick=276"
+            echo "command=target/debug/studio --studies olive-{a,b,c}"
+          } > evidence/olive-film.txt
+          echo "case,frame,tick,step" > evidence/olive-frames.csv
+          sources=()
+          for channel in a b c; do
+            case "$channel" in
+              a) row=split ;;
+              b) row=local ;;
+              c) row=spread ;;
+            esac
+            raw="$temp/$channel.rgba"
+            log="$temp/$channel.log"
+            echo "Capturing $row"
+            target/debug/studio --studies "olive-$channel" > "$raw" 2> "$log" || { tail -n 8 "$log"; exit 1; }
+            test "$(wc -c < "$raw")" = "$((384 * 512 * 4 * 80))"
+            sed -n 's/^TRACE,//p' "$log" > "$temp/actual"
+            grep "^$row," evidence/olive-contacts.csv | sed -n '1,192p' > "$temp/expected"
+            test "$(wc -l < "$temp/actual")" = 192
+            cmp "$temp/actual" "$temp/expected"
+            sed -n 's/^FRAME,//p' "$log" > "$temp/mapping"
+            awk -F, -v name="$row" '{
+              tick = (NR - 1) * 12 + 6
+              step = tick < 192 ? 0 : int((tick - 192) / 4)
+              if ($1 != name || $2 != (NR - 1) * 2 || $3 != tick || $4 != step) exit 1
+            } END { if (NR != 80) exit 1 }' "$temp/mapping"
+            cat "$temp/mapping" >> evidence/olive-frames.csv
+            input=(-f rawvideo -pix_fmt rgba -s 384x512 -r 10 -i "$raw")
+            sources+=("${input[@]}")
+            "$ENCODE" -v error "${input[@]}" -vf crop=384:408:0:0 -f framehash -hash sha256 - |
+              awk -F, '/^0,/ {print $NF}' > "$temp/$channel.hash"
+            test "$(wc -l < "$temp/$channel.hash")" = 80
+          done
+          paste "$temp/a.hash" "$temp/b.hash" "$temp/c.hash" | awk '
+            NR <= 16 && ($1 != $2 || $1 != $3) { exit 1 }
+            NR > 16 { ab += ($1 != $2); ac += ($1 != $3); bc += ($2 != $3) }
+            END {
+              print "different_frames_ab=" ab, "ac=" ac, "bc=" bc
+              if (NR != 80 || !ab || !ac || !bc) exit 1
+            }' | tee -a evidence/olive-film.txt
+          "$ENCODE" -v error "${sources[@]}" -filter_complex 'hstack=inputs=3' -an \
+            -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p -movflags +faststart evidence/olive.mp4
+          test "$("$PROBE" -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 evidence/olive.mp4)" = 80
+          "$ENCODE" -v error -xerror -i evidence/olive.mp4 -f null -
+          sha256sum evidence/olive*.csv evidence/olive.mp4 | tee -a evidence/olive-film.txt
+          for time in 2.5 4.5 7.7; do
+            "$ENCODE" -v error -ss "$time" -i evidence/olive.mp4 -frames:v 1 -q:v 3 "evidence/olive-$time.jpg"
+            printf 'VIEW%s=' "$time"
+            "$ENCODE" -v error -i "evidence/olive-$time.jpg" -vf scale=768:-2 -c:v mjpeg -threads 1 -q:v 5 -f image2pipe - | base64 -w0
+            echo
+          done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mesh-qualification-${{ github.run_id }}-${{ github.run_attempt }}
