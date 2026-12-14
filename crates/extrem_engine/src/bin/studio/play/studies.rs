@@ -172,21 +172,26 @@ fn macro_phase(frame: usize) -> f32 {
     -(0.19 + 0.36 * t)
 }
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
+    let fire = matches!(arg.as_deref(), Some("fire" | "fire-check"));
     let close = matches!(arg.as_deref(), Some("ice" | "ice-check"));
-    let sample = matches!(arg.as_deref(), Some("check" | "ice-check"));
+    let sample = matches!(arg.as_deref(), Some("check" | "ice-check" | "fire-check"));
     let (width, height) = if close { (1280, 720) } else { (W, H) };
     if !matches!(
         arg.as_deref(),
-        None | Some("ice" | "ice-check" | "check" | "0" | "1" | "2" | "3")
+        None | Some("fire" | "fire-check" | "ice" | "ice-check" | "check" | "0" | "1" | "2" | "3")
     ) {
-        return Err("expected --studies [0|1|2|3|check|ice|ice-check]".into());
+        return Err("expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check]".into());
     }
     let mut out = std::io::stdout().lock();
     for scene in 0..4 {
+        if fire && scene > 1 {
+            continue;
+        }
+        let tree = fire && scene == 1;
         if close && scene != 1 {
             continue;
         }
-        if !close && !sample && arg.as_ref().is_some_and(|n| n != &scene.to_string()) {
+        if !fire && !close && !sample && arg.as_ref().is_some_and(|n| n != &scene.to_string()) {
             continue;
         }
         let mut app = App::new(MeshRenderer::headless(width, height)?, Demo::Workshop)?;
@@ -197,6 +202,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 Some(BodyRole::Heavy | BodyRole::Floating)
             )
         });
+        if tree {
+            for id in &app.studio.scene.roots {
+                if matches!(w.get::<BodyRole>(*id), Some(BodyRole::Hearth)) {
+                    let t = w.get_mut::<Transform>(*id).ok_or("missing fire")?;
+                    t.translation = Vec3::new(-5.3, 1.01, -1.2);
+                    t.scale = Vec3::ONE * 0.1;
+                }
+            }
+        }
         let mut keys = Input::default();
         keys.keys.press(KeyCode::F5);
         app.update_view(width, height, &keys, 0.)?;
@@ -208,17 +222,32 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             w.despawn(body.id)?;
         }
         run.avatar.show(w, false);
-        run.climate.fire = false;
-        run.climate.gas = false;
+        run.climate.fire = fire;
+        run.climate.gas = fire;
         run.climate.volumetric = false;
         run.climate.sky.fog = 0;
-        run.climate.sky.clock.set_minutes(15 * 60);
+        run.climate
+            .sky
+            .clock
+            .set_minutes(if fire { 17 * 60 + 38 } else { 15 * 60 });
+        if tree {
+            run.climate.heat = 0.;
+        }
         let hit = if scene == 3 {
             Some(Strike::new(w, &app.studio.olive)?)
         } else {
             None
         };
-        let view = if close {
+        let view = if tree {
+            let (base, h) = run.climate.tree.ok_or("olive absent")?;
+            look(base + Vec3::new(2.35, 1.48, 5.25), base + Vec3::Y * h * 0.5)
+        } else if fire {
+            let pit = run.climate.hearth;
+            look(
+                pit + Vec3::new(0.18, 0.74, 1.98),
+                pit + Vec3::new(0.18, 0.54, 0.),
+            )
+        } else if close {
             let pool = run.climate.pool.as_ref().ok_or("missing pool")?;
             let focus = pool.center - Vec3::Z * (pool.size.z * 0.32);
             look(focus + Vec3::new(0.054, 0.274, 0.282), focus)
@@ -236,15 +265,42 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             ][scene as usize];
             look(center + offset, center)
         };
-        for frame in 0..if close { 200 } else { 100 } {
+        for frame in 0..if tree {
+            240
+        } else if fire || close {
+            200
+        } else {
+            100
+        } {
             let time = frame as f32 / 20.;
-            let (wind, phase) = if close {
+            let (wind, phase) = if fire {
+                (
+                    if tree {
+                        2
+                    } else {
+                        ((time - 1.6) * 6.).clamp(0., 12.) as i32
+                    },
+                    0.,
+                )
+            } else if close {
                 (0, macro_phase(frame))
             } else {
                 settings(scene, time)
             };
             let run = app.session.as_mut().unwrap();
             run.climate.wind = wind;
+            if fire {
+                run.climate.rain = if tree || frame < 95 {
+                    0
+                } else if frame < 107 {
+                    1
+                } else if frame < 119 {
+                    2
+                } else {
+                    3
+                };
+                run.climate.fire = !tree || frame >= 15;
+            }
             for k in 0..6 {
                 if phase > 0. {
                     for j in 0..6 {
@@ -258,7 +314,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 }
                 run.update(app.engine.world_mut(), &Input::default(), STEP, false);
             }
-            let keyframes = if close {
+            let keyframes = if fire {
+                [12, 53, 95, 129, if tree { 239 } else { 195 }]
+            } else if close {
                 [0, 55, 96, 132, 199]
             } else {
                 [0, 32, 41, 74, 99]
@@ -269,7 +327,18 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             app.update_view(width, height, &Input::default(), 0.)?;
             let run = app.session.as_mut().unwrap();
             let w = app.engine.world_mut();
-            *w.get_mut::<Transform>(run.camera).unwrap() = view;
+            let shot = if tree && frame > 159 {
+                let (base, h) = run.climate.tree.ok_or("olive absent")?;
+                let x = ((time - 7.95) / 2.8).min(1.);
+                let u = x * x * (3. - 2. * x);
+                look(
+                    view.translation.lerp(base + Vec3::new(0.69, 1.14, 1.18), u),
+                    base + Vec3::Y * (0.5 * h * (1. - u) + 1.16 * u),
+                )
+            } else {
+                view
+            };
+            *w.get_mut::<Transform>(run.camera).unwrap() = shot;
             let scar = hit.as_ref().and_then(|strike| strike.pose(w, time));
             let gpu = app.engine.renderer_mut().gpu_mut();
             gpu.set_water_phase(phase)?;

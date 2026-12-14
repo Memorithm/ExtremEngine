@@ -27,7 +27,7 @@ pub struct SurfaceMark {
     pub center: [f32; 3],
     pub radius: f32,
     pub strength: f32,
-    /// Scuff, dent, fracture, soot, water, sand or stripped bark.
+    /// Scuff, dent, fracture, soot, water, sand, stripped bark or tree combustion (first slot).
     pub kind: u8,
 }
 
@@ -43,8 +43,9 @@ pub(crate) fn scene(
     }
     let mut buffer = [0; WEAR_BYTES];
     buffer[..4].copy_from_slice(&(marks.len() as u32).to_le_bytes());
-    for (out, m) in buffer[16..].chunks_exact_mut(32).zip(marks) {
-        if m.kind > 6
+    for (slot, (out, m)) in buffer[16..].chunks_exact_mut(32).zip(marks).enumerate() {
+        if m.kind > 7
+            || (m.kind == 7 && (slot != 0 || !(0.5..=12.).contains(&m.radius)))
             || !(0.0..=1.).contains(&m.strength)
             || !(0.001..=50.).contains(&m.radius)
             || !m.center.iter().all(|v| v.abs() <= 1e5)
@@ -136,12 +137,20 @@ mod tests {
             strength: 1.,
             kind: 2,
         };
+        let tree = SurfaceMark {
+            kind: 7,
+            radius: 4.8,
+            ..m
+        };
+        assert!(encode(&[tree, m]).is_ok());
+        assert!(encode(&[m, tree]).is_err());
         let all = encode(&[m; MAX_MARKS]).unwrap();
         assert_eq!(&all[16 + 32 + 20..16 + 32 + 24], &2f32.to_le_bytes());
         assert_eq!(all[0], MAX_MARKS as u8);
         assert!(encode(&[m; MAX_MARKS + 1]).is_err());
         for bad in [
             SurfaceMark { radius: 0., ..m },
+            SurfaceMark { kind: 8, ..m },
             SurfaceMark {
                 strength: f32::NAN,
                 ..m
