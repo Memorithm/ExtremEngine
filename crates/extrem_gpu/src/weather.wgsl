@@ -59,7 +59,7 @@ fn vs(@builtin(vertex_index) i:u32,@location(0) origin:vec4f,@location(1) attr:v
     var offset=right*q.x+up*q.y;
     if attr.x<0.5 {
         let drift=flow(origin.xyz)*-0.075;
-        offset=right*q.x*0.032+vec3f(drift.x,1,drift.y)*q.y;
+        offset=right*q.x*0.042+vec3f(drift.x,1,drift.y)*q.y;
     } else if attr.x<1.5 {
         offset=right*q.x+up*q.y*1.65;
     } else if attr.x>=2.5 && attr.x<3.5 {

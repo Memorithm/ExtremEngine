@@ -76,6 +76,9 @@ pub(crate) struct Climate {
     pub fire: bool,
     pub gas: bool,
     pub heat: f32,
+    fuel: Fuel,
+    open_hearth: bool,
+    pub tree: Option<(Vec3, f32)>,
     pub refraction: bool,
     pub foam: bool,
     pub turbidity: i32,
@@ -100,7 +103,44 @@ pub(crate) struct Climate {
     pub field: Vec<u8>,
     pub sprites: Vec<Particle>,
 }
+// Accelerated scene response. Moisture dries slowly, cumulative damage never heals.
+#[derive(Default)]
+struct Fuel {
+    water: f32,
+    damage: f32,
+    afterglow: f32,
+}
+impl Fuel {
+    fn advance(&mut self, heat: f32, lit: bool, rain: f32, submerged: bool, tree: bool) -> f32 {
+        if submerged {
+            self.afterglow = 0.;
+            return 0.;
+        }
+        self.water += (rain - self.water) * if rain > self.water { 0.014 } else { 0.002 };
+        let dry = (1. - self.water * 1.35).max(0.);
+        let remaining = if tree {
+            ((1. - self.damage) * 7.).clamp(0., 1.)
+        } else {
+            1.
+        };
+        let target = if lit { dry * remaining } else { 0. };
+        let q = heat + (target - heat) * (0.016 + 0.009 * rain);
+        if tree {
+            self.damage = (self.damage + q * STEP * 0.164).min(1.);
+        }
+        self.afterglow = q.max(self.afterglow * 0.993);
+        q
+    }
+}
 impl Climate {
+    pub fn tree_mark(&self) -> Option<extrem_gpu::SurfaceMark> {
+        self.tree.map(|(base, height)| extrem_gpu::SurfaceMark {
+            center: xyz(base),
+            radius: height,
+            strength: self.fuel.damage,
+            kind: 7,
+        })
+    }
     pub(super) fn new(
         pool: Option<Pool>,
         hearth: Vec3,
@@ -135,6 +175,9 @@ impl Climate {
             fire: true,
             gas: true,
             heat: 1.,
+            fuel: Fuel::default(),
+            open_hearth: false,
+            tree: None,
             refraction: true,
             foam: true,
             turbidity: 20,
@@ -293,20 +336,18 @@ impl Climate {
                 pool.center.y + pool.field.height(u, v).unwrap_or_default() > self.hearth.y
             })
         });
-        let target = if !self.fire {
+        self.open_hearth = exposed;
+        let shower = if exposed {
+            front.precipitation as f32 / 3.
+        } else {
             0.
-        } else if exposed {
-            [1., 0.92, 0.56, 0.][front.precipitation as usize]
-        } else {
-            1.
         };
-        // Rain progressively cools the fuel bed. Direct immersion quenches
-        // the source at once. Allow time for it to rekindle on emergence.
-        if submerged {
-            self.heat = 0.;
-        } else {
-            self.heat += (target - self.heat) * 0.016;
-        }
+        self.heat = self
+            .fuel
+            .advance(self.heat, self.fire, shower, submerged, self.tree.is_some());
+        let lift = self
+            .tree
+            .map_or(0., |(_, height)| height * self.fuel.damage * 0.68);
         let seconds = (tick as f32 * STEP) % 65536.;
         let eddy = Vec3::new(
             0.38 * (seconds * 4.9).sin(),
@@ -337,7 +378,7 @@ impl Climate {
             let start = Vec3::new((rng.next() - 0.5) * 0.46, 0.06, (rng.next() - 0.5) * 0.46);
             self.clouds.push(Puff {
                 body: Parcel {
-                    position: self.hearth + start,
+                    position: self.hearth + start + Vec3::Y * lift,
                     velocity: Vec3::new(
                         (rng.next() - 0.5) * 1.2,
                         1.3 + 1.6 * phase,
@@ -352,7 +393,11 @@ impl Climate {
                 kind: ParticleKind::Ember,
             });
         }
-        if self.gas && !submerged && tick.is_multiple_of(3) {
+        if self.gas
+            && !submerged
+            && (q > 0.02 || self.fuel.afterglow > 0.06)
+            && tick.is_multiple_of(3)
+        {
             let phase = rng.next();
             let start = Vec3::new(
                 (rng.next() - 0.5) * 0.27,
@@ -361,7 +406,7 @@ impl Climate {
             );
             self.clouds.push(Puff {
                 body: Parcel {
-                    position: self.hearth + start,
+                    position: self.hearth + start + Vec3::Y * lift,
                     velocity: Vec3::new(
                         (rng.next() - 0.5) * 0.63,
                         0.34 + 0.65 * q + 0.25 * phase,
@@ -411,6 +456,50 @@ impl Climate {
         }
         let front = self.front();
         let snow = self.sky.freezing();
+        // Resolve fine rain in the exposed hearth neighbourhood with a
+        // separate deterministic stream. These optical samples add no water.
+        if self.open_hearth && !snow && front.precipitation > 0 {
+            let mut rng = Noise(1731);
+            let wind = front.wind_at(self.hearth);
+            for _ in 0..(front.precipitation as usize * 190) {
+                let speed = 7. + rng.next() * 4.;
+                let age = (rng.next() + seconds * speed / 3.).fract();
+                let p = self.hearth
+                    + Vec3::new(
+                        4. * rng.next() - 2.,
+                        3. * (1. - age),
+                        3. * rng.next() - 1.85,
+                    )
+                    + wind * ((age - 0.7) * 3. / speed);
+                let radius = 0.041 + 0.045 * rng.next();
+                self.sprites.push(Particle {
+                    position: xyz(p),
+                    kind: ParticleKind::Drop,
+                    radius,
+                    phase: 0.,
+                    age,
+                    opacity: 0.55,
+                });
+                if age > 0.88
+                    && (p.x - self.hearth.x).abs() < 0.45
+                    && (p.z - self.hearth.z).abs() < 0.45
+                {
+                    let t = (age - 0.88) / 0.12;
+                    self.sprites.push(Particle {
+                        position: xyz(Vec3::new(
+                            p.x,
+                            self.hearth.y + 0.092 + 0.18 * t * (1. - t),
+                            p.z,
+                        )),
+                        kind: ParticleKind::Splash,
+                        radius: 0.017,
+                        phase: age,
+                        age: t,
+                        opacity: 0.8 * (1. - t),
+                    });
+                }
+            }
+        }
         for (p, speed) in &self.falling {
             self.sprites.push(Particle {
                 position: xyz(*p),
@@ -461,6 +550,36 @@ impl Climate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rain_soaks_fuel_then_dries_gradually() {
+        let mut f = Fuel::default();
+        let mut q = 1.;
+        for _ in 0..300 {
+            q = f.advance(q, true, 1., false, false);
+        }
+        assert!(q < 0.01 && f.water > 0.9);
+        for _ in 0..60 {
+            q = f.advance(q, true, 0., false, false);
+        }
+        assert!(q < 0.01);
+        for _ in 0..1600 {
+            q = f.advance(q, true, 0., false, false);
+        }
+        assert!(q > 0.9);
+    }
+    #[test]
+    fn tree_exhausts_fuel_without_regrowing() {
+        let mut f = Fuel::default();
+        let mut q = 1.;
+        for _ in 0..1320 {
+            let old = f.damage;
+            q = f.advance(q, true, 0., false, true);
+            assert!((old..=1.).contains(&f.damage));
+        }
+        assert!(q < 0.01 && f.damage > 0.99);
+        f.advance(q, false, 1., true, true);
+        assert!(f.damage > 0.99);
+    }
     #[test]
     fn submerged_hearth_extinguishes_and_rekindles_in_air() -> Result<()> {
         let pool = Pool {

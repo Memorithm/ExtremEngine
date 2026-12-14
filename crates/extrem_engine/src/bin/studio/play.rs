@@ -222,6 +222,7 @@ impl Session {
         let mut soils = Vec::new();
         let mut pool = None;
         let mut hearth = None;
+        let mut trees = Vec::new();
         let mut start = None;
         let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
@@ -251,6 +252,9 @@ impl Session {
                 && Arc::ptr_eq(&mesh.geometry, &studio.olive)
                 && t.rotation.rotate_vec3(Vec3::Y).y > 0.9999
             {
+                if (0.5..=12.).contains(&t.scale.y) {
+                    trees.push((t.translation - Vec3::Y * t.scale.y * 0.5, t.scale.y));
+                }
                 let radius = t.scale.x.max(t.scale.z) * 0.05;
                 b.half.x = radius;
                 b.half.z = radius;
@@ -413,7 +417,11 @@ impl Session {
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
-        let climate = Climate::new(pool, fire, &cover, pos)?;
+        let mut climate = Climate::new(pool, fire, &cover, pos)?;
+        climate.tree = trees
+            .into_iter()
+            .filter(|(p, _)| (*p - fire).length() < 0.65)
+            .min_by(|a, b| (a.0 - fire).length().total_cmp(&(b.0 - fire).length()));
         let edit = std::mem::replace(original, scene);
         Ok(Self {
             edit,
@@ -788,7 +796,12 @@ impl Session {
         weather
     }
     pub fn surface_marks(&self) -> Vec<extrem_gpu::SurfaceMark> {
-        self.airborne.marks(&self.climate, &self.impacts)
+        let mut marks = self.airborne.marks(&self.climate, &self.impacts);
+        if let Some(tree) = self.climate.tree_mark() {
+            marks.truncate(47);
+            marks.insert(0, tree);
+        }
+        marks
     }
 }
 

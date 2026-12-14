@@ -83,6 +83,20 @@ fn wind_at(p:vec3f,local_y:f32,height:f32)->vec3f{
     return vec3f(0.56+0.31*wave+0.12*flutter,0.0,0.16*wave+0.1*flutter)*bend;
 }
 
+// The same rest-space threshold controls visibility in both passes.
+fn burning_tree()->bool{
+    return frame.history.x>0u && frame.marks[0].response.y==7.;
+}
+fn consumed(center:vec3f,pos:vec3f,color:vec3f)->f32{
+    if !burning_tree(){return 0.;}
+    let m=frame.marks[0];
+    if distance(center,m.origin.xyz+vec3f(0,m.origin.w*.5,0))>.005{return 0.;}
+    let rank=pos.y+.5+.22*length(pos.xz)+.065*sin(pos.x*46.+pos.y*27.)+.037*sin(pos.z*57.);
+    let front=m.response.x*1.52-rank-.07;
+    let damage=smoothstep(-.06,.14,front);
+    return select(damage,2.+damage,color.g>color.r);
+}
+
 @vertex
 fn vs_main(
     @location(0) position: vec3<f32>,
@@ -121,6 +135,7 @@ fn vs_main(
     output.basis_z=safe_unit(c2);
     output.clip_position = frame.view_projection * world_position;
     output.color = vec4<f32>(color, 1.0) * tint;
+    if material.w==8. {output.color.a=consumed(model_3.xyz,position,color);}
     output.world_normal = normal_matrix * normal;
     output.world_position = world_position.xyz;
     output.surface = material;
@@ -141,6 +156,7 @@ struct SunVertex {
     @location(0) diffuse:vec3f,
     @location(1) normal:vec3f,
     @location(2) elevation:f32,
+    @location(3) burn:f32,
 }
 @vertex
 fn vs_sun(@location(0) position:vec3f,@location(1) color:vec3f,@location(2) normal:vec3f,
@@ -148,17 +164,18 @@ fn vs_sun(@location(0) position:vec3f,@location(1) color:vec3f,@location(2) norm
           @location(5) c:vec4f,@location(6) d:vec4f,
           @location(7) tint:vec4f,@location(8) surface:vec4f)->SunVertex{
     if surface.y==0.0 || surface.w==6.0 || surface.w==7.0{
-        return SunVertex(vec4f(0,0,2,1),vec3f(0),vec3f(0,1,0),0.0);
+        return SunVertex(vec4f(0,0,2,1),vec3f(0),vec3f(0,1,0),0.0,0.0);
     }
     var world=mat4x4f(a,b,c,d)*vec4f(position,1);
     if surface.w==8.0{world+=vec4f(wind_at(world.xyz,position.y,length(b.xyz)),0);}
     let cof=mat3x3f(cross(b.xyz,c.xyz),cross(c.xyz,a.xyz),cross(a.xyz,b.xyz));
     let n=cof*normal*sign(dot(a.xyz,cof[0]));
-    return SunVertex(frame.sun*world,tint.rgb*color*(1.0-surface.z),n,world.y);
+    return SunVertex(frame.sun*world,tint.rgb*color*(1.0-surface.z),n,world.y,select(0.,consumed(d.xyz,position,color),surface.w==8.));
 }
 fn oct_sign(v:vec2f)->vec2f{return select(vec2f(-1),vec2f(1),v>=vec2f(0));}
 @fragment
 fn fs_sun(f:SunVertex)->@location(0) vec4f{
+    if f.burn>2.8 {discard;}
     // Keep opaque depth even for surfaces that should not emit into air.
     if frame.landscape.x==0.0 || (frame.landscape.w>0.0 && f.elevation<frame.weather.w){return vec4f(0);}
     let n=safe_unit(f.normal);
@@ -648,7 +665,11 @@ fn encode_target(layer:vec4f)->vec4f {
 }
 
 fn fire_light(p:vec3f,n:vec3f)->vec3f {
-    let delta=frame.flame.xyz+vec3f(0,0.38,0)-p;
+    var delta=frame.flame.xyz+vec3f(0,0.38,0)-p;
+    if burning_tree(){
+        let m=frame.marks[0];
+        delta.y+=m.origin.w*m.response.x*.71;
+    }
     let d=dot(delta,delta);
     return vec3f(1.0,0.285,0.041)*frame.flame.w*(0.16+max(0.0,dot(n,safe_unit(delta))))/(0.18+d);
 }
@@ -661,11 +682,19 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let eye=frame.camera_position_specular.xyz;
     let ray=point-eye;
     let axis=safe_unit(ray);
-    let local=eye-frame.flame.xyz;
+    let tree=burning_tree();
+    let burn=frame.marks[0].response.x;
+    let height=frame.marks[0].origin.w;
+    let spread=select(0.,smoothstep(.17,.61,burn),tree);
+    let lift=select(0.,height*max(0.,burn-.48)*1.12,tree);
+    let local=eye-frame.flame.xyz-vec3f(0,lift,0);
     let wind=flow(frame.flame.xyz);
-    let tilt=wind*(0.105/(1.0+0.105*length(wind)));
+    let pulse=.9+.14*sin(frame.weather.x*4.1)+.09*sin(frame.weather.x*7.7);
+    let tilt=wind*(.226*pulse/(1.+.105*length(wind)))*select(1.,.34,tree);
     let size=sqrt(heat);
-    let scale=vec3f(0.55+0.45*size,0.12+0.99*size,0.55+0.45*size);
+    let breadth=.55+.45*size+spread*3.35*size;
+    let reach=select(0.,max(0.,height*min(1.02,burn*1.62)-lift)*size,tree);
+    let scale=vec3f(breadth,.12+1.24*size+reach,breadth);
     let lean=vec3f(tilt.x,0,tilt.y);
     let start=(local-lean*local.y)/scale;
     let dir=(axis-lean*axis.y)/scale;
@@ -677,7 +706,7 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let near=max(0.0,max(lo.x,max(lo.y,lo.z)));
     let far=min(length(ray),min(hi.x,min(hi.y,hi.z)));
     if far<=near {return background;}
-    let steps=clamp(ceil((far-near)*33.0),2.0,32.0);
+    let steps=clamp(ceil((far-near)*53.0),3.0,42.0);
     let ds=(far-near)/steps;
     let t=frame.weather.x;
     var trans=1.0;
@@ -689,10 +718,11 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
         if radial>0.435 {continue;}
         // Two moving projections warp the column. Finer streaks travel
         // upwards through it, breaking the luminous shell into tongues.
-        let rise=3.3*h-3.1*t;
+        let rise=(3.85+spread*2.)*h-2.8*t;
         let curl=vec2f(smooth_noise(vec2f(4.6*at.z+0.4*t,rise+at.x)),
                         smooth_noise(vec2f(4.2*at.x-0.7*t,rise+at.z+8.0)))-0.5;
-        let p=at.xz+curl*(0.066+0.28*h);
+        let ripple=vec2f(sin(11.*h-5.*t+at.z*15.),cos(13.*h-4.1*t+at.x*11.));
+        let p=at.xz+curl*(.072+.31*h)+ripple*(.011+.027*h);
         let coarse=smooth_noise(vec2f(9.0*p.x+3.1*p.y,rise*1.35-4.2*p.y));
         let fine=smooth_noise(vec2f(19.0*p.y-10.0*p.x,8.0*p.x+2.6*rise));
         let filament=smooth_noise(vec2f(27.0*p.x-4.1*p.y+2.3*coarse,4.2*rise+1.6*fine));
@@ -700,18 +730,22 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
         // and the small-scale flow tears fine ribbons off their edges.
         let fork=min(length(p-vec2f(0.107,0.038)),length(p+vec2f(0.098,0.021)));
         let width=mix(length(p),fork+0.026,smoothstep(0.12,0.61,h));
+        let fold=smooth_noise(vec2f(42.*p.x+19.*p.y+fine*4.,rise*2.7+coarse));
         let plume=0.59*coarse+0.41*fine;
-        let edge=max(0.205-length(p)-1.1*h,0.295-0.334*h-width
-                     +(plume-0.5)*(0.21+0.21*h)+(filament-0.5)*(0.043+0.083*h));
-        let fade=(1.0-smoothstep(0.32,0.43,radial))*(1.0-smoothstep(0.86,1.08,h));
-        let density=smoothstep(-0.014,0.021,edge)*fade;
+        let skirt=spread*(.135*smoothstep(.15,.55,h)-.105*(1.-smoothstep(.0,.32,h)));
+        let edge=max(0.196-length(p)-1.1*h,0.264-0.298*h-width+skirt
+                     +(plume-0.5)*(.29+.27*h)+(.70*filament+.30*fine-.5)*(.145+.12*h)+.077*(fold-.5));
+        let foot=mix(1.,smoothstep(.0,.28,h+.14*(plume-.5)-.12*radial),smoothstep(0.,.5,lift));
+        let fade=foot*(1.0-smoothstep(0.32,0.43,radial))*(1.0-smoothstep(0.86,1.08,h));
+        let sheet=.13+.87*smoothstep(.18,.79,.52*filament+.24*fine+.24*fold);
+        let density=smoothstep(-.011,.019,edge)*fade*sheet;
         if density<0.001 {continue;}
         let coal=1.0-smoothstep(0.0,0.18,h);
         let core=clamp(0.14+3.9*edge-0.28*h+0.42*(fine-0.5)
                        +0.22*(filament-0.5)+0.17*coal,0.0,1.0);
-        let amber=mix(vec3f(1.85,0.069,0.001),vec3f(2.8,0.68,0.018),smoothstep(0.0,0.45,core));
-        let emission=mix(amber,vec3f(3.3,1.84,0.47),smoothstep(0.31,0.95,core));
-        let absorb=1.0-exp(-density*ds*7.4);
+        let amber=mix(vec3f(2.15,.048,.001),vec3f(4.3,.77,.013),smoothstep(0.0,0.45,core));
+        let emission=mix(amber,vec3f(5.2,2.4,.51),smoothstep(0.31,0.95,core));
+        let absorb=1.0-exp(-density*ds*7.5/breadth);
         light+=trans*absorb*emission*(0.4+0.72*heat);
         trans*=1.0-absorb;
         if trans<0.012 {break;}
@@ -1123,9 +1157,9 @@ fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{
         let m=frame.marks[i];
         let delta=p-m.origin.xyz;
         let kind=m.response.y;
-        if kind==6. {continue;}
+        if kind>=6. {continue;}
         let soot=kind==3.0;
-        if abs(delta.y)>select(0.018,0.42,soot) || (soot && delta.y>0.02){continue;}
+        if abs(delta.y)>select(0.018,0.42,soot) || (soot && delta.y>0.105){continue;}
         let q=delta.xz/m.origin.w;
         let d2=dot(q,q);
         if d2>=1.0 {continue;}
@@ -1272,7 +1306,14 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
         let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
         let light_leaf=fill+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
-        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*0.096);
+        let damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
+        let fissure=smooth_noise(p.xy*vec2f(67.,10.)+p.zy*vec2f(61.,3.));
+        let flake=smooth_noise(p.xy*98.+p.zy*84.);
+        let charred=vec3f(.019,.017,.016)*(.24+1.9*flake)+vec3f(.23,.22,.21)*smoothstep(.57,.91,fissure);
+        let dead=mix(albedo,vec3f(.33,.096,.014),smoothstep(.0,.31,damage));
+        albedo=mix(dead,charred,smoothstep(.2,.82,damage));
+        let ember=vec3f(1.28,.116,.005)*sqrt(frame.flame.w)*damage*(1.-smoothstep(.16,.32,fissure))*(.25+flake);
+        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember);
     }
     let finish=pattern(uv,footprint,mode,input.surface.z,input.color.rgb);
     var micro=clamp(input.surface.y+finish.rough_delta,0.08,1.0);
@@ -1378,6 +1419,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     // Take derivatives in uniform control flow, ahead of any discard.
     let span=fwidth(input.local)*input.surface.x;
+    if input.surface.w==8. && input.color.a>2.8 {discard;}
     if frame.options.w<0.0 {
         if input.surface.w==6.0 || input.surface.w==7.0 { discard; }
         let uv=water_uv(pool_uv(input.world_position.xz));

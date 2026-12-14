@@ -176,3 +176,19 @@ cargo run --locked -p extrem_engine --bin studio -- --studies ice | ffmpeg -f ra
 ```
 
 Le shader WGSL détermine en coordonnées du monde un ordre de solidification autour de germes fixes. Les branches, les interfaces entre grains et les inclusions d’air modulent les normales, la transmission et la lumière réfléchie. La transition atténue les rides selon la couverture de glace. Le temps est un paramètre artistique sans correspondance en secondes de refroidissement réel. La glace est un effet de surface sans épaisseur mécanique. FFmpeg ne fait que convertir le format de pixels et encoder les images.
+
+### Feu, rafales et averse
+
+Le mode `--studies fire` produit 440 images RGBA de 960 × 540 à lire à 20 images/s. Le moteur rend les deux plans sans incrustation. Pour reproduire la capture sous Bash avec FFmpeg et un adaptateur WGPU disponible, exécuter depuis la racine du dépôt
+
+```bash
+set -o pipefail
+cargo run --locked -p extrem_engine --bin studio -- --studies fire | ffmpeg -f rawvideo -pix_fmt rgba -s 960x540 -r 20 -i - -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart feu.mp4
+```
+
+- **De 0 à 10 s**, le vent local monte de 0 à 6 m/s. La pluie commence à 4,75 s et atteint le niveau maximal à 5,95 s. L’exposition à l’averse augmente l’humidité du foyer. Le séchage est plus lent que le mouillage. Les gouttelettes fines près du foyer complètent le champ de pluie sans ajouter de masse ni refroidir le foyer une deuxième fois.
+- **De 10 à 22 s**, le foyer se trouve au pied de l’olivier de l’atelier. L’énergie visuelle du feu accumulée au fil des pas de simulation pilote la progression du front, l’épuisement du combustible et la perte des feuilles. La caméra s’approche du tronc après le passage des flammes. Le contrôle `fire-check` remplace `fire` pour produire les images 12, 53, 95, 129 et 195 du premier plan, puis 12, 53, 95, 129 et 239 du second.
+
+En mode jeu, le foyer sélectionne au démarrage l’olivier fixe vertical le plus proche dont la racine se situe à moins de 65 cm du point de chauffe et dont la hauteur est comprise entre 0,5 et 12 m. La première marque de surface est alors réservée à cet arbre. Les feuilles consumées sont masquées dans les passes de couleur et d’ombre. Les dégâts persistent jusqu’à l’arrêt du jeu. Le retour à l’éditeur restaure la scène initiale.
+
+Ce modèle visuel accéléré ne prédit ni une durée réelle de combustion, ni la résistance mécanique du tronc. La propagation entre arbres et la chute des branches ne sont pas simulées.
