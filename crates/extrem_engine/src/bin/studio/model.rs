@@ -161,6 +161,65 @@ pub fn lagoon(world: &mut World) -> Result<Scene> {
     Ok(scene)
 }
 
+/// Rain courtyard. The terrace shares the pool's mean elevation for
+/// planar reflections. The canopy and bench are editable ordinary solids.
+pub fn courtyard(world: &mut World) -> Result<Scene> {
+    let mut scene = pavilion(world)?;
+    let mut add = |m: usize, [x, y, z]: [f32; 3], [w, h, d]: [f32; 3]| -> Result<Entity> {
+        let name = format!("{} {:02}", MATERIALS[m].0, scene.roots.len() + 1);
+        let id = scene.spawn_entity(
+            world,
+            name,
+            Transform {
+                translation: Vec3::new(x, y, z),
+                scale: Vec3::new(w, h, d),
+                ..Transform::IDENTITY
+            },
+        )?;
+        if m == 0 {
+            world.insert(
+                id,
+                Appearance::Surface(Finish {
+                    rgb: [111, 126, 139],
+                    roughness: 67,
+                    repeat: 12,
+                    ..lighting::preset(0)
+                }),
+            )?;
+        }
+        Ok(id)
+    };
+    add(0, [0., 0.135, 8.25], [13., 0.3, 8.])?;
+    add(1, [-4.12, 3.23, 7.15], [4.14, 0.17, 4.7])?;
+    add(3, [-4.12, 3.11, 7.15], [3.99, 0.07, 4.55])?;
+    for x in [-5.87, -2.36] {
+        for z in [5.12, 9.18] {
+            add(1, [x, 1.715, z], [0.12, 2.86, 0.12])?;
+        }
+    }
+    for i in 0..15 {
+        add(3, [-5.87, 1.68, 5.3 + i as f32 * 0.26], [0.19, 2.79, 0.08])?;
+    }
+    for z in [6.18, 8.12] {
+        add(1, [-5.18, 0.4875, z], [0.48, 0.405, 0.09])?;
+    }
+    for x in [-5.41, -5.24, -5.07, -4.9] {
+        add(3, [x, 0.73, 7.15], [0.15, 0.08, 2.54])?;
+    }
+    for (x, z, h) in [(4.66, 6.45, 4.65), (5.5, 9.28, 3.65), (-5.3, 10.96, 3.2)] {
+        add(0, [x, 0.55, z], [1.3, 0.53, 1.3])?;
+        add(6, [x, 0.82, z], [1.14, 0.04, 1.14])?;
+        add(
+            olive::INDEX,
+            [x, 0.84 + 0.5 * h, z],
+            [0.82 * h, h, 0.82 * h],
+        )?;
+    }
+    let start = add(1, [-0.13, 0.29, 7.55], [0.3, 0.04, 0.3])?;
+    world.insert(start, BodyRole::Start)?;
+    Ok(scene)
+}
+
 pub fn save(app: &Studio, world: &World) -> Result<String> {
     let dir = &app.dir;
     let data = lighting::encode(app, world)?;

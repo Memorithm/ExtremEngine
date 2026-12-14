@@ -4,11 +4,21 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
-## Extrem Studio 8 · paysage, éclairage indirect et nage
+## Extrem Studio 9 · pluie, abris et reflets sur la terrasse
 
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio
 ```
+
+### Marcher sous la pluie
+
+```sh
+cargo run --release --locked -p extrem_engine --bin studio -- --averse
+```
+
+1. Lancez **Jouer** avec F5 et attendez trois secondes. La terrasse reflète le personnage, les arbres et le pavillon. La couche d’eau affichée sous **Sol mouillé** est une estimation de la simulation.
+2. Marchez vers la gauche pendant une seconde. Le toit abrite la même dalle. Revenez vers la droite puis appuyez sur **P**. Comparez les dalles en activant et désactivant **Sol mouillé**. La commande conserve l’eau accumulée.
+3. Reprenez avec **P** puis sélectionnez **Ciel dégagé**. Le vent accélère le séchage. La commande **Reflets** agit aussi sur les dalles à hauteur du bassin. Échap rend la terrasse à l’éditeur. Le toit, le banc et les jardinières sont modifiables.
 
 ### Explorer le bassin profond
 
@@ -34,7 +44,7 @@ Le premier volume fixe visible, non tourné, portant le motif **Eau** et mesuran
 1. Sélectionnez un objet et ouvrez **Aspect** dans le panneau de droite. Réglez la teinte RVB, la rugosité, la proportion de métal et la répétition du motif. Le verre et l’eau sont opaques dans la vue d’édition.
 2. **Motif** propose une surface unie, du bois, des dalles, de la pierre et de l’eau. Pour utiliser **BMP**, placez une image dans `Assets/Albedo.bmp` auprès de l’exécutable avant de sélectionner ce motif. Utilisez un BMP RVB 24 bits non compressé, DIB de 40 octets, lignes du bas vers le haut, au plus 1024 × 1024 et 4 Mio. Les objets BMP partagent cette image et conservent leur teinte. Pour ajouter un relief, placez aussi `Assets/Relief.bmp` aux mêmes dimensions avant la première sélection. Le rouge et le vert représentent les normales locales X et Y centrées sur 128. Le bleu multiplie la rugosité. Un pixel RVB (128, 128, 255) est neutre. Relancez Studio pour changer de fichier. Les textures intégrées aux modèles restent hors périmètre.
 3. Dans **Soleil**, changez l’azimut, la hauteur, l’intensité, la lumière ambiante et les ombres de toute la scène. Les modifications passent par l’historique. **Objet** revient aux transformations.
-4. Studio 8 vérifie les empreintes des cartes utilisées à la sauvegarde et au chargement. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les scènes de Studio 4 à 7 conservent leurs matériaux et ignorent le nouveau fichier de relief. Les nouvelles sauvegardes demandent Studio 8.
+4. Studio 9 vérifie les empreintes des cartes utilisées à la sauvegarde et au chargement. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les scènes de Studio 4 à 7 conservent leurs matériaux et ignorent le nouveau fichier de relief. Studio 9 conserve le format de sauvegarde de Studio 8.
 
 ### Importer un modèle
 
@@ -55,7 +65,7 @@ Les sept premiers boutons de couleur créent des cubes au centre de la vue. Le h
 
 **Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra et la grille sont propres à la vue.
 
-Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les captures sont `studio.ppm`, `studio.play.ppm` et `studio.dive.ppm`. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
+Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les captures sont `studio.ppm`, `studio.play.ppm`, `studio.rain.ppm` et `studio.dive.ppm`. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
 
 ```sh
 git clone --branch main https://github.com/Memorithm/ExtremEngine.git

@@ -1,6 +1,11 @@
 //! Retained planar reflection and volume resources. The reflection pass
 //! binds a separate placeholder so it can never sample its own attachment.
 use super::{DEPTH_FORMAT, FRAME_UNIFORM_BYTES, target};
+pub(super) const FILM: wgpu::Extent3d = wgpu::Extent3d {
+    width: 128,
+    height: 128,
+    depth_or_array_layers: 1,
+};
 pub(super) const VOLUME: wgpu::Extent3d = wgpu::Extent3d {
     width: 48,
     height: 40,
@@ -19,6 +24,8 @@ pub(super) struct Mirror {
     pub blank: Target,
     pub current: Option<Target>,
     pub volume: wgpu::Texture,
+    pub film: wgpu::Texture,
+    pub mapping: Option<[f32; 3]>,
     pub active: bool,
     pub wet: f32,
     pub enabled: bool,
@@ -30,6 +37,7 @@ impl Target {
         format: wgpu::TextureFormat,
         size: (u32, u32),
         volume: &wgpu::Texture,
+        film: &wgpu::Texture,
     ) -> Self {
         let view = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -56,6 +64,7 @@ impl Target {
             ..Default::default()
         });
         let field = volume.create_view(&Default::default());
+        let rain = film.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Environment textures"),
             layout: &pipeline.get_bind_group_layout(2),
@@ -71,6 +80,10 @@ impl Target {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&field),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&rain),
                 },
             ],
         });
@@ -112,13 +125,25 @@ impl Mirror {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let blank = Target::new(device, pipeline, format, (1, 1), &volume);
+        let film = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Rain height, film depth and ripple age"),
+            size: FILM,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let blank = Target::new(device, pipeline, format, (1, 1), &volume, &film);
         Self {
             camera,
             bind,
             blank,
             current: None,
             volume,
+            film,
+            mapping: None,
             active: false,
             wet: 0.,
             enabled: true,
@@ -133,7 +158,14 @@ impl Mirror {
     ) {
         let size = (extent.0.div_ceil(2), extent.1.div_ceil(2));
         if self.current.as_ref().is_none_or(|t| t.size != size) {
-            self.current = Some(Target::new(device, pipeline, format, size, &self.volume));
+            self.current = Some(Target::new(
+                device,
+                pipeline,
+                format,
+                size,
+                &self.volume,
+                &self.film,
+            ));
         }
     }
 }

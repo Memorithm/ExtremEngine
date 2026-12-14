@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 288;
+const FRAME_UNIFORM_BYTES: usize = 304;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -379,6 +379,7 @@ impl MeshRenderer {
         if weather.is_none() {
             self.mirror.active = false;
             self.mirror.wet = 0.;
+            self.mirror.mapping = None;
             self.mirror.current = None;
             self.optics.current = None;
         }
@@ -402,6 +403,38 @@ impl MeshRenderer {
         if !refraction {
             self.optics.current = None;
         }
+        Ok(())
+    }
+    /// Optional 128² RGBA8 film. RG encodes unsigned height in 1/128 m
+    /// (high byte first), B stores depth up to 1 mm and A the impact envelope.
+    /// Mapping is [origin X, origin Z, metres per texel]. Empty disables it.
+    pub fn set_rain_film(&mut self, mapping: [f32; 3], field: &[u8]) -> Result<(), MeshError> {
+        if field.is_empty() {
+            self.mirror.mapping = None;
+            return Ok(());
+        }
+        let extent = reflection::FILM;
+        if field.len() != (extent.width * extent.height * 4) as usize {
+            return Err(MeshError::Capacity);
+        }
+        if !((1.0 / 128.0)..=8.0).contains(&mapping[2])
+            || mapping[..2]
+                .iter()
+                .any(|x| !x.is_finite() || x.abs() > 4096.)
+        {
+            return Err(MeshError::InvalidMatrix);
+        }
+        self.context.queue().write_texture(
+            self.mirror.film.as_image_copy(),
+            field,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent.width * 4),
+                rows_per_image: Some(extent.height),
+            },
+            extent,
+        );
+        self.mirror.mapping = Some(mapping);
         Ok(())
     }
     /// One horizontal pool, accumulated surface wetness, and an optional
@@ -713,6 +746,14 @@ impl MeshRenderer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         if let Some(w) = self.weather {
+            if let Some([x, z, cell]) = self.mirror.mapping {
+                for (dst, n) in frame_bytes[288..]
+                    .chunks_exact_mut(4)
+                    .zip([x, z, 1. / cell, 1.])
+                {
+                    dst.copy_from_slice(&n.to_le_bytes());
+                }
+            }
             let scene = [
                 self.width as f32,
                 self.height as f32,

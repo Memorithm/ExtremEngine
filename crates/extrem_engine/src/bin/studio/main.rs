@@ -524,7 +524,15 @@ impl Studio {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Demo {
+    Pavilion,
+    Lagoon,
+    Courtyard,
+}
+
 struct App {
+    demo: Demo,
     session: Option<play::Session>,
     engine: Engine<WgpuMeshRenderer>,
     studio: Studio,
@@ -534,26 +542,32 @@ struct App {
     last_frame: std::time::Instant,
 }
 impl App {
-    fn new(mut gpu: MeshRenderer, lagoon: bool) -> Result<Self> {
+    fn new(mut gpu: MeshRenderer, demo: Demo) -> Result<Self> {
         gpu.set_background([0.11, 0.15, 0.21])?;
         let mut engine =
             Engine::with_mesh_renderer(WgpuMeshRenderer::new(gpu), EngineConfig::default());
         let w = engine.world_mut();
-        let scene = if lagoon {
-            model::lagoon(w)?
-        } else {
-            model::pavilion(w)?
+        let scene = match demo {
+            Demo::Lagoon => model::lagoon(w)?,
+            Demo::Courtyard => model::courtyard(w)?,
+            Demo::Pavilion => model::pavilion(w)?,
         };
         let dir = std::env::current_exe()?
             .parent()
             .ok_or("dossier")?
             .join("Scenes");
         let mut studio = Studio::install(w, scene, dir)?;
-        if lagoon {
+        if demo == Demo::Lagoon {
             studio.orbit.center.y += 2.4;
             studio.status = "Lagon   /   F5 puis avancez dans le bassin et maintenez Ctrl".into();
         }
+        if demo == Demo::Courtyard {
+            studio.orbit.center.z = 3.35;
+            studio.orbit.zoom = 0.68;
+            studio.status = "Averse   /   F5 puis flèche gauche pour rejoindre l'abri".into();
+        }
         Ok(Self {
+            demo,
             engine,
             studio,
             session: None,
@@ -642,7 +656,10 @@ impl App {
         if start {
             self.studio.sync_lighting(world)?;
             match play::Session::start(&self.studio, world) {
-                Ok(run) => {
+                Ok(mut run) => {
+                    if self.demo == Demo::Courtyard {
+                        run.courtyard();
+                    }
                     self.studio.pending = None;
                     self.studio.confirm = None;
                     self.session = Some(run);
@@ -695,9 +712,14 @@ impl App {
             )?;
             gpu.set_environment(
                 run.climate.reflections,
-                run.climate.wetness,
+                if run.climate.show_film {
+                    run.climate.wetness
+                } else {
+                    0.
+                },
                 &run.climate.gas_field,
             )?;
+            gpu.set_rain_film(run.climate.film.mapping(), &run.climate.surface_map)?;
             gpu.set_weather(Some(weather), &run.climate.field, &run.climate.sprites)?;
             gpu.set_overlay(&self.ui.rects)?;
             return Ok(());
@@ -919,6 +941,7 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
             .count()
     };
     for (x, y, index, label) in [
+        (104., 609., 13, "rain film"),
         (80., 520., 11, "diffuse bounce"),
         (175., 520., 12, "wind deformation"),
         (1252., 585., 6, "mirror"),
@@ -930,7 +953,7 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
         click(app, x, y, Action::Weather(index, 1))?;
         let alt = get(app)?;
         let changes = changed(&frozen, &alt);
-        println!("Studio 8: {label} changes {changes} scene pixels");
+        println!("Studio 9: {label} changes {changes} scene pixels");
         assert!(changes > 200, "{label} had no visible effect");
         if index == 10 {
             click(app, 162., 399., Action::Weather(10, -1))?;
@@ -1000,7 +1023,7 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
     Ok(())
 }
 fn verify_lagoon(path: &str) -> Result<()> {
-    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, true)?;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Lagoon)?;
     let mut start = Input::default();
     start.keys.press(KeyCode::F5);
     app.advance(WIDTH, HEIGHT, &start, 0.)?;
@@ -1057,9 +1080,101 @@ fn verify_lagoon(path: &str) -> Result<()> {
     );
     Ok(())
 }
+fn verify_courtyard(path: &str) -> Result<()> {
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Courtyard)?;
+    let mut start = Input::default();
+    start.keys.press(KeyCode::F5);
+    app.advance(WIDTH, HEIGHT, &start, 0.)?;
+    let input = Input::default();
+    let run = app.session.as_mut().ok_or("courtyard session absent")?;
+    for _ in 0..360 {
+        run.update(
+            app.engine.world_mut(),
+            &input,
+            extrem_physics::environment::STEP,
+            false,
+        );
+    }
+    assert!(run.grounded && !run.climate.sheltered && run.climate.underfoot > 0.5);
+    let at_start = run.climate.underfoot;
+    app.advance(WIDTH, HEIGHT, &input, 0.)?;
+    let get = |app: &App| app.engine.renderer().gpu().read_rgba();
+    let wet = get(&app)?;
+    let gpu = app.engine.renderer_mut().gpu_mut();
+    assert!(matches!(
+        gpu.set_rain_film([0., 0., 1.], &[0; 4]),
+        Err(extrem_gpu::MeshError::Capacity)
+    ));
+    assert!(matches!(
+        gpu.set_rain_film([0., 0., f32::NAN], &vec![0; 128 * 128 * 4]),
+        Err(extrem_gpu::MeshError::InvalidMatrix)
+    ));
+    let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    for px in wet.chunks_exact(4) {
+        ppm.extend_from_slice(&px[..3]);
+    }
+    std::fs::write(std::path::Path::new(path).with_extension("rain.ppm"), ppm)?;
+    let run = app.session.as_mut().unwrap();
+    run.control(Action::Pause);
+    run.control(Action::Weather(13, 1));
+    app.advance(WIDTH, HEIGHT, &input, 0.)?;
+    let dry = get(&app)?;
+    // Probe the same slab on each side of the canopy, at identical time.
+    let world = app.engine.world();
+    let (id, cam) = world.iter::<Camera>().find(|(_, c)| c.active).unwrap();
+    let vp = cam.view_projection(
+        *world.get::<Transform>(id).unwrap(),
+        WIDTH as f32 / HEIGHT as f32,
+    );
+    let probe = |x: f32| {
+        let p = vp.transform_point3(Vec3::new(x, 0.285, 7.55));
+        let x = ((p.x + 1.) * WIDTH as f32 * 0.5) as usize;
+        let y = ((1. - p.y) * HEIGHT as f32 * 0.5) as usize;
+        assert!(
+            (260..1180).contains(&x) && (85..825).contains(&y),
+            "probe {x} {y}"
+        );
+        (y - 12..=y + 12)
+            .map(|row| {
+                (x - 12..=x + 12)
+                    .filter(|col| {
+                        let at = 4 * (row * WIDTH as usize + col);
+                        wet[at..at + 3] != dry[at..at + 3]
+                    })
+                    .count()
+            })
+            .sum::<usize>()
+    };
+    let covered = probe(-2.39);
+    let exposed = probe(1.3);
+    println!(
+        "Studio 9: {exposed}/625 changed pixels outdoors, {covered}/625 under canopy, {at_start:.3} mm at start"
+    );
+    assert!(exposed > 550 && covered == 0);
+    let run = app.session.as_mut().unwrap();
+    run.control(Action::Weather(13, 1));
+    run.control(Action::Pause);
+    app.advance(WIDTH, HEIGHT, &input, 0.)?;
+    assert!(wet == get(&app)?);
+    let mut left = Input::default();
+    left.keys.press(KeyCode::ArrowLeft);
+    let run = app.session.as_mut().unwrap();
+    for _ in 0..120 {
+        run.update(
+            app.engine.world_mut(),
+            &left,
+            extrem_physics::environment::STEP,
+            false,
+        );
+    }
+    assert!(run.grounded && run.climate.sheltered && run.climate.underfoot == 0.);
+    Ok(())
+}
+
 fn capture(path: String) -> Result<()> {
+    verify_courtyard(&path)?;
     verify_lagoon(&path)?;
-    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, false)?;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Pavilion)?;
     let mut input = Input::default();
     app.frame(WIDTH, HEIGHT, &input)?;
     let pixels = app.engine.renderer().gpu().read_rgba()?;
@@ -1168,9 +1283,9 @@ fn capture(path: String) -> Result<()> {
 }
 // Stream frames directly so the qualification runner needs no temporary
 // raw video file. This exercises the same input and rendering paths as F5.
-fn reel() -> Result<()> {
+fn lagoon_reel() -> Result<()> {
     use std::io::Write;
-    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, true)?;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Lagoon)?;
     let mut pipe = std::io::stdout().lock();
     for frame in 0..192 {
         let mut input = Input::default();
@@ -1208,19 +1323,62 @@ fn reel() -> Result<()> {
     assert!(app.session.is_none());
     Ok(())
 }
+// The rain, camera and play controls follow the normal user input path.
+// The two surface comparisons are made at exactly the same simulation tick.
+fn courtyard_reel() -> Result<()> {
+    use std::io::Write;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Courtyard)?;
+    let mut pipe = std::io::stdout().lock();
+    for frame in 0..192 {
+        let mut input = Input::default();
+        match frame {
+            0 => input.keys.press(KeyCode::F5),
+            42..=66 => input.keys.press(KeyCode::ArrowLeft),
+            81..=105 => input.keys.press(KeyCode::ArrowRight),
+            111 | 151 => input.keys.press(KeyCode::P),
+            116 | 135 => {
+                input.mouse.position = (104., 609.);
+                input.mouse_buttons.press(MouseButton::Left);
+            }
+            153..=191 => {
+                input.mouse_buttons.press(MouseButton::Right);
+                let t = (frame - 153) as f32 / 38.;
+                let ease = (t * std::f32::consts::PI).sin();
+                input.mouse.delta = (2.7 * ease, -0.73 * ease);
+            }
+            _ => {}
+        }
+        app.advance(WIDTH, HEIGHT, &input, 1. / 24.)?;
+        let run = app.session.as_ref().unwrap();
+        if frame == 76 {
+            assert!(run.climate.sheltered);
+        }
+        if frame == 124 {
+            assert!(run.paused && !run.climate.show_film);
+        }
+        if frame == 145 {
+            assert!(run.paused && run.climate.show_film && !run.climate.sheltered);
+        }
+        pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
-    let lagoon = mode.as_deref() == Some("--lagon");
-    match mode.as_deref() {
+    let demo = match mode.as_deref() {
+        Some("--lagon") => Demo::Lagoon,
+        Some("--averse") => Demo::Courtyard,
         Some("--headless") => return capture(args.next().ok_or("missing path")?),
-        Some("--reel-rgba") => return reel(),
-        _ => {}
-    }
+        Some("--reel-rgba") => return courtyard_reel(),
+        Some("--reel-lagon-rgba") => return lagoon_reel(),
+        _ => Demo::Pavilion,
+    };
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 8   /   Éditeur 3D".into(),
+            title: "Extrem Studio 9   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
@@ -1240,7 +1398,7 @@ fn main() -> Result<()> {
             if app.is_none() {
                 app = Some(App::new(
                     MeshRenderer::for_surface(Arc::clone(window), s.width, s.height)?,
-                    lagoon,
+                    demo,
                 )?)
             }
             app.as_mut().unwrap().frame(s.width, s.height, input)

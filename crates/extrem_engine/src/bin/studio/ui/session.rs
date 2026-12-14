@@ -33,7 +33,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO  8", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO  9", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -176,6 +176,23 @@ impl Ui {
                 Action::Weather(12, 1),
                 s.sway,
             );
+            let y = y + 108.;
+            self.glass([20., y, 216., 90.]);
+            self.rect([20., y, 216., 2.], SKY);
+            self.button(
+                [36., y + 14., 184., 32.],
+                "Sol mouillé",
+                Action::Weather(13, 1),
+                climate.show_film,
+            );
+            let surface = if !s.grounded || s.swimming {
+                "Hors sol".into()
+            } else if climate.sheltered {
+                "Sol à l'abri".into()
+            } else {
+                format!("Au sol    {:.2} mm", climate.underfoot)
+            };
+            self.text(37., y + 56., &surface, INK);
             let x = w - 244.;
             self.glass([x, 83., 224., 590.]);
             self.rect([x, 83., 224., 2.], SKY);
@@ -263,7 +280,7 @@ impl Ui {
             self.text(
                 x,
                 619.,
-                &format!("Humidité    {:.0} %", climate.wetness * 100.),
+                &format!("Humidité ext.   {:.0} %", climate.wetness * 100.),
                 DIM,
             );
             self.meter(x, 645., climate.wetness, SKY);
