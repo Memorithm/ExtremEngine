@@ -734,6 +734,7 @@ impl App {
                 },
                 action == Action::NextFrame,
             );
+            run.extract_wood(world, &self.studio.olive)?;
             let weather = run.weather(world);
             let contacts = run.contacts(world);
             self.ui.simulation(run, size, p);

@@ -262,6 +262,70 @@ impl Tree {
     }
 }
 
+// The first eleven 24-sided rings belong to the trunk. Split the front seam,
+// sharing the two lips with the bark, and bridge them via a recessed heart.
+// Rebuild only during extraction, always from the intact mesh.
+pub(super) fn cleave(rest: &MeshData, gaps: &[u8; 32]) -> Result<Arc<MeshData>> {
+    const SIDES: usize = 24;
+    const SEAM: usize = 17;
+    const RINGS: usize = 11;
+    let mut vertices = rest.vertices().to_vec();
+    let mut normals = rest.normals().to_vec();
+    let mut indices = rest.indices().to_vec();
+    let extra = vertices.len() as u32;
+    for ring in 0..RINGS {
+        let k = ring * SIDES + SEAM;
+        let mut right = vertices[k];
+        let [x, y, z] = right.position;
+        let sample = ((y + 0.5) * 31.).round().clamp(0., 31.) as usize;
+        let taper = if ring == 0 || ring == RINGS - 1 {
+            0.
+        } else {
+            1.
+        };
+        let width = f32::from(gaps[sample]) * taper / 255.;
+        let jitter = [0.82, 1., 0.77, 0.94][ring % 4];
+        let offset = 0.018 * width * jitter;
+        // Move neighbours with each lip to preserve the winding of the flutes.
+        for d in 1..=4 {
+            let dx = offset * (5 - d) as f32 * 0.2;
+            vertices[k - d].position[0] -= dx;
+            vertices[k + d].position[0] += dx;
+        }
+        vertices[k].position[0] -= offset;
+        right.position[0] += offset;
+        let mut core = right;
+        core.position = [x, y, z - width * 0.037];
+        core.color = [0.026, 0.012, 0.005];
+        let pale = [0.81 * jitter, 0.49 * jitter, 0.21 * jitter];
+        let mut left_face = vertices[k];
+        left_face.color = pale;
+        let mut right_face = right;
+        right_face.color = pale;
+        vertices.extend([right, left_face, core, right_face]);
+        normals.extend([
+            normals[k],
+            [0.88, 0., 0.47],
+            [0., 0., 1.],
+            [-0.88, 0., 0.47],
+        ]);
+        if ring == 0 {
+            continue;
+        }
+        // Only the quad immediately to the right references the duplicated lip.
+        let q = ((ring - 1) * SIDES + SEAM) * 6;
+        let end = extra + 4 * ring as u32;
+        indices[q] = end - 4;
+        indices[q + 3] = end - 4;
+        indices[q + 5] = end;
+        for side in [1, 2] {
+            let a = end + side;
+            indices.extend([a - 4, a - 3, a + 1, a - 4, a + 1, a]);
+        }
+    }
+    Ok(MeshData::new_with_normals(vertices, normals, indices)?)
+}
+
 pub fn mesh() -> Result<Arc<MeshData>> {
     let mut t = Tree {
         seed: 84361,
@@ -309,6 +373,22 @@ mod tests {
                 assert!(x * x + z * z < reach * reach);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn split_exposes_two_faces_without_moving_roots_or_crown() -> Result<()> {
+        let rest = mesh()?;
+        let split = cleave(&rest, &[255; 32])?;
+        assert_eq!(&rest.vertices()[..24], &split.vertices()[..24]);
+        let n = rest.vertices().len();
+        assert_eq!(&rest.vertices()[264..], &split.vertices()[264..n]);
+        assert_eq!(split.indices().len(), rest.indices().len() + 120);
+        let left = split.vertices()[5 * 24 + 17].position;
+        let right = split.vertices()[n + 20].position;
+        let core = split.vertices()[n + 22].position;
+        assert!(right[0] - left[0] > 0.02 && core[2] < left[2]);
+        assert_eq!(split.indices()[(4 * 24 + 17) * 6 + 5], (n + 20) as u32);
         Ok(())
     }
 

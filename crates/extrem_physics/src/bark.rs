@@ -4,6 +4,9 @@
 pub use extrem_kernels::Backend;
 use extrem_kernels::{Line, N};
 
+mod olive;
+pub use olive::{Axis, Balance, Olive};
+
 pub const CONTACT: usize = 21;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tissue {
@@ -77,6 +80,11 @@ impl Bark {
     /// Mechanical scarring is persistent. Extra heating is a scenario input
     /// independent of the visual return strokes. A repeat strike preserves damage.
     pub fn strike(&mut self, continuing: u8) {
+        self.deposit(continuing);
+    }
+
+    fn deposit(&mut self, continuing: u8) -> Balance {
+        let mut budget = Balance::default();
         self.struck = true;
         for i in 0..=CONTACT {
             let contact = match CONTACT - i {
@@ -92,8 +100,12 @@ impl Bark {
                 21
             };
             let dose = contact + local * u16::from(continuing);
-            self.heat.0[i] = self.heat.0[i].saturating_add(dose);
+            let h = &mut self.heat.0[i];
+            budget.input += u32::from(dose);
+            budget.clipped += u32::from(dose.saturating_sub(u16::MAX - *h));
+            *h = h.saturating_add(dose);
         }
+        budget
     }
 
     /// Rain enters from outside. Drying consumes heat before fuel can react.
@@ -102,6 +114,18 @@ impl Bark {
         if !self.struck {
             return;
         }
+        self.advance(rain, wind, submerged, 255, backend);
+    }
+
+    fn advance(
+        &mut self,
+        rain: u8,
+        wind: u8,
+        submerged: bool,
+        oxygen: u8,
+        backend: Backend,
+    ) -> Balance {
+        let mut budget = Balance::default();
         let mut add = Line::default();
         let mut loss = Line::default();
         let mut out = Response {
@@ -129,7 +153,7 @@ impl Bark {
                 let active = *wet < 14500 && h > 10500 && *fuel > 0;
                 let pyro = if active { (h - 10500) / 110 } else { 0 };
                 *gas = gas.saturating_sub(*gas / 25 + 2).saturating_add(pyro);
-                let lit = active && *gas > 5100 && h > 23000 && *wet < 6500;
+                let lit = active && oxygen >= 96 && *gas > 5100 && h > 23000 && *wet < 6500;
                 let burn = if !active {
                     0
                 } else if lit {
@@ -137,7 +161,7 @@ impl Bark {
                 } else {
                     12 + pyro / 7
                 };
-                let used = (*fuel).min(burn);
+                let used = (*fuel).min((u32::from(burn) * u32::from(oxygen) / 255) as u16);
                 *fuel -= used;
                 if used != 0 {
                     let convection = if lit {
@@ -147,7 +171,10 @@ impl Bark {
                     };
                     if i + 1 < N {
                         add.0[i + 1] = convection;
+                    } else {
+                        budget.boundary += u32::from(convection);
                     }
+                    budget.reaction += u32::from(used) * if lit { 5 } else { 15 };
                     add.0[i] += if lit {
                         used * 5 - convection
                     } else {
@@ -166,8 +193,21 @@ impl Bark {
             }
             out.charred[i] = ((u16::MAX - *fuel) >> 8) as u8;
         }
-        self.heat = backend.transport(&self.heat, &add, &loss);
+        // Account for both clamps separately. Integer face residues stay at the source.
+        let old = &self.heat.0;
+        budget.boundary += u32::from(old[0] / 64 + old[N - 1] / 64);
+        let next = backend.transport(&self.heat, &add, &loss);
+        for (i, &h) in old.iter().enumerate() {
+            let left = if i == 0 { 0 } else { old[i - 1] / 64 };
+            let right = old.get(i + 1).copied().unwrap_or(0) / 64;
+            let mixed = h - 2 * (h / 64) + left + right;
+            let supplied = mixed.saturating_add(add.0[i]);
+            budget.clipped += u32::from(add.0[i].saturating_sub(u16::MAX - mixed));
+            budget.cooling += u32::from(loss.0[i].min(supplied));
+        }
+        self.heat = next;
         self.response = out;
+        budget
     }
 
     /// Fixed byte order, versioned and independent of padding, host ABI and address.
