@@ -1,0 +1,537 @@
+//! A disposable preview. Keep the actual authoring World (including entity
+//! generations) untouched and share immutable meshes through Arc.
+use super::*;
+use extrem_engine::{BoxCollider, Gravity, PhysicsStats, RigidBody, Time, Velocity};
+use extrem_gpu::{PbrMaterial, SurfacePattern};
+use extrem_physics::environment::{STEP, Water, buoyancy};
+mod avatar;
+mod climate;
+use climate::{Climate, Pool};
+
+const HALF: f32 = 0.86;
+fn xyz(p: Vec3) -> [f32; 3] {
+    [p.x, p.y, p.z]
+}
+fn vec([x, y, z]: [f32; 3]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+fn prop(w: &mut World, mesh: &Arc<MeshData>, p: Vec3, size: Vec3, color: u32) -> Result<Entity> {
+    let id = w.try_spawn(Transform {
+        translation: p,
+        scale: size,
+        ..Transform::IDENTITY
+    })?;
+    let [_, r, g, b] = color.to_be_bytes();
+    let [r, g, b] = [r, g, b].map(|n| (f32::from(n) / 255.).powf(2.2));
+    w.insert(
+        id,
+        MeshInstance {
+            geometry: mesh.clone(),
+            color: [r, g, b, 1.],
+            shininess: 0.,
+        },
+    )?;
+    w.insert(
+        id,
+        PbrMaterial {
+            pattern: SurfacePattern::Plain,
+            roughness: 0.36,
+            metallic: 0.14,
+            repeat: 1.,
+        },
+    )?;
+    Ok(id)
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    center: Vec3,
+    half: Vec3,
+    top: f32,
+}
+impl Bounds {
+    fn contains(self, p: Vec3) -> bool {
+        (p.x - self.center.x).abs() <= self.half.x && (p.z - self.center.z).abs() <= self.half.z
+    }
+    fn clip(self, origin: Vec3, ray: Vec3, mut max: f32) -> f32 {
+        let mut min: f32 = 0.;
+        let delta = self.center - origin;
+        for axis in AXIS {
+            let d = ray.dot(axis);
+            let x = delta.dot(axis);
+            let r = self.half.dot(axis) + 0.09;
+            if d.abs() < 1e-6 {
+                if x.abs() > r {
+                    return f32::INFINITY;
+                }
+            } else {
+                let a = (x - r) / d;
+                let b = (x + r) / d;
+                min = min.max(a.min(b));
+                max = max.min(a.max(b));
+                if max < min {
+                    return f32::INFINITY;
+                }
+            }
+        }
+        min
+    }
+}
+fn bounds(t: Transform) -> Result<Bounds> {
+    let b = extrem_gpu::transform_aabb(
+        &t.to_mat4().data,
+        extrem_gpu::Aabb::from_min_max([-0.5; 3], [0.5; 3])?,
+    )?;
+    let s = (vec(b.max) - vec(b.min)) * 0.5;
+    let half = Vec3::new(s.x.max(0.012), s.y.max(0.012), s.z.max(0.012));
+    Ok(Bounds {
+        center: t.translation,
+        half,
+        top: t.translation.y + half.y,
+    })
+}
+fn body(w: &mut World, id: Entity, half: Vec3) -> Result<()> {
+    w.insert(id, BoxCollider { half_extents: half })?;
+    w.insert(id, RigidBody::default())?;
+    w.insert(id, Velocity::default())?;
+    Ok(())
+}
+pub(super) struct Session {
+    pub edit: World,
+    pub paused: bool,
+    pub tick: u64,
+    pub gravity: usize,
+    pub climate: Climate,
+    pub contact: PhysicsStats,
+    pub grounded: bool,
+    pub speed: f32,
+    pub height: f32,
+    pub missed: u64,
+    pub panel: bool,
+    player: Entity,
+    avatar: avatar::Pilot,
+    props: Vec<(Entity, f32)>,
+    cover: Vec<Bounds>,
+    camera: Entity,
+    sky: Entity,
+    sun: Entity,
+    original_light: DirectionalLight,
+    yaw: f32,
+    pitch: f32,
+    distance: f32,
+    accumulator: f32,
+    jump: bool,
+}
+pub(super) const GRAVITIES: [f32; 4] = [1.62, 3.71, 9.81, 24.79];
+
+impl Session {
+    pub fn start(studio: &Studio, original: &mut World) -> Result<Self> {
+        let mut scene = World::new();
+        let w = &mut scene;
+        let mut cover = Vec::new();
+        let mut props = Vec::new();
+        let mut pool = None;
+        let mut hearth = None;
+        let mut start = None;
+        for &source in &studio.scene.roots {
+            if !visible(original, source) {
+                continue;
+            }
+            let mut t = *original
+                .get::<Transform>(source)
+                .ok_or("transformation absente")?;
+            let role = *original.get::<BodyRole>(source).ok_or("rôle absent")?;
+            if role == BodyRole::Start {
+                if start.replace(t.translation).is_some() {
+                    return Err("plusieurs départs visibles".into());
+                }
+                continue;
+            }
+            let mut mesh = original
+                .get::<MeshInstance>(source)
+                .ok_or("maillage absent")?
+                .clone();
+            let mut mat = *original
+                .get::<PbrMaterial>(source)
+                .ok_or("matériau absent")?;
+            let b = bounds(t)?;
+            if mat.pattern == SurfacePattern::Water
+                && pool.is_none()
+                && role == BodyRole::Fixed
+                && Arc::ptr_eq(&mesh.geometry, &studio.cube)
+                && t.rotation == Quat::IDENTITY
+            {
+                if let Some(field) = Water::new(t.scale.x, t.scale.z) {
+                    t.translation.y = b.top;
+                    pool = Some(Pool {
+                        center: t.translation,
+                        size: t.scale,
+                        field,
+                    });
+                    mesh.geometry = Pool::mesh()?;
+                    t.scale.y = 1.;
+                    mat.pattern = SurfacePattern::Pool;
+                }
+            }
+            let id = w.try_spawn(t)?;
+            w.insert(id, mesh)?;
+            w.insert(id, mat)?;
+            if mat.pattern == SurfacePattern::Pool {
+                continue;
+            }
+            if matches!(role, BodyRole::Heavy | BodyRole::Floating) {
+                body(w, id, b.half)?;
+                props.push((id, if role == BodyRole::Heavy { 2.4 } else { 0.36 }));
+            } else {
+                w.insert(
+                    id,
+                    BoxCollider {
+                        half_extents: b.half,
+                    },
+                )?;
+                cover.push(b);
+                if role == BodyRole::Hearth
+                    && hearth.replace(b.center + Vec3::Y * b.half.y).is_some()
+                {
+                    return Err("plusieurs foyers visibles".into());
+                }
+            }
+        }
+        // A visible demo brazier only on the sample terrace. An authored hearth takes precedence.
+        let round = avatar::rounded()?;
+        let fire = if let Some(location) = hearth {
+            location
+        } else {
+            let seat = pool.as_ref().map_or(Vec3::new(3.55, 0., 2.55), |p| {
+                p.center + Vec3::X * (p.size.x * 0.5 + 0.82)
+            });
+            let y = cover
+                .iter()
+                .filter(|b| b.contains(seat))
+                .map(|b| b.top)
+                .fold(0., f32::max);
+            let base = Vec3::new(seat.x, y + 0.12, seat.z);
+            let pit = prop(w, &round, base, Vec3::new(0.83, 0.25, 0.83), 0x293541)?;
+            let b = bounds(*w.get::<Transform>(pit).unwrap())?;
+            cover.push(b);
+            w.insert(
+                pit,
+                BoxCollider {
+                    half_extents: b.half,
+                },
+            )?;
+            prop(
+                w,
+                &round,
+                base + Vec3::Y * 0.115,
+                Vec3::new(0.69, 0.06, 0.69),
+                0xbb4e22,
+            )?;
+            for angle in [-0.5, 0.5] {
+                let log = prop(
+                    w,
+                    &round,
+                    base + Vec3::Y * 0.18,
+                    Vec3::new(0.65, 0.12, 0.143),
+                    0x66371f,
+                )?;
+                w.get_mut::<Transform>(log).unwrap().rotation =
+                    Quat::from_axis_angle(Vec3::Y, angle);
+            }
+            base + Vec3::Y * 0.195
+        };
+        // A small floating sample makes the water response observable on launch.
+        if let Some(p) = &pool {
+            if p.size.x > 1. && p.size.z > 0.6 && !props.iter().any(|&(_, rho)| rho < 1.) {
+                let buoy = prop(
+                    w,
+                    &round,
+                    p.center + Vec3::new(-0.26 * p.size.x, 0.52, 0.),
+                    Vec3::new(0.28, 0.28, 0.28),
+                    0xff8a30,
+                )?;
+                body(w, buoy, Vec3::ONE * 0.14)?;
+                props.push((buoy, 0.36));
+            }
+        }
+        let mut pos = start.unwrap_or(Vec3::new(-0.35, 0., 4.18));
+        let clearance = cover
+            .iter()
+            .filter(|b| {
+                (b.center.x - pos.x).abs() < b.half.x + 0.26
+                    && (b.center.z - pos.z).abs() < b.half.z + 0.26
+            })
+            .map(|b| b.top)
+            .fold(0., f32::max);
+        pos.y = pos.y.max(clearance) + HALF + 0.001;
+        let player = w.try_spawn(Transform::from_translation(pos))?;
+        body(w, player, Vec3::new(0.25, HALF, 0.25))?;
+        let avatar = avatar::Pilot::spawn(w, &round)?;
+        let camera = w.try_spawn(Transform::IDENTITY)?;
+        w.insert(
+            camera,
+            Camera {
+                projection: Projection::Perspective {
+                    fov_y_radians: 54_f32.to_radians(),
+                    near: 0.045,
+                    far: 900.,
+                },
+                ..Default::default()
+            },
+        )?;
+        let original_light = *original
+            .get::<DirectionalLight>(studio.sun)
+            .ok_or("soleil absent")?;
+        let sun = w.try_spawn(original_light)?;
+        let sky = prop(w, &studio.cube, pos, Vec3::ONE * 800., 0xffffff)?;
+        w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
+        let edit = std::mem::replace(original, scene);
+        Ok(Self {
+            edit,
+            paused: false,
+            tick: 0,
+            gravity: 2,
+            climate: Climate::new(pool, fire),
+            contact: PhysicsStats::default(),
+            grounded: false,
+            speed: 0.,
+            height: pos.y - HALF,
+            missed: 0,
+            panel: true,
+            player,
+            avatar,
+            props,
+            cover,
+            camera,
+            sky,
+            sun,
+            original_light,
+            yaw: -0.09,
+            pitch: 0.195,
+            distance: 5.25,
+            accumulator: 0.,
+            jump: false,
+        })
+    }
+
+    pub fn control(&mut self, action: Action) {
+        match action {
+            Action::Pause => {
+                self.paused = !self.paused;
+                self.jump = false;
+            }
+            Action::Weather(i, d) => match i {
+                0 => self.gravity = (self.gravity as i32 + d).clamp(0, 3) as usize,
+                1 => self.climate.rain = (self.climate.rain + d).clamp(0, 3),
+                2 => self.climate.wind = (self.climate.wind + d).clamp(-12, 12),
+                3 => self.climate.fire = !self.climate.fire,
+                4 => self.climate.gas = !self.climate.gas,
+                5 => self.panel = !self.panel,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    fn step(&mut self, w: &mut World, input: &Input) {
+        let g = GRAVITIES[self.gravity];
+        w.insert_resource(Gravity(Vec3::Y * (-g)));
+        let keys = &input.keys;
+        let axis = |a, b| i32::from(keys.pressed(a) || keys.pressed(b)) as f32;
+        use KeyCode::*;
+        let wish = Vec3::new(
+            axis(D, ArrowRight) - axis(A, ArrowLeft),
+            0.,
+            axis(S, ArrowDown) - axis(W, ArrowUp),
+        )
+        .normalized();
+        let speed = if keys.pressed(Shift) { 5.6 } else { 3.1 };
+        let target = Quat::from_axis_angle(Vec3::Y, self.yaw).rotate_vec3(wish) * speed;
+        let v = &mut w.get_mut::<Velocity>(self.player).unwrap().0;
+        v.x = target.x;
+        v.z = target.z;
+        if self.jump && self.grounded {
+            v.y = 4.75
+        }
+        self.jump = false;
+        if let Some(pool) = &mut self.climate.pool {
+            for &(id, rho) in &self.props {
+                let p = w.get::<Transform>(id).unwrap().translation;
+                let half = w.get::<BoxCollider>(id).unwrap().half_extents.y;
+                if let Some((u, v)) = pool.coords(p) {
+                    let surface = pool.center.y + pool.field.height(u, v).unwrap();
+                    let immersed = ((surface - p.y + half) / (2. * half)).clamp(0., 1.);
+                    let vel = &mut w.get_mut::<Velocity>(id).unwrap().0;
+                    if immersed > 0. && vel.y.abs() > 0.14 {
+                        pool.field.impact(u, v, -vel.y * 0.23)
+                    }
+                    vel.y += STEP * buoyancy(immersed, rho, g, vel.y).unwrap_or(0.);
+                }
+            }
+        }
+        extrem_physics::step_physics(
+            w,
+            Time {
+                fixed_delta_seconds: STEP,
+                ..Time::default()
+            },
+        );
+        self.contact = *w.get_resource::<PhysicsStats>().unwrap();
+        let p = w.get::<Transform>(self.player).unwrap().translation;
+        let mut v = w.get::<Velocity>(self.player).unwrap().0;
+        self.grounded = v.y == 0.
+            && w.iter::<BoxCollider>().any(|(id, b)| {
+                if id == self.player {
+                    return false;
+                }
+                let d = p - w.get::<Transform>(id).unwrap().translation;
+                (d.y - HALF - b.half_extents.y).abs() < 0.002
+                    && d.x.abs() < 0.25 + b.half_extents.x
+                    && d.z.abs() < 0.25 + b.half_extents.z
+            });
+        self.grounded |= v.y == 0. && p.y <= HALF + 0.001;
+        self.height = p.y - HALF;
+        v.y = 0.;
+        self.speed = v.length();
+        self.avatar.advance(v, self.grounded);
+        if let Some(pool) = &mut self.climate.pool {
+            if let Some((a, b)) = pool.coords(p) {
+                if self.height <= pool.center.y + 0.02 && self.speed > 0.05 && self.tick % 6 == 0 {
+                    pool.field.impact(a, b, 1.85)
+                }
+            }
+        }
+        self.tick += 1;
+        self.climate.step(self.tick, g, &self.cover, p);
+    }
+
+    pub fn update(&mut self, w: &mut World, input: &Input, dt: f32, single: bool) {
+        if !self.paused {
+            if input.mouse_buttons.pressed(MouseButton::Right) {
+                self.yaw -= input.mouse.delta.0 * 0.005;
+                self.pitch = (self.pitch + input.mouse.delta.1 * 0.004).clamp(-0.08, 1.2);
+            }
+            self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
+            self.jump |= input.keys.just_pressed(KeyCode::Space);
+            self.accumulator += dt.clamp(0., 0.1);
+            let mut n = 0;
+            while self.accumulator >= STEP && n < 12 {
+                self.accumulator -= STEP;
+                self.step(w, input);
+                n += 1;
+            }
+            if dt > 0.1 {
+                self.missed += 1;
+            }
+        } else if single {
+            self.jump = input.keys.just_pressed(KeyCode::Space);
+            self.step(w, input);
+        }
+        let p = w.get::<Transform>(self.player).unwrap().translation;
+        self.avatar.pose(w, p);
+        let focus = p + Vec3::Y * 0.38;
+        let r = Quat::from_euler(-self.pitch, self.yaw, 0.);
+        let back = r.rotate_vec3(Vec3::Z);
+        let d = self
+            .cover
+            .iter()
+            .map(|b| b.clip(focus, back, self.distance))
+            .fold(self.distance, f32::min)
+            .clamp(0.24, self.distance);
+        let eye = focus + back * d;
+        w.get_mut::<Transform>(self.sky).unwrap().translation = eye;
+        *w.get_mut::<Transform>(self.camera).unwrap() = Transform {
+            translation: eye,
+            rotation: r,
+            scale: Vec3::ONE,
+        };
+        let sun = w.get_mut::<DirectionalLight>(self.sun).unwrap();
+        sun.intensity = self.original_light.intensity * (1. - self.climate.rain as f32 * 0.205);
+    }
+    pub fn weather(&mut self, w: &World) -> extrem_gpu::Weather {
+        let eye = w.get::<Transform>(self.camera).unwrap().translation;
+        self.climate.render(eye, self.tick)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn sample() -> Result<(Session, World)> {
+        let mut world = World::new();
+        let scene = model::pavilion(&mut world)?;
+        let studio = Studio::install(
+            &mut world,
+            scene,
+            std::env::temp_dir().join("preview-test").join("Scenes"),
+        )?;
+        studio.sync_lighting(&mut world)?;
+        let run = Session::start(&studio, &mut world)?;
+        Ok((run, world))
+    }
+    #[test]
+    fn fixed_steps_match_across_frame_rates_and_pause() -> Result<()> {
+        let (mut a, mut w) = sample()?;
+        let (mut b, mut v) = sample()?;
+        let mut input = Input::default();
+        input.keys.press(KeyCode::W);
+        for _ in 0..60 {
+            a.update(&mut w, &input, 1. / 60., false)
+        }
+        for _ in 0..120 {
+            b.update(&mut v, &input, STEP, false)
+        }
+        assert_eq!(a.tick, b.tick);
+        assert_eq!(w.get::<Transform>(a.player), v.get::<Transform>(b.player));
+        assert_eq!(a.climate.hits, b.climate.hits);
+        assert!(a.grounded && a.contact.rejected_bodies == 0);
+        a.control(Action::Pause);
+        a.update(&mut w, &input, 5., false);
+        assert_eq!(a.tick, 120);
+        a.update(&mut w, &input, 5., true);
+        assert_eq!(a.tick, 121);
+        a.control(Action::Pause);
+        a.update(&mut w, &input, 5., false);
+        assert!(a.tick <= 133 && a.missed == 1);
+        Ok(())
+    }
+    #[test]
+    fn wall_stops_motion_and_jump_requires_support() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        let mut input = Input::default();
+        run.yaw = 0.;
+        let wall = w.try_spawn(Transform::from_translation(Vec3::new(0., 2., 3.4)))?;
+        w.insert(
+            wall,
+            BoxCollider {
+                half_extents: Vec3::new(2., 2., 0.06),
+            },
+        )?;
+        input.keys.press(KeyCode::ArrowUp);
+        for _ in 0..40 {
+            run.update(&mut w, &input, STEP, false)
+        }
+        assert!(run.grounded);
+        assert!((w.get::<Transform>(run.player).unwrap().translation.z - 3.71).abs() < 0.001);
+        input.keys.press(KeyCode::Space);
+        run.update(&mut w, &input, STEP, false);
+        let y = w.get::<Velocity>(run.player).unwrap().0.y;
+        assert!(y > 4.);
+        run.update(&mut w, &input, STEP, false);
+        assert!(w.get::<Velocity>(run.player).unwrap().0.y < y);
+        Ok(())
+    }
+    #[test]
+    fn storm_quenches_uncovered_flame_and_density_is_bounded() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        run.control(Action::Weather(1, 2));
+        for _ in 0..200 {
+            run.update(&mut w, &Input::default(), STEP, false)
+        }
+        run.weather(&w);
+        assert!(run.climate.hits > 0 && run.climate.heat < 0.05);
+        assert_eq!(run.climate.drops, 1800);
+        assert!(run.climate.sprites.len() < 4096);
+        Ok(())
+    }
+}

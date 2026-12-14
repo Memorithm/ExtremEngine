@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 192;
+const FRAME_UNIFORM_BYTES: usize = 224 + 48 * crate::weather::REFLECTORS;
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -62,6 +62,8 @@ pub struct MeshRenderer {
     has_frame: bool,
     clear: wgpu::Color,
     overlay: Option<crate::overlay::Overlay>,
+    weather: Option<crate::Weather>,
+    particles: Option<crate::weather::Layer>,
 }
 
 impl MeshRenderer {
@@ -236,6 +238,8 @@ impl MeshRenderer {
             has_frame: false,
             clear: wgpu::Color::WHITE,
             overlay: None,
+            weather: None,
+            particles: None,
         })
     }
 
@@ -274,6 +278,46 @@ impl MeshRenderer {
         Ok(())
     }
 
+    /// Retained preview state. Supply 128×64 RGBA8 displacement data or an empty field.
+    /// Call after changing the shared surface maps. Sort sprites back-to-front.
+    pub fn set_weather(
+        &mut self,
+        weather: Option<crate::Weather>,
+        water: &[u8],
+        particles: &[crate::Particle],
+    ) -> Result<(), MeshError> {
+        if let Some(state) = weather {
+            state.validate(water, particles)?;
+            if self.particles.is_none() && !particles.is_empty() {
+                self.particles = Some(crate::weather::Layer::new(
+                    self.context.device(),
+                    self.format,
+                    &self.frame_uniforms,
+                )?);
+            }
+            if let Some(layer) = self.particles.as_mut() {
+                layer.upload(self.context.queue(), particles)
+            }
+            if !water.is_empty() {
+                self.context.queue().write_texture(
+                    self.maps.water.as_image_copy(),
+                    water,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(128 * 4),
+                        rows_per_image: Some(64),
+                    },
+                    wgpu::Extent3d {
+                        width: 128,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+        self.weather = weather;
+        Ok(())
+    }
     /// Replaces the retained overlay. Supply new pixel positions after resize.
     /// Empty input disables it. Mesh statistics exclude the optional overlay.
     pub fn set_overlay(&mut self, rects: &[crate::OverlayRect]) -> Result<(), MeshError> {
@@ -391,9 +435,13 @@ impl MeshRenderer {
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
         let shadows = self.maps.shadows
-            && kept_indices
-                .iter()
-                .any(|&i| materials.get(i).is_some_and(Option::is_some));
+            && kept_indices.iter().any(|&i| {
+                materials
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
+            });
         let sun_matrix = if shadows {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
@@ -499,6 +547,58 @@ impl MeshRenderer {
         for (chunk, value) in frame_bytes[128..].chunks_exact_mut(4).zip(sun_matrix) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
+        if let Some(w) = self.weather {
+            let mut count = 0usize;
+            if materials
+                .iter()
+                .flatten()
+                .any(|m| m.pattern == crate::SurfacePattern::Pool)
+            {
+                for (d, mat) in draws.iter().zip(materials) {
+                    if mat.is_none_or(|m| {
+                        matches!(
+                            m.pattern,
+                            crate::SurfacePattern::Sky | crate::SurfacePattern::Pool
+                        )
+                    }) {
+                        continue;
+                    }
+                    let bounds = crate::transform_aabb(&d.model, d.mesh.local_aabb())?;
+                    let offset = 224 + count * 48;
+                    let values = bounds
+                        .min
+                        .into_iter()
+                        .chain([0.])
+                        .chain(bounds.max)
+                        .chain([0.])
+                        .chain(d.color);
+                    for (dst, n) in frame_bytes[offset..offset + 48]
+                        .chunks_exact_mut(4)
+                        .zip(values)
+                    {
+                        dst.copy_from_slice(&n.to_le_bytes());
+                    }
+                    count += 1;
+                    if count == crate::weather::REFLECTORS {
+                        break;
+                    }
+                }
+            }
+            let values = [
+                w.seconds,
+                w.rain,
+                w.wind,
+                count as f32,
+                w.flame[0],
+                w.flame[1],
+                w.flame[2],
+                w.intensity,
+            ];
+            for (dst, n) in frame_bytes[192..224].chunks_exact_mut(4).zip(values) {
+                dst.copy_from_slice(&n.to_le_bytes());
+            }
+            frame_bytes[120..124].copy_from_slice(&1f32.to_le_bytes());
+        }
         let light_values = [
             light.direction_to_light[0],
             light.direction_to_light[1],
@@ -593,6 +693,9 @@ impl MeshRenderer {
                     pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
                 });
+            if let Some(layer) = self.particles.as_ref().filter(|_| self.weather.is_some()) {
+                layer.draw(&mut pass)
+            }
             if let Some(layer) = &self.overlay {
                 layer.draw(&mut pass);
             }

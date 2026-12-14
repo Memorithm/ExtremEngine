@@ -1,0 +1,208 @@
+use super::*;
+use play::{GRAVITIES, Session};
+const MINT: u32 = 0x5ce8c0;
+const AMBER: u32 = 0xffc167;
+const SKY: u32 = 0x71bcff;
+impl Ui {
+    fn glass(&mut self, box_: [f32; 4]) {
+        self.rect(box_, 0x0f1723);
+        self.rects.last_mut().unwrap().rgba[3] = 232;
+    }
+    fn meter(&mut self, x: f32, y: f32, amount: f32, color: u32) {
+        self.rect([x, y, 180., 3.], 0x344354);
+        if amount > 0. {
+            self.rect([x, y, 180. * amount.min(1.), 3.], color)
+        }
+    }
+    pub fn simulation(&mut self, s: &Session, size: Vec3, mouse: Vec3) {
+        self.rects.clear();
+        self.hits.clear();
+        self.mouse = mouse;
+        let (w, h) = (size.x, size.y);
+        let tone = if s.paused { AMBER } else { MINT };
+        self.rect([0., 0., w, 60.], BG);
+        self.rect([0., 59., w, 1.], tone);
+        for i in 0..3 {
+            self.rect(
+                [
+                    20.,
+                    16. + i as f32 * 10.,
+                    if i == 1 { 16. } else { 25. },
+                    6.,
+                ],
+                SKY,
+            );
+        }
+        self.text(59., 20., "EXTREM  /  STUDIO  5", INK);
+        self.rect([241., 16., 1., 28.], BOX);
+        self.rect([264., 25., 9., 9.], tone);
+        self.text(
+            284.,
+            20.,
+            if s.paused { "EN PAUSE" } else { "EN JEU" },
+            tone,
+        );
+        let t = s.tick / 120;
+        self.text(
+            390.,
+            20.,
+            &format!(
+                "{:02}:{:02}.{:02}",
+                t / 60,
+                t % 60,
+                s.tick % 120 * 100 / 120
+            ),
+            INK,
+        );
+        let mid = w * 0.5;
+        self.button(
+            [mid - 92., 13., 114., 34.],
+            if s.paused {
+                "Reprendre  P"
+            } else {
+                "Pause   P"
+            },
+            Action::Pause,
+            false,
+        );
+        if s.paused {
+            self.button(
+                [mid + 28., 13., 101., 34.],
+                "Pas suivant",
+                Action::NextFrame,
+                false,
+            )
+        } else {
+            self.text(mid + 36., 20., "Pas   1/120 s", DIM);
+        }
+        self.button(
+            [w - 270., 13., 115., 34.],
+            "Paramètres",
+            Action::Weather(5, 1),
+            s.panel,
+        );
+        let stop = [w - 148., 13., 130., 34.];
+        self.rect(
+            stop,
+            if contains(stop, mouse) {
+                0x75404a
+            } else {
+                0x432832
+            },
+        );
+        self.rect([w - 135., 25., 10., 10.], 0xff8a91);
+        self.text(w - 116., 20., "Arrêter  Échap", 0xffc3bc);
+        self.hits.push((stop, Action::Stop));
+        if s.panel {
+            let area = [20., 83., 216., 185.];
+            self.glass(area);
+            self.rect([20., 83., 3., 185.], tone);
+            let x = 39.;
+            self.text(x, 98., "PERSONNAGE", DIM);
+            self.text(
+                x,
+                127.,
+                if s.grounded { "Au sol" } else { "En l'air" },
+                tone,
+            );
+            self.text(x + 107., 127., &format!("{:.1} m/s", s.speed), INK);
+            self.meter(x, 154., s.speed / 5.6, tone);
+            self.text(x, 170., "Hauteur", DIM);
+            self.text(x + 100., 170., &format!("{:.2} m", s.height), INK);
+            self.text(x, 201., "Corps actifs", DIM);
+            self.text(x + 144., 201., &s.contact.simulated_bodies.to_string(), INK);
+            self.text(x, 230., "Contacts", DIM);
+            self.text(
+                x + 144.,
+                230.,
+                &(s.contact.contacts_with_bodies + s.contact.contacts_with_ground).to_string(),
+                INK,
+            );
+
+            let climate = &s.climate;
+            let x = w - 244.;
+            self.glass([x, 83., 224., 456.]);
+            self.rect([x, 83., 224., 2.], SKY);
+            let x = x + 17.;
+            self.text(x, 100., "ENVIRONNEMENT", SKY);
+            for (i, (label, value)) in [
+                ("Gravité", format!("{:.2} m/s²", GRAVITIES[s.gravity])),
+                (
+                    "Pluie",
+                    ["Ciel dégagé", "Pluie fine", "Averse", "Orage"][climate.rain as usize].into(),
+                ),
+                ("Vent", format!("{:+.1} m/s", climate.wind as f32 * 0.5)),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let y = 135. + i as f32 * 58.;
+                self.text(x, y, label, DIM);
+                self.text(x, y + 21., &value, INK);
+                self.button(
+                    [x + 118., y + 6., 32., 32.],
+                    "-",
+                    Action::Weather(i, -1),
+                    false,
+                );
+                self.button(
+                    [x + 157., y + 6., 32., 32.],
+                    "+",
+                    Action::Weather(i, 1),
+                    false,
+                );
+            }
+            self.rect([x, 310., 189., 1.], 0x374155);
+            self.text(x, 326., "EAU", SKY);
+            self.text(
+                x,
+                349.,
+                &if climate.pool.is_some() {
+                    format!("{} impacts de pluie", climate.hits)
+                } else {
+                    "Aucun bassin".to_string()
+                },
+                INK,
+            );
+            self.button(
+                [x, 389., 87., 32.],
+                "Feu",
+                Action::Weather(3, 1),
+                climate.fire,
+            );
+            self.button(
+                [x + 94., 389., 95., 32.],
+                "Gaz",
+                Action::Weather(4, 1),
+                climate.gas,
+            );
+            self.text(
+                x,
+                439.,
+                &format!("Flamme     {:.0} %", climate.heat * 100.),
+                AMBER,
+            );
+            self.meter(x, 464., climate.heat, AMBER);
+            self.text(
+                x,
+                481.,
+                &format!("Gaz     {} particules", climate.gas_count),
+                DIM,
+            );
+            self.meter(x, 509., climate.gas_count as f32 / 116., SKY);
+        }
+        self.rect([0., h - 45., w, 45.], BG);
+        self.text(21.,h-32.,"ZQSD / Flèches    Marcher       Maj    Courir       Espace    Sauter       Clic droit    Orbite       Molette    Zoom",INK);
+        let note = if s.missed > 0 {
+            format!("{} trames limitées", s.missed)
+        } else {
+            format!("{} gouttes", s.climate.drops)
+        };
+        self.text(
+            w - 187.,
+            h - 32.,
+            &note,
+            if s.missed > 0 { AMBER } else { DIM },
+        );
+    }
+}

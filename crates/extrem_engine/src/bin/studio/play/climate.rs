@@ -1,0 +1,288 @@
+use super::*;
+use extrem_engine::MeshVertex;
+use extrem_gpu::{Particle, ParticleKind, Weather};
+use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
+
+pub(super) struct Pool {
+    pub center: Vec3,
+    pub size: Vec3,
+    pub field: Water,
+}
+impl Pool {
+    pub fn coords(&self, p: Vec3) -> Option<(f32, f32)> {
+        let u = (p.x - self.center.x) / self.size.x + 0.5;
+        let v = (p.z - self.center.z) / self.size.z + 0.5;
+        ((0.0..=1.).contains(&u) && (0.0..=1.).contains(&v)).then_some((u, v))
+    }
+    pub fn mesh() -> Result<Arc<MeshData>> {
+        let mut v = Vec::with_capacity(COLS * ROWS);
+        let mut ix = Vec::new();
+        for z in 0..ROWS {
+            for x in 0..COLS {
+                let u = x as f32 / (COLS - 1) as f32;
+                let b = z as f32 / (ROWS - 1) as f32;
+                v.push(MeshVertex {
+                    position: [u - 0.5, 0., b - 0.5],
+                    color: [1.; 3],
+                });
+                if x > 0 && z > 0 {
+                    let i = (z * COLS + x) as u32;
+                    let j = i - COLS as u32;
+                    ix.extend([j - 1, i - 1, i, j - 1, i, j]);
+                }
+            }
+        }
+        Ok(MeshData::new(v, ix)?)
+    }
+}
+#[derive(Clone, Copy)]
+struct Puff {
+    body: Parcel,
+    age: f32,
+    life: f32,
+    radius: f32,
+    phase: f32,
+    kind: ParticleKind,
+}
+struct Noise(u32);
+impl Noise {
+    fn next(&mut self) -> f32 {
+        self.0 = self.0.wrapping_mul(1664525).wrapping_add(1013904223);
+        (self.0 >> 8) as f32 / 16777216.
+    }
+}
+pub(super) struct Climate {
+    pub pool: Option<Pool>,
+    pub hearth: Vec3,
+    pub rain: i32,
+    pub wind: i32,
+    pub fire: bool,
+    pub gas: bool,
+    pub heat: f32,
+    pub hits: u64,
+    pub drops: usize,
+    pub gas_count: usize,
+    seed: Noise,
+    clouds: Vec<Puff>,
+    splashes: Vec<Puff>,
+    falling: Vec<(Vec3, f32)>,
+    pub field: Vec<u8>,
+    pub sprites: Vec<Particle>,
+}
+impl Climate {
+    pub fn new(pool: Option<Pool>, hearth: Vec3) -> Self {
+        Self {
+            pool,
+            hearth,
+            rain: 1,
+            wind: 2,
+            fire: true,
+            gas: true,
+            heat: 1.,
+            hits: 0,
+            drops: 0,
+            gas_count: 0,
+            seed: Noise(5977),
+            falling: Vec::new(),
+            clouds: Vec::new(),
+            splashes: Vec::new(),
+            sprites: Vec::new(),
+            field: Vec::new(),
+        }
+    }
+    // Static rain cover, including roofs. Downwind precipitation uses the
+    // column at the new position. No per-triangle precipitation tests.
+    pub fn step(&mut self, tick: u64, g: f32, cover: &[Bounds], player: Vec3) {
+        let rng = &mut self.seed;
+        let wind = self.wind as f32 * 0.5;
+        let count = [0, 420, 970, 1800][self.rain as usize];
+        self.falling.truncate(count);
+        while self.falling.len() < count {
+            self.falling.push((
+                player
+                    + Vec3::new(
+                        rng.next() * 16. - 8.,
+                        rng.next() * 9.,
+                        rng.next() * 16. - 8.,
+                    ),
+                -5. - rng.next() * 4.,
+            ));
+        }
+        self.drops = self.falling.len();
+        self.splashes.retain_mut(|f| {
+            f.age += STEP;
+            f.body.velocity.y -= STEP * g;
+            f.body.position += f.body.velocity * STEP;
+            f.age < f.life
+        });
+        for (p, speed) in &mut self.falling {
+            let last = p.y;
+            *speed = (*speed - STEP * g).max(-12.);
+            p.y += STEP * *speed;
+            p.x += wind * STEP;
+            let mut level = 0.;
+            for b in cover {
+                if b.top > level && b.top <= last && b.top >= p.y && b.contains(*p) {
+                    level = b.top
+                }
+            }
+            if let Some(pool) = &mut self.pool {
+                if pool.center.y > level && pool.center.y <= last && p.y <= pool.center.y {
+                    if let Some((u, v)) = pool.coords(*p) {
+                        pool.field.impact(u, v, 0.46 + rng.next() * 0.57);
+                        self.hits += 1;
+                        level = pool.center.y;
+                    }
+                }
+            }
+            if p.y <= level {
+                if self.splashes.len() < 260 && rng.next() < 0.36 {
+                    self.splashes.push(Puff {
+                        body: Parcel {
+                            position: Vec3::new(p.x, level + 0.012, p.z),
+                            velocity: Vec3::new(0.18, 0.68 + rng.next() * 0.45, 0.09),
+                            heat: 0.,
+                        },
+                        age: 0.,
+                        life: 0.13,
+                        radius: 0.014,
+                        phase: 0.,
+                        kind: ParticleKind::Splash,
+                    });
+                }
+                *p = player
+                    + Vec3::new(
+                        rng.next() * 16. - 8. - wind * 0.6,
+                        7. + rng.next() * 2.,
+                        rng.next() * 16. - 8.,
+                    );
+                *speed = -5. - rng.next() * 4.;
+            }
+        }
+        if let Some(pool) = &mut self.pool {
+            pool.field.advance(g)
+        }
+        let exposed = !cover
+            .iter()
+            .any(|b| b.contains(self.hearth) && b.top > self.hearth.y + 0.1);
+        let target = if !self.fire {
+            0.
+        } else if exposed {
+            [1., 0.92, 0.56, 0.][self.rain as usize]
+        } else {
+            1.
+        };
+        self.heat += (target - self.heat) * 0.016;
+        self.clouds.retain_mut(|f| {
+            f.age += STEP;
+            let drift = match f.kind {
+                ParticleKind::Smoke => 0.72,
+                _ => 0.31,
+            };
+            let air = Vec3::new(
+                wind * drift + 0.25 * (f.phase * 23. + f.age * 5.).sin(),
+                0.,
+                0.16 * (f.phase * 31. + f.age * 6.).cos(),
+            );
+            f.age < f.life && f.body.advance(air, g)
+        });
+        let mut spawn = |kind, heat, life, radius, up, width| {
+            let phase = rng.next();
+            let start = Vec3::new((rng.next() - 0.5) * width, 0., (rng.next() - 0.5) * width);
+            let body = Parcel {
+                position: self.hearth + start,
+                velocity: Vec3::new((rng.next() - 0.5) * 0.51, up, 0.),
+                heat,
+            };
+            self.clouds.push(Puff {
+                body,
+                age: 0.,
+                life,
+                radius,
+                phase,
+                kind,
+            });
+        };
+        if self.heat > 0.045 {
+            let q = self.heat;
+            let flicker = ((tick as f32 * 0.173).sin() + 1.) * 0.5;
+            for _ in 0..2 {
+                spawn(
+                    ParticleKind::Flame,
+                    q,
+                    (0.31 + flicker * 0.23) * q,
+                    0.17 * q,
+                    1.1 + flicker * 0.54,
+                    0.5,
+                )
+            }
+            if tick % 7 == 0 {
+                spawn(ParticleKind::Ember, q, 0.88, 0.015, 2.4, 0.53)
+            }
+        }
+        if self.gas && tick % 3 == 0 {
+            spawn(
+                ParticleKind::Smoke,
+                0.35 + 0.65 * self.heat,
+                2.9,
+                0.26,
+                0.34 + 0.63 * self.heat,
+                0.29,
+            )
+        }
+        self.gas_count = self
+            .clouds
+            .iter()
+            .filter(|p| matches!(p.kind, ParticleKind::Smoke))
+            .count();
+    }
+
+    pub fn render(&mut self, eye: Vec3, tick: u64) -> Weather {
+        let seconds = tick as f32 * STEP;
+        if let Some(pool) = &self.pool {
+            pool.field.encode(&mut self.field)
+        }
+        self.sprites.clear();
+        for (p, speed) in &self.falling {
+            self.sprites.push(Particle {
+                position: xyz(*p),
+                radius: -*speed * 0.010,
+                kind: ParticleKind::Drop,
+                age: 0.,
+                phase: 0.,
+                opacity: 0.37,
+            });
+        }
+        for f in self.clouds.iter().chain(&self.splashes) {
+            let t = f.age / f.life;
+            let (radius, opacity) = match f.kind {
+                ParticleKind::Smoke => (
+                    f.radius * (0.55 + 1.94 * t),
+                    (0.45 + 0.44 * f.phase) * (1. - t) * (t * 7.).min(1.),
+                ),
+                ParticleKind::Flame => (f.radius * (1. - t * 0.63), 0.65 * (1. - t * t)),
+                _ => (f.radius, 1. - t),
+            };
+            self.sprites.push(Particle {
+                position: xyz(f.body.position),
+                radius,
+                kind: f.kind,
+                age: t,
+                phase: f.phase,
+                opacity,
+            });
+        }
+        self.sprites.sort_unstable_by(|a, b| {
+            let depth = |s: &Particle| (vec(s.position) - eye).length_squared();
+            depth(b).total_cmp(&depth(a))
+        });
+        Weather {
+            seconds: seconds % 65536.,
+            wind: self.wind as f32 * 0.5,
+            rain: self.rain as f32 / 3.,
+            flame: xyz(self.hearth),
+            intensity: self.heat
+                * (0.84 + 0.10 * (seconds * 19.).sin() + 0.055 * (seconds * 37.).sin()),
+        }
+    }
+}

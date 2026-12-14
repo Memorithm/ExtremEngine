@@ -6,6 +6,17 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 
+/// Editor-authored role. Runtime components are instantiated in a separate world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyRole {
+    #[default]
+    Fixed,
+    Heavy,
+    Floating,
+    Hearth,
+    Start,
+}
+
 mod appearance;
 pub use appearance::{Appearance, Finish, Sun};
 mod extras;

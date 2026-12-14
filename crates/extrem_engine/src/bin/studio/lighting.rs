@@ -99,10 +99,13 @@ impl Image {
 struct Document {
     scene_ron: String,
     surfaces: Vec<Finish>,
+    #[serde(default)]
+    roles: Vec<BodyRole>,
     sun: Sun,
     image: Option<u64>,
 }
-const HEADER: &str = "// Extrem Studio 4\n";
+const HEADER: &str = "// Extrem Studio 5\n";
+const V4: &str = "// Extrem Studio 4\n";
 pub fn encode(app: &Studio, w: &World) -> Result<String> {
     let surfaces: Vec<_> = app.scene.roots.iter().map(|&id| surface(w, id)).collect();
     let image = if surfaces.iter().any(|f| f.pattern == 5) {
@@ -117,6 +120,12 @@ pub fn encode(app: &Studio, w: &World) -> Result<String> {
     let doc = Document {
         scene_ron: app.scene.to_ron(w)?,
         surfaces,
+        roles: app
+            .scene
+            .roots
+            .iter()
+            .map(|&id| *w.get::<BodyRole>(id).unwrap())
+            .collect(),
         sun: app.sun_settings(w),
         image,
     };
@@ -136,12 +145,14 @@ pub fn decode(
     limits: extrem_engine::SceneLoadLimits,
     dir: &Path,
 ) -> Result<Scene> {
-    let Some(body) = data.strip_prefix(HEADER) else {
+    let Some(body) = data.strip_prefix(HEADER).or_else(|| data.strip_prefix(V4)) else {
         return Ok(Scene::from_ron_with_limits(data, w, limits)?);
     };
     let doc: Document = ron::from_str(body)?;
     let scene = Scene::from_ron_with_limits(&doc.scene_ron, w, limits)?;
     if doc.surfaces.len() != scene.roots.len()
+        || (data.starts_with(HEADER) && doc.roles.len() != scene.roots.len())
+        || (data.starts_with(V4) && !doc.roles.is_empty())
         || !Appearance::Light(doc.sun).valid()
         || doc.image.is_some() != doc.surfaces.iter().any(|s| s.pattern == 5)
     {
@@ -153,6 +164,9 @@ pub fn decode(
             return Err("Albedo.bmp modifié".into());
         }
         w.insert_resource(img);
+    }
+    for (&id, role) in scene.roots.iter().zip(doc.roles) {
+        w.insert(id, role)?;
     }
     for (&id, finish) in scene.roots.iter().zip(doc.surfaces) {
         let a = Appearance::Surface(finish);

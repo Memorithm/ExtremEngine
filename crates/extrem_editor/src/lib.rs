@@ -1,7 +1,7 @@
 use extrem_ecs::{Entity, World, WorldError};
 use extrem_math::{Transform, Vec3};
 use extrem_scene::{
-    Appearance, HierarchyError, Name, Visibility, despawn_recursive, validate_hierarchy,
+    Appearance, BodyRole, HierarchyError, Name, Visibility, despawn_recursive, validate_hierarchy,
 };
 use std::collections::VecDeque;
 use std::fmt;
@@ -10,6 +10,10 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorCommand {
     Select(Entity),
+    SetBodyRole {
+        entity: Entity,
+        value: BodyRole,
+    },
     SetAppearance {
         entity: Entity,
         value: Appearance,
@@ -45,7 +49,8 @@ impl EditorCommand {
     fn entity(&self) -> Entity {
         match self {
             Self::Select(entity) | Self::RemoveVisibility(entity) | Self::Delete(entity) => *entity,
-            Self::SetAppearance { entity, .. }
+            Self::SetBodyRole { entity, .. }
+            | Self::SetAppearance { entity, .. }
             | Self::Rename { entity, .. }
             | Self::Translate { entity, .. }
             | Self::SetTranslation { entity, .. }
@@ -100,6 +105,7 @@ pub enum EditorError {
     InvalidTransform(Entity),
     InvalidAppearance(Entity),
     MissingName(Entity),
+    MissingBodyRole(Entity),
     NonFiniteTranslation(Entity),
     NameTooLong { max_bytes: usize },
 }
@@ -110,6 +116,7 @@ impl fmt::Display for EditorError {
             Self::World(error) => error.fmt(formatter),
             Self::Hierarchy(error) => error.fmt(formatter),
             Self::MissingTransform(entity) => write!(formatter, "{entity} has no transform"),
+            Self::MissingBodyRole(entity) => write!(formatter, "missing body role on {entity}"),
             Self::InvalidAppearance(entity) => {
                 write!(formatter, "invalid or missing appearance on {entity}")
             }
@@ -255,6 +262,18 @@ impl EditorState {
     ) -> Result<Option<CommandRecord>, EditorError> {
         let record = match command {
             EditorCommand::Select(_) | EditorCommand::Delete(_) => return Ok(None),
+            EditorCommand::SetBodyRole { entity, .. } => {
+                let value = *world
+                    .get::<BodyRole>(*entity)
+                    .ok_or(EditorError::MissingBodyRole(*entity))?;
+                CommandRecord {
+                    forward: command.clone(),
+                    inverse: EditorCommand::SetBodyRole {
+                        entity: *entity,
+                        value,
+                    },
+                }
+            }
             EditorCommand::SetAppearance { entity, .. } => {
                 let previous = *world
                     .get::<Appearance>(*entity)
@@ -338,6 +357,11 @@ impl EditorState {
         ensure_alive(world, command.entity())?;
         match command {
             EditorCommand::Select(entity) => self.selection = Some(*entity),
+            EditorCommand::SetBodyRole { entity, value } => {
+                *world
+                    .get_mut::<BodyRole>(*entity)
+                    .ok_or(EditorError::MissingBodyRole(*entity))? = *value;
+            }
             EditorCommand::SetAppearance { entity, value } => {
                 let component = world
                     .get_mut::<Appearance>(*entity)

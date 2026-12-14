@@ -11,6 +11,8 @@ pub use mesh_data::{
     validate_extent, validate_frame, validate_lit_frame, validate_matrix,
     validate_normal_transform,
 };
+mod weather;
+pub use weather::{Particle, ParticleKind, Weather};
 mod surface_light;
 pub use surface_light::{PbrMaterial, SurfacePattern};
 mod mesh_renderer;

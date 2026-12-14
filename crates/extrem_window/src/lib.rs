@@ -99,6 +99,8 @@ fn map_winit_key(key: WinitKeyCode) -> KeyCode {
         WinitKeyCode::ControlLeft | WinitKeyCode::ControlRight => KeyCode::Control,
         WinitKeyCode::KeyD => KeyCode::D,
         WinitKeyCode::KeyE => KeyCode::E,
+        WinitKeyCode::F5 => KeyCode::F5,
+        WinitKeyCode::KeyP => KeyCode::P,
         WinitKeyCode::Escape => KeyCode::Escape,
         WinitKeyCode::KeyQ => KeyCode::Q,
         WinitKeyCode::KeyR => KeyCode::R,
