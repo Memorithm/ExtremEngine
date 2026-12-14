@@ -64,7 +64,7 @@ pub struct Strike {
 pub struct Response {
     /// Outgoing vertical speed on a solid, or initial wave speed on water.
     pub speed: f32,
-    /// Relative visual intensity in [0,1].
+    /// Relative visual intensity in `[0, 1]`.
     pub strength: f32,
     /// Physical radius of the affected patch.
     pub radius: f32,

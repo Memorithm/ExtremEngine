@@ -35,7 +35,7 @@ Ces lectures motivent les distinctions entre phénomènes. Les coefficients, les
 - F. Fécan, B. Marticorena et G. Bergametti (1999), [seuil d’érosion éolienne et humidité du sol](https://doi.org/10.1007/s00585-999-0149-7).
 - J. Dorsey et P. Hanrahan (1996), [Modeling and Rendering of Metallic Patinas](https://graphics.stanford.edu/papers/patina/), évolution de l’aspect des surfaces.
 - C. Duez et al. (2007), [Making a splash with water repellency](https://www.nature.com/articles/nphys545), rôle du mouillage à l’entrée dans l’eau.
-- A. R. Fuller et al., [Real-time Procedural Volumetric Fire](https://web.cs.ucdavis.edu/~hamann/FullerKrishnanMahrousHamannJoyFirePaperFor_I3D2007AsSubmitted11012006.pdf), rendu de flammes en volume.
+- A. R. Fuller et al. (2007), [Real-time Procedural Volumetric Fire](https://web.cs.ucdavis.edu/~hamann/FullerKrishnanMahrousHamannJoyFirePaperFor_I3D2007AsSubmitted11012006.pdf), rendu de flammes en volume.
 
 ## La baie de nuit
 
