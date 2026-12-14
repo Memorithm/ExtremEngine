@@ -80,6 +80,7 @@ pub(crate) struct Climate {
     pub heat: f32,
     pub thermal: bool,
     reactor: Gas,
+    pub diagnostic: bool,
     discharge: GroundPulse,
     strike: Vec3,
     floor: f32,
@@ -198,6 +199,27 @@ impl Climate {
             self.heat = 0.36;
             self.fire = true;
             self.fuel.damage = self.fuel.damage.max(0.08);
+        } else if self.film.sample(xyz(ground)).unwrap_or(0.) > 0.01 {
+            // Short ballistic spray on wet contact, with an independent seed.
+            let mut rng = Noise(6491);
+            for _ in 0..96.min(260usize.saturating_sub(self.splashes.len())) {
+                let t = rng.next() * std::f32::consts::TAU;
+                let v = 0.4 + 1.6 * rng.next();
+                let up = 0.52 + 1.86 * rng.next();
+                self.splashes.push(Puff {
+                    condensate: 0.,
+                    body: Parcel {
+                        position: ground + Vec3::Y * 0.015,
+                        velocity: Vec3::new(t.cos() * v, up, t.sin() * v),
+                        heat: 0.,
+                    },
+                    age: 0.,
+                    life: up * 0.196,
+                    radius: 0.009 + rng.next() * 0.02,
+                    phase: rng.next(),
+                    kind: ParticleKind::Splash,
+                });
+            }
         }
     }
     pub fn upload(&self, gpu: &mut extrem_gpu::MeshRenderer) -> Result<()> {
@@ -208,7 +230,11 @@ impl Climate {
             self.floor,
             self.age,
             self.thermal,
-            self.discharge.bytes(),
+            if self.diagnostic {
+                self.discharge.bytes()
+            } else {
+                &[0; 1024]
+            },
         )?;
         Ok(())
     }
@@ -284,6 +310,7 @@ impl Climate {
             heat: 1.,
             thermal: false,
             reactor: Gas::default(),
+            diagnostic: true,
             discharge: GroundPulse::default(),
             strike: Vec3::ZERO,
             floor: 0.,
@@ -748,6 +775,24 @@ impl Climate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn spray_needs_water_and_does_not_depend_on_diagnostic_colors() -> Result<()> {
+        let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
+        c.strike(Vec3::ZERO);
+        assert!(c.splashes.is_empty());
+        for _ in 0..40 {
+            c.film.advance(1., 0.).unwrap();
+        }
+        c.diagnostic = false;
+        c.strike(Vec3::ZERO);
+        assert_eq!(c.splashes.len(), 96);
+        c.surface_step();
+        assert!(c.discharge.bytes().iter().any(|v| *v > 0));
+        c.strike(Vec3::ZERO);
+        c.strike(Vec3::ZERO);
+        assert_eq!(c.splashes.len(), 260);
+        Ok(())
+    }
     #[test]
     fn separated_strokes_share_one_event() {
         let samples: Vec<_> = (1..=12).map(|i| stroke(i as f32 / 20.)).collect();

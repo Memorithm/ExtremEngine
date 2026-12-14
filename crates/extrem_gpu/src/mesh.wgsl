@@ -519,7 +519,7 @@ fn atmosphere(dir:vec3f,discs:bool,sun:vec3f,px:f32)->vec3f{
     var sky=mix(night,mix(blue,haze,horizon),day);
     sky+=vec3f(1.,0.38,0.056)*warm*exp(-h*2.7)+vec3f(0.14,0.06,0.035)*horizon*dusk;
     if frame.optics.y>0.0 && day<1.0{
-        sky+=starlight(dir)*(1.0-day)*smoothstep(0.07,0.29,h);
+        sky+=starlight(dir)*(1.-frame.weather.y)*(1.0-day)*smoothstep(0.07,0.29,h);
     }
     let gold=mix(vec3f(1.,0.96,0.88),vec3f(1.,0.48,0.09),low);
     let halo=pow(dot_s,34.);
@@ -684,9 +684,9 @@ fn flame_band(h:f32)->vec4f{
 
 // Artist-controlled linear-light ramp, not a temperature measurement.
 fn incandescent(u:f32)->vec3f{
-    let red=mix(vec3f(.68,.012,.001),vec3f(3.1,.29,.003),smoothstep(.0,.48,u));
-    let gold=mix(red,vec3f(5.3,1.35,.055),smoothstep(.40,.81,u));
-    return mix(gold,vec3f(7.5,4.1,1.32),smoothstep(.77,1.,u));
+    let red=mix(vec3f(.46,.018,.002),vec3f(2.84,.235,.005),smoothstep(.0,.48,u));
+    let gold=mix(red,vec3f(5.6,1.19,.041),smoothstep(.40,.81,u));
+    return mix(gold,vec3f(8.7,3.8,.74),smoothstep(.77,1.,u));
 }
 
 // Display relative temperature by integrating the actual three-dimensional grid.
@@ -740,69 +740,33 @@ fn wet_display(p:vec3f)->vec3f{
     let core=mix(tint,vec3f(2.1,.64,.04),smoothstep(.41,.84,v));
     return core*smoothstep(.005,.098,v)*(.15+.72*v+.53*contour);
 }
-// Piecewise linear leaders with independent detail at each spatial scale.
-fn kink(h:f32,key:f32)->f32{
-    let i=floor(h);
-    return mix(noise2(vec2f(i,key)),noise2(vec2f(i+1.,key)),fract(h))-.5;
-}
-fn leader(h:f32,key:f32)->f32{
-    return min(1.,h*4.)*(.92*kink(h*1.17,key)+.36*kink(h*3.2,key+12.)+
-        .144*kink(h*9.3,key+17.)+.060*kink(h*23.,key+32.)+.022*kink(h*53.,key+48.));
-}
+// The actual channel is rendered in a separate depth-tested ribbon pass.
+// Keep the irradiance on surfaces and the channel geometry independent.
 fn discharge(p:vec3f,bg:vec4f)->vec4f{
     let power=frame.strike.w;
     var c=bg.rgb;
     if frame.event.y<8.{c+=wet_display(p);}
     if power<=0.{return output_rgb(c);}
-    let eye=frame.camera_position_specular.xyz;
-    let line=p-eye;
     let d=p-frame.strike.xyz;
-    let tint=vec3f(.56,.68,1.);
-    let key=17.+floor(87.*noise2(frame.strike.xz+floor((frame.weather.x-frame.event.y)*2.+.5)));
-    // A tilted sheet fixed in world coordinates, including in the reflection pass.
-    let plane=vec3f(.21,-.135,1.);
-    let hit=dot(frame.strike.xyz-eye,plane)/dot(line,plane);
     let r2=dot(d,d);
-    let facing=max(0.,safe_unit(line).y);
-    c+=power*tint*(bg.rgb*(.54+2.6/(.64+r2))+.009+.065*facing+.36/(.26+r2));
-    if !(hit>0. && hit<1.014){return output_rgb(c);}
-    let q=eye+line*hit-frame.strike.xyz;
-    if q.y<0. {
-        if burning_tree() && p.y>frame.event.x && length(d.xz)<.5 {
-            let streak=abs(d.x-.12-.11*sin(d.y*4.)-.12*leader(-d.y,key));
-            c+=power*vec3f(3.,1.7,.74)*exp(-streak*31.);
-        }
-        return output_rgb(c);
+    let tint=vec3f(.55,.69,1.);
+    let ray=safe_unit(p-frame.camera_position_specular.xyz);
+    let axis=safe_unit(frame.strike.xyz+vec3f(0,3.,0)-frame.camera_position_specular.xyz);
+    let halo=pow(max(0.,dot(ray,axis)),39.);
+    let leaf=burning_tree() && p.y>frame.event.x+.18;
+    let proximity=select(.3,.034,leaf);
+    let local=(1.38*bg.rgb+proximity)/(.52+r2);
+    if abs(p.y-frame.event.x)<.018 && !burning_tree() {
+        let v=safe_unit(frame.camera_position_specular.xyz-frame.strike.xyz);
+        let x=dot(d.xz,vec2f(-v.z,v.x));
+        let z=dot(d.xz,v.xz);
+        let film=smooth_noise(vec2f(18.*x,79.*z));
+        let width=.026+.062*max(0.,z);
+        let track=exp(-abs(x+.16*(film-.5))/width)*smoothstep(-.05,.17,z)*exp(-.49*max(z,0.));
+        c+=power*frame.weather.y*tint*track*smoothstep(.22,.91,film)*1.48;
     }
-    let h=q.y;
-    let u=q.x;
-    let center=leader(h,key);
-    let slope0=(leader(h+.011,key)-center)/.011;
-    let dist=abs(u-center)*max(.53,inverseSqrt(1.+slope0*slope0));
-    let core=exp(-dist*116.);
-    var arc=vec3f(19.,19.,21.)*core+tint*(2.1*exp(-dist*25.)+.32*exp(-dist*5.));
-    if frame.event.y<.10 && abs(u)<5. {
-        for(var i=0;i<11;i++){
-            let id=f32(i);
-            let seed=key+id*13.;
-            let root=.48+id*.53+.4*noise2(vec2f(seed,5.));
-            let y=root-h;
-            let reach=min(root*.91,.42+1.54*noise2(vec2f(seed,1.)));
-            if y<=0. || y>reach {continue;}
-            let slope=select(-1.,1.,noise2(vec2f(seed,17.))>.51)*(.58+1.18*noise2(vec2f(seed,35.)));
-            let offset=leader(root,key);
-            let lateral=offset+slope*y+.54*leader(y*1.58,seed+7.);
-            let gap=abs(u-lateral);
-            var fine=0.;
-            let split=reach*.39;
-            if y>split {
-                let spur=offset+slope*split+.54*leader(split*1.58,seed+7.)+.18*slope*(y-split)+.28*leader((y-split)*2.1,seed+31.);
-                fine=.85*exp(-abs(u-spur)*129.);
-            }
-            arc+=tint*(1.-smoothstep(.15,1.,y/reach))*(4.*exp(-gap*116.)+.38*exp(-gap*29.)+fine);
-        }
-    }
-    return output_rgb(c+power*arc);
+    c+=power*tint*(bg.rgb*.63+.002+.017*max(0.,ray.y)+local+.035*halo);
+    return output_rgb(c);
 }
 
 fn flame_volume(point:vec3f,background:vec4f)->vec4f{
@@ -884,11 +848,12 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
         let mask=grate*bottom*(1.-smoothstep(.8,1.05,h))*(1.-smoothstep(.4,.53,r))*mix(1.,holes,smoothstep(.08,.56,h));
         if edge<-.044 || mask<.001 {continue;}
         // Folded reaction sheets emit more strongly than the transparent interior.
-        let sheet=exp(-abs(edge-.008)*59.);
+        let vein=flame_noise(q*8.74+vec3f(fine,lace,roll)*2.1);
+        let sheet=exp(-abs(edge-.008+.018*(vein-.5))*83.);
         let inside=smoothstep(-.012,.025,edge);
-        let density=(sheet+.18*inside)*mask*(.21+1.24*fine)*select(1.,.80,tree);
-        let hot=clamp(.63+.53*(fine-.5)+.33*(lace-.5)+.17*sheet-.59*h+.12*band.w+.08*pulse,0.,1.);
-        let absorb=1.-exp(-density*ds*7.1/breadth);
+        let density=(sheet+.105*inside)*mask*(.21+1.24*fine)*select(1.,.80,tree);
+        let hot=clamp(.54+.23*(vein-.5)+.53*(fine-.5)+.33*(lace-.5)+.17*sheet-.59*h+.12*band.w+.08*pulse,0.,1.);
+        let absorb=1.-exp(-density*ds*8.8/breadth);
         let local_gas=textureSampleLevel(reactor,edge_sampler,gas_uv(eye+axis*(near+(f32(i)+shift)*ds)-frame.flame.xyz),0.);
         let reaction=clamp(.65*local_gas.r+.61*local_gas.g+.12*local_gas.a,0.,1.);
         let factor=mix(1.,.57+.76*reaction,frame.event.w);
@@ -952,7 +917,7 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
         let mist=smoothstep(.37,.95,tracer);
         let hot=min(1.,tracer/.36)*(1.-mist);
         let glow=vec3f(.55,.114,.013)*frame.flame.w*pow(hot,3.)/(.54+at.y*at.y);
-        let smoke=mix(vec3f(0.036,0.045,0.058),mix(vec3f(.079,.081,.088),vec3f(.71,.76,.81),mist),lit*.81)*daylight()+glow;
+        let smoke=mix(vec3f(0.029,0.036,0.042),mix(vec3f(.079,.081,.088),vec3f(.51,.57,.6),mist),lit*.81)*daylight()+glow;
         light+=smoke*trans*absorb;
         trans*=1.0-absorb;
         if trans<0.018{break;}
@@ -1452,22 +1417,33 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light;
         let fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
         let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
-        let light_leaf=fill+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
+        let marbling=smooth_noise(p.xz*15.+p.y*7.);
+        let silver=mix(vec3f(.62,.78,.59),vec3f(1.07,1.11,1.01),marbling);
+        albedo*=mix(vec3f(1.),silver,green);
+        let light_leaf=fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
         let damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
-        let fissure=smooth_noise(p.xy*vec2f(67.,10.)+p.zy*vec2f(61.,3.));
-        let flake=smooth_noise(p.xy*98.+p.zy*84.);
-        let charred=vec3f(.019,.017,.016)*(.24+1.9*flake)+vec3f(.23,.22,.21)*smoothstep(.57,.91,fissure);
+        let grain3=input.world_position;
+        let twist=smooth_noise(grain3.xy*13.+grain3.zy*7.);
+        let fibre=vec2f(grain3.x*87.+grain3.z*39.+twist*1.7,grain3.y*21.+grain3.z*31.);
+        let fissure=.76*smooth_noise(fibre)+.24*smooth_noise(fibre*2.7);
+        let flake=smooth_noise(grain3.xy*167.+grain3.zy*97.);
+        let charred=vec3f(.046,.044,.043)*(.18+1.65*flake)+vec3f(.31,.28,.25)*smoothstep(.5,.91,fissure);
         let dead=mix(albedo,vec3f(.33,.096,.014),smoothstep(.0,.31,damage));
         albedo=mix(dead,charred,smoothstep(.2,.82,damage));
         let residual=frame.optics.w;
         if frame.event.y<99. && burning_tree() && input.color.a<2. {
             let at=input.world_position-frame.strike.xyz;
             let split=abs(at.x-.095-.082*sin(at.y*4.)-.13*(smooth_noise(at.xy*11.)-.5));
-            let stripe=(1.-smoothstep(.013,.052,split))*step(length(at.xz),.52)*step(at.y,.6);
+            let scale=smooth_noise(at.xy*vec2f(126.,36.)+at.zy*69.);
+            let plate=smooth_noise(at.zy*vec2f(52.,9.)+at.xy*vec2f(46.,3.));
+            let chip=abs(split-.043-.028*(plate-.5));
+            let slit=(1.-smoothstep(.005,.022,chip))*(.2+.63*scale);
+            let stripe=max(slit,1.-smoothstep(.004,.029+.033*scale,split))*step(length(at.xz),.52)*step(at.y,.6);
+            albedo+=vec3f(.44,.21,.076)*slit*(1.-damage);
             albedo=mix(albedo,vec3f(.007,.005,.003),stripe);
             albedo+=stripe*vec3f(4.,.55,.09)*exp(-1.6*frame.event.y);
         }
-        let ember=vec3f(1.62,.098,.002)*residual*damage*(1.-smoothstep(.15,.26,fissure))*
+        let ember=vec3f(1.49,.082,.003)*residual*damage*(1.-smoothstep(.21,.32,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));
         return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember);
     }
@@ -1561,16 +1537,26 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             let broad=mix(vec3f(0.084,0.053,0.039),vec3f(0.45,0.61,0.77),horizon)*daylight();
             let shine=mix(sheen,broad,smoothstep(0.12,0.54,rough));
             let edge=pow(1.0-nv,3.8);
-            rgb=rgb*0.69+shine*mix(base,vec3f(1),edge)*(0.98-0.63*rough);
+            let patina=smooth_noise(input.world_position.xy*vec2f(22.,31.)+input.world_position.zy*13.);
+            let brushed=smooth_noise(input.world_position.xy*vec2f(12.,613.)+input.world_position.zy*14.);
+            rgb=(rgb*.69+shine*mix(base,vec3f(1),edge)*(.98-.63*rough))*(.64+.39*patina+.27*brushed);
         } else if rough<0.25 && input.surface.w==0.0 {
             let env=sky_color(reflect(-v,n));
             rgb=mix(rgb,env,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
         }
         rgb+=fire_light(input.world_position,n)*(0.105+base);
+        let pit=input.world_position-frame.flame.xyz;
+        if !burning_tree() && frame.optics.w>0. && abs(pit.x)<.51 && abs(pit.z)<.50 && abs(pit.y)<.36 && mode!=1. {
+            let iron=input.world_position;
+            let pits=smooth_noise(iron.xy*201.+iron.zy*145.);
+            let oxide=smooth_noise(iron.xz*32.+iron.y*14.+pits*.48);
+            let soot=smoothstep(.18,.84,oxide);
+            rgb=rgb*(.45+.73*pits)*mix(vec3f(.7,.74,.82),vec3f(.91,.55,.31),soot);
+        }
         let delta=input.world_position-frame.flame.xyz;
         if mode==1. && abs(delta.y)<.13 && length(delta.xz)<.58 && frame.optics.w>0. {
             // Fixed grain, with luminous cracks that cool after the flame dies.
-            let grain=smooth_noise(input.world_position.xz*vec2f(71.,14.));
+            let grain=smooth_noise(input.world_position.xz*vec2f(163.,23.));
             let ash=smooth_noise(input.world_position.xz*207.);
             let crust=smooth_noise(input.world_position.xz*vec2f(21.,16.)+.31*grain);
             let line=1.-smoothstep(.013,.082,abs(crust-.52));

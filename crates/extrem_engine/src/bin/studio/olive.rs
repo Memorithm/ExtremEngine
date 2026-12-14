@@ -105,17 +105,17 @@ impl Tree {
             let sign = if i % 2 == 0 { 1. } else { -1. };
             let dir = radial(az + sign * (0.3 + 1.6 * self.rand()));
             let across = Vec3::Y.cross(dir);
-            let reach = 0.048 + 0.041 * self.rand();
+            let reach = 0.038 + 0.035 * self.rand();
             let along = (dir + Vec3::Y * (self.rand() * 1.69 - 0.91)) * reach;
             let roll = self.rand() * 1.36 - 0.68;
-            let cross = (across + Vec3::Y * roll) * (0.008 + 0.006 * self.rand());
+            let cross = (across + Vec3::Y * roll) * (0.0058 + 0.0044 * self.rand());
             let mid = root + along * 0.43 + Vec3::Y * 0.009;
             let n = along.cross(cross).normalized();
             let shade = exposure * (0.43 + 0.48 * self.rand());
             let c = if roll.abs() > 0.48 {
                 [0.25, 0.335, 0.205]
             } else {
-                [0.109, 0.207, 0.073]
+                [0.132, 0.225, 0.083]
             };
             let j = self.vertices.len() as u32;
             for (pos, normal, gain) in [

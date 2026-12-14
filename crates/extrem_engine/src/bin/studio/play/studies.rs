@@ -172,18 +172,22 @@ fn macro_phase(frame: usize) -> f32 {
     -(0.19 + 0.36 * t)
 }
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
-    let storm = matches!(arg.as_deref(), Some("storm" | "storm-check"));
+    let cinema = matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
+    let storm = cinema || matches!(arg.as_deref(), Some("storm" | "storm-check"));
     let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
     let close = matches!(arg.as_deref(), Some("ice" | "ice-check"));
-    let sample = matches!(
-        arg.as_deref(),
-        Some("storm-check" | "check" | "ice-check" | "fire-check")
-    );
-    let (width, height) = if close { (1280, 720) } else { (W, H) };
+    let sample = arg.as_deref() == Some("cinema-check")
+        || matches!(
+            arg.as_deref(),
+            Some("storm-check" | "check" | "ice-check" | "fire-check")
+        );
+    let (width, height) = if cinema || close { (1280, 720) } else { (W, H) };
     if !matches!(
         arg.as_deref(),
         None | Some(
-            "storm"
+            "cinema"
+                | "cinema-check"
+                | "storm"
                 | "storm-check"
                 | "fire"
                 | "fire-check"
@@ -197,7 +201,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     ) {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check]"
                 .into(),
         );
     }
@@ -238,6 +242,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         let run = app.session.as_mut().unwrap();
         run.photo = true;
         run.climate.rain = 0;
+        run.climate.diagnostic = !cinema;
         for body in run.props.drain(..) {
             w.despawn(body.id)?;
         }
@@ -245,7 +250,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         run.climate.fire = fire;
         run.climate.gas = fire;
         run.climate.volumetric = fire;
-        run.climate.sky.fog = 0;
+        run.climate.sky.fog = if cinema && tree { 2 } else { 0 };
         run.climate
             .sky
             .clock
@@ -260,9 +265,20 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         };
         let site = Vec3::new(0., 0.96, 7.);
         if storm && (ground || tree) {
-            run.climate.sky.clock.set_minutes(18 * 60 + 17);
+            run.climate
+                .sky
+                .clock
+                .set_minutes(18 * 60 + if cinema { 29 } else { 17 });
         }
-        let view = if ground {
+        let view = if cinema && ground {
+            look(site + Vec3::new(0.92, 1.28, 5.75), site + Vec3::Y * 1.76)
+        } else if cinema && !tree {
+            let pit = run.climate.hearth;
+            look(
+                pit + Vec3::new(-0.46, 0.53, 1.65),
+                pit + Vec3::new(0.12, 0.37, 0.),
+            )
+        } else if ground {
             look(site + Vec3::new(0.82, 2.94, 5.18), site + Vec3::Y * 0.95)
         } else if storm && tree {
             let (base, h) = run.climate.tree.ok_or("olive absent")?;
@@ -336,7 +352,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.strike(site);
                 }
             } else if fire {
-                run.climate.thermal = storm && (32..58).contains(&frame);
+                run.climate.thermal = !cinema && storm && (32..58).contains(&frame);
                 run.climate.rain = if tree || frame < (if storm { 60 } else { 95 }) {
                     0
                 } else if frame < (if storm { 88 } else { 107 }) {
@@ -364,7 +380,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.drains();
                 }
             }
-            let keyframes = if ground {
+            let keyframes = if cinema {
+                if ground {
+                    [24, 40, 42, 45, 77]
+                } else if tree {
+                    [32, 34, 65, 123, 225]
+                } else {
+                    [23, 68, 98, 115, 146]
+                }
+            } else if ground {
                 [40, 42, 45, 54, 80]
             } else if storm && tree {
                 [32, 34, 37, 65, 123]
@@ -383,7 +407,14 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             app.update_view(width, height, &Input::default(), 0.)?;
             let run = app.session.as_mut().unwrap();
             let w = app.engine.world_mut();
-            let shot = if tree && frame > 159 {
+            let shot = if cinema && !ground && !tree {
+                let t = time / 10.;
+                let pit = run.climate.hearth;
+                look(
+                    view.translation + Vec3::new(0.33 * t, 0.12 * t, -0.23 * t),
+                    pit + Vec3::new(0.12, 0.37 - 0.18 * t, 0.),
+                )
+            } else if tree && frame > 159 {
                 let (base, h) = run.climate.tree.ok_or("olive absent")?;
                 let x = ((time - 7.95) / 2.8).min(1.);
                 let u = x * x * (3. - 2. * x);
@@ -397,6 +428,28 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             *w.get_mut::<Transform>(run.camera).unwrap() = shot;
             let scar = hit.as_ref().and_then(|strike| strike.pose(w, time));
             let gpu = app.engine.renderer_mut().gpu_mut();
+            if cinema {
+                let focus = if tree {
+                    let (base, h) = run.climate.tree.ok_or("olive absent")?;
+                    (shot.translation - (base + Vec3::Y * (h * 0.35))).length()
+                } else if ground {
+                    (shot.translation - site).length()
+                } else {
+                    (shot.translation - run.climate.hearth).length()
+                };
+                gpu.set_capture_lens(
+                    focus,
+                    if tree {
+                        13.
+                    } else if ground {
+                        14.
+                    } else {
+                        11.
+                    },
+                    0.94,
+                    time * 0.618,
+                )?;
+            }
             gpu.set_water_phase(phase)?;
             if hit.is_some() {
                 gpu.set_surface_marks(scar.as_slice())?;
