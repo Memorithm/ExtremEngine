@@ -263,10 +263,10 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             run.climate.sky.clock.set_minutes(18 * 60 + 17);
         }
         let view = if ground {
-            look(site + Vec3::new(0.62, 3.55, 3.96), site + Vec3::Y * 0.46)
+            look(site + Vec3::new(0.82, 2.94, 5.18), site + Vec3::Y * 0.95)
         } else if storm && tree {
             let (base, h) = run.climate.tree.ok_or("olive absent")?;
-            look(base + Vec3::new(2.6, 1.57, 6.1), base + Vec3::Y * h * 0.65)
+            look(base + Vec3::new(3.2, 1.28, 8.3), base + Vec3::Y * h * 0.86)
         } else if tree {
             let (base, h) = run.climate.tree.ok_or("olive absent")?;
             look(base + Vec3::new(2.35, 1.48, 5.25), base + Vec3::Y * h * 0.5)
@@ -336,12 +336,12 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.strike(site);
                 }
             } else if fire {
-                run.climate.thermal = storm && (47..105).contains(&frame);
-                run.climate.rain = if tree || frame < 95 {
+                run.climate.thermal = storm && (32..58).contains(&frame);
+                run.climate.rain = if tree || frame < (if storm { 60 } else { 95 }) {
                     0
-                } else if frame < 107 {
+                } else if frame < (if storm { 88 } else { 107 }) {
                     1
-                } else if frame < 119 {
+                } else if frame < (if storm { 98 } else { 119 }) {
                     2
                 } else {
                     3
@@ -365,9 +365,11 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 }
             }
             let keyframes = if ground {
-                [24, 41, 53, 78, 120]
+                [40, 42, 45, 54, 80]
             } else if storm && tree {
-                [12, 33, 65, 123, 238]
+                [32, 34, 37, 65, 123]
+            } else if storm {
+                [70, 98, 118, 141, 174]
             } else if fire {
                 [12, 53, 95, 129, if tree { 239 } else { 195 }]
             } else if close {
@@ -387,7 +389,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 let u = x * x * (3. - 2. * x);
                 look(
                     view.translation.lerp(base + Vec3::new(0.69, 1.14, 1.18), u),
-                    base + Vec3::Y * ((if storm { 0.65 } else { 0.5 }) * h * (1. - u) + 1.16 * u),
+                    base + Vec3::Y * ((if storm { 0.86 } else { 0.5 }) * h * (1. - u) + 1.16 * u),
                 )
             } else {
                 view

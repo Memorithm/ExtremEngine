@@ -217,10 +217,21 @@ cargo run --locked -p extrem_engine --bin studio -- --studies storm | \
   -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart orage.mp4
 ```
 
-Le flux contient 580 images RGBA non compressées. Pour le contrôle visuel, remplacer `storm` par `storm-check` afin de conserver uniquement les images 12, 53, 95, 129, 195, 212, 233, 265, 323, 438, 464, 481, 493, 518 et 560 (indices à partir de zéro). Deux éclairs lumineux apparaissent à 11,6 s et 24 s.
+Le flux contient 580 images RGBA non compressées. Pour le contrôle visuel, remplacer `storm` par `storm-check` afin de conserver uniquement les images 70, 98, 118, 141, 174, 232, 234, 237, 265, 323, 480, 482, 485, 494 et 520 (indices à partir de zéro). Deux séries de flashs lumineux commencent à 11,6 s et 24 s.
 
-- **0 à 10 s** — Brasero, vent puis averse. De 2,35 s à 5,25 s, la coupe en fausses couleurs montre la chaleur relative du violet au blanc. Le mode volumétrique transporte chaleur, vapeur combustible et oxygène dans une grille de 18 × 26 × 18 cellules avec bord à l'ambiante. À 30 Hz, le transport suit le vent et la poussée thermique, avec diffusion entre six voisins et réaction locale. Le bois échange de la chaleur avec le gaz avec un rapport de capacités de 4 pour 1. Le rendu échantillonne la texture 3D quantifiée sur 8 bits par canal.
-- **10 à 22 s** — Impact programmé sur un olivier, départ de feu, propagation visuelle vers la cime et gros plan sur le bois noirci. Les dégâts et la quantité de bois restante suivent le modèle global du foyer. La grille ne résout ni la pression ni la chimie détaillée. Les temps de combustion sont illustratifs.
-- **22 à 29 s** — Impact programmé sur le dallage sous la pluie. La carte représente un potentiel relatif, avec contours et intensité accrue près de la source. Une impulsion de 0,44 s alimente un réseau de 32 × 32 cellules espacées de 16 cm. Les échanges entre quatre voisins dépendent du film d'eau. Trois zones drainées sont imposées dans cette étude pour rendre les discontinuités visibles.
+- **0 à 10 s** — Brasero, vent puis averse. De 1,60 s à 2,90 s, la coupe en fausses couleurs montre la chaleur relative du violet au blanc. Le mode volumétrique transporte chaleur, vapeur combustible et oxygène dans une grille de 18 × 26 × 18 cellules avec bord à l'ambiante. À 30 Hz, le transport suit le vent et la poussée thermique, avec diffusion entre six voisins et réaction locale. Le bois échange de la chaleur avec le gaz avec un rapport de capacités de 4 pour 1. Le rendu échantillonne la texture 3D quantifiée sur 8 bits par canal.
+- **10 à 22 s** — Impact programmé sur un olivier, départ de feu près du contact, propagation visuelle le long du tronc et gros plan sur le bois noirci. Les dégâts et la quantité de bois restante suivent le modèle global du foyer. La grille ne résout ni la pression ni la chimie détaillée. Les temps de combustion sont illustratifs.
+- **22 à 29 s** — Impact programmé sur le dallage sous la pluie. La carte représente un potentiel relatif, avec contours et intensité accrue près de la source. Les trois impulsions alimentent un réseau de 32 × 32 cellules espacées de 16 cm. Les échanges entre quatre voisins dépendent du film d'eau. Trois zones drainées sont imposées dans cette étude pour rendre les discontinuités visibles.
 
 La coloration du sol est une aide de lecture. La diffusion avec pertes représente uniquement le film de surface. Aucun courant souterrain, tension réelle, rayon de sécurité ou risque corporel ne peut en être déduit.
+
+### Lecture des phénomènes
+
+Le premier arc se ramifie, les deux retours empruntent le canal principal. Les segments sont tracés sur un plan incliné fixe dans le monde, avec occultation par la scène. Les trois expositions sont espacées pour rester visibles à 20 images/s. Le rythme, la géométrie et l’allumage de l’olivier sont des choix de démonstration. La simulation ne calcule pas les champs de rupture de l’air.
+
+La pluie commence à 3 s, augmente à 4,4 s et atteint son maximum à 4,9 s. Le film de surface fournit de l’eau à l’évaporation et à l’absorption par le bois. Les gouttelettes de condensation et les suies partagent la grille du panache. Le canal vert combine leurs contributions optiques par pondération de densité. Le brouillard clair peut persister après extinction. Le refroidissement et les délais sont illustratifs.
+
+Références de conception
+
+- National Weather Service, sans date, [Return Stroke](https://www.weather.gov/safety/lightning-science-return-stroke) et [Subsequent Dart Leaders and Return Strokes](https://www.weather.gov/safety/lightning-science-dart-leaders).
+- D. Madrzykowski et D. W. Stroup, NIST, 1998, [Class A Fire Suppression Experiments](https://doi.org/10.6028/NIST.IR.6191). Les essais sur foyers de bois motivent le refroidissement du combustible. Ils ne calibrent pas cette averse.

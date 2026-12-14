@@ -562,13 +562,7 @@ fn atmosphere(dir:vec3f,discs:bool,sun:vec3f,px:f32)->vec3f{
     let lit=mix(shade,gold*1.4,rim)+gold*(warm+halo)*rim*0.77;
     let grey=mix(mix(vec3f(0.021,0.039,0.079),lit,day),vec3f(0.13,0.17,0.24)*daylight(),wet)*(1.24-thickness*0.58);
     sky=mix(sky*(1.0-0.61*frame.air.z),grey,cover*(0.62+0.34*max(wet,day)));
-    if frame.air.w>0.0 && dir.z<0.0 {
-        let x=dir.x-0.31+0.11*h+0.082*(smooth_noise(vec2f(h*34.0,4))-0.5)+0.018*sin(h*243.0);
-        let branch=abs(x+max(0.0,0.39-h)*0.48);
-        let a=min(abs(x),branch*1.9);
-        let bolt=(1.0-smoothstep(0.001,0.004,a)+0.6*exp(-48.0*a))*(1.0-smoothstep(0.49,0.67,h));
-        sky+=vec3f(0.68,0.81,1)*frame.air.w*(0.31+bolt);
-    }
+    sky+=vec3f(.48,.59,1.)*(.048*frame.air.w+.21*frame.strike.w)*cover;
     return sky;
 }
 
@@ -746,9 +740,14 @@ fn wet_display(p:vec3f)->vec3f{
     let core=mix(tint,vec3f(2.1,.64,.04),smoothstep(.41,.84,v));
     return core*smoothstep(.005,.098,v)*(.15+.72*v+.53*contour);
 }
-fn bolt_offset(h:f32)->f32{
-    return min(1.,h*3.)*(.92*(smooth_noise(vec2f(h*1.6,12.))-.5)+
-        .31*(smooth_noise(vec2f(5.2*h,47.))-.5)+.154*(smooth_noise(vec2f(h*15.,2.))-.5)+.048*(smooth_noise(vec2f(h*53.,7.))-.5));
+// Piecewise linear leaders with independent detail at each spatial scale.
+fn kink(h:f32,key:f32)->f32{
+    let i=floor(h);
+    return mix(noise2(vec2f(i,key)),noise2(vec2f(i+1.,key)),fract(h))-.5;
+}
+fn leader(h:f32,key:f32)->f32{
+    return min(1.,h*4.)*(.92*kink(h*1.17,key)+.36*kink(h*3.2,key+12.)+
+        .144*kink(h*9.3,key+17.)+.060*kink(h*23.,key+32.)+.022*kink(h*53.,key+48.));
 }
 fn discharge(p:vec3f,bg:vec4f)->vec4f{
     let power=frame.strike.w;
@@ -757,36 +756,53 @@ fn discharge(p:vec3f,bg:vec4f)->vec4f{
     if power<=0.{return output_rgb(c);}
     let eye=frame.camera_position_specular.xyz;
     let line=p-eye;
-    let toward=frame.strike.xz-eye.xz;
-    let depth=length(toward);
-    let normal=toward/max(.001,depth);
-    let hit=depth/max(.0001,dot(line.xz,normal));
     let d=p-frame.strike.xyz;
-    let tint=vec3f(.40,.64,1.);
-    c+=power*(.08+1.6*bg.rgb+1.26/(.35+dot(d,d)))*tint;
-    if hit>1.045 || depth<.01{return output_rgb(c);}
+    let tint=vec3f(.56,.68,1.);
+    let key=17.+floor(87.*noise2(frame.strike.xz+floor((frame.weather.x-frame.event.y)*2.+.5)));
+    // A tilted sheet fixed in world coordinates, including in the reflection pass.
+    let plane=vec3f(.21,-.135,1.);
+    let hit=dot(frame.strike.xyz-eye,plane)/dot(line,plane);
+    let r2=dot(d,d);
+    let facing=max(0.,safe_unit(line).y);
+    c+=power*tint*(bg.rgb*(.54+2.6/(.64+r2))+.009+.065*facing+.36/(.26+r2));
+    if !(hit>0. && hit<1.014){return output_rgb(c);}
     let q=eye+line*hit-frame.strike.xyz;
     if q.y<0. {
         if burning_tree() && p.y>frame.event.x && length(d.xz)<.5 {
-            let streak=abs(d.x-.12-.11*sin(d.y*4.)-.12*bolt_offset(-d.y));
+            let streak=abs(d.x-.12-.11*sin(d.y*4.)-.12*leader(-d.y,key));
             c+=power*vec3f(3.,1.7,.74)*exp(-streak*31.);
         }
         return output_rgb(c);
     }
-    let u=dot(q.xz,vec2f(-normal.y,normal.x));
     let h=q.y;
-    let dist=abs(u-bolt_offset(h));
-    var arc=12.*exp(-dist*72.)+1.53*exp(-dist*10.)+.27*exp(-dist*2.7);
-    for(var i=0;i<6;i++){
-        let root=.84+f32(i)*.67;
-        let y=root-h;
-        if y<=0. || y>1.24 {continue;}
-        let side=select(-1.,1.,i%2==0);
-        let lateral=bolt_offset(root)+side*y*(.76+.15*f32(i))+.54*bolt_offset(y*1.23);
-        let gap=abs(u-lateral);
-        arc+=(1.-smoothstep(.0,1.24,y))*(3.*exp(-gap*95.)+.23*exp(-gap*14.));
+    let u=q.x;
+    let center=leader(h,key);
+    let slope0=(leader(h+.011,key)-center)/.011;
+    let dist=abs(u-center)*max(.53,inverseSqrt(1.+slope0*slope0));
+    let core=exp(-dist*116.);
+    var arc=vec3f(19.,19.,21.)*core+tint*(2.1*exp(-dist*25.)+.32*exp(-dist*5.));
+    if frame.event.y<.10 && abs(u)<5. {
+        for(var i=0;i<11;i++){
+            let id=f32(i);
+            let seed=key+id*13.;
+            let root=.48+id*.53+.4*noise2(vec2f(seed,5.));
+            let y=root-h;
+            let reach=min(root*.91,.42+1.54*noise2(vec2f(seed,1.)));
+            if y<=0. || y>reach {continue;}
+            let slope=select(-1.,1.,noise2(vec2f(seed,17.))>.51)*(.58+1.18*noise2(vec2f(seed,35.)));
+            let offset=leader(root,key);
+            let lateral=offset+slope*y+.54*leader(y*1.58,seed+7.);
+            let gap=abs(u-lateral);
+            var fine=0.;
+            let split=reach*.39;
+            if y>split {
+                let spur=offset+slope*split+.54*leader(split*1.58,seed+7.)+.18*slope*(y-split)+.28*leader((y-split)*2.1,seed+31.);
+                fine=.85*exp(-abs(u-spur)*129.);
+            }
+            arc+=tint*(1.-smoothstep(.15,1.,y/reach))*(4.*exp(-gap*116.)+.38*exp(-gap*29.)+fine);
+        }
     }
-    return output_rgb(c+power*arc*tint);
+    return output_rgb(c+power*arc);
 }
 
 fn flame_volume(point:vec3f,background:vec4f)->vec4f{
@@ -799,7 +815,8 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let burn=frame.marks[0].response.x;
     let height=frame.marks[0].origin.w;
     let spread=select(0.,smoothstep(.14,.58,burn),tree);
-    let lift=select(0.,height*max(0.,burn-.49)*1.21,tree);
+    let contact=.63*(1.-smoothstep(0.,2.2,frame.event.y));
+    let lift=select(0.,height*max(contact,max(0.,burn-.49)*1.21),tree);
     let wind=flow(frame.flame.xyz);
     let size=sqrt(heat);
     let breadth=.61+.44*size+spread*3.1*size;
@@ -858,7 +875,9 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
             width=mix(abs(length(p)-.125),lobes,fork);
             radius=.095-.112*h+.011*fork+.028*pulse;
         }
-        let edge=radius-width+(roll-.5)*(.24+.20*h)+.133*(fine-.5)+.058*(lace-.5)+band.w*.036;
+        let cooling=select(0.,(1.-heat)*smoothstep(.0,.62,frame.weather.y),!tree);
+        let breakup=cooling*(.018+.12*smoothstep(.27,.75,roll+.19*twist.x));
+        let edge=radius-width-breakup+(roll-.5)*(.24+.20*h)+.133*(fine-.5)+.058*(lace-.5)+band.w*.036;
         let bottom=mix(1.,smoothstep(0.,.26,h+.19*(roll-.5)-.18*r),smoothstep(0.,.36,lift));
         let grate=select(1.-smoothstep(.25,.36,abs(at.z)),1.,tree);
         let holes=smoothstep(.19,.62,roll+.19*band.w+.28*(fine-.5));
@@ -929,9 +948,11 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
         let absorb=1.0-exp(-density*ds*3.2);
         let sun_depth=textureSampleLevel(plume,edge_sampler,sample_pos+sun*0.28/extent,0.0).r;
         let lit=exp(-2.2*sun_depth);
-        let hot=clamp(f.y/f.x,0.,1.);
+        let tracer=clamp(f.y/f.x,0.,1.);
+        let mist=smoothstep(.37,.95,tracer);
+        let hot=min(1.,tracer/.36)*(1.-mist);
         let glow=vec3f(.55,.114,.013)*frame.flame.w*pow(hot,3.)/(.54+at.y*at.y);
-        let smoke=mix(vec3f(0.036,0.045,0.058),mix(vec3f(.079,.081,.088),vec3f(.62,.67,.72),frame.weather.y),lit*.81)*daylight()+glow;
+        let smoke=mix(vec3f(0.036,0.045,0.058),mix(vec3f(.079,.081,.088),vec3f(.71,.76,.81),mist),lit*.81)*daylight()+glow;
         light+=smoke*trans*absorb;
         trans*=1.0-absorb;
         if trans<0.018{break;}

@@ -40,6 +40,7 @@ impl Pool {
 }
 #[derive(Clone, Copy)]
 struct Puff {
+    condensate: f32,
     body: Parcel,
     age: f32,
     life: f32,
@@ -116,6 +117,8 @@ pub(crate) struct Climate {
 #[derive(Default)]
 struct Fuel {
     water: f32,
+    film: f32,
+    evaporation: f32,
     damage: f32,
     afterglow: f32,
 }
@@ -123,23 +126,47 @@ impl Fuel {
     fn advance(&mut self, heat: f32, lit: bool, rain: f32, submerged: bool, tree: bool) -> f32 {
         if submerged {
             self.afterglow = 0.;
+            self.film = (self.film + 0.018).min(1.);
+            self.water += 0.008 * (1. - self.water);
+            self.evaporation = 0.;
             return 0.;
         }
-        self.water += (rain - self.water) * if rain > self.water { 0.014 } else { 0.002 };
-        let dry = (1. - self.water * 1.35).max(0.);
+        // A wet surface can cool while the bulk of the log is still dry.
+        // Rates are normalized for the accelerated Studio sequence.
+        let available = self.film + rain * 0.026;
+        let evaporated = available.min(0.0105 * self.afterglow.max(heat));
+        let absorbed = (available - evaporated).min(0.019 * (1. - self.water));
+        self.film = (available - evaporated - absorbed).min(1.);
+        self.water = (self.water + absorbed) * (1. - 0.002 * (1. - rain));
+        self.evaporation += (evaporated / 0.0105 - self.evaporation) * 0.072;
+        let dry = (1. - self.water * 0.86 - self.film * 0.61).max(0.);
         let remaining = if tree {
             ((1. - self.damage) * 7.).clamp(0., 1.)
         } else {
             1.
         };
         let target = if lit { dry * remaining } else { 0. };
-        let q = heat + (target - heat) * (0.016 + 0.009 * rain);
+        let q = heat + (target - heat) * (0.016 + 0.013 * self.film);
         if tree {
             self.damage = (self.damage + q * STEP * 0.164).min(1.);
         }
-        self.afterglow = q.max(self.afterglow * (0.996 - 0.007 * rain));
+        self.afterglow = q.max(self.afterglow * (0.997 - 0.0015 * self.film));
         q
     }
+}
+// Short finite exposures for a 20 fps capture. Only the first pulse forks.
+fn stroke(age: f32) -> f32 {
+    [(0., 1.), (0.108, 0.54), (0.253, 0.33)]
+        .into_iter()
+        .map(|(start, peak)| {
+            let t = age - start;
+            if !(0.0..0.095).contains(&t) {
+                0.
+            } else {
+                peak * (-(t - 0.0501).max(0.) * 71.).exp()
+            }
+        })
+        .fold(0., f32::max)
 }
 impl Climate {
     pub fn strike(&mut self, ground: Vec3) {
@@ -155,6 +182,7 @@ impl Climate {
                 let t = r.next() * std::f32::consts::TAU;
                 let speed = 0.8 + r.next() * 3.4;
                 self.clouds.push(Puff {
+                    condensate: 0.,
                     body: Parcel {
                         position: self.strike,
                         velocity: Vec3::new(t.cos() * speed, 4. * r.next() - 2., t.sin() * speed),
@@ -167,16 +195,16 @@ impl Climate {
                     kind: ParticleKind::Ember,
                 });
             }
-            self.heat = 0.76;
+            self.heat = 0.36;
             self.fire = true;
             self.fuel.damage = self.fuel.damage.max(0.08);
         }
     }
     pub fn upload(&self, gpu: &mut extrem_gpu::MeshRenderer) -> Result<()> {
-        let f = (1. - self.age / 0.74).max(0.);
+        let f = stroke(self.age);
         gpu.set_reactive_scene(
             self.volumetric.then(|| self.reactor.rgba()),
-            [self.strike.x, self.strike.y, self.strike.z, f * f],
+            [self.strike.x, self.strike.y, self.strike.z, f],
             self.floor,
             self.age,
             self.thermal,
@@ -194,7 +222,7 @@ impl Climate {
             let z = self.strike.z + (i / 32) as f32 * 0.16 - 2.56;
             *w = (self.film.sample([x, self.floor, z]).unwrap_or(0.) * 2.).min(1.);
         }
-        self.discharge.step(&wet, self.age < 0.44);
+        self.discharge.step(&wet, stroke(self.age) > 0.21);
     }
 
     pub fn drains(&mut self) {
@@ -380,6 +408,7 @@ impl Climate {
                 }
                 if !snow && self.splashes.len() < 260 && rng.next() < 0.36 {
                     self.splashes.push(Puff {
+                        condensate: 0.,
                         body: Parcel {
                             position: Vec3::new(p.x, level + 0.012, p.z),
                             velocity: Vec3::new(0.18, 0.68 + rng.next() * 0.45, 0.09),
@@ -441,20 +470,23 @@ impl Climate {
         self.heat = self
             .fuel
             .advance(self.heat, self.fire, shower, submerged, self.tree.is_some());
+        // Start the hot front at the contact, then spread down the trunk.
+        let contact = (1. - self.age / 2.2).clamp(0., 1.);
+        let contact = contact * contact * (3. - 2. * contact);
         if submerged || !self.volumetric {
             self.reactor.clear();
         } else if tick.is_multiple_of(4) {
             let elevation = if self.tree.is_some() {
-                self.fuel.damage * 0.72
+                (self.fuel.damage * 0.72).max(0.64 * contact)
             } else {
                 0.
             };
             self.reactor
                 .step(front.wind_at(self.hearth), self.heat, shower, elevation);
         }
-        let lift = self
-            .tree
-            .map_or(0., |(_, height)| height * self.fuel.damage * 0.68);
+        let lift = self.tree.map_or(0., |(_, height)| {
+            height * self.fuel.damage.max(contact) * 0.68
+        });
         let seconds = (tick as f32 * STEP) % 65536.;
         self.column
             .step(front.wind_at(self.hearth), self.heat, submerged, seconds);
@@ -490,6 +522,7 @@ impl Climate {
             let phase = rng.next();
             let start = Vec3::new((rng.next() - 0.5) * 0.46, 0.06, (rng.next() - 0.5) * 0.46);
             self.clouds.push(Puff {
+                condensate: 0.,
                 body: Parcel {
                     position: self.hearth
                         + start
@@ -510,6 +543,32 @@ impl Climate {
                 kind: ParticleKind::Ember,
             });
         }
+        // Condensing vapour is carried separately from soot. It can outlast the flame.
+        if self.gas && !submerged && self.fuel.evaporation > 0.015 && tick.is_multiple_of(3) {
+            let phase = rng.next();
+            self.clouds.push(Puff {
+                condensate: self.fuel.evaporation,
+                body: Parcel {
+                    position: self.hearth
+                        + Vec3::new(
+                            (phase - 0.5) * 0.55,
+                            0.045 + lift,
+                            (rng.next() - 0.5) * 0.44,
+                        ),
+                    velocity: Vec3::new(
+                        (phase - 0.5) * 0.84,
+                        0.48 + 0.68 * rng.next(),
+                        (rng.next() - 0.5) * 0.7,
+                    ),
+                    heat: 0.36 + 0.17 * q,
+                },
+                age: 0.,
+                life: 1.55 + 0.42 * phase,
+                radius: 0.16 + 0.09 * rng.next(),
+                phase,
+                kind: ParticleKind::Smoke,
+            });
+        }
         if self.gas
             && !submerged
             && (q > 0.02 || self.fuel.afterglow > 0.06)
@@ -522,6 +581,7 @@ impl Climate {
                 (rng.next() - 0.5) * 0.27,
             );
             self.clouds.push(Puff {
+                condensate: 0.,
                 body: Parcel {
                     position: self.hearth
                         + start
@@ -577,8 +637,18 @@ impl Climate {
                     * (t * 12.).min(1.)
                     * (0.13 + 0.28 * f.phase)
                     * (0.35 + 0.65 * self.fuel.afterglow);
+                // G carries a density-weighted optical tracer. Hot soot uses
+                // the lower range, condensed droplets the upper range.
+                let (amount, tracer) = if f.condensate > 0. {
+                    (
+                        0.85 * f.condensate * (1. - t).powi(2) * (t * 14.).min(1.),
+                        1.,
+                    )
+                } else {
+                    (density, 0.36 * f.body.heat)
+                };
                 self.plume
-                    .deposit(local, f.radius * (0.83 + 2.35 * t), density, f.body.heat);
+                    .deposit(local, f.radius * (0.83 + 2.35 * t), amount, tracer);
             }
             self.plume.encode(&mut self.gas_field);
         }
@@ -589,7 +659,7 @@ impl Climate {
         if self.open_hearth && !snow && front.precipitation > 0 {
             let mut rng = Noise(1731);
             let wind = front.wind_at(self.hearth);
-            for _ in 0..(front.precipitation as usize * 190) {
+            for _ in 0..(front.precipitation as usize * 245) {
                 let speed = 7. + rng.next() * 4.;
                 let age = (rng.next() + seconds * speed / 3.).fract();
                 let p = self.hearth
@@ -606,7 +676,7 @@ impl Climate {
                     radius,
                     phase: 0.,
                     age,
-                    opacity: 0.55,
+                    opacity: 0.71,
                 });
                 if age > 0.88
                     && (p.x - self.hearth.x).abs() < 0.45
@@ -678,6 +748,30 @@ impl Climate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn separated_strokes_share_one_event() {
+        let samples: Vec<_> = (1..=12).map(|i| stroke(i as f32 / 20.)).collect();
+        assert_eq!(samples.iter().filter(|v| **v > 0.2).count(), 3);
+        assert!(samples[0] > samples[2] && samples[2] > samples[5]);
+        assert_eq!(samples[1], 0.);
+        assert_eq!(stroke(100.), 0.);
+    }
+    #[test]
+    fn cooling_leaves_hot_wet_wood_then_mist_decays() {
+        let mut f = Fuel::default();
+        let mut q = 1.;
+        for _ in 0..180 {
+            q = f.advance(q, true, 1., false, false);
+        }
+        assert!(f.film > 0. && f.evaporation > 0.1 && f.afterglow > q);
+        for _ in 0..1200 {
+            q = f.advance(q, true, 1., false, false);
+        }
+        assert!(q < 0.001 && f.evaporation < 0.01);
+        let mut cold = Fuel::default();
+        cold.advance(0., false, 1., false, false);
+        assert_eq!(cold.evaporation, 0.);
+    }
     #[test]
     fn rain_soaks_fuel_then_dries_gradually() {
         let mut f = Fuel::default();
