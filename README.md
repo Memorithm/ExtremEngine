@@ -10,7 +10,7 @@ Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent
 cargo run --release --locked -p extrem_engine --bin studio
 ```
 
-Dans **Atelier**, appuyez sur **F5** puis **E** pour rejouer la chute vue au ras de l’eau. Appuyez de nouveau sur **E** pour revenir. Pour la [photographie à ouverture finie et le développement Cycles](docs/STUDIO_SIMULATION.md#prise-de-vue), Studio peut aussi figer le pas 125 et produire un négatif numérique de la scène.
+Dans **Atelier**, appuyez sur **F5** puis **E** pour rejouer la chute vue au ras de l’eau. Appuyez de nouveau sur **E** pour revenir. Pour la [photographie à ouverture finie et le développement hors ligne](docs/STUDIO_SIMULATION.md#prise-de-vue), Studio peut aussi figer le pas 125 et produire un négatif numérique de la scène.
 
 ### Essayer les matériaux dans l’atelier
 

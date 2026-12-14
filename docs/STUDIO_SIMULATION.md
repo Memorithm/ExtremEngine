@@ -18,7 +18,7 @@ Trois modes permettent d’examiner l’entrée du bloc d’acier.
 2. **Photo WGPU.** Le mode `--exposure` relance l’atelier d’origine, fige le pas 125 et déplace l’œil sur un disque. Les axes restent parallèles. Un décalage de la projection avant élimination des objets hors champ maintient le plan net. Un décalage supplémentaire inférieur ou égal à un demi-pixel par axe lisse les contours. Une seule vue correspond à l’axe central. Le calcul à plusieurs vues restitue une profondeur de champ. Il prend entre 1 et 128 vues, 32 par défaut. La moyenne applique l’inverse du gamma 2,2 aux valeurs de sortie sur 8 bits, après compression des hautes lumières. Elle ne reconstitue pas le rayonnement HDR.
 3. **Photographie hors ligne.** `--negative` construit l’atelier initial sans périphérique GPU et avance de 0 à 1 200 pas de 1/120 s. L’option par défaut est 104. Choisissez 125 pour le gros plan. Le fichier texte EX14 transporte les poses des solides et des arbres, leur maillage d’olivier commun, le vent, les hauteurs d’eau, les gerbes et les gouttes d’impact. Chaque enregistrement commence par son type et utilise des nombres en base dix, en mètres, avec Y vertical. Il ne contient pas le personnage, les poussières, le feu ni les changements d’une session en cours. Les sorties de ces deux commandes requièrent des noms de fichiers libres.
 
-Depuis la racine du dépôt, avec Blender 4.3.2 pour la dernière commande seulement, exécutez les lignes suivantes. Le nom de sortie doit être neuf à chaque essai.
+Depuis la racine du dépôt, exécutez les lignes suivantes. Seule la dernière nécessite l’outil de développement hors ligne (version testée 4.3.2). Le nom de sortie doit être neuf à chaque essai.
 
 ```sh
 cargo build --release --locked -p extrem_engine --bin studio
@@ -27,9 +27,9 @@ target/release/studio --negative bassin.ex14 125
 blender -b --factory-startup --python-exit-code 1 -P tools/studio_photo.py -- bassin.ex14 bassin.png --width 1920 --samples 128 --lens spray --blend bassin.blend
 ```
 
-Le script Blender reconstruit le bassin en Z vertical et développe le négatif dans Cycles sur CPU. La vue **spray** correspond à l’objectif de 38 mm ouvert à f/1,48 du calcul WGPU, sur une largeur de capteur de 36 mm au format 16:10. Les vues **shore** et **pool** changent de cadrage. Les 128 échantillons de Cycles par pixel représentent des chemins lumineux. Les vues WGPU sont des rendus de scène complets.
+Le script hors ligne reconstruit le bassin en Z vertical et développe le négatif sur CPU par tracé de chemins. La vue **spray** correspond à l’objectif de 38 mm ouvert à f/1,48 du calcul interactif, sur une largeur de capteur de 36 mm au format 16:10. Les vues **shore** et **pool** changent de cadrage. Les 128 échantillons par pixel du calcul hors ligne représentent des chemins lumineux. Chaque vue du mode à ouverture finie correspond à un rendu complet de la scène.
 
-Les déplacements et hauteurs proviennent du moteur. Le script ajoute des micro-ondes, des filaments, des gouttelettes et des bulles autour des impacts. L’aspect de la couronne est une reconstruction procédurale. L’éclairage photographique utilise un soleil, deux sources étendues et la carte **sunrise.exr** livrée avec Blender, par Greg Zaal, [Poly Haven](https://polyhaven.com/), sous CC0 selon le fichier `studiolights/world/license.txt`. La carte est incorporée au fichier Blender. La lumière transmise dans les ombres est approximée et les caustiques sont désactivées. Le compositeur applique un filtrage bilatéral et un léger halo, avec transformation colorimétrique AgX. Le calcul est distinct de la vue interactive. Il est destiné à la photographie du bassin, sans promesse de cadence en jeu.
+Les déplacements et hauteurs proviennent du moteur. Le script ajoute des micro-ondes, des filaments, des gouttelettes et des bulles autour des impacts. L’aspect de la couronne est une reconstruction procédurale. L’éclairage photographique utilise un soleil, deux sources étendues et la carte **sunrise.exr** fournie avec l’outil hors ligne, par Greg Zaal, [Poly Haven](https://polyhaven.com/), sous CC0 selon le fichier `studiolights/world/license.txt`. La carte est incorporée au fichier de scène hors ligne. La lumière transmise dans les ombres est approximée et les caustiques sont désactivées. Le compositeur applique un filtrage bilatéral et un léger halo, avec transformation colorimétrique AgX. Le calcul est distinct de la vue interactive. Il est destiné à la photographie du bassin, sans promesse de cadence en jeu.
 
 ### Matières en temps réel
 
@@ -152,7 +152,7 @@ cargo run --release --locked -p extrem_engine --bin studio -- --reel-rgba | ffmp
 
 ## Quatre études en caméra fixe
 
-Le mode `--studies` écrit sur la sortie standard quatre séquences RGBA de 100 images, sans en-tête, à 960 × 540. Le pas de simulation reste de 1/120 s et la capture prend une image tous les six pas. Exemple sous Bash avec FFmpeg installé et un adaptateur WGPU disponible.
+Le mode `--studies` écrit sur la sortie standard quatre séquences RGBA de 100 images, sans en-tête, à 960 × 540. Le pas de simulation reste de 1/120 s et la capture prend une image tous les six pas. Cet exemple nécessite un encodeur vidéo et un adaptateur graphique compatible.
 
 ```bash
 set -o pipefail
@@ -179,7 +179,7 @@ Le shader WGSL détermine en coordonnées du monde un ordre de solidification au
 
 ### Feu, rafales et averse
 
-Le mode `--studies fire` produit 440 images RGBA de 960 × 540 à lire à 20 images/s. Le moteur rend les deux plans sans incrustation. Pour reproduire la capture sous Bash avec FFmpeg et un adaptateur WGPU disponible, exécuter depuis la racine du dépôt
+Le mode `--studies fire` produit 440 images RGBA de 960 × 540 à lire à 20 images/s. Le moteur rend les deux plans sans incrustation. Reproduire la capture depuis la racine du dépôt avec un encodeur vidéo et un adaptateur graphique compatible.
 
 ```bash
 set -o pipefail
@@ -208,7 +208,7 @@ Les paramètres de couleur, de mouvement et d’extinction sont artistiques. Cet
 
 ## Orage, combustion et potentiel de surface
 
-Depuis la racine du dépôt avec un adaptateur graphique compatible et FFmpeg doté de libx264, sous Bash
+Exécuter depuis la racine du dépôt avec un adaptateur graphique compatible et un encodeur H.264.
 
 ```bash
 set -o pipefail
@@ -257,7 +257,7 @@ Pour contrôler le rendu, `--studies cinema-check` restitue les images 23, 68, 9
 
 ## Matériaux, lumière indirecte et volumes
 
-La commande ci-dessous enregistre six secondes de gros plans en plein jour, suivies du film cinéma de 29 secondes. Les flashs commencent à 17,6 s et 30 s dans ce montage. Le calcul est effectué par le moteur graphique natif. FFmpeg ne fait que l'encodage.
+La commande ci-dessous enregistre six secondes de gros plans en plein jour, suivies du film cinéma de 29 secondes. Les flashs commencent à 17,6 s et 30 s dans ce montage. Le calcul est effectué par le moteur graphique natif. L’outil vidéo assure uniquement l’encodage.
 
 ```bash
 set -eo pipefail

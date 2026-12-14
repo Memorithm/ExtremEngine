@@ -8,7 +8,7 @@ Une frappe sur un olivier ne commande jamais directement l’allumage de l’arb
 
 ## Architecture réelle et frontières
 
-La référence historique est `a6ea23ee2d2d5f3ac8973aebcd31cc2f67e00e6f`. Elle comprend 16 crates, Rust 2024, Rust minimal 1.87. L’incrément présenté dans [le diagnostic](COEUR_MATHEMATIQUE.md) ajoute `extrem_kernels` et des modules aux crates existantes. Vérifie leur présence avant de modifier le code. Inspire-toi des principes de séparation des responsabilités, des [coordonnées étendues](https://dev.epicgames.com/documentation/en-us/unreal-engine/large-world-coordinates-in-unreal-engine-5) et du [graphe de tâches](https://dev.epicgames.com/documentation/en-us/unreal-engine/tasks-systems-in-unreal-engine) documentés par Epic. Conserve les interfaces publiques compatibles et la propriété de chaque couche.
+La référence historique est `a6ea23ee2d2d5f3ac8973aebcd31cc2f67e00e6f`. Elle comprend 16 crates, Rust 2024, Rust minimal 1.87. L’incrément présenté dans [le diagnostic](COEUR_MATHEMATIQUE.md) ajoute `extrem_kernels` et des modules aux crates existantes. Vérifie leur présence avant de modifier le code. Justifie les choix à partir des besoins mesurés dans ExtremEngine. Pour les grandes distances, vérifie la précision dans le repère local. Pour chaque lot de calcul, déclare les entrées, les sorties et les dépendances avant le pas de simulation. Conserve les interfaces publiques compatibles et la propriété de chaque couche.
 
 | Responsabilité | Emplacement dans le dépôt | Contrat à préserver |
 |---|---|---|
@@ -42,7 +42,7 @@ La référence historique est `a6ea23ee2d2d5f3ac8973aebcd31cc2f67e00e6f`. Elle c
 
 - Utiliser des cas reproductibles qui changent une variable à la fois, puis les deux scénarios de démonstration `olive-wet` et `olive-dry`. Tester la frappe brève, l’échauffement prolongé, la cavité, l’averse, la toiture, l’immersion, la frappe répétée et le combustible épuisé.
 - Vérifier l’absence de création spontanée de combustible, la persistance des dommages et le bilan de chaleur, y compris les pertes aux frontières, les saturations et les arrondis. Séparer temps simulé, temps de capture et durée réelle observée. Ne jamais présenter les valeurs internes comme des températures en degrés.
-- Rendre les films avec le binaire Studio. FFmpeg ne sert qu’à l’encodage, au montage des vues et au contrôle du décodage. Vérifier les images témoins avant compression. Fournir une séquence de détail sans éclairs.
+- Rendre les films avec le binaire Studio. Réserver les outils vidéo à l’encodage, au montage des vues et au contrôle du décodage. Vérifier les images témoins avant compression. Fournir une séquence de détail sans éclairs.
 - Mesurer latences médiane, p95 et p99 des pas individuels, débit, mémoire, défauts de cache accessibles, dispersion et gains relatifs avec protocole et commandes. Si un compteur est inaccessible, indiquer la cause et laisser la mesure indisponible. Ne pas tirer de conclusion matérielle d’un nombre d’opérations.
 
 ## Livraison exigée pour chaque incrément

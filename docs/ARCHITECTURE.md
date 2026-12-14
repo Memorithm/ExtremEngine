@@ -2,6 +2,8 @@
 
 ExtremEngine is a modular Rust game-engine project under active construction. Its architecture aims for explicit safety boundaries, testability and deterministic semantics where order matters; it does not claim universal determinism or production completeness.
 
+See [render output selection](RENDER_OUTPUTS.md) for depth readback and display dependencies.
+
 ## Workspace structure
 
 - `extrem_math`: `Vec3`, normalized rotation `Quat`, TRS `Transform`, `Mat4`, WebGPU depth projection.
