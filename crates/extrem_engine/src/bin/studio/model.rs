@@ -347,15 +347,23 @@ pub fn workshop(world: &mut World) -> Result<Scene> {
                 Transform {
                     translation: Vec3::new(x, y, z),
                     scale: Vec3::new(w, h, d),
-                    ..Transform::IDENTITY
+                    rotation: if m == olive::INDEX {
+                        Quat::from_axis_angle(Vec3::Y, x * 2.7 + z * 0.92)
+                    } else {
+                        Quat::IDENTITY
+                    },
                 },
             )?;
             if role != BodyRole::Fixed {
                 world.insert(id, role)?;
             }
-            if m == 6 || m == 1 {
-                let rgb = if m == 6 {
-                    [215, 171, 109]
+            if matches!(m, 0 | 1 | 3 | 6) {
+                let rgb = if m == 3 {
+                    [153, 97, 63]
+                } else if m == 0 {
+                    [224, 211, 183]
+                } else if m == 6 {
+                    [191, 157, 121]
                 } else if role == BodyRole::Heavy {
                     [154, 168, 173]
                 } else {
@@ -365,6 +373,13 @@ pub fn workshop(world: &mut World) -> Result<Scene> {
                     id,
                     Appearance::Surface(Finish {
                         rgb,
+                        repeat: if m == 3 {
+                            14
+                        } else if m == 0 {
+                            15
+                        } else {
+                            10
+                        },
                         ..lighting::preset(m)
                     }),
                 )?;
@@ -383,23 +398,59 @@ pub fn workshop(world: &mut World) -> Result<Scene> {
     add(3, [0., 0.48, 7.], [10.92, 0.96, 5.], Fixed)?;
     add(0, [5.08, 0.48, 4.], [0.76, 0.96, 1.], Fixed)?;
     add(0, [-0.8, 0.48, -2.34], [2., 0.96, 0.88], Fixed)?;
-    add(6, [-4.5, 0.48, -2.34], [5.4, 0.96, 0.88], Fixed)?;
+    add(6, [-7.9, 0.48, -2.34], [12.2, 0.96, 0.88], Fixed)?;
     for x in [-4.94, 4.94] {
         for z in [4.76, 6.56, 8.36] {
             add(1, [x, 1.34, z], [0.14, 0.76, 0.14], Fixed)?;
         }
         add(3, [x, 1.77, 6.56], [0.20, 0.1, 3.8], Fixed)?;
     }
-    add(6, [-4.5, 0.48, 1.3], [5.4, 0.96, 6.4], Fixed)?;
-    add(6, [0., 0.46, -5.], [17., 0.92, 4.4], Fixed)?;
-    add(1, [0.13, 0.995, 1.], [0.14, 0.07, 5.], Fixed)?;
+    add(6, [-7.9, 0.48, 1.3], [12.2, 0.96, 6.4], Fixed)?;
+    add(6, [0., 0.48, -10.78], [28., 0.96, 16.], Fixed)?;
+    add(6, [9.73, 0.48, 0.86], [8.54, 0.96, 7.28], Fixed)?;
+    // A sheltered colonnade above the planted edge. Beams cast moving
+    // shadows on the sand and participate in the same rainfall test.
+    for z in [-3.65, -6.55] {
+        for x in [-9.2, -6.25, -3.3] {
+            add(0, [x, 1.22, z], [0.48, 0.52, 0.48], Fixed)?;
+            add(3, [x, 2.52, z], [0.22, 2.08, 0.22], Fixed)?;
+            add(1, [x, 3.49, z], [0.25, 0.14, 0.25], Fixed)?;
+        }
+        add(3, [-6.25, 3.68, z], [6.88, 0.24, 0.22], Fixed)?;
+    }
+    for i in 0..18 {
+        add(
+            3,
+            [-9.39 + 0.37 * i as f32, 3.87, -5.1],
+            [0.115, 0.14, 3.96],
+            Fixed,
+        )?;
+    }
+    for (x, z, len) in [(-6.3, -6.72, 6.6), (5.5, -8.4, 10.8), (-0.88, -13.6, 22.)] {
+        add(0, [x, 1.32, z], [len, 0.72, 0.45], Fixed)?;
+        add(0, [x, 1.74, z], [len + 0.06, 0.12, 0.54], Fixed)?;
+    }
+    for (x, z, h) in [
+        (7.6, -6.4, 5.4),
+        (0.5, -10.6, 4.6),
+        (-1.6, -8.2, 3.1),
+        (-7.1, -10., 5.8),
+        (4.9, -11.2, 5.2),
+        (9.7, -9.6, 3.6),
+        (-10.2, -2.8, 5.3),
+    ] {
+        add(7, [x, 0.96 + h * 0.5, z], [h * 0.91, h, h * 0.87], Fixed)?;
+    }
+    for x in [0.13, 4.77] {
+        add(0, [x, 0.969, 1.], [0.14, 0.018, 5.], Fixed)?;
+    }
     for (x, z, h) in [
         (-5.3, -1.2, 4.8),
-        (-4.1, -3.9, 3.4),
+        (-2.2, -3.4, 3.4),
         (-6.3, 3.8, 4.6),
-        (5.15, 0.1, 4.2),
+        (5.96, 0.1, 4.2),
         (4.5, -4., 3.7),
-        (1.6, -5.2, 2.9),
+        (2.1, -6.2, 3.6),
     ] {
         add(7, [x, 0.96 + h * 0.5, z], [h * 0.87, h, h * 0.87], Fixed)?;
     }

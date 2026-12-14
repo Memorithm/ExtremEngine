@@ -10,6 +10,7 @@ mod avatar;
 mod climate;
 pub(crate) mod impacts;
 pub(crate) mod sky;
+mod tracks;
 use climate::{Climate, Pool};
 
 const HALF: f32 = 0.86;
@@ -135,6 +136,8 @@ fn body(w: &mut World, id: Entity, half: Vec3) -> Result<()> {
     Ok(())
 }
 struct Immersion {
+    rest: Quat,
+    tilt: Vec3,
     id: Entity,
     density: f32,
     wet: bool,
@@ -158,6 +161,8 @@ impl Immersion {
         w.get_mut::<RigidBody>(id).unwrap().mass = volume * density * 1000.;
         Ok(Self {
             id,
+            rest: w.get::<Transform>(id).unwrap().rotation,
+            tilt: Vec3::ZERO,
             half,
             density,
             material,
@@ -188,6 +193,8 @@ pub(super) struct Session {
     pub panel: bool,
     pub bounce: bool,
     pub sway: bool,
+    tracks: tracks::Tracks,
+    pub hide_prints: bool,
     player: Entity,
     avatar: avatar::Pilot,
     props: Vec<Immersion>,
@@ -214,6 +221,7 @@ impl Session {
         let mut pool = None;
         let mut hearth = None;
         let mut start = None;
+        let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
             if !visible(original, source) {
                 continue;
@@ -262,6 +270,11 @@ impl Session {
                     t.scale.y = 1.;
                     mat.pattern = SurfacePattern::Pool;
                 }
+            }
+            if matches!(role, BodyRole::Heavy | BodyRole::Floating)
+                && Arc::ptr_eq(&mesh.geometry, &studio.cube)
+            {
+                mesh.geometry = bevel.clone();
             }
             let id = w.try_spawn(t)?;
             w.insert(id, mesh)?;
@@ -421,6 +434,8 @@ impl Session {
             panel: true,
             bounce: true,
             sway: true,
+            tracks: tracks::Tracks::default(),
+            hide_prints: false,
             player,
             avatar,
             props,
@@ -439,11 +454,15 @@ impl Session {
 
     pub fn workshop(&mut self) {
         self.yaw = 0.;
-        self.pitch = 0.375;
-        self.distance = 3.8;
+        self.pitch = 0.285;
+        self.distance = 3.35;
         self.climate.rain = 0;
         self.climate.wind = 10;
-        self.climate.sky.enabled = false;
+        self.climate.sky.enabled = true;
+        self.climate.sky.clock.set_minutes(16 * 60 + 38);
+        self.climate.sky.clock.running = false;
+        self.climate.sky.ground.moisture = 0.12;
+        self.climate.sky.fog = 1;
     }
 
     /// Reset authored drop positions only. Surface wear, water, climate,
@@ -455,6 +474,8 @@ impl Session {
                 w.get_mut::<Velocity>(prop.id).unwrap().0 = Vec3::ZERO;
                 prop.wet = false;
                 prop.incoming = 0.;
+                prop.tilt = Vec3::ZERO;
+                w.get_mut::<Transform>(prop.id).unwrap().rotation = prop.rest;
             }
         }
     }
@@ -581,9 +602,12 @@ impl Session {
         } else if self.jump && self.grounded {
             v.y = 4.75
         }
+        let down = -v.y;
+        let was_grounded = self.grounded;
         self.jump = false;
+        let front = self.climate.front();
         self.impacts
-            .advance(g, &self.cover, self.climate.pool.as_ref());
+            .advance(g, &self.cover, self.climate.pool.as_mut(), front);
         if let Some(pool) = &mut self.climate.pool {
             for prop in &mut self.props {
                 let id = prop.id;
@@ -594,8 +618,25 @@ impl Session {
                     let surface = pool.center.y + pool.field.height(u, v).unwrap();
                     let immersed = ((surface - p.y + half) / (2. * half)).clamp(0., 1.);
                     let vel = &mut w.get_mut::<Velocity>(id).unwrap().0;
+                    if prop.density < 1. {
+                        let (sx, sz) = pool.field.slopes(u, v, prop.half.x, prop.half.z).unwrap();
+                        let waterline = (immersed / prop.density).min(1.);
+                        let slope = Vec3::new(sx.clamp(-0.36, 0.36), 0., sz.clamp(-0.36, 0.36));
+                        let drift = front.wind_at(p) * (0.043 * (1. - immersed));
+                        let target = drift - slope * 1.6;
+                        let drag = 1. - (-2.6 * waterline * STEP).exp();
+                        vel.x += (target.x - vel.x) * drag;
+                        vel.z += (target.z - vel.z) * drag;
+                        prop.tilt += (slope * waterline - prop.tilt) * 0.12;
+                    }
                     prop.incoming = -vel.y;
                     vel.y += STEP * buoyancy(immersed, prop.density, g, vel.y).unwrap_or(0.);
+                    if prop.density < 1. {
+                        // Only the rendered attitude follows the mean slope. The
+                        // collision box and displaced volume remain axis-aligned.
+                        w.get_mut::<Transform>(id).unwrap().rotation =
+                            Quat::from_euler(-prop.tilt.z, 0., prop.tilt.x) * prop.rest;
+                    }
                 }
             }
         }
@@ -637,16 +678,7 @@ impl Session {
             self.avatar.show(w, !diving && !self.photo);
             self.diving = diving;
         }
-        if let Some(pool) = &mut self.climate.pool {
-            if let Some((a, b)) = pool.coords(p) {
-                if self.height <= pool.center.y + 0.02
-                    && self.speed > 0.05
-                    && self.tick.is_multiple_of(6)
-                {
-                    pool.field.impact(a, b, 1.85)
-                }
-            }
-        }
+        self.footfalls(pos, p, was_grounded, down);
         self.tick += 1;
         self.climate.step(self.tick, g, &self.cover, p);
         self.airborne.step(w, &self.climate, p, self.tick);

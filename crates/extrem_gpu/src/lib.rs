@@ -2,7 +2,7 @@
 mod atmosphere;
 mod wear;
 pub use atmosphere::Atmosphere;
-pub use wear::SurfaceMark;
+pub use wear::{ContactKind, SurfaceContact, SurfaceMark};
 mod context;
 pub use context::*;
 mod frustum;

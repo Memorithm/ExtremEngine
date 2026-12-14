@@ -4,7 +4,7 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
-## Extrem Studio 12 · impacts, sable au vent et feu volumétrique
+## Extrem Studio 13 · gerbes d’eau, dérive et empreintes
 
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio
@@ -19,6 +19,9 @@ cargo run --release --locked -p extrem_engine --bin studio -- --atelier
 1. Lancez le jeu avec **F5**. Observez les cinq chutes, puis cliquez sur **Relâcher** pour les répéter en conservant les marques. Dans le bassin, le bloc de bois flotte et le bloc d’acier coule.
 2. Appuyez sur **P** pour comparer la même image avec et sans **Usure**, puis avec et sans **Poussière**. **R** masque le personnage et les commandes.
 3. Reprenez avec **P**. Dans **Paramètres**, inversez le vent, puis augmentez la pluie. Les grains de sable rebondissent près du sol, les particules fines restent en suspension et les précipitations interrompent les nouveaux soulèvements.
+
+4. Depuis le départ de l’atelier, maintenez **←** un peu plus d’une seconde pour contourner le brasero par la gauche, puis **↑** vers le sable. Orientez la caméra vers les pieds avec le bouton droit. Sautez avec **Espace** puis observez la paire d’empreintes à la réception. Le compteur **Traces** indique le total depuis le début de la session.
+5. Pour comparer le sol sec et le sol mouillé, traversez le bassin en sautant par-dessus la bordure et ressortez sur les dalles ou le ponton. Les semelles sèchent au fil des pas. Les traces restent temporaires.
 
 ### Observer le ciel depuis la baie
 
@@ -70,7 +73,7 @@ Le premier volume fixe visible, non tourné, portant le motif **Eau** et mesuran
 1. Sélectionnez un objet et ouvrez **Aspect** dans le panneau de droite. Réglez la teinte RVB, la rugosité, la proportion de métal et la répétition du motif. Le verre et l’eau sont opaques dans la vue d’édition.
 2. **Motif** propose une surface unie, du bois, des dalles, de la pierre et de l’eau. Pour utiliser **BMP**, placez une image dans `Assets/Albedo.bmp` auprès de l’exécutable avant de sélectionner ce motif. Utilisez un BMP RVB 24 bits non compressé, DIB de 40 octets, lignes du bas vers le haut, au plus 1024 × 1024 et 4 Mio. Les objets BMP partagent cette image et conservent leur teinte. Pour ajouter un relief, placez aussi `Assets/Relief.bmp` aux mêmes dimensions avant la première sélection. Le rouge et le vert représentent les normales locales X et Y centrées sur 128. Le bleu multiplie la rugosité. Un pixel RVB (128, 128, 255) est neutre. Relancez Studio pour changer de fichier. Les textures intégrées aux modèles restent hors périmètre.
 3. Dans **Soleil**, changez l’azimut, la hauteur, l’intensité, la lumière ambiante et les ombres de toute la scène. Les modifications passent par l’historique. **Objet** revient aux transformations.
-4. Studio 12 vérifie les empreintes des cartes utilisées à la sauvegarde et au chargement. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les scènes de Studio 4 à 7 conservent leurs matériaux et ignorent le nouveau fichier de relief. Studio 12 conserve le format de sauvegarde de Studio 8.
+4. Studio 13 vérifie les empreintes des cartes utilisées à la sauvegarde et au chargement. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les scènes de Studio 4 à 7 conservent leurs matériaux et ignorent le nouveau fichier de relief. Studio 13 conserve le format de sauvegarde de Studio 8.
 
 ### Importer un modèle
 

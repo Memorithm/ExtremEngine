@@ -186,7 +186,7 @@ pub(super) fn moon_checks(path: &str) -> Result<()> {
                 && hot[0] > 175
         })
         .count();
-    println!("Studio 12: {flames} hot pixels at the hearth");
+    println!("Studio 13: {flames} hot pixels at the hearth");
     assert!(flames > 800);
     app.session.as_mut().unwrap().climate.heat = heat;
     assert!(pixels(&mut app)? == full);
@@ -278,18 +278,37 @@ fn yard() -> Result<App> {
 }
 
 fn simulate(app: &mut App, steps: usize) {
+    advance_steps(app, steps, &Input::default());
+}
+fn advance_steps(app: &mut App, steps: usize, input: &Input) {
     let run = app.session.as_mut().unwrap();
-    let input = Input::default();
     for _ in 0..steps {
         run.update(
             app.engine.world_mut(),
-            &input,
+            input,
             extrem_physics::environment::STEP,
             false,
         );
     }
 }
 
+fn walk_to_sand(app: &mut App) {
+    let mut input = Input::default();
+    input.keys.press(KeyCode::A);
+    advance_steps(app, 143, &input);
+    let mut tilt = Input::default();
+    tilt.mouse_buttons.press(MouseButton::Right);
+    tilt.mouse.delta = (0., 201.);
+    tilt.mouse.wheel = -2.8;
+    advance_steps(app, 1, &tilt);
+}
+fn changed(a: &[u8], b: &[u8]) -> usize {
+    assert_eq!(a.len(), b.len());
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 6))
+        .count()
+}
 pub(super) fn yard_checks(path: &str) -> Result<()> {
     let mut app = yard()?;
     assert_eq!(app.ui.hit(Vec3::new(78., 870., 0.)), Some(Action::Again));
@@ -299,7 +318,7 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     save(path, "impact", &impact)?;
     let run = app.session.as_ref().unwrap();
     println!(
-        "Studio 12 at tick {}: {} landings, {} entries, {} marks, {} airborne",
+        "Studio 13 at tick {}: {} landings, {} entries, {} marks, {} airborne",
         run.tick,
         run.impacts.landed,
         run.impacts.water,
@@ -307,24 +326,28 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
         run.airborne.count()
     );
     assert!(run.impacts.water >= 2 && run.impacts.landed >= 3);
+    app.session.as_mut().unwrap().impacts.hide_sheets = true;
+    let flat = pixels(&mut app)?;
+    save(path, "flat", &flat)?;
+    let crown = changed(&impact, &flat);
+    assert!(crown > 900, "water sheet only affected {crown} pixels");
+    app.session.as_mut().unwrap().impacts.hide_sheets = false;
+    assert!(impact == pixels(&mut app)?);
     simulate(&mut app, 204);
+    let returns = app.session.as_ref().unwrap().impacts.secondary;
+    assert!(returns > 0);
+    println!("Studio 13: splash sheets {crown} pixels, {returns} secondary ripples");
     let wind = pixels(&mut app)?;
     save(path, "sand", &wind)?;
-    let compare = |a: &[u8], b: &[u8]| {
-        a.chunks_exact(4)
-            .zip(b.chunks_exact(4))
-            .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 6))
-            .count()
-    };
     app.session.as_mut().unwrap().airborne.show_wind = false;
     let still = pixels(&mut app)?;
     save(path, "wear", &still)?;
     app.session.as_mut().unwrap().airborne.show_wear = false;
     let bare = pixels(&mut app)?;
     save(path, "clean", &bare)?;
-    let dust = compare(&wind, &still);
-    let scars = compare(&still, &bare);
-    println!("Studio 12: windborne particles {dust} pixels, surface history {scars} pixels");
+    let dust = changed(&wind, &still);
+    let scars = changed(&still, &bare);
+    println!("Studio 13: windborne particles {dust} pixels, surface history {scars} pixels");
     assert!(dust > 300 && scars > 150);
     let run = app.session.as_mut().unwrap();
     run.airborne.show_wind = true;
@@ -343,6 +366,25 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     simulate(&mut app, 410);
     assert_eq!(app.session.as_ref().unwrap().airborne.count(), 0);
     save(path, "wet", &pixels(&mut app)?)?;
+    drop(app);
+    let mut app = yard()?;
+    photo(&mut app)?;
+    walk_to_sand(&mut app);
+    let mut forward = Input::default();
+    forward.keys.press(KeyCode::W);
+    advance_steps(&mut app, 169, &forward);
+    let steps = app.session.as_ref().unwrap().print_count();
+    assert!(steps >= 3, "expected at least three tracks, got {steps}");
+    let track = pixels(&mut app)?;
+    save(path, "tracks", &track)?;
+    app.session.as_mut().unwrap().hide_prints = true;
+    let bare = pixels(&mut app)?;
+    save(path, "smooth", &bare)?;
+    let changed_pixels = changed(&track, &bare);
+    println!("Studio 13: {steps} footprints, {changed_pixels} pixels");
+    assert!(changed_pixels > 500);
+    app.session.as_mut().unwrap().hide_prints = false;
+    assert!(pixels(&mut app)? == track);
     Ok(())
 }
 
@@ -358,17 +400,25 @@ pub(super) fn yard_reel() -> Result<()> {
                 .unwrap()
                 .drop_again(app.engine.world_mut());
         }
-        if i == 128 {
+        if i == 105 {
+            app = yard()?;
+            photo(&mut app)?;
+            walk_to_sand(&mut app);
+        }
+        if i == 156 {
             app = bay()?;
             photo(&mut app)?;
         }
         let mut input = Input::default();
         if (52..105).contains(&i) {
             input.mouse_buttons.press(MouseButton::Right);
-            input.mouse.delta = (0.45, 0.51);
-            input.mouse.wheel = 0.082;
+            input.mouse.delta = (1.39, 0.96);
+            input.mouse.wheel = 0.061;
         }
-        if i >= 128 {
+        if (105..151).contains(&i) {
+            input.keys.press(KeyCode::W);
+        }
+        if i >= 156 {
             input.mouse_buttons.press(MouseButton::Right);
             input.mouse.delta = (-0.7, 0.17);
             input.mouse.wheel = 0.034;

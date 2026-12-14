@@ -42,6 +42,27 @@ impl Water {
         Self::index(u, v).map(|i| self.h[i])
     }
 
+    /// Mean surface slopes across an axis-aligned footprint. Use grid spacing
+    /// after clipping to the basin, so a float at a wall still sees a slope.
+    pub fn slopes(&self, u: f32, v: f32, half_x: f32, half_z: f32) -> Option<(f32, f32)> {
+        let i = Self::index(u, v)?;
+        if !half_x.is_finite() || !half_z.is_finite() || half_x <= 0. || half_z <= 0. {
+            return None;
+        }
+        let x = i % COLS;
+        let z = i / COLS;
+        let rx = ((half_x / self.dx).round() as usize).clamp(1, COLS - 1);
+        let rz = ((half_z / self.dz).round() as usize).clamp(1, ROWS - 1);
+        let (left, right) = (x.saturating_sub(rx), (x + rx).min(COLS - 1));
+        let (back, front) = (z.saturating_sub(rz), (z + rz).min(ROWS - 1));
+        Some((
+            (self.h[z * COLS + right] - self.h[z * COLS + left])
+                / ((right - left) as f32 * self.dx),
+            (self.h[front * COLS + x] - self.h[back * COLS + x])
+                / ((front - back) as f32 * self.dz),
+        ))
+    }
+
     /// Apply a local velocity impulse, with a compensating ring to avoid adding water.
     pub fn impact(&mut self, u: f32, v: f32, speed: f32) {
         let Some(i) = Self::index(u, v) else { return };
@@ -202,6 +223,21 @@ impl Parcel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn slope_of_a_plane_at_center_and_clipped_corners() {
+        let mut water = Water::new(4., 6.).unwrap();
+        for (i, h) in water.h.iter_mut().enumerate() {
+            *h = 0.1 * (i % COLS) as f32 * water.dx - 0.25 * (i / COLS) as f32 * water.dz;
+        }
+        for u in [0., 0.4, 1.] {
+            for v in [0., 0.7, 1.] {
+                let (x, z) = water.slopes(u, v, 0.2, 0.5).unwrap();
+                assert!((x - 0.1).abs() < 0.00001 && (z + 0.25).abs() < 0.00001);
+            }
+        }
+        assert!(water.slopes(1., 0., f32::NAN, 0.4).is_none());
+        assert!(water.slopes(-0.2, 0., 0.1, 0.4).is_none());
+    }
     #[test]
     fn object_footprint_compensates_water_even_on_the_rim() {
         for u in [0., 0.5, 1.] {

@@ -25,7 +25,7 @@ struct FrameUniforms {
     lunar:vec4f, // direction, phase index
     optics:vec4f, // celestial glints, stars, reserved
     history:vec4u,
-    marks:array<Mark,48>,
+    marks:array<Mark,88>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -293,12 +293,26 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let phase=fibre_uv.x*113.0+seed*22.0+sin(4.0*uv.y+seed*6.0);
         let weight=1.0-smoothstep(0.010,0.031,footprint.x);
         let rings=(sin(phase)+0.4*sin(phase*2.0))*weight;
-        let joint=smoothstep(0.466,0.5,abs(fract(q)-0.5))*weight;
-        let value=(0.79+0.23*seed+0.16*bend.x+0.37*fibres.x+0.096*rings)
-                  *(1.0-0.49*knot*weight)*(1.0-0.76*joint);
-        let slope=vec2f(0.051*fibres.y+0.03*cos(phase)*weight,0.007*fibres.z);
-        return FinishSample(vec3f(1.0,0.94+0.1*seed,0.86+0.2*seed)*value,
-                            slope,0.086*fibres.x+0.12*joint+0.07*knot);
+        // Stagger the ends, weather the exposed seams and recess the
+        // paired fasteners. Joint widths are filtered in screen space.
+        let board=uv.y*0.43+0.74*seed;
+        let course=noise2(vec2f(plank,floor(board)));
+        let cap=min(fract(board),1.0-fract(board));
+        let near=min(fract(q),1.0-fract(q));
+        let seam_width=clamp(footprint.x*2.0,0.005,0.056);
+        let side=1.0-smoothstep(0.009,0.024+seam_width,near);
+        let end=1.0-smoothstep(0.001,0.004+min(0.012,footprint.y*0.4),cap);
+        let joint=max(side,end)*weight;
+        let nail=length(vec2f((near-0.18)*0.25,(cap-0.025)/0.43));
+        let pin=1.0-smoothstep(0.005,0.013,nail);
+        let edge=exp(-near*23.0);
+        let wear=relief(uv,footprint,vec2f(18,2));
+        let value=(0.63+0.27*seed+0.21*course+0.26*bend.x+0.45*fibres.x+0.095*rings+0.18*wear.x)
+                  *(1.0-0.60*knot*weight)*(1.0-0.78*joint)*(1.0-0.85*pin*weight);
+        let slope=vec2f(0.068*fibres.y+0.037*cos(phase)*weight+sign(fract(q)-0.5)*edge*0.26*weight,
+                         0.013*fibres.z+0.12*end*sign(fract(board)-0.5));
+        return FinishSample(vec3f(1.0,0.92+0.16*seed,0.82+0.3*course)*max(0.04,value),
+                            slope,0.084+0.114*wear.x+0.17*joint+0.12*knot-0.25*pin*weight);
     }
     if mode==2.0 {
         let slab=noise2(floor(uv));
@@ -313,7 +327,8 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let joint=max(mortar.x,mortar.y);
         let bevel=smoothstep(vec2f(0.466),vec2f(0.487),abs(edge))*fade*(1.0-mortar);
         let slope=sign(edge)*bevel*0.18-sand.yz*0.024+grit.yz*(0.029+0.075*pores);
-        let value=0.82+0.16*slab+0.13*clouds.x+0.19*sand.x+0.22*grit.x-0.34*pores;
+        let vein=1.0-smoothstep(0.02,0.11,abs(0.23+clouds.x+0.12*sand.x+0.045*grit.x));
+        let value=0.79+0.16*slab+0.155*clouds.x+0.21*sand.x+0.25*grit.x-0.37*pores-0.07*vein;
         return FinishSample(vec3f(mix(value,0.26+0.17*sand.x,joint)),slope,
                             0.08*clouds.x+0.07*grit.x+0.1*pores+0.11*joint);
     }
@@ -325,12 +340,18 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         // free of the wind-shaped sand profile.
         let mineral=1.0-smoothstep(0.01,0.10,color.g-color.r);
         let dry=select(0.42,1.0-frame.season.y,frame.solar.w>0.0)*mineral;
-        let phase=dot(uv,vec2f(8.0,31.0))+4.0*bed.x+0.4*grains.x;
+        let bend=relief(uv,footprint,vec2f(0.75,1.3));
+        let phase=dot(uv,vec2f(8.0,31.0))+4.0*bed.x+0.4*grains.x+6.1*bend.x;
         let ripple=dry*(1.0-smoothstep(0.026,0.10,footprint.y));
-        let ridge=sin(phase)*ripple;
-        let value=0.85+0.29*bed.x+0.31*grains.x+0.42*grit.x+0.085*ridge;
+        let ridge=(sin(phase)+0.26*sin(2.0*phase))*ripple;
+        let grit_cell=uv*17.0;
+        let fleck=noise2(floor(grit_cell));
+        let stone=fract(grit_cell)-0.5;
+        let chip=(1.0-smoothstep(0.09,0.23,length(stone*vec2f(1,1.43))))
+            *smoothstep(0.87,0.995,fleck)*mineral*(1.0-smoothstep(0.005,0.02,max(footprint.x,footprint.y)));
+        let value=0.84+0.31*bed.x+0.32*grains.x+0.55*grit.x+0.107*ridge-0.42*chip;
         let tint=mix(vec3f(1),vec3f(1.37,1.07,0.72),dry);
-        let slope=-0.093*grains.yz-0.072*grit.yz-vec2f(0.031,0.12)*cos(phase)*ripple;
+        let slope=-0.116*grains.yz-0.082*grit.yz-vec2f(0.035,0.14)*cos(phase)*ripple+stone*chip*2.8;
         return FinishSample(tint*value,slope,0.08*grains.x+0.052*dry);
     }
     if mode==4.0 {
@@ -773,7 +794,9 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let grad=(state.yz*255.0-vec2f(128.0))/150.0;
     let wave=vec2f(sin(11.0*p.x+6.0*p.z+t*2.5)+cos(16.0*p.z-t*3.7),
                    sin(18.0*p.z-5.0*p.x+t*2.0)+cos(7.0*p.x+t*2.2));
-    let ripple=wave*0.014+grad*1.6;
+    let drift=flow(p);
+    let tiny=vec2f(smooth_noise(p.xz*12.0-drift*t*0.27),smooth_noise(p.zx*17.0-drift.yx*t*0.22))-0.5;
+    let ripple=wave*0.014+grad*1.6+tiny*min(0.055,length(drift)*0.006);
     let n=normalize(vec3f(-ripple.x,1.0,-ripple.y));
     let v=safe_unit(frame.camera_position_specular.xyz-p);
     if frame.landscape.w==2.0 {
@@ -798,8 +821,8 @@ fn shade_pool(input:VertexOutput)->vec4f{
     }
     var foam=0.0;
     if frame.volume.z>0.0 {
-        let bubbles=smooth_noise(p.xz*72.0+wave*0.6);
-        foam=smoothstep(0.03,0.62,state.a*(0.6+0.85*bubbles));
+        let bubbles=0.46*smooth_noise(p.xz*86.0+wave*0.64)+0.54*smooth_noise(p.xz*14.0+grad*1.4);
+        foam=smoothstep(0.035,0.69,state.a*(0.14+1.4*bubbles))*(0.33+0.67*smoothstep(0.24,0.67,bubbles));
     }
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
     let clear=mix(pool*daylight(),reflected_light,fresnel)+specular+fire;
@@ -893,6 +916,37 @@ fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{
             out.rough=mix(out.rough,0.97,amount);
         }
     }
+    for(var i=frame.history.x;i<frame.history.x+frame.history.y;i++){
+        let m=frame.marks[i];
+        let delta=p-m.origin.xyz;
+        let size=vec2f(m.origin.w,m.response.x);
+        let tag=floor(m.response.w*0.5);
+        let opacity=m.response.w-2.0*tag;
+        if tag==0.0 {
+            if delta.y>0.004 || delta.y < -0.75 {continue;}
+            let edge=max(abs(delta.xz)-size,vec2f(0));
+            let dist=dot(edge,edge)+delta.y*delta.y;
+            let falloff=0.1+min(0.27,size.x+size.y)*0.43;
+            out.tint*=1.0-opacity*(1.0-smoothstep(0.0,falloff*falloff*2.7,dist));
+            continue;
+        }
+        if abs(delta.y)>0.018 || dot(delta.xz,delta.xz)>dot(size,size){continue;}
+        let forward=m.response.yz;
+        let side=vec2f(-forward.y,forward.x);
+        let q=vec2f(dot(delta.xz,side),dot(delta.xz,forward))/size;
+        // Two rounded pads, a narrow arch, and a broken chevron tread.
+        let toe=length(vec2f(q.x,(q.y-0.35)*1.43));
+        let heel=length(vec2f(q.x*1.14,(q.y+0.58)*2.25));
+        let outer=min(toe,heel);
+        let sole=1.0-smoothstep(0.81,1.01,outer);
+        let ridges=sin(q.y*24.0-abs(q.x)*3.9);
+        let tread=0.67+0.33*smoothstep(-0.15,0.44,ridges);
+        let imprint=opacity*sole*tread;
+        let rim=opacity*(1.0-smoothstep(0.0,0.2,abs(outer-0.93)));
+        out.tint*=1.0-imprint*select(0.72,0.48,tag==3.0)+rim*0.24;
+        out.slope+=(-q.x*side*(0.56*rim)+forward*0.26*ridges*imprint);
+        if tag==2.0 {out.rough=mix(out.rough,0.12,imprint);}
+    }
     return out;
 }
 
@@ -966,7 +1020,16 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     if mode==1.0 || mode==3.0 {
         base*=mix(vec3f(1),vec3f(0.73,0.66,0.58),wet);
     }
-    if frame.history.x>0u {
+    if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
+        let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
+        if all(cell>=vec2i(0)) && all(cell<vec2i(textureDimensions(rain_film))) {
+            let height=dot(textureLoad(rain_film,cell,0).rg,vec2f(256,1))*(255.0/128.0);
+            if input.world_position.y>=height-0.012 {
+                base=mix(base,vec3f(0.86,0.92,1),frame.season.z*smoothstep(0.23,0.89,n.y));
+            }
+        }
+    }
+    if frame.history.x+frame.history.y>0u {
         let worn=weathering(input.world_position,n,micro,base,mode);
         base=worn.tint;
         micro=worn.rough;
@@ -979,15 +1042,6 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     let vh = clamp(dot(v,h),0.0,1.0);
     let rough = mix(micro,max(0.085,micro*0.24),wet);
     let metal = input.surface.z;
-    if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
-        let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
-        if all(cell>=vec2i(0)) && all(cell<vec2i(textureDimensions(rain_film))) {
-            let height=dot(textureLoad(rain_film,cell,0).rg,vec2f(256,1))*(255.0/128.0);
-            if input.world_position.y>=height-0.012 {
-                base=mix(base,vec3f(0.86,0.92,1),frame.season.z*smoothstep(0.23,0.89,n.y));
-            }
-        }
-    }
     let f0 = mix(vec3f(0.04),base,metal);
     let fresnel = f0 + (vec3f(1.0)-f0)*pow(1.0-vh,5.0);
     let a2 = rough*rough*rough*rough;
@@ -1012,7 +1066,15 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             }
             rgb=mix(rgb*(1.0-0.34*wet),sheen,film*(0.12+0.78*pow(1.0-nv,2.4)));
         }
-        if rough<0.25 && input.surface.w==0.0 {
+        if metal>0.54 {
+            let ray=reflect(-v,n);
+            let sheen=sky_color(ray);
+            let horizon=smoothstep(-0.19,0.11,ray.y);
+            let broad=mix(vec3f(0.084,0.053,0.039),vec3f(0.45,0.61,0.77),horizon)*daylight();
+            let shine=mix(sheen,broad,smoothstep(0.12,0.54,rough));
+            let edge=pow(1.0-nv,3.8);
+            rgb=rgb*0.69+shine*mix(base,vec3f(1),edge)*(0.98-0.63*rough);
+        } else if rough<0.25 && input.surface.w==0.0 {
             let env=sky_color(reflect(-v,n));
             rgb=mix(rgb,env,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
         }

@@ -731,11 +731,12 @@ impl App {
                 action == Action::NextFrame,
             );
             let weather = run.weather(world);
+            let contacts = run.contacts(world);
             self.ui.simulation(run, size, p);
             let gpu = self.engine.renderer_mut().gpu_mut();
             gpu.resize(width, height)?;
             gpu.set_landscape(run.bounce, run.sway);
-            gpu.set_surface_marks(&run.surface_marks())?;
+            gpu.set_surface_history(&run.surface_marks(), &contacts)?;
             gpu.set_atmosphere(run.climate.sky.atmosphere(run.climate.front()))?;
             gpu.set_material_maps(
                 self.studio
@@ -1427,7 +1428,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 12   /   Éditeur 3D".into(),
+            title: "Extrem Studio 13   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },

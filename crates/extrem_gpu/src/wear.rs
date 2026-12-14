@@ -2,7 +2,25 @@
 use crate::MeshError;
 
 pub(crate) const MAX_MARKS: usize = 48;
-pub(crate) const WEAR_BYTES: usize = 16 + 32 * MAX_MARKS;
+const CONTACTS: usize = 40;
+pub(crate) const WEAR_BYTES: usize = 16 + 32 * (MAX_MARKS + CONTACTS);
+/// Transient receiver-space accents, independent of irreversible marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ContactKind {
+    Shadow,
+    Sole,
+    WetSole,
+    Snow,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceContact {
+    pub center: [f32; 3],
+    pub half: [f32; 2],
+    pub axis: [f32; 2],
+    pub strength: f32,
+    pub kind: ContactKind,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct SurfaceMark {
@@ -14,7 +32,13 @@ pub struct SurfaceMark {
 }
 
 pub(crate) fn encode(marks: &[SurfaceMark]) -> Result<[u8; WEAR_BYTES], MeshError> {
-    if marks.len() > MAX_MARKS {
+    scene(marks, &[])
+}
+pub(crate) fn scene(
+    marks: &[SurfaceMark],
+    contacts: &[SurfaceContact],
+) -> Result<[u8; WEAR_BYTES], MeshError> {
+    if marks.len() > MAX_MARKS || contacts.len() > CONTACTS {
         return Err(MeshError::Capacity);
     }
     let mut buffer = [0; WEAR_BYTES];
@@ -35,12 +59,75 @@ pub(crate) fn encode(marks: &[SurfaceMark]) -> Result<[u8; WEAR_BYTES], MeshErro
             t.copy_from_slice(&v.to_le_bytes());
         }
     }
+    buffer[4..8].copy_from_slice(&(contacts.len() as u32).to_le_bytes());
+    for (out, c) in buffer[16 + 32 * marks.len()..]
+        .chunks_exact_mut(32)
+        .zip(contacts)
+    {
+        let [a, b] = c.axis;
+        if !c.center.iter().all(|n| n.abs() <= 1e5)
+            || !c.half.iter().all(|n| (0.001..=100.).contains(n))
+            || !(0.999..=1.001).contains(&(a * a + b * b))
+            || !(0.0..=1.0).contains(&c.strength)
+        {
+            return Err(MeshError::InvalidColor);
+        }
+        // Store type explicitly in strength's integer range (strength is <=1).
+        let tag = c.kind as u8 as f32 * 2. + c.strength;
+        for (part, v) in out.chunks_exact_mut(4).zip(
+            c.center
+                .into_iter()
+                .chain([c.half[0], c.half[1], a, b, tag]),
+        ) {
+            part.copy_from_slice(&v.to_le_bytes());
+        }
+    }
     Ok(buffer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn oriented_contacts_are_checked_before_upload() {
+        let c = SurfaceContact {
+            center: [1., 2., 3.],
+            half: [0.1, 0.2],
+            axis: [0., -1.],
+            strength: 0.7,
+            kind: ContactKind::WetSole,
+        };
+        let m = SurfaceMark {
+            center: [0.; 3],
+            radius: 0.5,
+            strength: 1.,
+            kind: 2,
+        };
+        let b = scene(&[m; MAX_MARKS], &[c; CONTACTS]).unwrap();
+        assert_eq!(b[4], CONTACTS as u8);
+        assert_eq!(b[b.len() - 4..], 4.7f32.to_le_bytes());
+        assert!(scene(&[], &[c; CONTACTS + 1]).is_err());
+        assert!(
+            scene(
+                &[],
+                &[SurfaceContact {
+                    axis: [f32::NAN, 0.],
+                    ..c
+                }]
+            )
+            .is_err()
+        );
+        assert!(
+            scene(
+                &[],
+                &[SurfaceContact {
+                    half: [-0.1, 1.],
+                    ..c
+                }]
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn marks_are_bounded_and_aligned() {
         let m = SurfaceMark {

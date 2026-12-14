@@ -289,6 +289,15 @@ impl MeshRenderer {
         self.wear = crate::wear::encode(marks)?;
         Ok(())
     }
+    /// Commit marks and oriented contact patches together after validation.
+    pub fn set_surface_history(
+        &mut self,
+        marks: &[crate::SurfaceMark],
+        contacts: &[crate::SurfaceContact],
+    ) -> Result<(), MeshError> {
+        self.wear = crate::wear::scene(marks, contacts)?;
+        Ok(())
+    }
     /// Update sky and aerial scattering for the weather pass. Invalid input
     /// leaves the previous frame intact. None restores the authored light path.
     pub fn set_atmosphere(&mut self, state: Option<crate::Atmosphere>) -> Result<(), MeshError> {
@@ -805,7 +814,8 @@ impl MeshRenderer {
             }
             frame_bytes[120..124].copy_from_slice(&1f32.to_le_bytes());
         }
-        if let Some(p) = bed {
+        // Crown clipping also needs the water rectangle when transmission is off.
+        if let Some(p) = pool_index.and_then(|i| pool::Projection::from_model(&draws[i].model)) {
             for (dst, n) in frame_bytes[256..].chunks_exact_mut(4).zip(p.bounds) {
                 dst.copy_from_slice(&n.to_le_bytes());
             }

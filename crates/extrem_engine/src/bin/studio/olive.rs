@@ -130,6 +130,39 @@ pub fn mesh() -> Result<Arc<MeshData>> {
         ];
         *n = [n[0] * radius / 0.46, n[1] * top, n[2] * radius / 0.46];
     }
+    // Tapered grass blades in loose clumps, anchored in the same
+    // coordinates as the roots. Fold each blade along its growth axis.
+    for tuft in 0..19 {
+        let az = tuft as f32 * 2.39996;
+        let foot = radial(az) * (0.058 + t.rand() * 0.13) - Vec3::Y * 0.5;
+        let h = 0.023 + t.rand() * 0.069;
+        for blade in 0..18 {
+            let theta = blade as f32 * 2.39996 + t.rand() * 0.7;
+            let dir = radial(theta);
+            let across = dir.cross(Vec3::Y);
+            let a = foot + dir * (t.rand() * 0.029);
+            let length = h * (0.52 + 0.67 * t.rand());
+            let tip = a + Vec3::Y * length + dir * (length * t.rand() * 0.9);
+            let knee = a + (tip - a) * 0.51 + Vec3::Y * length * 0.13;
+            let width = across * (0.0015 + 0.0026 * t.rand());
+            let shade = 0.38 + 0.62 * t.rand();
+            let normal = (dir + Vec3::Y * 0.6).normalized();
+            let i = t.vertices.len() as u32;
+            for x in [-1., 1.] {
+                t.vertex(a + width * x, normal, [0.035, 0.045, 0.008]);
+            }
+            for x in [-1., 1.] {
+                t.vertex(
+                    knee + width * x * 0.73,
+                    normal,
+                    [0.19 * shade, 0.31 * shade, 0.05],
+                );
+            }
+            t.vertex(tip, normal, [0.59 * shade, 0.63 * shade, 0.18]);
+            t.indices
+                .extend([i, i + 1, i + 2, i + 1, i + 3, i + 2, i + 2, i + 3, i + 4]);
+        }
+    }
     Ok(MeshData::new_with_normals(
         t.vertices, t.normals, t.indices,
     )?)
