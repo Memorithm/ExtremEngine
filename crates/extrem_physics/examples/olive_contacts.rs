@@ -2,7 +2,10 @@
 use extrem_physics::bark::{Axis, Backend, Case, Trial};
 
 fn main() {
-    eprintln!("backend={} steps=360 hz=30 seed=none", Backend::Native.name());
+    eprintln!(
+        "backend={} steps=360 hz=30 seed=none",
+        Backend::Native.name()
+    );
     println!(
         "case,step,rain,gap6,heat,water,fuel,input,reaction,cooling,boundary,clip,water_in,evaporated,consumed,east_flux,east_used,stem_flame,east_flame,smoke,vapour,flame"
     );
