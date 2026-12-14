@@ -3,7 +3,7 @@ use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 
-pub(super) struct Pool {
+pub(crate) struct Pool {
     pub center: Vec3,
     pub size: Vec3,
     pub field: Water,
@@ -51,7 +51,7 @@ impl Noise {
         (self.0 >> 8) as f32 / 16777216.
     }
 }
-pub(super) struct Climate {
+pub(crate) struct Climate {
     pub pool: Option<Pool>,
     pub hearth: Vec3,
     pub rain: i32,
@@ -216,11 +216,11 @@ impl Climate {
                     0.5,
                 )
             }
-            if tick % 7 == 0 {
+            if tick.is_multiple_of(7) {
                 spawn(ParticleKind::Ember, q, 0.88, 0.015, 2.4, 0.53)
             }
         }
-        if self.gas && tick % 3 == 0 {
+        if self.gas && tick.is_multiple_of(3) {
             spawn(
                 ParticleKind::Smoke,
                 0.35 + 0.65 * self.heat,

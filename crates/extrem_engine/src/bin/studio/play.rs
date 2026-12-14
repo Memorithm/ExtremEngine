@@ -396,7 +396,10 @@ impl Session {
         self.avatar.advance(v, self.grounded);
         if let Some(pool) = &mut self.climate.pool {
             if let Some((a, b)) = pool.coords(p) {
-                if self.height <= pool.center.y + 0.02 && self.speed > 0.05 && self.tick % 6 == 0 {
+                if self.height <= pool.center.y + 0.02
+                    && self.speed > 0.05
+                    && self.tick.is_multiple_of(6)
+                {
                     pool.field.impact(a, b, 1.85)
                 }
             }
