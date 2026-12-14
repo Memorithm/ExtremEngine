@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 128;
+const FRAME_UNIFORM_BYTES: usize = 192;
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -27,7 +27,7 @@ pub struct MeshFrameReport {
     pub draw_calls: usize,
     /// Caller draws rejected by conservative frustum AABB tests.
     pub culled_draw_calls: usize,
-    /// Actual `draw_indexed` commands encoded after culling and consecutive instancing.
+    /// Color-pass `draw_indexed` commands after culling and consecutive instancing.
     pub encoded_draw_calls: usize,
     pub triangles: usize,
     pub uploaded_meshes: usize,
@@ -40,7 +40,7 @@ struct UploadedMesh {
     index: wgpu::Buffer,
 }
 
-/// Opaque indexed renderer with vertex normals and one directional Blinn-Phong light.
+/// Opaque indexed renderer with Lambert, Blinn-Phong or direct GGX shading.
 /// Uses GpuContext/SurfaceTarget rather than a second device/surface implementation.
 pub struct MeshRenderer {
     context: GpuContext,
@@ -53,6 +53,9 @@ pub struct MeshRenderer {
     pipeline: wgpu::RenderPipeline,
     frame_uniforms: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
+    sun_pipeline: wgpu::RenderPipeline,
+    sun_bind: wgpu::BindGroup,
+    maps: crate::surface_light::Maps,
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
@@ -150,6 +153,32 @@ impl MeshRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let sun_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Sun shadow depth"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_sun"),
+                compilation_options: Default::default(),
+                buffers: &buffers,
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.75,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
         scope.check()?;
         let scope = GpuScopes::new(device);
         let frame_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
@@ -166,6 +195,16 @@ impl MeshRenderer {
                 resource: frame_uniforms.as_entire_binding(),
             }],
         });
+        let sun_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Sun uniforms"),
+            layout: &sun_pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: frame_uniforms.as_entire_binding(),
+            }],
+        });
+        let maps =
+            crate::surface_light::Maps::create(device, context.queue(), &pipeline, None, false);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: (MAX_FRAME_DRAWS * INSTANCE_STRIDE) as u64,
@@ -188,6 +227,9 @@ impl MeshRenderer {
             pipeline,
             frame_uniforms,
             frame_bind,
+            sun_pipeline,
+            sun_bind,
+            maps,
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
@@ -195,6 +237,41 @@ impl MeshRenderer {
             clear: wgpu::Color::WHITE,
             overlay: None,
         })
+    }
+
+    /// Optional shared albedo and shadow target. Unchanged settings reuse GPU resources.
+    pub fn set_surface_maps(
+        &mut self,
+        source: Option<Arc<crate::TextureData>>,
+        shadows: bool,
+    ) -> Result<(), MeshError> {
+        let same = match (&source, &self.maps.source) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same && self.maps.shadows == shadows {
+            return Ok(());
+        }
+        let device = self.context.device();
+        if let Some(texture) = &source {
+            validate_extent(
+                texture.width(),
+                texture.height(),
+                device.limits().max_texture_dimension_2d,
+            )?;
+        }
+        let scope = GpuScopes::new(device);
+        let maps = crate::surface_light::Maps::create(
+            device,
+            self.context.queue(),
+            &self.pipeline,
+            source,
+            shadows,
+        );
+        scope.check()?;
+        self.maps = maps;
+        Ok(())
     }
 
     /// Replaces the retained overlay. Supply new pixel positions after resize.
@@ -283,6 +360,24 @@ impl MeshRenderer {
         light: MeshLight,
         draws: &[MeshDraw],
     ) -> Result<MeshFrameReport, MeshError> {
+        self.render_materials(camera, camera_position, light, draws, &[])
+    }
+
+    /// Material entries follow draw order. An empty slice preserves legacy shading.
+    pub fn render_materials(
+        &mut self,
+        camera: Option<[f32; 16]>,
+        camera_position: [f32; 3],
+        light: MeshLight,
+        draws: &[MeshDraw],
+        materials: &[Option<crate::PbrMaterial>],
+    ) -> Result<MeshFrameReport, MeshError> {
+        if !materials.is_empty() && materials.len() != draws.len() {
+            return Err(MeshError::InvalidColor);
+        }
+        for mat in materials.iter().flatten() {
+            mat.validate()?;
+        }
         let camera = match camera {
             Some(camera) => camera,
             None if draws.is_empty() => IDENTITY,
@@ -292,9 +387,24 @@ impl MeshRenderer {
             return Err(MeshError::InvalidMatrix);
         }
         validate_lit_frame(&camera, light, draws)?;
-        let kept_indices = crate::frustum::retain_draws_in_frustum(&camera, draws)?;
+        let mut kept_indices = crate::frustum::retain_draws_in_frustum(&camera, draws)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
+        let shadows = self.maps.shadows
+            && kept_indices
+                .iter()
+                .any(|&i| materials.get(i).is_some_and(Option::is_some));
+        let sun_matrix = if shadows {
+            let mut visible = vec![false; draws.len()];
+            for &i in &kept_indices {
+                visible[i] = true;
+            }
+            kept_indices
+                .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
+            crate::surface_light::projection(draws, materials, light.direction_to_light)?
+        } else {
+            IDENTITY
+        };
         let mut seen = HashSet::new();
         let mut bytes = 0usize;
         for draw in draws {
@@ -348,9 +458,15 @@ impl MeshRenderer {
         self.cached
             .retain(|entry| seen.contains(&Arc::as_ptr(&entry.source)));
         let mut uploaded = 0;
-        let mut slots = Vec::with_capacity(kept.len());
+        let mut slots = Vec::with_capacity(kept_indices.len());
         self.instance_bytes.clear();
-        for draw in &kept {
+        for &index in &kept_indices {
+            let draw = &draws[index];
+            let packed = materials
+                .get(index)
+                .copied()
+                .flatten()
+                .map_or([draw.shininess, 0.0, 0.0, 0.0], crate::PbrMaterial::packed);
             let slot = match self
                 .cached
                 .iter()
@@ -369,17 +485,18 @@ impl MeshRenderer {
                 }
             };
             slots.push(slot);
-            for value in
-                draw.model
-                    .iter()
-                    .chain(draw.color.iter())
-                    .chain(&[draw.shininess, 0.0, 0.0, 0.0])
-            {
+            for value in draw.model.iter().chain(draw.color.iter()).chain(&packed) {
                 self.instance_bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
         let mut frame_bytes = [0_u8; FRAME_UNIFORM_BYTES];
         for (chunk, value) in frame_bytes[..64].chunks_exact_mut(4).zip(camera) {
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        frame_bytes[116..120]
+            .copy_from_slice(&(if self.format.is_srgb() { 1.0f32 } else { 0.0 }).to_le_bytes());
+        frame_bytes[112..116].copy_from_slice(&(if shadows { 1.0_f32 } else { 0.0 }).to_le_bytes());
+        for (chunk, value) in frame_bytes[128..].chunks_exact_mut(4).zip(sun_matrix) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         let light_values = [
@@ -413,6 +530,32 @@ impl MeshRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("ExtremEngine lit mesh frame"),
                 });
+        if shadows {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Directional shadow map"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.maps.depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&self.sun_pipeline);
+            pass.set_bind_group(0, &self.sun_bind, &[]);
+            pass.set_vertex_buffer(1, self.instances.slice(..));
+            visit_consecutive_batches(&slots, |slot, instances| {
+                let mesh = &self.cached[slot];
+                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
+            });
+        }
         let encoded_draw_calls;
         {
             let attachments = [Some(wgpu::RenderPassColorAttachment {
@@ -441,13 +584,15 @@ impl MeshRenderer {
             });
             pass.set_pipeline(&self.pipeline);
             pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_bind_group(1, &self.maps.group, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));
-            encoded_draw_calls = visit_consecutive_batches(&slots, |slot, instances| {
-                let mesh = &self.cached[slot];
-                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
-            });
+            encoded_draw_calls =
+                visit_consecutive_batches(&slots[..kept.len()], |slot, instances| {
+                    let mesh = &self.cached[slot];
+                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
+                });
             if let Some(layer) = &self.overlay {
                 layer.draw(&mut pass);
             }

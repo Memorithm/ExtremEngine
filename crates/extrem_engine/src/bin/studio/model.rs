@@ -21,6 +21,22 @@ pub fn material(name: &str) -> usize {
 
 pub fn mesh(world: &mut World, id: Entity, cube: &Arc<MeshData>, color: u32) -> Result<()> {
     let [_, r, g, b] = color.to_be_bytes();
+    if let Some(name) = world.get::<Name>(id) {
+        if world.get::<Appearance>(id).is_none() {
+            let finish = if name.0.starts_with('@') {
+                Finish {
+                    rgb: [255; 3],
+                    roughness: 60,
+                    metallic: 0,
+                    pattern: 0,
+                    repeat: 10,
+                }
+            } else {
+                lighting::preset(material(&name.0))
+            };
+            world.insert(id, Appearance::Surface(finish))?;
+        }
+    }
     world.insert(
         id,
         MeshInstance {
@@ -84,8 +100,9 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     Ok(scene)
 }
 
-pub fn save(dir: &Path, scene: &Scene, world: &World) -> Result<String> {
-    let data = scene.to_ron(world)?;
+pub fn save(app: &Studio, world: &World) -> Result<String> {
+    let dir = &app.dir;
+    let data = lighting::encode(app, world)?;
     std::fs::create_dir_all(dir)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -130,7 +147,7 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
     }
     let mut world = World::new();
     let limits = extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?;
-    let scene = Scene::from_ron_with_limits(&data, &mut world, limits)?;
+    let scene = lighting::decode(&mut world, &data, limits, dir)?;
     if !matches!(scene.name.as_str(), "Studio 1" | "Studio 3")
         || scene.roots.len() > MAX
         || world.entity_count() != scene.roots.len()

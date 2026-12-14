@@ -1,6 +1,8 @@
 use extrem_ecs::{Entity, World, WorldError};
 use extrem_math::{Transform, Vec3};
-use extrem_scene::{HierarchyError, Name, Visibility, despawn_recursive, validate_hierarchy};
+use extrem_scene::{
+    Appearance, HierarchyError, Name, Visibility, despawn_recursive, validate_hierarchy,
+};
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -8,6 +10,10 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq)]
 pub enum EditorCommand {
     Select(Entity),
+    SetAppearance {
+        entity: Entity,
+        value: Appearance,
+    },
     Rename {
         entity: Entity,
         name: String,
@@ -39,7 +45,8 @@ impl EditorCommand {
     fn entity(&self) -> Entity {
         match self {
             Self::Select(entity) | Self::RemoveVisibility(entity) | Self::Delete(entity) => *entity,
-            Self::Rename { entity, .. }
+            Self::SetAppearance { entity, .. }
+            | Self::Rename { entity, .. }
             | Self::Translate { entity, .. }
             | Self::SetTranslation { entity, .. }
             | Self::SetTransform { entity, .. }
@@ -91,6 +98,7 @@ pub enum EditorError {
     Hierarchy(HierarchyError),
     MissingTransform(Entity),
     InvalidTransform(Entity),
+    InvalidAppearance(Entity),
     MissingName(Entity),
     NonFiniteTranslation(Entity),
     NameTooLong { max_bytes: usize },
@@ -102,6 +110,9 @@ impl fmt::Display for EditorError {
             Self::World(error) => error.fmt(formatter),
             Self::Hierarchy(error) => error.fmt(formatter),
             Self::MissingTransform(entity) => write!(formatter, "{entity} has no transform"),
+            Self::InvalidAppearance(entity) => {
+                write!(formatter, "invalid or missing appearance on {entity}")
+            }
             Self::InvalidTransform(entity) => write!(formatter, "invalid transform for {entity}"),
             Self::MissingName(entity) => write!(formatter, "{entity} has no name"),
             Self::NonFiniteTranslation(entity) => {
@@ -244,6 +255,19 @@ impl EditorState {
     ) -> Result<Option<CommandRecord>, EditorError> {
         let record = match command {
             EditorCommand::Select(_) | EditorCommand::Delete(_) => return Ok(None),
+            EditorCommand::SetAppearance { entity, .. } => {
+                let previous = *world
+                    .get::<Appearance>(*entity)
+                    .filter(|a| a.valid())
+                    .ok_or(EditorError::InvalidAppearance(*entity))?;
+                CommandRecord {
+                    forward: command.clone(),
+                    inverse: EditorCommand::SetAppearance {
+                        entity: *entity,
+                        value: previous,
+                    },
+                }
+            }
             EditorCommand::Rename { entity, name } => {
                 self.validate_name(name)?;
                 let previous = &world
@@ -314,6 +338,17 @@ impl EditorState {
         ensure_alive(world, command.entity())?;
         match command {
             EditorCommand::Select(entity) => self.selection = Some(*entity),
+            EditorCommand::SetAppearance { entity, value } => {
+                let component = world
+                    .get_mut::<Appearance>(*entity)
+                    .ok_or(EditorError::InvalidAppearance(*entity))?;
+                if !value.valid()
+                    || std::mem::discriminant(component) != std::mem::discriminant(value)
+                {
+                    return Err(EditorError::InvalidAppearance(*entity));
+                }
+                *component = *value;
+            }
             EditorCommand::Rename { entity, name } => {
                 self.validate_name(name)?;
                 world

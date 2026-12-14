@@ -11,6 +11,8 @@ default = []
 elastic-quality = ["dep:elastic"]
 
 [dependencies]
+serde.workspace = true
+ron.workspace = true
 extrem_app = { path = "../extrem_app" }
 extrem_assets = { path = "../extrem_assets" }
 extrem_audio = { path = "../extrem_audio" }

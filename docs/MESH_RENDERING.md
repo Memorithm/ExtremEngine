@@ -1,6 +1,12 @@
 # Native indexed world-mesh rendering
 
-ExtremEngine renders ECS geometry through the existing WGPU context/surface authority. The current path is an opaque indexed renderer with depth, vertex normals and one directional Blinn-Phong light (Lambert when specular intensity or shininess is zero). It is not a PBR renderer and does not claim production-game throughput.
+ExtremEngine renders ECS geometry through the existing WGPU context/surface authority. The current path is an opaque indexed renderer with depth, vertex normals and one directional Blinn-Phong light (Lambert when specular intensity or shininess is zero). The optional `PbrMaterial` component selects a direct GGX metallic-roughness model with approximate ambient lighting. There is no hardware throughput claim.
+
+### Studio 4 surface and sun pass
+
+`MeshRenderer::render_materials` consumes one optional surface per draw in extraction order, or an empty slice for legacy rendering. `set_surface_maps` controls the shared albedo and shadow resources. Studio uses local dominant-axis mapping for opaque patterns, including the shared sRGB bitmap. This is separate from GLB texture decoding. Metallic fraction is in [0,1], roughness in [0.08,1] and repeat in [0.1,12].
+
+The directional depth pass fits a single orthographic projection to the authored bounds. Off-camera PBR objects still cast shadows. A 3×3 depth comparison filter softens the edges. Large scene extents reduce resolution and the grid is excluded. The Studio headless check changes tint, pattern, sun angle and shadows via UI clicks, verifies undo by pixel comparison and compares a saved and reloaded viewport.
 
 ## Geometry and normals
 
@@ -78,7 +84,7 @@ rgb_out = clamp(base_rgb * (ambient + light_rgb * (diffuse + specular)), 0, 1)
 
 ## Remaining product work
 
-Textures/samplers, UV0, consecutive instancing, conservative frustum AABB culling, optional Blinn-Phong specular and fail-closed static GLB import (`extrem_gpu::import_static_glb`) are implemented. Next priorities are broader batching/sorting with an explicit order contract, embedded/base-color texture import from GLB, and hardware profiling. PBR/IBL, multiple lights, shadows, transparency, skinning, Meshopt/Draco/KTX2, LOD/DRS and render-graph-driven GPU pass execution remain separate increments. Each should preserve the explicit resource/error contracts and add executed evidence before performance claims.
+Textures/samplers, UV0, consecutive instancing, conservative frustum AABB culling, optional Blinn-Phong specular and fail-closed static GLB import (`extrem_gpu::import_static_glb`) are implemented. Next priorities are broader batching/sorting with an explicit order contract, embedded/base-color texture import from GLB, and hardware profiling. IBL, multiple lights, cascaded shadows, transparency, skinning, Meshopt/Draco/KTX2, LOD/DRS and render-graph-driven GPU pass execution remain separate increments. Each should preserve the explicit resource/error contracts and add executed evidence before performance claims.
 
 
 ## Static GLB import

@@ -11,6 +11,8 @@ pub use mesh_data::{
     validate_extent, validate_frame, validate_lit_frame, validate_matrix,
     validate_normal_transform,
 };
+mod surface_light;
+pub use surface_light::{PbrMaterial, SurfacePattern};
 mod mesh_renderer;
 pub use mesh_renderer::{MeshFrameReport, MeshRenderer};
 mod mesh_safety;

@@ -4,11 +4,18 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
-## Extrem Studio 3 · éditeur de scènes et de maillages
+## Extrem Studio 4 · matériaux et éclairage
 
 ```sh
 cargo run --locked -p extrem_engine --bin studio
 ```
+
+### Éclairer la scène et modifier un matériau
+
+1. Sélectionnez un objet et ouvrez **Aspect** dans le panneau de droite. Réglez la teinte RVB, la rugosité, la proportion de métal et la répétition du motif. Le verre et l’eau restent opaques.
+2. **Motif** propose une surface unie, du bois, des dalles, de la pierre et de l’eau. Pour utiliser **BMP**, placez une image dans `Assets/Albedo.bmp` auprès de l’exécutable avant de sélectionner ce motif. Utilisez un BMP RVB 24 bits non compressé, DIB de 40 octets, lignes du bas vers le haut, au plus 1024 × 1024 et 4 Mio. Les objets BMP partagent cette image et conservent leur teinte. Relancez Studio pour changer de fichier. Les textures intégrées aux modèles restent hors périmètre.
+3. Dans **Soleil**, changez l’azimut, la hauteur, l’intensité, la lumière ambiante et les ombres de toute la scène. Les modifications passent par l’historique. **Objet** revient aux transformations.
+4. Studio 4 enregistre les réglages et vérifie l’empreinte de l’image utilisée. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les nouvelles sauvegardes demandent Studio 4.
 
 ### Importer un modèle
 
@@ -27,7 +34,7 @@ Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les bo
 
 Les sept boutons de couleur créent des cubes au centre de la vue. La teinte dépend du préfixe du nom. Annuler et Rétablir couvrent les transformations et la visibilité. Créer, dupliquer, supprimer ou recharger réinitialise cet historique. Confirmez la suppression ou le rechargement par un deuxième clic.
 
-**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra, la grille et la lumière sont propres à la vue. Le lancement de jeu depuis l'éditeur reste à intégrer.
+**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra et la grille sont propres à la vue. Le lancement de jeu depuis l'éditeur reste à intégrer.
 
 Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
 
@@ -59,7 +66,7 @@ Pour Windows x64, télécharger l’archive `relay-windows-x64-debug` dans les a
 - `extrem_app` : stages, fixed timestep borné, signalement de dette de simulation abandonnée et assainissement du temps non fini.
 - `extrem_input` : clavier, souris et transitions de boutons.
 - `extrem_window` : boucle `winit`; les événements natifs sont effectivement injectés dans l'état `Input` avant chaque callback de frame.
-- `extrem_gpu` : contexte et surface `wgpu`, rendu natif de maillages indexés opaques avec profondeur, normales, éclairage directionnel Lambert, géométrie partagée et lecture hors écran. Le presenter de triangle reste un outil de validation distinct.
+- `extrem_gpu` : contexte et surface `wgpu`, rendu natif de maillages indexés opaques avec profondeur, normales, éclairage directionnel Lambert, Blinn-Phong ou PBR avec ombres optionnelles, géométrie partagée et lecture hors écran. Le presenter de triangle reste un outil de validation distinct.
 - `extrem_render` : contrat de backend, renderer nul/CPU, render graph itératif avec plans immuables partagés, réemploi des noms de passes et suppression de dépendances pour réparation.
 - `extrem_web` : détection des capacités, acquisition asynchrone du canvas WebGPU et gestion du cycle de vie dans le navigateur.
 - `extrem_animation` : squelette, clips validés, sampling, nlerp/slerp, blending de poses, palette LBS et contrats transactionnels EEFP/VPAE expérimentaux.
@@ -76,7 +83,7 @@ Pour Windows x64, télécharger l’archive `relay-windows-x64-debug` dans les a
 
 Les workflows `Scene Performance`, `Render Extraction Performance` et `Render Graph Performance` conservent les échantillons bruts, les SHA exécutés et l'environnement dans leurs artefacts. `docs/PERFORMANCE.md` décrit EE-PERF-01/02 ; `docs/RENDER_EXTRACTION.md` décrit EE-PERF-03. La libération explicite du buffer d'extraction est disponible via `Engine::release_render_scratch()`.
 
-Ces mesures CPU sur runners partagés ne constituent ni une qualification GPU ni une promesse de FPS. Les gains, les régressions et leurs limites doivent être évalués à partir des sorties effectivement produites. Le pipeline de maillages est désormais un chemin GPU réel avec normales et un éclairage directionnel simple ; PBR, ombres, transparence, skinning, scènes glTF complètes et qualification matérielle restent des travaux distincts. Textures/UV, instancing consécutif, culling frustum AABB conservateur, spéculaire Blinn-Phong optionnel (Lambert par défaut) et import GLB statique (sous-ensemble TRIANGLES) sont déjà présents.
+Ces mesures CPU sur runners partagés ne constituent ni une qualification GPU ni une promesse de FPS. Les gains, les régressions et leurs limites doivent être évalués à partir des sorties effectivement produites. Le pipeline de maillages est désormais un chemin GPU réel avec normales et un éclairage directionnel avec ombres optionnelles. Transparence, skinning, scènes glTF complètes et qualification matérielle restent des travaux distincts. Textures/UV, instancing consécutif, culling frustum AABB conservateur, spéculaire Blinn-Phong optionnel (Lambert par défaut) et import GLB statique (sous-ensemble TRIANGLES) sont déjà présents.
 
 ## Rendu natif de maillages
 
@@ -89,7 +96,7 @@ cargo run -p extrem_engine --example mesh_scene --locked
 cargo run -p extrem_engine --example mesh_scene --locked -- --headless mesh-cubes.ppm
 ```
 
-La qualification `Mesh Qualification` exécute des contrôles de pixels avec WGPU, compare l'éclairage à une référence CPU et échoue si aucun adaptateur n'est disponible. Un résultat sur Vulkan logiciel n'est pas une mesure de performance GPU matérielle. Consulter `docs/MESH_RENDERING.md` pour les plafonds, erreurs et limites. PBR, transparence, ombres, skinning et import glTF+URI complets ne sont pas encore implémentés. Textures/UV, instancing consécutif, culling frustum AABB, spéculaire Blinn-Phong optionnel et import GLB statique (sous-ensemble) le sont.
+La qualification `Mesh Qualification` exécute des contrôles de pixels avec WGPU, compare l'éclairage à une référence CPU et échoue si aucun adaptateur n'est disponible. Un résultat sur Vulkan logiciel n'est pas une mesure de performance GPU matérielle. Consulter `docs/MESH_RENDERING.md` pour les plafonds, erreurs et limites. Transparence, skinning et import glTF+URI complets ne sont pas encore implémentés. Textures/UV, instancing consécutif, culling frustum AABB, spéculaire Blinn-Phong optionnel et import GLB statique (sous-ensemble) le sont.
 
 ## Erreurs de frame et migration d'API
 
