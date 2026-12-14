@@ -22,6 +22,8 @@ pub use texture::{
     TextureData, TextureError,
 };
 mod gltf_static;
-pub use gltf_static::{GltfImportError, ImportedGeometry, ImportedStaticMesh, import_static_glb};
+pub use gltf_static::{
+    GltfImportError, ImportedGeometry, ImportedStaticMesh, import_static_glb, import_static_gltf,
+};
 mod overlay;
 pub use overlay::OverlayRect;

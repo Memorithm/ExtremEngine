@@ -4,11 +4,21 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
-## Extrem Studio 2 · éditeur de volumes 3D
+## Extrem Studio 3 · éditeur de scènes et de maillages
 
 ```sh
 cargo run --locked -p extrem_engine --bin studio
 ```
+
+### Importer un modèle
+
+1. Cliquez sur **Ressources** si le panneau est fermé. Les trois exemples intégrés utilisent le même décodeur glTF que les fichiers du projet. Cliquez sur une miniature puis dans la vue pour placer son centre horizontal sur le plan du sol Y = 0. Échap annule le placement. Le magnétisme règle le pas X/Z à 0,25. Utilisez ensuite la poignée Y pour poser le modèle sur un support.
+2. **Actualiser Assets** crée le dossier `Assets` à côté de l'exécutable si nécessaire. Déposez-y un fichier `.glb` ou un `.gltf` à données intégrées ou accompagné de son fichier `.bin` voisin. Cliquez de nouveau sur **Actualiser Assets**. Les flèches du panneau changent de page. La console indique les motifs des refus.
+3. Enregistrez puis conservez ensemble les dossiers `Scenes` et `Assets`. Les scènes contenant des modèles utilisent le nom de scène Studio 3 et des références par nom de fichier et empreinte de contenu. Un fichier manquant ou modifié bloque le rechargement sans remplacer la scène ouverte. Un modèle à restaurer doit garder ses octets et son nom d'origine. Les scènes des deux premières versions restent lisibles.
+
+La palette accepte les 12 premiers noms de modèles triés parmi les 1 024 premières entrées du dossier, sans sous-dossier ni lien symbolique. Utilisez des lettres ASCII, chiffres, espaces, points, tirets ou soulignés, sur 56 caractères maximum. Les fichiers et les données de géométrie par modèle sont limités à 2 Mio chacun. Le [sous-ensemble statique glTF](docs/GLTF_STATIC.md) regroupe les primitives en un objet centré, de taille maximale initiale 2,5 unités. Les couleurs opaques et normales sont conservées. Les textures, animations et transformations de nœuds ne sont pas restituées.
+
+### Éditer une scène
 
 Le pavillon de départ contient 35 volumes. Sélectionnez un objet dans la vue ou la liste.
 Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les boutons de droite modifient sa position, ses dimensions locales et sa rotation par pas de 15° autour des axes X, Y ou Z du monde. Les angles affichés sont une décomposition d’Euler Y-X-Z de l’orientation. À la verticale, plusieurs triplets sont équivalents et le roulis affiché vaut zéro. Le pas de 0,25 s'applique au déplacement relatif. Désactivez-le pour glisser librement et ajuster par pas de 0,1. Le clic droit fait tourner la vue, le bouton milieu la déplace et la molette règle le zoom ou défile dans la liste.
@@ -17,7 +27,7 @@ Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les bo
 
 Les sept boutons de couleur créent des cubes au centre de la vue. La teinte dépend du préfixe du nom. Annuler et Rétablir couvrent les transformations et la visibilité. Créer, dupliquer, supprimer ou recharger réinitialise cet historique. Confirmez la suppression ou le rechargement par un deuxième clic.
 
-**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra, la grille et la lumière sont propres à la vue. Cette version ne propose ni import de modèles ni lancement de jeu depuis l'éditeur.
+**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra, la grille et la lumière sont propres à la vue. Le lancement de jeu depuis l'éditeur reste à intégrer.
 
 Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
 
