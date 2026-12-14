@@ -13,6 +13,8 @@ pub enum KeyCode {
     D,
     E,
     Escape,
+    F5,
+    P,
     Q,
     R,
     Backspace,

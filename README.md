@@ -4,18 +4,28 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
-## Extrem Studio 4 · matériaux et éclairage
+## Extrem Studio 5 · prévisualisation jouable et environnement
 
 ```sh
-cargo run --locked -p extrem_engine --bin studio
+cargo run --release --locked -p extrem_engine --bin studio
 ```
+
+### Jouer dans la scène
+
+1. Appuyez sur **F5** ou cliquez sur **Jouer**. Le pavillon de démonstration comprend un bassin, un flotteur et un brasero. Les objets masqués sont exclus. L'édition et son historique restent en mémoire pendant la session.
+2. Marchez avec les flèches ou ZQSD (WASD sur clavier américain). Maintenez Maj pour courir et appuyez sur Espace au sol pour sauter. Le clic droit oriente la caméra et la molette règle son recul.
+3. Dans **Paramètres**, réglez la gravité, la pluie et le vent. Observez les impacts sur l’eau puis le déplacement du panache. Une forte pluie réduit progressivement la flamme exposée. Feu et Gaz contrôlent séparément le foyer et la source du panache.
+4. Appuyez sur **P** pour suspendre ou reprendre. **Pas suivant** avance de 1/120 s en pause. **Échap** revient à l’éditeur. Les déplacements et réglages de session sont temporaires.
+5. Pour changer le rôle d’un objet, ouvrez **Objet** et cliquez sur **Fixe** à côté de **Masquer**. Les rôles suivants sont **Lourd**, **Flottant**, **Foyer** et **Départ**. Les rôles participent à l’historique et à la sauvegarde. Un départ indique la position des pieds du personnage. Un foyer place la source au sommet de sa boîte. Gardez au plus un départ et un foyer visibles.
+
+Le premier volume fixe visible, non tourné, portant le motif **Eau** et mesurant au moins 0,25 m sur X et Z devient le bassin. Les autres surfaces d’eau gardent leur apparence statique. La simulation utilise des boîtes de collision et une surface d’eau à hauteur variable. Consultez les [modèles, limites et tests](docs/STUDIO_SIMULATION.md).
 
 ### Éclairer la scène et modifier un matériau
 
 1. Sélectionnez un objet et ouvrez **Aspect** dans le panneau de droite. Réglez la teinte RVB, la rugosité, la proportion de métal et la répétition du motif. Le verre et l’eau restent opaques.
 2. **Motif** propose une surface unie, du bois, des dalles, de la pierre et de l’eau. Pour utiliser **BMP**, placez une image dans `Assets/Albedo.bmp` auprès de l’exécutable avant de sélectionner ce motif. Utilisez un BMP RVB 24 bits non compressé, DIB de 40 octets, lignes du bas vers le haut, au plus 1024 × 1024 et 4 Mio. Les objets BMP partagent cette image et conservent leur teinte. Relancez Studio pour changer de fichier. Les textures intégrées aux modèles restent hors périmètre.
 3. Dans **Soleil**, changez l’azimut, la hauteur, l’intensité, la lumière ambiante et les ombres de toute la scène. Les modifications passent par l’historique. **Objet** revient aux transformations.
-4. Studio 4 enregistre les réglages et vérifie l’empreinte de l’image utilisée. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les nouvelles sauvegardes demandent Studio 4.
+4. Studio 5 enregistre les rôles et les réglages et vérifie l’empreinte de l’image utilisée. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les scènes de Studio 4 conservent leurs matériaux. Les nouvelles sauvegardes demandent Studio 5.
 
 ### Importer un modèle
 
@@ -34,9 +44,9 @@ Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les bo
 
 Les sept boutons de couleur créent des cubes au centre de la vue. La teinte dépend du préfixe du nom. Annuler et Rétablir couvrent les transformations et la visibilité. Créer, dupliquer, supprimer ou recharger réinitialise cet historique. Confirmez la suppression ou le rechargement par un deuxième clic.
 
-**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra et la grille sont propres à la vue. Le lancement de jeu depuis l'éditeur reste à intégrer.
+**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra et la grille sont propres à la vue.
 
-Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
+Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les captures sont `studio.ppm` et `studio.play.ppm`. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
 
 ```sh
 git clone --branch main https://github.com/Memorithm/ExtremEngine.git

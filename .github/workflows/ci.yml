@@ -92,14 +92,14 @@ jobs:
       - name: Build native Extrem Studio
         if: runner.os == 'Windows'
         run: |
-          cargo build --locked -p extrem_engine --bin studio
-          Copy-Item crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt target/debug/
+          cargo build --locked --release -p extrem_engine --bin studio
+          Copy-Item crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt target/release/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: runner.os == 'Windows'
         with:
-          name: studio-windows-x64-debug-${{ github.run_id }}-${{ github.run_attempt }}
+          name: studio-windows-x64-release-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            target/debug/studio.exe
-            target/debug/FONT-LICENSE.txt
+            target/release/studio.exe
+            target/release/FONT-LICENSE.txt
           if-no-files-found: error
           retention-days: 30

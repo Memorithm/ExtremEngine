@@ -2,7 +2,8 @@
 mod assets;
 mod camera;
 mod lighting;
-use extrem_scene::{Appearance, Finish, Sun};
+mod play;
+use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
 mod ui;
 use camera::Orbit;
@@ -26,6 +27,12 @@ fn visible(w: &World, id: Entity) -> bool {
 enum Action {
     Idle,
     Inspector(bool),
+    CycleRole,
+    Play,
+    Pause,
+    Stop,
+    NextFrame,
+    Weather(usize, i32),
     Tune(usize, i32),
     Shelf,
     Refresh,
@@ -235,6 +242,19 @@ impl Studio {
                     self.status = "Rien à rétablir".into()
                 }
             }
+            CycleRole => {
+                let entity = self.editor.selection.ok_or("sélectionnez un objet")?;
+                let value = match w.get::<BodyRole>(entity).unwrap() {
+                    BodyRole::Fixed => BodyRole::Heavy,
+                    BodyRole::Heavy => BodyRole::Floating,
+                    BodyRole::Floating => BodyRole::Hearth,
+                    BodyRole::Hearth => BodyRole::Start,
+                    BodyRole::Start => BodyRole::Fixed,
+                };
+                self.editor
+                    .apply(w, EditorCommand::SetBodyRole { entity, value })?;
+                self.status = "Physique   /   Cliquez sur Jouer pour tester".into();
+            }
             Inspector(shading) => self.shading = shading,
             Tune(field, d) => self.tune(w, field, d)?,
             Shelf => self.shelf = !self.shelf,
@@ -341,6 +361,10 @@ impl Studio {
                             self.add(w, material(key), t)?
                         }
                         let finish = lighting::surface(w, id);
+                        w.insert(
+                            self.editor.selection.unwrap(),
+                            *w.get::<BodyRole>(id).unwrap(),
+                        )?;
                         w.insert(self.editor.selection.unwrap(), Appearance::Surface(finish))?;
                     }
                     Step(group, axis, sign) => {
@@ -483,6 +507,7 @@ impl Studio {
 }
 
 struct App {
+    session: Option<play::Session>,
     engine: Engine<WgpuMeshRenderer>,
     studio: Studio,
     ui: ui::Ui,
@@ -505,6 +530,7 @@ impl App {
         Ok(Self {
             engine,
             studio,
+            session: None,
             ui: ui::Ui::new(),
             extent: (0, 0),
             cursor: (0.0, 0.0),
@@ -515,7 +541,11 @@ impl App {
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
-        let moving = self.studio.orbit.fly
+        self.advance(width, height, input, dt)
+    }
+    fn advance(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
+        let moving = self.session.is_none()
+            && self.studio.orbit.fly
             && self.studio.drag.is_none()
             && !input.mouse_buttons.just_pressed(MouseButton::Left)
             && Orbit::movement(input) != Vec3::ZERO;
@@ -524,6 +554,8 @@ impl App {
         }
         // The GPU retains the last UI batch. Only rebuild it for input or layout changes.
         if moving
+            || self.session.is_some()
+            || input.keys.just_pressed(KeyCode::F5)
             || self.extent != (width, height)
             || self.cursor != input.mouse.position
             || self.studio.drag.is_some()
@@ -533,7 +565,7 @@ impl App {
             || input.mouse.delta != (0.0, 0.0)
         {
             self.cursor = input.mouse.position;
-            self.update_view(width, height, input)?;
+            self.update_view(width, height, input, dt)?;
         }
         self.engine.tick(0.0)?;
         self.engine
@@ -543,7 +575,7 @@ impl App {
             .clone()?;
         Ok(())
     }
-    fn update_view(&mut self, width: u32, height: u32, input: &Input) -> Result<()> {
+    fn update_view(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
         let (w, h) = (width as f32, height as f32);
         let scale = (w / 1180.0)
             .min(h / 730.0)
@@ -568,12 +600,76 @@ impl App {
             if let Some(d) = self.studio.drag.take() {
                 *world.get_mut::<Transform>(d.id).unwrap() = d.start;
             }
-            self.ui.paint(&self.studio, world, size, p);
+            if let Some(session) = &self.session {
+                self.ui.simulation(session, size, p)
+            } else {
+                self.ui.paint(&self.studio, world, size, p);
+            }
         }
         let hit = self.ui.hit(p);
         let mut logical = input.clone();
         logical.mouse.delta = (input.mouse.delta.0 / scale, input.mouse.delta.1 / scale);
-        if let Err(err) = self.studio.input(world, &logical, p, size, hit) {
+        let click = hit.filter(|_| input.mouse_buttons.just_pressed(MouseButton::Left));
+        let start = self.session.is_none()
+            && self.studio.drag.is_none()
+            && (click == Some(Action::Play) || input.keys.just_pressed(KeyCode::F5));
+        if start {
+            self.studio.sync_lighting(world)?;
+            match play::Session::start(&self.studio, world) {
+                Ok(run) => {
+                    self.studio.pending = None;
+                    self.studio.confirm = None;
+                    self.session = Some(run);
+                }
+                Err(e) => self.studio.status = format!("Jeu indisponible   /   {e}"),
+            }
+        }
+        let stop = self.session.is_some()
+            && (input.keys.just_pressed(KeyCode::Escape) || click == Some(Action::Stop));
+        if stop {
+            *world = self.session.take().unwrap().edit;
+            self.studio.status = "Édition   /   Scène restaurée".into();
+        }
+        if let Some(run) = self.session.as_mut() {
+            let action = if input.keys.just_pressed(KeyCode::P) {
+                Action::Pause
+            } else {
+                click.unwrap_or(Action::Idle)
+            };
+            if !start {
+                run.control(action)
+            }
+            run.update(
+                world,
+                &logical,
+                if start || action == Action::Pause {
+                    0.
+                } else {
+                    dt
+                },
+                action == Action::NextFrame,
+            );
+            let weather = run.weather(world);
+            self.ui.simulation(run, size, p);
+            let gpu = self.engine.renderer_mut().gpu_mut();
+            gpu.resize(width, height)?;
+            gpu.set_surface_maps(
+                self.studio
+                    .image
+                    .as_ref()
+                    .map(|img| Arc::clone(&img.texture)),
+                self.studio.sun_settings(&run.edit).shadows,
+            )?;
+            gpu.set_weather(Some(weather), &run.climate.field, &run.climate.sprites)?;
+            gpu.set_overlay(&self.ui.rects)?;
+            return Ok(());
+        }
+        let edit_input = if start || stop {
+            Ok(())
+        } else {
+            self.studio.input(world, &logical, p, size, hit)
+        };
+        if let Err(err) = edit_input {
             eprintln!("Studio: {err}");
             self.studio.status = format!(
                 "Erreur   /   {}",
@@ -603,6 +699,7 @@ impl App {
                 .map(|img| Arc::clone(&img.texture)),
             shadows,
         )?;
+        gpu.set_weather(None, &[], &[])?;
         gpu.resize(width, height)?;
         gpu.set_overlay(&self.ui.rects)?;
         Ok(())
@@ -613,7 +710,9 @@ const HEIGHT: u32 = 900;
 fn viewport(v: &[u8]) -> Vec<u8> {
     v.chunks_exact(WIDTH as usize * 4)
         .skip(120)
-        .take(720)
+        // The shelf starts at h-155. Its page count legitimately differs
+        // when a packaged editor reloads the scene in an isolated directory.
+        .take(HEIGHT as usize - 155 - 120)
         .map(|row| &row[240 * 4..1200 * 4])
         .collect::<Vec<_>>()
         .concat()
@@ -699,12 +798,70 @@ fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     result
 }
+fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
+    let click = |app: &mut App, x: f32, y: f32, action: Action| -> Result<()> {
+        assert_eq!(app.ui.hit(Vec3::new(x, y, 0.)), Some(action));
+        let mut input = Input::default();
+        input.mouse.move_to(x, y);
+        input.mouse_buttons.press(MouseButton::Left);
+        app.advance(WIDTH, HEIGHT, &input, 0.)
+    };
+    let get = |app: &App| app.engine.renderer().gpu().read_rgba();
+    let input = Input::default();
+    let before = lighting::encode(&app.studio, app.engine.world())?;
+    click(app, 910., 30., Action::Play)?;
+    let run = app.session.as_mut().ok_or("play did not start")?;
+    for _ in 0..120 {
+        run.update(app.engine.world_mut(), &input, 1. / 60., false)
+    }
+    assert_eq!(run.tick, 240);
+    assert!(run.grounded && run.climate.hits > 0 && run.climate.gas_count > 0);
+    println!(
+        "Studio 5: {} steps, {} water impacts, {} hot parcels, {} active bodies",
+        run.tick, run.climate.hits, run.climate.gas_count, run.contact.simulated_bodies
+    );
+    app.advance(WIDTH, HEIGHT, &input, 0.)?;
+    let pixels = get(app)?;
+    assert!(viewport(&pixels) != initial);
+    let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    for pixel in pixels.chunks_exact(4) {
+        ppm.extend_from_slice(&pixel[..3])
+    }
+    std::fs::write(std::path::Path::new(path).with_extension("play.ppm"), ppm)?;
+    click(app, 661., 30., Action::Pause)?;
+    let frozen = get(app)?;
+    app.advance(WIDTH, HEIGHT, &input, 1.)?;
+    assert_eq!(app.session.as_ref().unwrap().tick, 240);
+    assert!(viewport(&frozen) == viewport(&get(app)?));
+    click(app, 770., 30., Action::NextFrame)?;
+    assert_eq!(app.session.as_ref().unwrap().tick, 241);
+    click(app, 661., 30., Action::Pause)?;
+    let mut jump = Input::default();
+    jump.keys.press(KeyCode::Space);
+    jump.keys.press(KeyCode::ArrowUp);
+    app.advance(WIDTH, HEIGHT, &jump, 0.08)?;
+    let run = app.session.as_ref().unwrap();
+    assert!(!run.grounded && run.speed > 2.9 && run.height > 0.45);
+    assert!(viewport(&get(app)?) != viewport(&frozen));
+    click(app, 1355., 30., Action::Stop)?;
+    assert!(app.session.is_none());
+    assert_eq!(before, lighting::encode(&app.studio, app.engine.world())?);
+    assert!(
+        viewport(&get(app)?) == initial,
+        "Stop must restore original pixels"
+    );
+    println!(
+        "Studio 5: play, pause, single step, resume, jump, stop and exact edit restoration passed"
+    );
+    Ok(())
+}
 fn capture(path: String) -> Result<()> {
     let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?)?;
     let mut input = Input::default();
     app.frame(WIDTH, HEIGHT, &input)?;
     let pixels = app.engine.renderer().gpu().read_rgba()?;
     let before = viewport(&pixels);
+    verify_play(&mut app, &path, &before)?;
     assert!(before.chunks_exact(4).any(|p| p[1] > 130 && p[2] > 130));
     assert_eq!(&pixels[..3], &[20, 24, 32]);
     // Compare only the viewport, excluding button hover and status text.
@@ -806,20 +963,72 @@ fn capture(path: String) -> Result<()> {
     );
     Ok(())
 }
+// Stream frames directly so the qualification runner needs no temporary
+// raw video file. This exercises the same input and rendering paths as F5.
+fn reel() -> Result<()> {
+    use std::io::Write;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?)?;
+    let mut pipe = std::io::stdout().lock();
+    for frame in 0..192 {
+        let mut input = Input::default();
+        let click = |input: &mut Input, x: f32, y: f32| {
+            input.mouse.position = (x, y);
+            input.mouse_buttons.press(MouseButton::Left);
+        };
+        match frame {
+            18 => input.keys.press(KeyCode::F5),
+            53 => click(&mut input, 1210., 30.),
+            58 => input.keys.press(KeyCode::Space),
+            129 => click(&mut input, 1210., 30.),
+            135 | 146 => click(&mut input, 1380., 210.),
+            169 => input.keys.press(KeyCode::P),
+            181 => input.keys.press(KeyCode::Escape),
+            _ => {}
+        }
+        if (57..69).contains(&frame) {
+            input.keys.press(KeyCode::W)
+        }
+        if (89..110).contains(&frame) {
+            input.keys.press(KeyCode::D)
+        }
+        if (30..53).contains(&frame) || (110..129).contains(&frame) {
+            input.mouse_buttons.press(MouseButton::Right);
+            input.mouse.delta = if frame < 53 {
+                (2.4, 0.28)
+            } else {
+                (-3.8, 0.44)
+            };
+        }
+        app.advance(WIDTH, HEIGHT, &input, 1. / 24.)?;
+        pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
+    }
+    assert!(app.session.is_none());
+    Ok(())
+}
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() == Some("--headless") {
-        return capture(args.next().ok_or("missing path")?);
+    match args.next().as_deref() {
+        Some("--headless") => return capture(args.next().ok_or("missing path")?),
+        Some("--reel-rgba") => return reel(),
+        _ => {}
     }
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 4   /   Éditeur 3D".into(),
+            title: "Extrem Studio 5   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
         move |window, input| {
             let s = window.inner_size();
+            if let Some(App {
+                session: Some(run), ..
+            }) = app.as_mut()
+            {
+                if !window.has_focus() || s.width == 0 || s.height == 0 {
+                    run.paused = true;
+                }
+            }
             if s.width == 0 || s.height == 0 {
                 return Ok(());
             }
@@ -839,6 +1048,42 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_excludes_catalog_pagination_but_includes_bottom_edge() {
+        let mut frame = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+        let reference = viewport(&frame);
+        let edge = 4 * ((HEIGHT as usize - 155) * WIDTH as usize + 1080);
+        frame[edge] = 255;
+        assert!(reference == viewport(&frame));
+        frame[edge - 4 * WIDTH as usize] = 255;
+        assert!(reference != viewport(&frame));
+    }
+    #[test]
+    fn physics_roles_save_and_undo() -> Result<()> {
+        let mut w = World::new();
+        let scene = model::pavilion(&mut w)?;
+        let dir = std::env::temp_dir().join("studio-roles").join("Scenes");
+        let mut s = Studio::install(&mut w, scene, dir.clone())?;
+        let id = s.editor.selection.unwrap();
+        s.action(&mut w, Action::CycleRole)?;
+        s.action(&mut w, Action::CycleRole)?;
+        s.action(&mut w, Action::Undo)?;
+        assert_eq!(w.get::<BodyRole>(id), Some(&BodyRole::Heavy));
+        s.action(&mut w, Action::Redo)?;
+        let data = lighting::encode(&s, &w)?;
+        let mut restored = World::new();
+        let scene = lighting::decode(
+            &mut restored,
+            &data,
+            extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?,
+            &dir,
+        )?;
+        assert_eq!(
+            restored.get::<BodyRole>(scene.roots[5]),
+            Some(&BodyRole::Floating)
+        );
+        Ok(())
+    }
     #[test]
     fn legacy_defaults_history_copy_and_invalid_surface() -> Result<()> {
         let mut world = World::new();

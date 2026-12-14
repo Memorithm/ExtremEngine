@@ -1,4 +1,5 @@
 use super::*;
+mod session;
 use extrem_gpu::OverlayRect;
 use std::collections::HashMap;
 
@@ -384,7 +385,7 @@ impl Ui {
                 0x64abff,
             );
         }
-        self.text(56.0, 22.0, "EXTREM  /  STUDIO  4", INK);
+        self.text(56.0, 22.0, "EXTREM  /  STUDIO  5", INK);
         self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
         self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
         self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
@@ -418,6 +419,33 @@ impl Ui {
             Action::Shelf,
             app.shelf,
         );
+        let play = [872., 15., (right - 879.).min(108.), 34.];
+        self.rect(
+            play,
+            if contains(play, mouse) {
+                0x80f6ca
+            } else {
+                0x46dfac
+            },
+        );
+        for j in 0..10 {
+            self.rect(
+                [
+                    882. + j as f32,
+                    25. + j as f32 * 0.68,
+                    1.,
+                    14. - j as f32 * 1.36,
+                ],
+                BG,
+            )
+        }
+        self.text(
+            896.,
+            23.,
+            if play[2] > 95. { "Jouer   F5" } else { "Jouer" },
+            BG,
+        );
+        self.hits.push((play, Action::Play));
         self.text(17.0, 81.0, "SCÈNE", DIM);
         self.text(174.0, 81.0, &format!("{:02}", app.scene.roots.len()), DIM);
         self.text(17.0, 111.0, "Pavillon  /  Objets", INK);
@@ -519,14 +547,21 @@ impl Ui {
                 INK,
             );
             self.button(
-                [x, 152.0, 204.0, 30.0],
+                [x, 152.0, 88.0, 30.0],
                 if visible(world, id) {
-                    "Visible   /   Masquer"
+                    "Masquer"
                 } else {
-                    "Masqué   /   Afficher"
+                    "Afficher"
                 },
                 Action::Show(id),
                 false,
+            );
+            let role = w_role(world, id);
+            self.button(
+                [x + 94., 152., 110., 30.],
+                role,
+                Action::CycleRole,
+                role != "Fixe   >",
             );
             for (g, (label, v)) in [("POSITION", t.translation), ("DIMENSIONS", t.scale)]
                 .into_iter()
@@ -622,6 +657,16 @@ impl Ui {
             "Clic droit pour tourner     Molette pour zoomer     Clic milieu pour déplacer"
         };
         self.text(w - 625.0, h - 30.0, help, DIM);
+    }
+}
+
+fn w_role(world: &World, id: Entity) -> &'static str {
+    match world.get::<BodyRole>(id).copied().unwrap_or_default() {
+        BodyRole::Fixed => "Fixe   >",
+        BodyRole::Heavy => "Lourd   >",
+        BodyRole::Floating => "Flottant   >",
+        BodyRole::Hearth => "Foyer   >",
+        BodyRole::Start => "Départ   >",
     }
 }
 

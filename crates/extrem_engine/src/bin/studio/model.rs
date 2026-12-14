@@ -21,6 +21,9 @@ pub fn material(name: &str) -> usize {
 
 pub fn mesh(world: &mut World, id: Entity, cube: &Arc<MeshData>, color: u32) -> Result<()> {
     let [_, r, g, b] = color.to_be_bytes();
+    if world.get::<Name>(id).is_some() && world.get::<BodyRole>(id).is_none() {
+        world.insert(id, BodyRole::Fixed)?;
+    }
     if let Some(name) = world.get::<Name>(id) {
         if world.get::<Appearance>(id).is_none() {
             let finish = if name.0.starts_with('@') {

@@ -11,6 +11,8 @@ pub enum SurfacePattern {
     Stone,
     Water,
     Image,
+    Pool,
+    Sky,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -73,7 +75,7 @@ pub(crate) fn projection(
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     for (draw, mat) in draws.iter().zip(materials) {
-        if mat.is_none() {
+        if mat.is_none_or(|m| m.pattern == SurfacePattern::Sky) {
             continue;
         }
         let b = transform_aabb(&draw.model, draw.mesh.local_aabb())?;
@@ -101,6 +103,7 @@ pub(crate) fn projection(
 pub(crate) struct Maps {
     pub group: wgpu::BindGroup,
     pub depth: wgpu::TextureView,
+    pub water: wgpu::Texture,
     pub source: Option<Arc<TextureData>>,
     pub shadows: bool,
 }
@@ -171,10 +174,29 @@ impl Maps {
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let water = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Water displacement and slope"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let water_view = water.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Surface maps"),
             layout: &pipeline.get_bind_group_layout(1),
             entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&water_view),
+                },
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::TextureView(&depth),
@@ -192,6 +214,7 @@ impl Maps {
         Self {
             depth,
             group,
+            water,
             source,
             shadows,
         }
