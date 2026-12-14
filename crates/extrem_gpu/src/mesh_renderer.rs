@@ -13,7 +13,9 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 224 + 48 * crate::weather::REFLECTORS;
+const FRAME_UNIFORM_BYTES: usize = 256;
+#[path = "reflection.rs"]
+mod reflection;
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -56,6 +58,7 @@ pub struct MeshRenderer {
     sun_pipeline: wgpu::RenderPipeline,
     sun_bind: wgpu::BindGroup,
     maps: crate::surface_light::Maps,
+    mirror: reflection::Mirror,
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
@@ -207,6 +210,7 @@ impl MeshRenderer {
         });
         let maps =
             crate::surface_light::Maps::create(device, context.queue(), &pipeline, None, false);
+        let mirror = reflection::Mirror::new(device, &pipeline, format);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: (MAX_FRAME_DRAWS * INSTANCE_STRIDE) as u64,
@@ -232,6 +236,7 @@ impl MeshRenderer {
             sun_pipeline,
             sun_bind,
             maps,
+            mirror,
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
@@ -315,7 +320,46 @@ impl MeshRenderer {
                 );
             }
         }
+        if weather.is_none() {
+            self.mirror.active = false;
+            self.mirror.wet = 0.;
+            self.mirror.current = None;
+        }
         self.weather = weather;
+        Ok(())
+    }
+    /// One horizontal pool, accumulated surface wetness, and an optional
+    /// 48×40×32 density / heat field (interleaved RG8, X fastest).
+    pub fn set_environment(
+        &mut self,
+        reflections: bool,
+        wetness: f32,
+        field: &[u8],
+    ) -> Result<(), MeshError> {
+        let extent = reflection::VOLUME;
+        if !(0.0..=1.0).contains(&wetness) {
+            return Err(MeshError::InvalidColor);
+        }
+        if !field.is_empty() {
+            if field.len()
+                != (extent.width * extent.height * extent.depth_or_array_layers * 2) as usize
+            {
+                return Err(MeshError::Capacity);
+            }
+            self.context.queue().write_texture(
+                self.mirror.volume.as_image_copy(),
+                field,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(2 * extent.width),
+                    rows_per_image: Some(extent.height),
+                },
+                extent,
+            );
+        }
+        self.mirror.wet = wetness;
+        self.mirror.enabled = reflections;
+        self.mirror.active = !field.is_empty();
         Ok(())
     }
     /// Replaces the retained overlay. Supply new pixel positions after resize.
@@ -442,13 +486,39 @@ impl MeshRenderer {
                     .flatten()
                     .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
             });
-        let sun_matrix = if shadows {
+        let level = kept_indices
+            .iter()
+            .copied()
+            .find(|&i| {
+                materials
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|m| m.pattern == crate::SurfacePattern::Pool)
+            })
+            .map(|i| draws[i].model[13]);
+        let reflected = level
+            .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
+            .map(|h| reflection::reflect(camera, h));
+        if shadows || reflected.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
             }
-            kept_indices
-                .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
+            if let Some(vp) = reflected {
+                for i in crate::frustum::retain_draws_in_frustum(&vp, draws)? {
+                    if !visible[i] {
+                        kept_indices.push(i);
+                        visible[i] = true;
+                    }
+                }
+            }
+            if shadows {
+                kept_indices
+                    .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
+            }
+        }
+        let sun_matrix = if shadows {
             crate::surface_light::projection(draws, materials, light.direction_to_light)?
         } else {
             IDENTITY
@@ -548,47 +618,21 @@ impl MeshRenderer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         if let Some(w) = self.weather {
-            let mut count = 0usize;
-            if materials
-                .iter()
-                .flatten()
-                .any(|m| m.pattern == crate::SurfacePattern::Pool)
-            {
-                for (d, mat) in draws.iter().zip(materials) {
-                    if mat.is_none_or(|m| {
-                        matches!(
-                            m.pattern,
-                            crate::SurfacePattern::Sky | crate::SurfacePattern::Pool
-                        )
-                    }) {
-                        continue;
-                    }
-                    let bounds = crate::transform_aabb(&d.model, d.mesh.local_aabb())?;
-                    let offset = 224 + count * 48;
-                    let values = bounds
-                        .min
-                        .into_iter()
-                        .chain([0.])
-                        .chain(bounds.max)
-                        .chain([0.])
-                        .chain(d.color);
-                    for (dst, n) in frame_bytes[offset..offset + 48]
-                        .chunks_exact_mut(4)
-                        .zip(values)
-                    {
-                        dst.copy_from_slice(&n.to_le_bytes());
-                    }
-                    count += 1;
-                    if count == crate::weather::REFLECTORS {
-                        break;
-                    }
-                }
+            let scene = [
+                self.width as f32,
+                self.height as f32,
+                if reflected.is_some() { 1.0 } else { 0.0 },
+                self.mirror.wet,
+                if self.mirror.active { 1.0 } else { 0.0 },
+            ];
+            for (dst, n) in frame_bytes[224..].chunks_exact_mut(4).zip(scene) {
+                dst.copy_from_slice(&n.to_le_bytes());
             }
             let values = [
                 w.seconds,
                 w.rain,
                 w.wind,
-                count as f32,
+                level.unwrap_or(0.),
                 w.flame[0],
                 w.flame[1],
                 w.flame[2],
@@ -619,6 +663,24 @@ impl MeshRenderer {
         self.context
             .queue()
             .write_buffer(&self.frame_uniforms, 0, &frame_bytes);
+        if let Some(vp) = reflected {
+            self.mirror.prepare(
+                self.context.device(),
+                &self.pipeline,
+                self.format,
+                (self.width, self.height),
+            );
+            let mut bytes = frame_bytes;
+            for (chunk, n) in bytes[..64].chunks_exact_mut(4).zip(vp) {
+                chunk.copy_from_slice(&n.to_le_bytes())
+            }
+            bytes[100..104]
+                .copy_from_slice(&(2. * level.unwrap() - camera_position[1]).to_le_bytes());
+            bytes[124..128].copy_from_slice(&1f32.to_le_bytes());
+            self.context
+                .queue()
+                .write_buffer(&self.mirror.camera, 0, &bytes);
+        }
         if !kept.is_empty() {
             self.context
                 .queue()
@@ -656,10 +718,31 @@ impl MeshRenderer {
                 pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
             });
         }
-        let encoded_draw_calls;
-        {
+        let mut encoded_draw_calls = 0;
+        // The reflection pass uses the same opaque pipeline and shadow atlas,
+        // with a different camera and a non-aliasing dummy reflection texture.
+        let mirror = self.mirror.current.as_ref().filter(|_| reflected.is_some());
+        for reverse in [true, false] {
+            let (color, depth, uniforms, group, draw_slots) = if reverse {
+                let Some(t) = mirror else { continue };
+                (
+                    &t.view,
+                    &t.depth,
+                    &self.mirror.bind,
+                    &self.mirror.blank.group,
+                    &slots[..],
+                )
+            } else {
+                (
+                    &view,
+                    &depth_view,
+                    &self.frame_bind,
+                    &mirror.unwrap_or(&self.mirror.blank).group,
+                    &slots[..kept.len()],
+                )
+            };
             let attachments = [Some(wgpu::RenderPassColorAttachment {
-                view: &view,
+                view: color,
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
@@ -671,7 +754,7 @@ impl MeshRenderer {
                 label: Some("ExtremEngine lit opaque meshes"),
                 color_attachments: &attachments,
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth_view,
+                    view: depth,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Store,
@@ -683,16 +766,20 @@ impl MeshRenderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.frame_bind, &[]);
+            pass.set_bind_group(0, uniforms, &[]);
+            pass.set_bind_group(2, group, &[]);
             pass.set_bind_group(1, &self.maps.group, &[]);
             pass.set_vertex_buffer(1, self.instances.slice(..));
-            encoded_draw_calls =
-                visit_consecutive_batches(&slots[..kept.len()], |slot, instances| {
-                    let mesh = &self.cached[slot];
-                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
-                });
+            let calls = visit_consecutive_batches(draw_slots, |slot, instances| {
+                let mesh = &self.cached[slot];
+                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
+            });
+            if reverse {
+                continue;
+            }
+            encoded_draw_calls = calls;
             if let Some(layer) = self.particles.as_ref().filter(|_| self.weather.is_some()) {
                 layer.draw(&mut pass)
             }

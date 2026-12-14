@@ -4,7 +4,6 @@ use crate::{MeshError, mesh_safety::GpuScopes};
 const LIMIT: usize = 4096;
 const STRIDE: u64 = 32;
 pub const WATER_BYTES: usize = 128 * 64 * 4;
-pub(crate) const REFLECTORS: usize = 48;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Weather {

@@ -1,6 +1,5 @@
 // Opaque vertex-color material with one directional Blinn-Phong light.
 // Specular intensity 0 or shininess 0 reproduces the prior Lambert path.
-struct Reflector {lo:vec4f,hi:vec4f,tint:vec4f}
 struct FrameUniforms {
     view_projection: mat4x4<f32>,
     light_direction_intensity: vec4<f32>,
@@ -10,10 +9,15 @@ struct FrameUniforms {
     sun:mat4x4f,
     weather:vec4f,
     flame:vec4f,
-    boxes:array<Reflector,48>,
+    viewport:vec4f,
+    volume:vec4f,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
+
+@group(2) @binding(0) var mirror_map:texture_2d<f32>;
+@group(2) @binding(1) var edge_sampler:sampler;
+@group(2) @binding(2) var plume:texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
@@ -181,23 +185,60 @@ fn fire_light(p:vec3f,n:vec3f)->vec3f {
     return vec3f(1.0,0.285,0.041)*frame.flame.w*(0.16+max(0.0,dot(n,safe_unit(delta))))/(0.18+d);
 }
 
-// Approximate distant reflection with a bounded ray query against scene bounds.
-fn reflected(p:vec3f,r:vec3f)->vec3f{
-    var c=sky_color(r);
-    let inv=vec3f(1.0)/select(r,vec3f(0.00001),abs(r)<vec3f(0.00001));
-    var closest=60.0;
-    for(var i=0u;i<u32(frame.weather.w);i++){
-        let box=frame.boxes[i];
-        let a=(box.lo.xyz-p)*inv;
-        let b=(box.hi.xyz-p)*inv;
-        let lo=min(a,b);
-        let hi=max(a,b);
-        let enter=max(lo.x,max(lo.y,lo.z));
-        if enter>0.015 && enter<closest && enter<min(hi.x,min(hi.y,hi.z)) {
-            closest=enter;
-            c=box.tint.rgb*(0.47+0.29*abs(r.y));
-        }
+// Composite just the portion of the optical field in front of this fragment.
+// The two channels are reconstructed from the same moving gas parcels.
+fn through_gas(point:vec3f,background:vec4f)->vec4f{
+    if frame.volume.x==0.0 {return background;}
+    let extent=vec3f(6,5,4);
+    let eye=frame.camera_position_specular.xyz;
+    let offset=eye-frame.flame.xyz+vec3f(3,0,2);
+    let ray=point-eye;
+    let dir=safe_unit(ray);
+    let inv=vec3f(1.0)/select(dir,vec3f(0.000001),abs(dir)<vec3f(0.000001));
+    let a=-offset*inv;
+    let b=(extent-offset)*inv;
+    let lo=min(a,b);
+    let hi=max(a,b);
+    let start=max(0.0,max(lo.x,max(lo.y,lo.z)));
+    let end=min(length(ray),min(hi.x,min(hi.y,hi.z)));
+    if end<=start{return background;}
+    let steps=clamp(ceil((end-start)*9.0),1.0,56.0);
+    let ds=(end-start)/steps;
+    var trans=1.0;
+    var light=vec3f(0);
+    let sun=normalize(frame.light_direction_intensity.xyz);
+    for(var i=0u;i<u32(steps);i++){
+        let at=offset+dir*(start+(f32(i)+0.5)*ds);
+        let sample_pos=at/extent;
+        let f=textureSampleLevel(plume,edge_sampler,sample_pos,0.0).rg;
+        if f.x<0.003 {continue;}
+        let edge=min(sample_pos,vec3f(1)-sample_pos);
+        let fade=smoothstep(0.0,0.10,min(edge.x,min(edge.z,1.0-sample_pos.y)));
+        let density=f.x*fade;
+        let absorb=1.0-exp(-density*ds*3.2);
+        let sun_depth=textureSampleLevel(plume,edge_sampler,sample_pos+sun*0.28/extent,0.0).r;
+        let lit=exp(-2.2*sun_depth);
+        let hot=f.y/f.x;
+        let glow=vec3f(1.0,0.28,0.044)*frame.flame.w*pow(hot,3.0)/(0.52+at.y*at.y);
+        let smoke=mix(vec3f(0.036,0.045,0.058),vec3f(0.31,0.34,0.38),lit*0.73)+glow;
+        light+=smoke*trans*absorb;
+        trans*=1.0-absorb;
+        if trans<0.018{break;}
     }
+    if trans==1.0{return background;}
+    var base=background.rgb;
+    if frame.options.y==0.0 {base=pow(base,vec3f(2.2));}
+    return output_rgb(base*trans+light);
+}
+
+fn reflection_color(pixel:vec2f,distortion:vec2f,ray:vec3f)->vec3f{
+    if frame.viewport.z==0.0{return sky_color(ray);}
+    let uv=pixel/frame.viewport.xy;
+    let edge=min(uv,vec2f(1)-uv);
+    let factor=smoothstep(0.0,0.08,min(edge.x,edge.y));
+    let uv2=uv+distortion*vec2f(0.065,-0.10)*factor;
+    var c=textureSampleLevel(mirror_map,edge_sampler,uv2,0.0).rgb;
+    if frame.options.y==0.0 {c=pow(c,vec3f(2.2));}
     return c;
 }
 
@@ -214,15 +255,15 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let v=safe_unit(frame.camera_position_specular.xyz-p);
     let r=reflect(-v,n);
     let l=normalize(frame.light_direction_intensity.xyz);
-    let fresnel=0.045+0.85*pow(1.0-clamp(dot(v,n),0.0,1.0),4.0);
+    let fresnel=0.072+0.89*pow(1.0-clamp(dot(v,n),0.0,1.0),3.6);
     let tile=(p.xz+refract(-v,n,0.751).xz*0.39)*2.65;
     let seam=abs(fract(tile)-0.5);
     let grout=1.0-0.31*smoothstep(0.46,0.5,max(seam.x,seam.y));
     let caustic=pow(1.0-abs(sin(tile.x*3.2+t+wave.x*0.7)*cos(tile.y*3.5-t*0.7+wave.y*0.8)),7.0);
-    let depth=mix(vec3f(0.012,0.16,0.185),input.color.rgb,0.61);
+    let depth=mix(vec3f(0.008,0.091,0.133),input.color.rgb,0.45);
     let shade=visibility(p,max(0.0,dot(n,l)));
     let pool=depth*grout*(0.68+0.36*caustic)*(frame.light_color_ambient.w+0.23*frame.light_direction_intensity.w*shade);
-    let reflected_light=reflected(p,r);
+    let reflected_light=reflection_color(input.clip_position.xy,ripple,r);
     let sun=pow(max(0.0,dot(r,l)),320.0)*shade*frame.light_direction_intensity.w;
     let foam=smoothstep(0.22,0.88,state.a)*0.56;
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
@@ -238,7 +279,8 @@ fn shade_surface(input:VertexOutput) -> vec4f {
     let nl = clamp(dot(n,l),0.0,1.0);
     let nh = clamp(dot(n,h),0.0,1.0);
     let vh = clamp(dot(v,h),0.0,1.0);
-    let rough = input.surface.y;
+    let wet=frame.viewport.w*smoothstep(0.1,0.96,n.y);
+    let rough = mix(input.surface.y,max(0.085,input.surface.y*0.24),wet);
     let metal = input.surface.z;
     let p = input.local * input.surface.x;
     let w = abs(input.local_normal);
@@ -260,8 +302,12 @@ fn shade_surface(input:VertexOutput) -> vec4f {
     let ambient = (base*(1.0-metal)+f0*(1.05-0.45*rough))*sky*frame.light_color_ambient.w;
     var rgb = clamp(direct+ambient,vec3f(0),vec3f(1));
     if frame.options.z>0.0 {
-        let wet=frame.weather.y*max(n.y,0.0);
-        rgb=rgb*(1.0-wet*0.24)+wet*vec3f(0.34,0.48,0.61)*pow(1.0-nv,3.0);
+        if wet>0.001 {
+            let streak=smooth_noise(input.world_position.xz*vec2f(2.2,0.87));
+            let film=wet*smoothstep(0.25,0.68,streak);
+            let sheen=sky_color(reflect(-v,n));
+            rgb=mix(rgb*(1.0-0.21*wet),sheen,film*(0.075+0.75*pow(1.0-nv,3.0)));
+        }
         if rough<0.25 && input.surface.w==0.0 {
             let env=sky_color(reflect(-v,n));
             rgb=mix(rgb,env,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
@@ -274,9 +320,10 @@ fn shade_surface(input:VertexOutput) -> vec4f {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
-    if input.surface.w==7.0 {return output_rgb(sky_color(safe_unit(input.world_position-frame.camera_position_specular.xyz)));}
-    if input.surface.w==6.0 {return shade_pool(input);}
-    if input.surface.y > 0.0 {return shade_surface(input);}
+    if frame.options.w>0.0 && (input.surface.w==6.0 || input.world_position.y<frame.weather.w){discard;}
+    if input.surface.w==7.0 {return through_gas(input.world_position,output_rgb(sky_color(safe_unit(input.world_position-frame.camera_position_specular.xyz))));}
+    if input.surface.w==6.0 {return through_gas(input.world_position,shade_pool(input));}
+    if input.surface.y > 0.0 {return through_gas(input.world_position,shade_surface(input));}
     let normal = normalize(input.world_normal);
     let direction_to_light = normalize(frame.light_direction_intensity.xyz);
     let diffuse = max(dot(normal, direction_to_light), 0.0) * frame.light_direction_intensity.w;

@@ -8,6 +8,10 @@ ExtremEngine renders ECS geometry through the existing WGPU context/surface auth
 
 The directional depth pass fits a single orthographic projection to the authored bounds. Off-camera PBR objects still cast shadows. A 3×3 depth comparison filter softens the edges. Large scene extents reduce resolution and the grid is excluded. The Studio headless check changes tint, pattern, sun angle and shadows via UI clicks, verifies undo by pixel comparison and compares a saved and reloaded viewport.
 
+### Studio 6 planar reflection and volume
+
+`set_environment` accepts a reflection toggle, finite wetness in [0,1] and either no gas or a 48 × 40 × 32 RG8 field (X contiguous). The camera mirror uses the first visible horizontal pool. Shadow and reflection visibility are independent of primary visibility. Both cameras share immutable meshes and instancing buffers. The reflection never samples its own attachment. At 1440 × 900 its 720 × 450 RGBA8 and Depth32Float attachments have 2,592,000 payload bytes before driver overhead. The gas field adds 122,880 bytes. The color pass statistics exclude auxiliary passes. These are size calculations, not device performance measurements.
+
 ## Geometry and normals
 
 `MeshData::new(vertices, indices)` preserves the original `MeshVertex { position, color }` API and derives object-space normals from triangle winding. Face cross products are accumulated in f64 and normalized once; vertices referenced only by degenerate triangles receive a +Z fallback normal so degenerate legacy geometry remains accepted. Shared vertices therefore receive smooth area-weighted normals.

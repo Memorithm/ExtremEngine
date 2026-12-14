@@ -1,0 +1,167 @@
+//! Retained planar reflection and volume resources. The reflection pass
+//! binds a separate placeholder so it can never sample its own attachment.
+use super::{DEPTH_FORMAT, FRAME_UNIFORM_BYTES, target};
+pub(super) const VOLUME: wgpu::Extent3d = wgpu::Extent3d {
+    width: 48,
+    height: 40,
+    depth_or_array_layers: 32,
+};
+
+pub(super) struct Target {
+    pub size: (u32, u32),
+    pub view: wgpu::TextureView,
+    pub depth: wgpu::TextureView,
+    pub group: wgpu::BindGroup,
+}
+pub(super) struct Mirror {
+    pub camera: wgpu::Buffer,
+    pub bind: wgpu::BindGroup,
+    pub blank: Target,
+    pub current: Option<Target>,
+    pub volume: wgpu::Texture,
+    pub active: bool,
+    pub wet: f32,
+    pub enabled: bool,
+}
+impl Target {
+    fn new(
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        volume: &wgpu::Texture,
+    ) -> Self {
+        let view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Pool reflection"),
+                size: wgpu::Extent3d {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let depth =
+            target(device, size.0, size.1, DEPTH_FORMAT, false).create_view(&Default::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let field = volume.create_view(&Default::default());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Environment textures"),
+            layout: &pipeline.get_bind_group_layout(2),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&field),
+                },
+            ],
+        });
+        Self {
+            size,
+            view,
+            depth,
+            group,
+        }
+    }
+}
+impl Mirror {
+    pub fn new(
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        format: wgpu::TextureFormat,
+    ) -> Self {
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Reflected camera"),
+            size: FRAME_UNIFORM_BYTES as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Reflected frame"),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            }],
+        });
+        let volume = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Gas density and heat"),
+            size: VOLUME,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let blank = Target::new(device, pipeline, format, (1, 1), &volume);
+        Self {
+            camera,
+            bind,
+            blank,
+            current: None,
+            volume,
+            active: false,
+            wet: 0.,
+            enabled: true,
+        }
+    }
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        format: wgpu::TextureFormat,
+        extent: (u32, u32),
+    ) {
+        let size = (extent.0.div_ceil(2), extent.1.div_ceil(2));
+        if self.current.as_ref().is_none_or(|t| t.size != size) {
+            self.current = Some(Target::new(device, pipeline, format, size, &self.volume));
+        }
+    }
+}
+
+/// Postmultiply a column-major view-projection by y' = 2h - y.
+pub(super) fn reflect(mut vp: [f32; 16], h: f32) -> [f32; 16] {
+    for i in 0..4 {
+        vp[12 + i] += 2. * h * vp[4 + i];
+        vp[4 + i] = -vp[4 + i];
+    }
+    vp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plane_fixed_and_reflection_involutive() {
+        let m = std::array::from_fn(|i| i as f32 - 5.);
+        let h = 2.5;
+        let r = reflect(m, h);
+        for i in 0..4 {
+            assert_eq!(r[12 + i] + h * r[4 + i], m[12 + i] + h * m[4 + i]);
+            assert_eq!(
+                r[12 + i] + (h + 1.) * r[4 + i],
+                m[12 + i] + (h - 1.) * m[4 + i]
+            );
+        }
+        assert_eq!(reflect(r, h), m);
+    }
+}

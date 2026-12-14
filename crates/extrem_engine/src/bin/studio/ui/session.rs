@@ -33,7 +33,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO  5", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO  6", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -121,7 +121,7 @@ impl Ui {
 
             let climate = &s.climate;
             let x = w - 244.;
-            self.glass([x, 83., 224., 456.]);
+            self.glass([x, 83., 224., 590.]);
             self.rect([x, 83., 224., 2.], SKY);
             let x = x + 17.;
             self.text(x, 100., "ENVIRONNEMENT", SKY);
@@ -190,6 +190,27 @@ impl Ui {
                 DIM,
             );
             self.meter(x, 509., climate.gas_count as f32 / 116., SKY);
+            self.rect([x, 528., 189., 1.], 0x374155);
+            self.text(x, 540., "RENDU", SKY);
+            self.button(
+                [x, 571., 87., 32.],
+                "Reflets",
+                Action::Weather(6, 1),
+                climate.reflections,
+            );
+            self.button(
+                [x + 94., 571., 95., 32.],
+                "Volume",
+                Action::Weather(7, 1),
+                climate.volumetric,
+            );
+            self.text(
+                x,
+                619.,
+                &format!("Humidité    {:.0} %", climate.wetness * 100.),
+                DIM,
+            );
+            self.meter(x, 645., climate.wetness, SKY);
         }
         self.rect([0., h - 45., w, 45.], BG);
         self.text(21.,h-32.,"ZQSD / Flèches    Marcher       Maj    Courir       Espace    Sauter       Clic droit    Orbite       Molette    Zoom",INK);
