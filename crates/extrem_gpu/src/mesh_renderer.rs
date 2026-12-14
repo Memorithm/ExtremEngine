@@ -27,7 +27,7 @@ pub struct MeshFrameReport {
     pub draw_calls: usize,
     /// Caller draws rejected by conservative frustum AABB tests.
     pub culled_draw_calls: usize,
-    /// Actual `draw_indexed` commands encoded after culling and consecutive instancing.
+    /// Color-pass `draw_indexed` commands after culling and consecutive instancing.
     pub encoded_draw_calls: usize,
     pub triangles: usize,
     pub uploaded_meshes: usize,
@@ -40,7 +40,7 @@ struct UploadedMesh {
     index: wgpu::Buffer,
 }
 
-/// Opaque indexed renderer with vertex normals and one directional Blinn-Phong light.
+/// Opaque indexed renderer with Lambert, Blinn-Phong or direct GGX shading.
 /// Uses GpuContext/SurfaceTarget rather than a second device/surface implementation.
 pub struct MeshRenderer {
     context: GpuContext,
@@ -390,7 +390,10 @@ impl MeshRenderer {
         let mut kept_indices = crate::frustum::retain_draws_in_frustum(&camera, draws)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
-        let shadows = self.maps.shadows && materials.iter().any(Option::is_some);
+        let shadows = self.maps.shadows
+            && kept_indices
+                .iter()
+                .any(|&i| materials.get(i).is_some_and(Option::is_some));
         let sun_matrix = if shadows {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
@@ -455,7 +458,7 @@ impl MeshRenderer {
         self.cached
             .retain(|entry| seen.contains(&Arc::as_ptr(&entry.source)));
         let mut uploaded = 0;
-        let mut slots = Vec::with_capacity(kept.len());
+        let mut slots = Vec::with_capacity(kept_indices.len());
         self.instance_bytes.clear();
         for &index in &kept_indices {
             let draw = &draws[index];

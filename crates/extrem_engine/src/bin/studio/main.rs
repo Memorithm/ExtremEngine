@@ -645,6 +645,55 @@ fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
             restored == pixels,
             "saved model changed the rendered viewport"
         );
+        // Exercise the file decoder, actual GPU upload, document fingerprint and
+        // failed reload against an isolated copy of the scene.
+        let assets = dir.join("Assets");
+        std::fs::create_dir_all(&assets)?;
+        let bitmap = assets.join("Albedo.bmp");
+        let mut bmp = [0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2] = 58;
+        bmp[10] = 54;
+        bmp[14] = 40;
+        bmp[18] = 1;
+        bmp[22] = 1;
+        bmp[26] = 1;
+        bmp[28] = 24;
+        bmp[34] = 4;
+        bmp[54] = 255;
+        std::fs::write(&bitmap, bmp)?;
+        let world = app.engine.world_mut();
+        app.studio.action(world, Action::Tune(5, -1))?;
+        assert_eq!(lighting::surface(world, last).pattern, 5);
+        app.extent = (0, 0);
+        app.frame(WIDTH, HEIGHT, &Input::default())?;
+        let textured = viewport(&app.engine.renderer().gpu().read_rgba()?);
+        assert!(textured != restored, "BMP albedo has no effect");
+        let world = app.engine.world_mut();
+        app.studio.action(world, Action::Save)?;
+        app.studio.action(world, Action::Load)?;
+        app.studio.action(world, Action::Load)?;
+        let last = *app
+            .studio
+            .scene
+            .roots
+            .last()
+            .ok_or("missing textured model")?;
+        app.studio.action(world, Action::Select(last))?;
+        app.extent = (0, 0);
+        app.frame(WIDTH, HEIGHT, &Input::default())?;
+        assert!(textured == viewport(&app.engine.renderer().gpu().read_rgba()?));
+        bmp[55] = 255;
+        std::fs::write(&bitmap, bmp)?;
+        let world = app.engine.world_mut();
+        app.studio.action(world, Action::Load)?;
+        assert!(app.studio.action(world, Action::Load).is_err());
+        assert_eq!(app.studio.editor.selection, Some(last));
+        assert_eq!(lighting::surface(world, last).pattern, 5);
+        assert!(app.studio.action(world, Action::Save).is_err());
+        println!(
+            "Studio 4: external BMP changes pixels, reload matches and changed bytes are rejected"
+        );
         Ok(())
     })();
     std::fs::remove_dir_all(dir)?;
@@ -790,6 +839,57 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_defaults_history_copy_and_invalid_surface() -> Result<()> {
+        let mut world = World::new();
+        let data = model::pavilion(&mut world)?.to_ron(&world)?;
+        let dir = std::env::temp_dir()
+            .join(format!("legacy-{}", std::process::id()))
+            .join("Scenes");
+        let mut world = World::new();
+        let scene = lighting::decode(
+            &mut world,
+            &data,
+            extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?,
+            &dir,
+        )?;
+        let mut s = Studio::install(&mut world, scene, dir)?;
+        let id = s.editor.selection.unwrap();
+        let initial = lighting::surface(&world, id);
+        assert_eq!(initial, lighting::preset(3));
+        s.action(&mut world, Action::Tune(4, 1))?;
+        let modified = lighting::surface(&world, id);
+        assert_eq!(modified.metallic, 5);
+        for value in [
+            Appearance::Light(Sun::default()),
+            Appearance::Surface(Finish {
+                roughness: 0,
+                ..modified
+            }),
+        ] {
+            assert!(
+                s.editor
+                    .apply(
+                        &mut world,
+                        EditorCommand::SetAppearance { entity: id, value }
+                    )
+                    .is_err()
+            );
+            assert_eq!(lighting::surface(&world, id), modified);
+        }
+        s.action(&mut world, Action::Undo)?;
+        assert_eq!(lighting::surface(&world, id), initial);
+        s.action(&mut world, Action::Redo)?;
+        s.action(&mut world, Action::Copy)?;
+        let other = s.editor.selection.unwrap();
+        assert_ne!(other, id);
+        assert_eq!(lighting::surface(&world, other), modified);
+        s.action(&mut world, Action::Tune(4, 1))?;
+        assert_eq!(lighting::surface(&world, id), modified);
+        assert_eq!(lighting::surface(&world, other).metallic, 10);
+        Ok(())
+    }
+
     #[test]
     fn assets_roundtrip_and_missing_or_changed_file_is_transactional() -> Result<()> {
         use std::fs;
