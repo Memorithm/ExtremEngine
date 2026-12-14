@@ -1,7 +1,7 @@
 use super::*;
 use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
-use extrem_physics::bark::{Backend, CONTACT, Olive, Tissue};
+use extrem_physics::bark::{Backend, CONTACT, Case, Olive, Tissue, Trial};
 use extrem_physics::climate::{Front, Regime};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
@@ -70,6 +70,23 @@ impl Noise {
         (self.0 >> 8) as f32 / 16777216.
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Wood {
+    Session(Olive),
+    Study(Trial),
+}
+
+impl std::ops::Deref for Wood {
+    type Target = Olive;
+
+    fn deref(&self) -> &Olive {
+        match self {
+            Self::Session(tree) => tree,
+            Self::Study(trial) => trial.tree(),
+        }
+    }
+}
+
 pub(crate) struct Climate {
     pub sky: sky::Sky,
     pub pool: Option<Pool>,
@@ -88,7 +105,8 @@ pub(crate) struct Climate {
     age: f32,
     last_flash: f32,
     fuel: Fuel,
-    bark: Option<Olive>,
+    bark: Option<Wood>,
+    pub(super) study: Option<Case>,
     pub(super) impulse: u8,
     pub(super) hide_flash: bool,
     flood_pending: bool,
@@ -188,6 +206,13 @@ impl Climate {
             trunk || !b.contains(self.hearth) || b.top <= self.hearth.y + 0.1
         })
     }
+    pub(super) fn trial(&self) -> Option<&Trial> {
+        match &self.bark {
+            Some(Wood::Study(trial)) => Some(trial),
+            _ => None,
+        }
+    }
+
     pub fn strike(&mut self, ground: Vec3) {
         self.strike = ground;
         self.floor = ground.y;
@@ -199,9 +224,12 @@ impl Climate {
             // Do not ignite the separate hearth or emit incandescent particles on contact.
             // Soil moisture is not the initial water content of the wood.
             if self.bark.is_none() {
-                self.bark = Olive::new(self.strike_tissue.unwrap_or_default());
+                self.bark = match self.study {
+                    Some(case) => Some(Wood::Study(Trial::new(case))),
+                    None => Olive::new(self.strike_tissue.unwrap_or_default()).map(Wood::Session),
+                };
             }
-            if let Some(bark) = &mut self.bark {
+            if let Some(Wood::Session(bark)) = &mut self.bark {
                 bark.strike(self.impulse, self.continuing);
             }
         } else if self.film.sample(xyz(ground)).unwrap_or(0.) > 0.01 {
@@ -337,6 +365,7 @@ impl Climate {
             last_flash: 0.,
             fuel: Fuel::default(),
             bark: None,
+            study: None,
             impulse: 128,
             hide_flash: false,
             flood_pending: false,
@@ -523,13 +552,19 @@ impl Climate {
             // Latch even a short immersion, without speeding up the crack clock.
             self.flood_pending |= submerged;
             if tick.is_multiple_of(4) {
-                let wind = front.wind_at(self.hearth).length();
-                b.tick(
-                    (shower * 255.) as u8,
-                    (wind * 20.) as u8,
-                    std::mem::take(&mut self.flood_pending),
-                    Backend::Native,
-                );
+                let flood = std::mem::take(&mut self.flood_pending);
+                match b {
+                    Wood::Session(tree) => {
+                        let wind = front.wind_at(self.hearth).length();
+                        tree.tick(
+                            (shower * 255.) as u8,
+                            (wind * 20.) as u8,
+                            flood,
+                            Backend::Native,
+                        );
+                    }
+                    Wood::Study(trial) => assert!(trial.advance(Backend::Native)),
+                }
             }
             let r = b.response();
             lift = height * (b.source_position()[1].max(0) as f32 / 3100.);
@@ -853,6 +888,26 @@ mod tests {
         assert!(!c.exposed(&[roof, trunk]));
         Ok(())
     }
+    #[test]
+    fn study_and_reference_publish_the_same_material_steps() -> Result<()> {
+        for case in Case::ALL {
+            let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
+            c.tree = Some((Vec3::ZERO, 4.65));
+            c.study = Some(case);
+            assert!(c.trial().is_none());
+            c.strike(Vec3::ZERO);
+            let mut expected = Trial::new(case);
+            for tick in 1..=768 {
+                c.step(tick, 9.81, &[], Vec3::ZERO);
+                if tick.is_multiple_of(4) {
+                    assert!(expected.advance(Backend::Portable));
+                }
+                assert_eq!(c.trial(), Some(&expected));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn strike_does_not_command_whole_tree_ignition() -> Result<()> {
         let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;

@@ -1,6 +1,7 @@
 //! Fixed-camera studies using the workshop scene, water solver and WGPU passes.
 use super::*;
 use extrem_gpu::{Particle, ParticleKind, SurfaceMark};
+use extrem_physics::bark::Case;
 use std::io::Write;
 const W: u32 = 960;
 const H: u32 = 540;
@@ -179,12 +180,19 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
     let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
     let study = arg.as_deref().unwrap_or("");
     let mode = study.strip_suffix("-check").unwrap_or(study);
+    let trial_case = match mode {
+        "olive-a" => Some(Case::Split),
+        "olive-b" => Some(Case::Local),
+        "olive-c" => Some(Case::Spread),
+        _ => None,
+    };
+    let sequence = trial_case.is_some();
     let pair = matches!(mode, "olive-wet-clip" | "olive-split-clip");
     let macro_split = mode == "olive-split-detail";
     let detail = pair || macro_split;
     let split = macro_split || matches!(mode, "olive-split" | "olive-split-clip");
     let cavity = mode == "olive-dry";
-    let olive = pair || split || cavity || mode == "olive-wet";
+    let olive = sequence || pair || split || cavity || mode == "olive-wet";
     let cinema = scans || olive || matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
     let storm = cinema || matches!(arg.as_deref(), Some("storm" | "storm-check"));
     let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
@@ -198,7 +206,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             arg.as_deref(),
             Some("storm-check" | "check" | "ice-check" | "fire-check")
         );
-    let (width, height) = if pair {
+    let (width, height) = if sequence {
+        (384, 512)
+    } else if pair {
         (480, 540)
     } else if cinema || close {
         (1280, 720)
@@ -230,7 +240,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check|olive-a|olive-b|olive-c]"
                 .into(),
         );
     }
@@ -288,6 +298,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             .clock
             .set_minutes(if fire { 17 * 60 + 38 } else { 15 * 60 });
         if olive {
+            run.climate.study = trial_case;
             run.climate.strike_tissue = Some(extrem_physics::bark::Tissue {
                 moisture: 156,
                 cavity: cavity.then_some(8),
@@ -396,7 +407,10 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 run.climate.rain = 0;
             } else if storm && (tree || ground) {
                 run.climate.wind = if tree { 2 } else { 4 };
-                run.climate.rain = if olive {
+                run.climate.rain = if let Some(case) = trial_case {
+                    let step = run.climate.trial().map_or(1, |trial| trial.step() + 1);
+                    i32::from(case.rain(step)) / 85
+                } else if olive {
                     if cavity {
                         if frame >= 106 { 3 } else { 0 }
                     } else {
@@ -440,12 +454,18 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     }
                 }
                 run.update(app.engine.world_mut(), &Input::default(), STEP, false);
+                if let Some(t) = run.climate.trial().filter(|_| run.tick.is_multiple_of(4)) {
+                    eprintln!("TRACE,{}", t.record());
+                }
                 if ground && k == 5 {
                     run.climate.drains();
                 }
             }
             // The paired crop changes extraction only. Keep all 960 fixed steps.
             if pair && !(20..68).contains(&frame) {
+                continue;
+            }
+            if sequence && !sample && !frame.is_multiple_of(2) {
                 continue;
             }
             let keyframes = if pair {
@@ -485,7 +505,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let w = app.engine.world_mut();
             let mut macro_focus = 1.;
             let close_olive = olive && (detail || frame >= 46);
-            let shot = if (split || pair) && close_olive {
+            let shot = if sequence && close_olive {
+                let (base, h) = run.climate.tree.ok_or("olive absent")?;
+                let aim = base + Vec3::new(-0.03, h * 0.26, 0.13);
+                let eye = aim + Vec3::new(0.23, 0.08, 2.05);
+                macro_focus = (eye - aim).length();
+                look(eye, aim)
+            } else if (split || pair) && close_olive {
                 let (base, h) = run.climate.tree.ok_or("olive absent")?;
                 let u = frame as f32 / 159.;
                 let aim = base + Vec3::new(-0.09, h * 0.17, 0.15);
@@ -557,6 +583,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     0.94,
                     time * 0.618,
                 )?;
+            }
+            if let Some(case) = trial_case {
+                let trial = run.climate.trial();
+                let step = trial.map_or(0, |t| t.step());
+                eprintln!("FRAME,{},{frame},{},{step}", case.name(), run.tick);
+                app.ui.olive_panel(case, trial, frame);
+                gpu.set_overlay(&app.ui.rects)?;
             }
             gpu.set_water_phase(phase)?;
             if hit.is_some() {

@@ -1217,12 +1217,40 @@ impl MeshRenderer {
             {
                 layer.draw(&mut pass)
             }
-            if let Some(layer) = &self.overlay {
+            if let (None, Some(layer)) = (&self.objective, &self.overlay) {
                 layer.draw(&mut pass);
             }
         }
         if let Some(o) = &self.objective {
             o.develop(&mut encoder, &view);
+            // Keep diagnostics sharp and out of the optical neighbourhood.
+            if let Some(layer) = &self.overlay {
+                let keep = wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Studio capture annotations"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: keep,
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                layer.draw(&mut pass);
+            }
         }
         self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
@@ -1389,7 +1417,8 @@ fn target(
     if readable {
         usage |= wgpu::TextureUsages::COPY_SRC;
     }
-    if format == DEPTH_FORMAT {
+    // Intermediate colour is sampled by the lens. Depth may also be copied out.
+    if !readable || format == DEPTH_FORMAT {
         usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     }
     device.create_texture(&wgpu::TextureDescriptor {
