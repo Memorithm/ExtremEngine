@@ -60,6 +60,53 @@ impl Water {
             self.foam[j] = (self.foam[j] + 0.48 * bubbles).min(1.);
         }
     }
+    /// Object entry displaces a disc of water and raises a compensating
+    /// annulus. Normalize the two areas separately, including at the edges.
+    pub fn impact_disk(&mut self, u: f32, v: f32, radius: f32, speed: f32) {
+        let Some(i) = Self::index(u, v) else { return };
+        if !radius.is_finite() || radius <= 0. || !speed.is_finite() {
+            return;
+        }
+        let r = radius.min(1.25);
+        let x = i % COLS;
+        let z = i / COLS;
+        let dx = self.dx;
+        let dz = self.dz;
+        let span_x = (r * 1.6 / dx).ceil() as usize;
+        let span_z = (r * 1.6 / dz).ceil() as usize;
+        let cells = || {
+            (z.saturating_sub(span_z)..=(z + span_z).min(ROWS - 1)).flat_map(move |row| {
+                (x.saturating_sub(span_x)..=(x + span_x).min(COLS - 1)).filter_map(move |col| {
+                    let d = (col.abs_diff(x) as f32 * dx).hypot(row.abs_diff(z) as f32 * dz) / r;
+                    (d <= 1.6).then_some((row * COLS + col, d < 1.))
+                })
+            })
+        };
+        let (mut center, mut rim) = (0, 0);
+        for (_, inside) in cells() {
+            if inside {
+                center += 1;
+            } else {
+                rim += 1;
+            }
+        }
+        if rim == 0 {
+            self.impact(u, v, speed);
+            return;
+        }
+        let dv = speed.clamp(-2., 2.);
+        let unit = dv / center.max(rim) as f32;
+        for (j, inside) in cells() {
+            self.v[j] += if inside {
+                -unit * rim as f32
+            } else {
+                unit * center as f32
+            };
+            let bubbles = (dv.abs() - 0.15).max(0.) * if inside { 0.20 } else { 0.68 };
+            self.foam[j] = (self.foam[j] + bubbles).min(1.);
+        }
+    }
+
     pub fn advance(&mut self, gravity: f32) {
         if !(0.0..=30.0).contains(&gravity) {
             return;
@@ -155,6 +202,21 @@ impl Parcel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn object_footprint_compensates_water_even_on_the_rim() {
+        for u in [0., 0.5, 1.] {
+            let mut field = Water::new(8., 4.).unwrap();
+            field.impact_disk(u, 0., 0.33, 1.5);
+            let sum = field.v.iter().map(|&v| f64::from(v)).sum::<f64>();
+            assert!(sum.abs() < 0.0001);
+            assert!(field.v.iter().filter(|v| **v < 0.).count() > 5);
+            assert!(field.v.iter().any(|v| *v > 0.));
+            assert!(field.foam.iter().any(|v| *v > 0.));
+            let before = field.v.clone();
+            field.impact_disk(u, 0., f32::NAN, 1.);
+            assert_eq!(field.v, before);
+        }
+    }
     #[test]
     fn propagation_decay_and_bounded_extremes() {
         assert!(Water::new(f32::NAN, 1.).is_none());

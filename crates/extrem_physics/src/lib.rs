@@ -1,5 +1,6 @@
 pub mod climate;
 pub mod environment;
+pub mod impact;
 pub mod rain;
 use extrem_app::{App, Plugin, Stage, Time};
 use extrem_ecs::{Entity, World};
@@ -209,6 +210,22 @@ fn collect_collider_poses(world: &World) -> Vec<ColliderPose> {
 
 /// Advances the minimal reference physics system. Invalid state is rejected before mutation.
 pub fn step_physics(world: &mut World, time: Time) {
+    integrate(world, time, None)
+}
+
+/// Also sweep descending bodies carrying [impact::Material] against
+/// fixed top faces. The caller owns the event buffer and can use local
+/// surface conditions to apply a rebound after the step.
+pub fn step_physics_with_landings(
+    world: &mut World,
+    time: Time,
+    events: &mut Vec<impact::Landing>,
+) {
+    events.clear();
+    integrate(world, time, Some(events))
+}
+
+fn integrate(world: &mut World, time: Time, mut events: Option<&mut Vec<impact::Landing>>) {
     let mut stats = PhysicsStats::default();
     let fixed_delta = time.fixed_delta_seconds;
     if !fixed_delta.is_finite() || fixed_delta <= 0.0 {
@@ -277,7 +294,36 @@ pub fn step_physics(world: &mut World, time: Time) {
         }
 
         let mut body_contacts = 0usize;
+        let mut landing = None;
         if let Some(collider) = collider {
+            if let Some(material) = events
+                .as_ref()
+                .and_then(|_| world.get::<impact::Material>(entity))
+            {
+                let strike = impact::Strike {
+                    material: *material,
+                    half: collider.half_extents,
+                    mass: body.mass,
+                    normal_speed: -next_velocity.0.y,
+                };
+                landing = impact::sweep(
+                    world,
+                    &poses,
+                    entity,
+                    transform.translation,
+                    next_translation,
+                    strike,
+                );
+                if let Some(hit) = landing {
+                    next_translation.y = hit.center.y + collider.half_extents.y;
+                    next_velocity.0.y = 0.;
+                    if hit.center.y == 0. {
+                        stats.contacts_with_ground = stats.contacts_with_ground.saturating_add(1);
+                    } else {
+                        body_contacts = 1;
+                    }
+                }
+            }
             let floor = collider.half_extents.y;
             if next_translation.y < floor {
                 next_translation.y = floor;
@@ -326,6 +372,9 @@ pub fn step_physics(world: &mut World, time: Time) {
         }
         if let Some(current_transform) = world.get_mut::<Transform>(entity) {
             current_transform.translation = next_translation;
+        }
+        if let (Some(hits), Some(hit)) = (&mut events, landing) {
+            hits.push(hit);
         }
         if let Some(pose) = poses.iter_mut().find(|pose| pose.entity == entity) {
             pose.translation = next_translation;
