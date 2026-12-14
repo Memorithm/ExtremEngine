@@ -8,6 +8,7 @@ use extrem_physics::impact::Material;
 pub(crate) mod airborne;
 mod avatar;
 mod climate;
+mod column;
 pub(crate) mod impacts;
 pub(crate) mod sky;
 pub(crate) mod studies;

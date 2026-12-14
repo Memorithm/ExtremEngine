@@ -224,7 +224,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         run.avatar.show(w, false);
         run.climate.fire = fire;
         run.climate.gas = fire;
-        run.climate.volumetric = false;
+        run.climate.volumetric = fire;
         run.climate.sky.fog = 0;
         run.climate
             .sky
