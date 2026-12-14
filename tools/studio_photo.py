@@ -1,5 +1,5 @@
-"""Offline closeup of a Studio workshop negative. Run inside Blender 4.3.
-This is a photographic presentation of the pool, not a second simulation.
+"""Develop a close-up from a Studio workshop negative in the offline host.
+Studio supplies the simulated state of the pool.
 """
 import argparse
 import math

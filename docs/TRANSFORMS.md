@@ -45,4 +45,4 @@ ExtremEngine uses a right-handed camera convention looking along negative Z and 
 - near plane → `z = 0`
 - far plane → `z = 1`
 
-Both perspective and orthographic matrices use this convention. Regression tests project explicit near/far points to guard against accidental reintroduction of OpenGL `[-1,1]` depth formulas.
+Both perspective and orthographic matrices use this convention. Regression tests project explicit near/far points to detect an accidental switch to a `[-1,1]` depth range.

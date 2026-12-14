@@ -117,7 +117,7 @@ Les coordonnées, le pool et les files sont des primitives utilisables et testé
 
 ## Reproduction
 
-Depuis la racine du dépôt, sur un poste doté de Rust, de FFmpeg et d’un adaptateur WGPU compatible.
+Depuis la racine du dépôt, sur un poste disposant de la chaîne de compilation, d’un encodeur vidéo et d’un adaptateur graphique compatible.
 
 ```bash
 set -euo pipefail
