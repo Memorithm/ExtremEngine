@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/extrem_ecs",
     "crates/extrem_math",
+    "crates/extrem_kernels",
     "crates/extrem_app",
     "crates/extrem_assets",
     "crates/extrem_audio",

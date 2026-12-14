@@ -7,6 +7,7 @@ license.workspace = true
 description = "Deterministic fixed-step physics primitives for ExtremEngine"
 
 [dependencies]
+extrem_kernels = { path = "../extrem_kernels" }
 extrem_app = { path = "../extrem_app" }
 extrem_ecs = { path = "../extrem_ecs" }
 extrem_math = { path = "../extrem_math" }

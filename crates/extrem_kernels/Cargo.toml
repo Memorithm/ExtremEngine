@@ -1,0 +1,14 @@
+[package]
+name = "extrem_kernels"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded integer field operations with a portable oracle"
+
+# Only the audited target module may override this lint. Other crates still inherit forbid.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"

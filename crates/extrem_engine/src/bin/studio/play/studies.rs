@@ -177,47 +177,59 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         Some("scans" | "scans-check" | "scans-direct" | "scans-direct-check")
     );
     let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
-    let cinema = scans || matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
+    let olive = matches!(
+        arg.as_deref(),
+        Some("olive-wet" | "olive-dry" | "olive-wet-check" | "olive-dry-check")
+    );
+    let cavity = matches!(arg.as_deref(), Some("olive-dry" | "olive-dry-check"));
+    let cinema = scans || olive || matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
     let storm = cinema || matches!(arg.as_deref(), Some("storm" | "storm-check"));
     let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
     let close = matches!(arg.as_deref(), Some("ice" | "ice-check"));
-    let sample = matches!(
-        arg.as_deref(),
-        Some("cinema-check" | "scans-check" | "scans-direct-check")
-    ) || matches!(
-        arg.as_deref(),
-        Some("storm-check" | "check" | "ice-check" | "fire-check")
-    );
-    let (width, height) = if cinema || close { (1280, 720) } else { (W, H) };
-    if !matches!(
-        arg.as_deref(),
-        None | Some(
-            "scans"
-                | "scans-check"
-                | "scans-direct"
-                | "scans-direct-check"
-                | "cinema"
-                | "cinema-check"
-                | "storm"
-                | "storm-check"
-                | "fire"
-                | "fire-check"
-                | "ice"
-                | "ice-check"
-                | "check"
-                | "0"
-                | "1"
-                | "2"
-                | "3"
+    let sample = (olive && arg.as_deref().is_some_and(|s| s.ends_with("-check")))
+        || matches!(
+            arg.as_deref(),
+            Some("cinema-check" | "scans-check" | "scans-direct-check")
         )
-    ) {
+        || matches!(
+            arg.as_deref(),
+            Some("storm-check" | "check" | "ice-check" | "fire-check")
+        );
+    let (width, height) = if cinema || close { (1280, 720) } else { (W, H) };
+    if !olive
+        && !matches!(
+            arg.as_deref(),
+            None | Some(
+                "scans"
+                    | "scans-check"
+                    | "scans-direct"
+                    | "scans-direct-check"
+                    | "cinema"
+                    | "cinema-check"
+                    | "storm"
+                    | "storm-check"
+                    | "fire"
+                    | "fire-check"
+                    | "ice"
+                    | "ice-check"
+                    | "check"
+                    | "0"
+                    | "1"
+                    | "2"
+                    | "3"
+            )
+        )
+    {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check]"
                 .into(),
         );
     }
     let mut out = std::io::stdout().lock();
     for scene in 0..4 {
+        if olive && scene != 1 {
+            continue;
+        }
         let ground = !scans && storm && scene == 2;
         if fire && scene > 1 && !ground {
             continue;
@@ -266,6 +278,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             .sky
             .clock
             .set_minutes(if fire { 17 * 60 + 38 } else { 15 * 60 });
+        if olive {
+            run.climate.strike_tissue = Some(extrem_physics::bark::Tissue {
+                moisture: 156,
+                cavity: cavity.then_some(8),
+            });
+            run.climate.continuing = if cavity { 250 } else { 0 };
+        }
         if tree || ground {
             run.climate.heat = 0.;
         }
@@ -276,10 +295,11 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         };
         let site = Vec3::new(0., 0.96, 7.);
         if storm && (ground || tree) {
-            run.climate
-                .sky
-                .clock
-                .set_minutes(18 * 60 + if cinema { 29 } else { 17 });
+            run.climate.sky.clock.set_minutes(if olive {
+                17 * 60 + 58
+            } else {
+                18 * 60 + if cinema { 29 } else { 17 }
+            });
         }
         if scans {
             run.bounce = !direct;
@@ -330,7 +350,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             ][scene as usize];
             look(center + offset, center)
         };
-        for frame in 0..if scans {
+        for frame in 0..if olive {
+            160
+        } else if scans {
             60
         } else if ground {
             140
@@ -363,7 +385,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 run.climate.rain = 0;
             } else if storm && (tree || ground) {
                 run.climate.wind = if tree { 2 } else { 4 };
-                run.climate.rain = if ground {
+                run.climate.rain = if olive {
+                    if cavity {
+                        if frame >= 106 { 3 } else { 0 }
+                    } else {
+                        1
+                    }
+                } else if ground {
                     3
                 } else if frame < 34 {
                     1
@@ -405,7 +433,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.drains();
                 }
             }
-            let keyframes = if scans {
+            let keyframes = if olive {
+                [20, 32, 55, 89, 149]
+            } else if scans {
                 [0, 15, 30, 45, 59]
             } else if cinema {
                 if ground {
@@ -435,7 +465,14 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let run = app.session.as_mut().unwrap();
             let w = app.engine.world_mut();
             let mut macro_focus = 1.;
-            let shot = if scans {
+            let shot = if olive && frame >= 46 {
+                let (base, h) = run.climate.tree.ok_or("olive absent")?;
+                let aim = base + Vec3::new(0.07, h * 8. / 31. + 0.15, 0.12);
+                let u = (frame - 46) as f32 / 114.;
+                let eye = aim + Vec3::new(0.41 - 0.41 * u, 0.12, 1.52 - 0.31 * u);
+                macro_focus = (eye - aim).length();
+                look(eye, aim)
+            } else if scans {
                 let u = frame as f32 / 59.;
                 let (eye, aim) = if tree {
                     let (base, _) = run.climate.tree.ok_or("olive absent")?;
@@ -469,7 +506,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let scar = hit.as_ref().and_then(|strike| strike.pose(w, time));
             let gpu = app.engine.renderer_mut().gpu_mut();
             if cinema {
-                let focus = if scans {
+                let focus = if scans || (olive && frame >= 46) {
                     macro_focus
                 } else if tree {
                     let (base, h) = run.climate.tree.ok_or("olive absent")?;
@@ -481,7 +518,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 };
                 gpu.set_capture_lens(
                     focus,
-                    if scans {
+                    if scans || (olive && frame >= 46) {
                         3.4
                     } else if tree {
                         13.

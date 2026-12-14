@@ -1,3 +1,4 @@
+pub mod coordinates;
 use std::ops::{Add, AddAssign, Div, Mul, MulAssign, Sub, SubAssign};
 
 use serde::{Deserialize, Serialize};

@@ -550,6 +550,10 @@ name = "extrem_input"
 version = "0.1.0"
 
 [[package]]
+name = "extrem_kernels"
+version = "0.1.0"
+
+[[package]]
 name = "extrem_math"
 version = "0.1.0"
 dependencies = [
@@ -562,6 +566,7 @@ version = "0.1.0"
 dependencies = [
  "extrem_app",
  "extrem_ecs",
+ "extrem_kernels",
  "extrem_math",
  "extrem_scene",
 ]
