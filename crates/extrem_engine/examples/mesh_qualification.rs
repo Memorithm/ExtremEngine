@@ -275,6 +275,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_eq!(gpu.read_rgba()?, forward);
     assert_eq!(gpu.read_depth()?, z);
+    gpu.set_capture_lens(1.0, 3.4, 0.6, 0.0)?;
+    gpu.render(Some(Mat4::IDENTITY.data), &draws)?;
+    let developed = gpu.read_rgba()?;
+    assert_ne!(developed, forward);
+    assert_eq!(gpu.read_depth()?, z);
+    gpu.set_overlay(&[extrem_gpu::OverlayRect {
+        xywh: [1., 1., 12., 12.],
+        rgba: [255, 0, 255, 255],
+    }])?;
+    gpu.render(Some(Mat4::IDENTITY.data), &draws)?;
+    let marked = gpu.read_rgba()?;
+    assert_eq!(pixel(&marked, 67, 6, 6), [255, 0, 255, 255]);
+    assert_eq!(&marked[13 * 67 * 4..], &developed[13 * 67 * 4..]);
+    assert_eq!(gpu.read_depth()?, z);
+    gpu.clear_capture_lens();
+    gpu.set_overlay(&[])?;
+    gpu.render(Some(Mat4::IDENTITY.data), &draws)?;
+    assert_eq!(gpu.read_rgba()?, forward);
+    println!("PASS optical input, sharp annotation, unchanged depth and clear");
     gpu.render(None, &[])?;
     assert_eq!(gpu.read_depth()?, vec![1.0; 67 * 51]);
     println!("PASS depth readback, overlap, padded rows, resize, rejection and clear");

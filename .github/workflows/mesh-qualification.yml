@@ -101,6 +101,7 @@ jobs:
             echo "command=target/debug/studio --studies olive-{a,b,c}"
           } > evidence/olive-film.txt
           echo "case,frame,tick,step" > evidence/olive-frames.csv
+          cp docs/olive-contacts.md evidence/olive-contacts.md
           sources=()
           for channel in a b c; do
             case "$channel" in
@@ -112,16 +113,18 @@ jobs:
             log="$temp/$channel.log"
             echo "Capturing $row"
             target/debug/studio --studies "olive-$channel" > "$raw" 2> "$log" || { tail -n 8 "$log"; exit 1; }
+            echo "$row bytes=$(wc -c < "$raw")"
             test "$(wc -c < "$raw")" = "$((384 * 512 * 4 * 80))"
             sed -n 's/^TRACE,//p' "$log" > "$temp/actual"
             grep "^$row," evidence/olive-contacts.csv | sed -n '1,192p' > "$temp/expected"
+            echo "$row records=$(wc -l < "$temp/actual")"
             test "$(wc -l < "$temp/actual")" = 192
             cmp "$temp/actual" "$temp/expected"
             sed -n 's/^FRAME,//p' "$log" > "$temp/mapping"
             awk -F, -v name="$row" '{
               tick = (NR - 1) * 12 + 6
               step = tick < 192 ? 0 : int((tick - 192) / 4)
-              if ($1 != name || $2 != (NR - 1) * 2 || $3 != tick || $4 != step) exit 1
+              if ($1 != name || $2 != (NR - 1) * 2 || $3 != tick || $4 != step) {print $0, tick, step; exit 1}
             } END { if (NR != 80) exit 1 }' "$temp/mapping"
             cat "$temp/mapping" >> evidence/olive-frames.csv
             input=(-f rawvideo -pix_fmt rgba -s 384x512 -r 10 -i "$raw")
