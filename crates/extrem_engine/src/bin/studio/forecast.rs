@@ -45,6 +45,18 @@ fn pixels(app: &mut App) -> Result<Vec<u8>> {
     Ok(app.engine.renderer().gpu().read_rgba()?)
 }
 
+fn save(path: &str, name: &str, frame: &[u8]) -> Result<()> {
+    let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    for p in frame.chunks_exact(4) {
+        ppm.extend_from_slice(&p[..3]);
+    }
+    std::fs::write(
+        std::path::Path::new(path).with_extension(format!("{name}.ppm")),
+        ppm,
+    )?;
+    Ok(())
+}
+
 pub(super) fn verify(path: &str) -> Result<()> {
     let mut app = start()?;
     let mut previous = Vec::new();
@@ -75,14 +87,7 @@ pub(super) fn verify(path: &str) -> Result<()> {
         if i == 4 {
             assert_eq!(sky.ground.snow, 1.);
         }
-        let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
-        for p in frame.chunks_exact(4) {
-            ppm.extend_from_slice(&p[..3]);
-        }
-        std::fs::write(
-            std::path::Path::new(path).with_extension(format!("{name}.ppm")),
-            ppm,
-        )?;
+        save(path, name, &frame)?;
         for (index, c, undo, x, y) in [
             (0, C::Shafts, C::Shafts, 1250., 557.),
             (0, C::Fog(-1), C::Fog(1), 1348., 517.),
@@ -94,7 +99,11 @@ pub(super) fn verify(path: &str) -> Result<()> {
             }
             assert_eq!(app.ui.hit(Vec3::new(x, y, 0.)), Some(Action::Sky(c)));
             app.session.as_mut().unwrap().control(Action::Sky(c));
-            let n = changed(&frame, &pixels(&mut app)?);
+            let variant = pixels(&mut app)?;
+            if c == C::Lightning {
+                save(path, "lightning", &variant)?;
+            }
+            let n = changed(&frame, &variant);
             println!("Studio 10 {c:?} changes {n} world pixels at fixed time");
             assert!(n > 500);
             app.session.as_mut().unwrap().control(Action::Sky(undo));

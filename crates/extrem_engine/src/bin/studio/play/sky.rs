@@ -63,11 +63,9 @@ impl Sky {
             Control::Fog(d) => self.fog = (self.fog + d).clamp(0, 5),
             Control::Shafts => self.shafts = !self.shafts,
             Control::Lightning => self.lightning = !self.lightning,
-            Control::Regime(mode) => {
-                if mode != self.regime {
-                    self.age = 0;
-                    self.regime = mode;
-                }
+            Control::Regime(mode) if mode != self.regime => {
+                self.age = 0;
+                self.regime = mode;
             }
             _ => {}
         }
