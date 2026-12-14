@@ -60,6 +60,18 @@ do
 done
 ```
 
+Pour comparer exactement la même vue sans éclair, les modes `olive-wet-clip` à gauche et `olive-split-clip` à droite gardent les 960 pas et extraient uniquement les images 20 à 67 incluses à 480 × 540. Les témoins `-check` correspondent aux images originales 30, 32, 33, 45 et 65, soit 10, 12, 13, 25 et 45 dans la coupe. Le montage dure 2,4 s, dont 0,6 s avant la frappe.
+
+```bash
+for m in olive-wet-clip olive-split-clip
+do
+  target/debug/studio --studies "$m" > "$m.rgba"
+done
+ffmpeg -nostdin -v error -f rawvideo -pix_fmt rgba -s 480x540 -r 20 -i olive-wet-clip.rgba \
+  -f rawvideo -pix_fmt rgba -s 480x540 -r 20 -i olive-split-clip.rgba \
+  -filter_complex hstack -c:v libx264 -crf 12 -pix_fmt yuv420p -movflags +faststart comparaison.mp4
+```
+
 Le programme Rust `examples/olive_replay.rs` de la crate physique écrit 360 pas par variante, y compris les témoins sans courant, sans averse ou sans cavité. Il utilise un vent d’indice 20 et suppose la pluie à découvert. La colonne `used` cumule le combustible consommé. Les autres termes du bilan s’appliquent à un pas. `examples/bark_bench.rs` ajoute le réseau aux deux comparateurs historiques et donne l’écart interquartile. Le débit concerne des arbres entiers pour la série `olive`. Les compteurs matériels et le nombre d’allocations requièrent une instrumentation distincte. La taille de la structure ne mesure pas le pic mémoire du processus.
 
 ## Pourquoi l’arbre s’embrasait

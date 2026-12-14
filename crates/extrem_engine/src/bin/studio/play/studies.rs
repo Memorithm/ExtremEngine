@@ -179,10 +179,12 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
     let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
     let study = arg.as_deref().unwrap_or("");
     let mode = study.strip_suffix("-check").unwrap_or(study);
-    let detail = mode == "olive-split-detail";
-    let split = detail || mode == "olive-split";
+    let pair = matches!(mode, "olive-wet-clip" | "olive-split-clip");
+    let macro_split = mode == "olive-split-detail";
+    let detail = pair || macro_split;
+    let split = macro_split || matches!(mode, "olive-split" | "olive-split-clip");
     let cavity = mode == "olive-dry";
-    let olive = split || cavity || mode == "olive-wet";
+    let olive = pair || split || cavity || mode == "olive-wet";
     let cinema = scans || olive || matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
     let storm = cinema || matches!(arg.as_deref(), Some("storm" | "storm-check"));
     let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
@@ -196,7 +198,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             arg.as_deref(),
             Some("storm-check" | "check" | "ice-check" | "fire-check")
         );
-    let (width, height) = if cinema || close { (1280, 720) } else { (W, H) };
+    let (width, height) = if pair {
+        (480, 540)
+    } else if cinema || close {
+        (1280, 720)
+    } else {
+        (W, H)
+    };
     if !olive
         && !matches!(
             arg.as_deref(),
@@ -222,7 +230,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check]"
                 .into(),
         );
     }
@@ -436,7 +444,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.drains();
                 }
             }
-            let keyframes = if split {
+            // The paired crop changes extraction only. Keep all 960 fixed steps.
+            if pair && !(20..68).contains(&frame) {
+                continue;
+            }
+            let keyframes = if pair {
+                [30, 32, 33, 45, 65]
+            } else if split {
                 [30, 32, 33, 55, 149]
             } else if olive {
                 [20, 32, 55, 89, 149]
@@ -471,7 +485,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let w = app.engine.world_mut();
             let mut macro_focus = 1.;
             let close_olive = olive && (detail || frame >= 46);
-            let shot = if split && close_olive {
+            let shot = if (split || pair) && close_olive {
                 let (base, h) = run.climate.tree.ok_or("olive absent")?;
                 let u = frame as f32 / 159.;
                 let aim = base + Vec3::new(0.13, h * 0.194, 0.135);
