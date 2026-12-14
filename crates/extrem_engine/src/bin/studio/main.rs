@@ -710,7 +710,9 @@ const HEIGHT: u32 = 900;
 fn viewport(v: &[u8]) -> Vec<u8> {
     v.chunks_exact(WIDTH as usize * 4)
         .skip(120)
-        .take(720)
+        // The shelf starts at h-155. Its page count legitimately differs
+        // when a packaged editor reloads the scene in an isolated directory.
+        .take(HEIGHT as usize - 155 - 120)
         .map(|row| &row[240 * 4..1200 * 4])
         .collect::<Vec<_>>()
         .concat()
@@ -1046,6 +1048,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn viewport_excludes_catalog_pagination_but_includes_bottom_edge() {
+        let mut frame = vec![0; WIDTH as usize * HEIGHT as usize * 4];
+        let reference = viewport(&frame);
+        let edge = 4 * ((HEIGHT as usize - 155) * WIDTH as usize + 1080);
+        frame[edge] = 255;
+        assert!(reference == viewport(&frame));
+        frame[edge - 4 * WIDTH as usize] = 255;
+        assert!(reference != viewport(&frame));
+    }
     #[test]
     fn physics_roles_save_and_undo() -> Result<()> {
         let mut w = World::new();

@@ -50,6 +50,10 @@ jobs:
           cargo run -p extrem_engine --example mesh_qualification --locked -- evidence/mesh-depth.ppm | tee evidence/pixel-checks.txt
           cargo run -p extrem_engine --example mesh_scene --locked -- --headless evidence/mesh-cubes.ppm | tee evidence/cube-scene.txt
           cargo run -p extrem_engine --example relay --locked -- --headless evidence/relay.ppm | tee evidence/relay.txt
+          # Packaged builds ship with external models on a second catalog page.
+          # The isolated reload has only built-in models and must match the 3D view.
+          mkdir -p target/debug/Assets
+          cp crates/extrem_engine/src/bin/studio/Pin.gltf target/debug/Assets/Fixture.gltf
           cargo run -p extrem_engine --bin studio --locked -- --headless evidence/studio.ppm | tee evidence/studio.txt
       - name: Record actual Studio gameplay and check the decoded frame count
         if: github.event_name == 'workflow_dispatch' || contains(github.event.pull_request.title, 'Studio')
