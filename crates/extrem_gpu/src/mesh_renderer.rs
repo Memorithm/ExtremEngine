@@ -335,7 +335,7 @@ impl MeshRenderer {
         Ok(())
     }
     /// Colour and depth transmission from the first horizontal pool. Turbidity
-    /// is an artistic coefficient in [0,1], independent of the wave simulation.
+    /// is an artistic coefficient in `0..=1`, independent of the wave simulation.
     pub fn set_pool_optics(
         &mut self,
         refraction: bool,

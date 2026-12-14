@@ -106,7 +106,7 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     add(0, [-5.4, 0.11, 2.8], [0.5, 0.22, 2.35])?;
     add(0, [4.2, 0.11, 2.8], [2.9, 0.22, 2.35])?;
     // The bottom and the three treads are ordinary editable tiled solids.
-    add(0, [-1.2, 0.01, 2.8], [7.9, 0.02, 2.35])?;
+    add(0, [-1.2, 0.005, 2.8], [7.9, 0.03, 2.35])?;
     for (x, top) in [(1.25, 0.09), (1.85, 0.15), (2.45, 0.21)] {
         add(0, [x, (top + 0.02) * 0.5, 2.8], [0.6, top - 0.02, 2.35])?;
     }

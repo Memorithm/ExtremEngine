@@ -877,7 +877,7 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
         .engine
         .world()
         .iter::<Transform>()
-        .find(|(_, t)| t.translation == Vec3::new(-1.2, 0.01, 2.8))
+        .find(|(_, t)| t.translation == Vec3::new(-1.2, 0.005, 2.8))
         .map(|(id, _)| id)
         .ok_or("pool floor absent")?;
     let original = app.engine.world().get::<MeshInstance>(floor).unwrap().color;
