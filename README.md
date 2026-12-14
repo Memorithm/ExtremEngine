@@ -4,6 +4,21 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
+## Extrem Studio · éditeur de volumes 3D
+
+```sh
+cargo run --locked -p extrem_engine --bin studio
+```
+
+Le pavillon de départ contient 35 volumes. Sélectionnez un objet dans la vue ou la liste.
+Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les boutons de droite modifient sa position, ses dimensions locales et sa rotation autour de Y. Le pas de 0,25 s'applique au déplacement relatif. Désactivez-le pour glisser librement et ajuster par pas de 0,1. Le clic droit fait tourner la vue, le bouton milieu la déplace et la molette règle le zoom ou défile dans la liste.
+
+Les sept boutons de couleur créent des cubes au centre de la vue. La teinte dépend du préfixe du nom. Annuler et Rétablir couvrent les transformations et la visibilité. Créer, dupliquer, supprimer ou recharger réinitialise cet historique. Confirmez la suppression ou le rechargement par un deuxième clic.
+
+**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra, la grille et la lumière sont propres à la vue. Cette première version ne propose ni import de modèles ni lancement de jeu depuis l'éditeur.
+
+Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
+
 ```sh
 git clone --branch main https://github.com/Memorithm/ExtremEngine.git
 cd ExtremEngine

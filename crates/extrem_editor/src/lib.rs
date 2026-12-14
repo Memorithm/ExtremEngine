@@ -21,6 +21,10 @@ pub enum EditorCommand {
         entity: Entity,
         translation: Vec3,
     },
+    SetTransform {
+        entity: Entity,
+        transform: Transform,
+    },
     SetVisible {
         entity: Entity,
         visible: bool,
@@ -38,6 +42,7 @@ impl EditorCommand {
             Self::Rename { entity, .. }
             | Self::Translate { entity, .. }
             | Self::SetTranslation { entity, .. }
+            | Self::SetTransform { entity, .. }
             | Self::SetVisible { entity, .. } => *entity,
         }
     }
@@ -85,6 +90,7 @@ pub enum EditorError {
     World(WorldError),
     Hierarchy(HierarchyError),
     MissingTransform(Entity),
+    InvalidTransform(Entity),
     MissingName(Entity),
     NonFiniteTranslation(Entity),
     NameTooLong { max_bytes: usize },
@@ -96,6 +102,7 @@ impl fmt::Display for EditorError {
             Self::World(error) => error.fmt(formatter),
             Self::Hierarchy(error) => error.fmt(formatter),
             Self::MissingTransform(entity) => write!(formatter, "{entity} has no transform"),
+            Self::InvalidTransform(entity) => write!(formatter, "invalid transform for {entity}"),
             Self::MissingName(entity) => write!(formatter, "{entity} has no name"),
             Self::NonFiniteTranslation(entity) => {
                 write!(formatter, "translation for {entity} must remain finite")
@@ -267,6 +274,21 @@ impl EditorState {
                 validate_translation(*entity, *next)?;
                 translation_record(*entity, previous, *next)
             }
+            EditorCommand::SetTransform { entity, transform } => {
+                let previous = *world
+                    .get::<Transform>(*entity)
+                    .ok_or(EditorError::MissingTransform(*entity))?;
+                if !previous.is_valid() || !transform.is_valid() {
+                    return Err(EditorError::InvalidTransform(*entity));
+                }
+                CommandRecord {
+                    forward: command.clone(),
+                    inverse: EditorCommand::SetTransform {
+                        entity: *entity,
+                        transform: previous,
+                    },
+                }
+            }
             EditorCommand::SetVisible { entity, .. } | EditorCommand::RemoveVisibility(entity) => {
                 let inverse = match world.get::<Visibility>(*entity) {
                     Some(previous) => EditorCommand::SetVisible {
@@ -309,6 +331,14 @@ impl EditorState {
                 entity,
                 translation,
             } => set_translation(world, *entity, *translation)?,
+            EditorCommand::SetTransform { entity, transform } => {
+                if !transform.is_valid() {
+                    return Err(EditorError::InvalidTransform(*entity));
+                }
+                *world
+                    .get_mut::<Transform>(*entity)
+                    .ok_or(EditorError::MissingTransform(*entity))? = *transform;
+            }
             EditorCommand::SetVisible { entity, visible } => {
                 world.insert(*entity, Visibility(*visible))?;
             }
