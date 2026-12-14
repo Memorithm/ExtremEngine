@@ -126,7 +126,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO 12", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO 13", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -467,10 +467,11 @@ impl Ui {
             368.,
             h - 32.,
             &format!(
-                "Sol  {}    Eau  {}    Grains  {}",
+                "Sol  {}    Eau  {}    Grains  {}    Traces  {}",
                 s.impacts.landed,
                 s.impacts.water,
-                s.airborne.count()
+                s.airborne.count(),
+                s.print_count()
             ),
             SKY,
         );

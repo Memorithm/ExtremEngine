@@ -3,12 +3,16 @@ use extrem_engine::MeshVertex;
 
 // A shared bevelled cube, with analytic normals across all six patches.
 pub(super) fn rounded() -> Result<Arc<MeshData>> {
+    bevel(0.3)
+}
+pub(super) fn bevel(radius: f32) -> Result<Arc<MeshData>> {
+    let inner = 0.5 - radius;
     let mut v = Vec::new();
     let mut n = Vec::new();
     let mut indices = Vec::new();
-    let steps = [
-        -0.5, -0.45, -0.39, -0.3, -0.2, 0., 0.2, 0.3, 0.39, 0.45, 0.5,
-    ];
+    let a = inner + radius * 0.34;
+    let b = inner + radius * 0.7;
+    let steps = [-0.5, -b, -a, -inner, 0., inner, a, b, 0.5];
     let row = steps.len() as u32;
     for (i, &axis) in AXIS.iter().enumerate() {
         for sign in [-1., 1.] {
@@ -19,13 +23,13 @@ pub(super) fn rounded() -> Result<Arc<MeshData>> {
                         + AXIS[(i + 1) % 3] * (sign * a)
                         + AXIS[(i + 2) % 3] * b;
                     let near = Vec3::new(
-                        p.x.clamp(-0.2, 0.2),
-                        p.y.clamp(-0.2, 0.2),
-                        p.z.clamp(-0.2, 0.2),
+                        p.x.clamp(-inner, inner),
+                        p.y.clamp(-inner, inner),
+                        p.z.clamp(-inner, inner),
                     );
                     let normal = (p - near).normalized();
                     v.push(MeshVertex {
-                        position: xyz(near + normal * 0.3),
+                        position: xyz(near + normal * radius),
                         color: [1.; 3],
                     });
                     n.push(xyz(normal));

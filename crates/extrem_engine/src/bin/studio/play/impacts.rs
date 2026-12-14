@@ -1,6 +1,7 @@
 //! Transient impact particles and bounded, session-local surface history.
 use super::*;
 use extrem_gpu::{Particle, ParticleKind};
+use extrem_physics::climate::Front;
 use extrem_physics::impact::{Landing, Material, Response, Strike};
 
 const MAX_MARKS: usize = 32;
@@ -37,12 +38,25 @@ struct Debris {
     phase: f32,
 }
 
+// Six short-lived, depth-tested water sheets. Each wedge is an instance
+// in the existing particle pass and shares both edges with its neighbours.
+struct Crown {
+    center: Vec3,
+    radius: f32,
+    strength: f32,
+    age: f32,
+}
+const SECTORS: usize = 128;
+
 #[derive(Default)]
 pub struct Impacts {
     pub marks: Vec<Mark>,
     pub landed: u64,
     pub water: u64,
     debris: Vec<Debris>,
+    crowns: Vec<Crown>,
+    pub secondary: u64,
+    pub hide_sheets: bool,
     pub(super) events: Vec<Landing>,
     seed: u32,
 }
@@ -75,10 +89,26 @@ impl Impacts {
         }
     }
 
+    pub(super) fn kick(&mut self, at: Vec3, kind: ParticleKind, strength: f32) {
+        let n = self.debris.len();
+        self.burst(
+            at,
+            Response {
+                radius: 0.105,
+                speed: 0.,
+                strength,
+            },
+            kind,
+        );
+        for p in &mut self.debris[n..] {
+            p.velocity *= 0.47;
+            p.radius *= 0.66;
+        }
+    }
     fn burst(&mut self, center: Vec3, response: Response, kind: ParticleKind) {
         let liquid = matches!(kind, ParticleKind::Splash);
         let dust = matches!(kind, ParticleKind::Dust);
-        let amount = if liquid { 76. } else { 38. };
+        let amount = if liquid { 114. } else { 24. };
         let count = (8 + (amount * response.strength) as usize).min(MAX_DEBRIS - self.debris.len());
         let force = if liquid {
             1.5 + 3.1 * response.strength
@@ -98,9 +128,9 @@ impl Impacts {
             let radius = if dust {
                 0.048 + phase * 0.11
             } else if liquid {
-                0.013 + phase * 0.029
+                0.008 + phase * 0.019
             } else {
-                0.012 + phase * 0.017
+                0.006 + phase * 0.011
             };
             self.debris.push(Debris {
                 pos,
@@ -115,22 +145,54 @@ impl Impacts {
         }
     }
 
-    pub(super) fn advance(&mut self, gravity: f32, cover: &[Bounds], pool: Option<&Pool>) {
+    pub(super) fn advance(
+        &mut self,
+        gravity: f32,
+        cover: &[Bounds],
+        mut pool: Option<&mut Pool>,
+        front: Front,
+    ) {
+        self.crowns.retain_mut(|c| {
+            c.age += STEP * (gravity / 9.81).sqrt() / (0.31 + 0.26 * c.strength);
+            c.age < 1.
+        });
         let mut splats = Vec::new();
         self.debris.retain_mut(|p| {
             p.age += STEP;
             let dust = matches!(p.kind, ParticleKind::Dust);
             p.velocity.y -= STEP * gravity * if dust { 0.22 } else { 1. };
             if dust {
-                p.velocity *= 0.96;
+                p.velocity += (front.wind_at(p.pos) * 0.82 - p.velocity) * 0.036;
+            } else {
+                let wind = front.wind_at(p.pos);
+                let coupling = if matches!(p.kind, ParticleKind::Splash) {
+                    0.22
+                } else {
+                    0.65
+                };
+                p.velocity.x += (wind.x - p.velocity.x) * STEP * coupling;
+                p.velocity.z += (wind.z - p.velocity.z) * STEP * coupling;
             }
             let previous = p.pos.y;
             p.pos += p.velocity * STEP;
             if matches!(p.kind, ParticleKind::Splash) && p.velocity.y < 0. {
                 let top = climate::rain_surface(cover, p.pos, previous);
-                let water =
-                    pool.is_some_and(|basin| basin.coords(p.pos).is_some() && top < basin.center.y);
-                if p.pos.y <= top && !water {
+                if let Some(basin) = pool.as_deref_mut() {
+                    if let Some((u, v)) = basin.coords(p.pos) {
+                        let level = basin.center.y + basin.field.height(u, v).unwrap();
+                        if top < level {
+                            if p.pos.y <= level {
+                                let dv = (-p.velocity.y * p.radius * 3.).clamp(0.025, 0.48);
+                                basin.field.impact(u, v, dv);
+                                self.secondary = self.secondary.saturating_add(1);
+                                return false;
+                            }
+                            // The trough may be lower than the original launch plane.
+                            return p.age < p.life;
+                        }
+                    }
+                }
+                if p.pos.y <= top {
                     splats.push(Mark {
                         center: Vec3::new(p.pos.x, top, p.pos.z),
                         radius: p.radius * 4.5,
@@ -154,22 +216,35 @@ impl Impacts {
     }
 
     pub fn particles(&self) -> impl Iterator<Item = Particle> + '_ {
-        self.debris.iter().map(|d| {
-            let age = d.age / d.life;
-            let dust = matches!(d.kind, ParticleKind::Dust);
-            Particle {
-                position: xyz(d.pos),
-                kind: d.kind,
-                age,
-                phase: d.phase,
-                opacity: if dust {
-                    0.39 * (1. - age).powi(2)
-                } else {
-                    0.96 * (1. - age)
-                },
-                radius: d.radius * if dust { 1. + age * 2.7 } else { 1. - age * 0.5 },
-            }
-        })
+        self.crowns
+            .iter()
+            .filter(|_| !self.hide_sheets)
+            .flat_map(|c| {
+                (0..SECTORS).map(move |i| Particle {
+                    position: xyz(c.center),
+                    radius: c.radius,
+                    kind: ParticleKind::Crown,
+                    age: c.age,
+                    phase: i as f32 / SECTORS as f32,
+                    opacity: c.strength,
+                })
+            })
+            .chain(self.debris.iter().map(|d| {
+                let age = d.age / d.life;
+                let dust = matches!(d.kind, ParticleKind::Dust);
+                Particle {
+                    position: xyz(d.pos),
+                    kind: d.kind,
+                    age,
+                    phase: d.phase,
+                    opacity: if dust {
+                        0.39 * (1. - age).powi(2)
+                    } else {
+                        0.96 * (1. - age)
+                    },
+                    radius: d.radius * if dust { 1. + age * 2.7 } else { 1. - age * 0.5 },
+                }
+            }))
     }
 
     pub(super) fn land(&mut self, w: &mut World, climate: &mut Climate) {
@@ -254,17 +329,56 @@ impl Impacts {
         pool.field
             .impact_disk(u, v, response.radius, response.speed);
         self.water = self.water.saturating_add(1);
-        self.burst(
-            Vec3::new(pos.x, surface, pos.z),
-            response,
-            ParticleKind::Splash,
-        );
+        self.splash(Vec3::new(pos.x, surface, pos.z), response);
+    }
+
+    pub(super) fn splash(&mut self, center: Vec3, response: Response) {
+        if response.strength > 0.08 && self.crowns.len() < 6 {
+            self.crowns.push(Crown {
+                center,
+                radius: response.radius,
+                strength: response.strength,
+                age: 0.,
+            });
+        }
+        self.burst(center, response, ParticleKind::Splash);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn calm() -> Front {
+        Front::new(extrem_physics::climate::Regime::Local, 0, Vec3::ZERO, 0., 0).unwrap()
+    }
+    #[test]
+    fn spray_returns_once_and_crown_expires() {
+        let mut impacts = Impacts::default();
+        let mut basin = Pool {
+            center: Vec3::Y,
+            size: Vec3::new(12., 1., 12.),
+            field: Water::new(12., 12.).unwrap(),
+        };
+        impacts.splash(
+            Vec3::Y,
+            Response {
+                speed: 1.,
+                strength: 0.75,
+                radius: 0.3,
+            },
+        );
+        let count = impacts.debris.len() as u64;
+        assert_eq!(impacts.particles().count(), count as usize + SECTORS);
+        for _ in 0..180 {
+            impacts.advance(9.81, &[], Some(&mut basin), calm());
+        }
+        assert!(impacts.secondary > 0 && impacts.secondary <= count);
+        assert!(impacts.crowns.is_empty() && impacts.debris.is_empty());
+        basin.field.advance(9.81);
+        let mut rgba = vec![];
+        basin.field.encode(&mut rgba);
+        assert!(rgba.chunks_exact(4).any(|p| p[3] > 0));
+    }
     #[test]
     fn one_water_entry_one_soft_landing_then_replay_accumulates_wear() -> Result<()> {
         let mut world = World::new();
@@ -344,7 +458,7 @@ mod tests {
             half: Vec3::new(0.5, 0.5, 0.5),
             top: 1.,
         };
-        let basin = Pool {
+        let mut basin = Pool {
             center: Vec3::new(0., 0.97, 0.),
             size: Vec3::ONE,
             field: Water::new(1., 1.).unwrap(),
@@ -359,7 +473,7 @@ mod tests {
             life: 1.,
             phase: 0.4,
         });
-        impacts.advance(9.81, &[ledge], Some(&basin));
+        impacts.advance(9.81, &[ledge], Some(&mut basin), calm());
         assert_eq!(impacts.particles().count(), 0);
         assert_eq!(impacts.marks.len(), 1);
         let spot = impacts.marks[0];
@@ -367,7 +481,7 @@ mod tests {
         assert_eq!(spot.center, Vec3::new(1., 1., 0.));
         assert!((0.0..=1.).contains(&spot.strength));
         for _ in 0..440 {
-            impacts.advance(9.81, &[ledge], Some(&basin));
+            impacts.advance(9.81, &[ledge], Some(&mut basin), calm());
         }
         assert!(impacts.marks.is_empty());
     }
@@ -395,7 +509,7 @@ mod tests {
         assert_eq!(impacts.marks.len(), MAX_MARKS);
         assert_eq!(impacts.particles().count(), MAX_DEBRIS);
         for _ in 0..180 {
-            impacts.advance(9.81, &[], None)
+            impacts.advance(9.81, &[], None, calm())
         }
         assert_eq!(impacts.particles().count(), 0);
         assert_eq!(impacts.marks.len(), MAX_MARKS);

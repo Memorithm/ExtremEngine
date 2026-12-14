@@ -52,6 +52,11 @@ impl Airborne {
             show_wind: true,
         }
     }
+    pub(super) fn is_soil(&self, p: Vec3) -> bool {
+        self.soils
+            .iter()
+            .any(|b| b.contains(p) && (b.top - p.y).abs() < 0.008)
+    }
     pub fn count(&self) -> usize {
         self.grains.len()
     }
