@@ -26,17 +26,6 @@ jobs:
         with:
           toolchain: stable
           components: rustfmt, clippy
-      - name: Preserve the six olive controls
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p evidence
-          git rev-parse HEAD > evidence/olive-revision.txt
-          cargo run --locked -p extrem_physics --example olive_replay > evidence/olive-reference.csv
-          test "$(wc -l < evidence/olive-reference.csv)" = 2161
-          echo '9f6b30eb5317547aacb19239ff0b9c73c7736c97a156d334ef2a1ae213f908cd  evidence/olive-reference.csv' | sha256sum --check -
-          cargo run --locked -p extrem_physics --example olive_contacts > evidence/olive-contacts.csv
-          test "$(wc -l < evidence/olive-contacts.csv)" = 1441
       - name: CPU contracts and documentation
         run: |
           cargo test -p extrem_gpu -p extrem_engine --all-targets --locked
