@@ -477,8 +477,9 @@ impl Session {
         if let Some(id) = self.stem {
             let gap = self.climate.opening();
             if gap != self.published_gap {
+                let yaw = w.get::<Transform>(id).ok_or("missing olive pose")?.rotation;
                 let mesh = w.get_mut::<MeshInstance>(id).ok_or("missing olive")?;
-                mesh.geometry = olive::cleave(rest, &gap)?;
+                mesh.geometry = olive::cleave(rest, &gap, yaw)?;
                 self.published_gap = gap;
             }
         }

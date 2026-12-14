@@ -307,7 +307,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         let site = Vec3::new(0., 0.96, 7.);
         if storm && (ground || tree) {
             run.climate.sky.clock.set_minutes(if olive {
-                17 * 60 + 58
+                15 * 60 + 38
             } else {
                 18 * 60 + if cinema { 29 } else { 17 }
             });
@@ -488,8 +488,8 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let shot = if (split || pair) && close_olive {
                 let (base, h) = run.climate.tree.ok_or("olive absent")?;
                 let u = frame as f32 / 159.;
-                let aim = base + Vec3::new(0.13, h * 0.194, 0.135);
-                let eye = aim + Vec3::new(0.48 - 0.71 * u, 0.11, 1.65 - 0.42 * u);
+                let aim = base + Vec3::new(-0.09, h * 0.17, 0.15);
+                let eye = aim + Vec3::new(0.39 - 0.65 * u, 0.08, 1.34 - 0.30 * u);
                 macro_focus = (eye - aim).length();
                 look(eye, aim)
             } else if close_olive {
