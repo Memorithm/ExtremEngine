@@ -1,6 +1,7 @@
 pub mod frame;
 pub mod lod;
 pub mod quality;
+pub mod task_graph;
 
 use extrem_ecs::{World, WorldError};
 

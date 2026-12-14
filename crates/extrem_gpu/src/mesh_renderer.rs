@@ -15,7 +15,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
 const COLUMN_OFFSET: usize = 400 + crate::wear::WEAR_BYTES;
 const STORM_OFFSET: usize = COLUMN_OFFSET + 16 * 16;
-const FRAME_UNIFORM_BYTES: usize = STORM_OFFSET + 1056;
+const BARK_OFFSET: usize = STORM_OFFSET + 1056;
+const FRAME_UNIFORM_BYTES: usize = BARK_OFFSET + 48;
 #[path = "channel.rs"]
 mod channel;
 #[path = "objective.rs"]
@@ -88,6 +89,7 @@ pub struct MeshRenderer {
     objective: Option<objective::Objective>,
     arcs: Option<channel::Layer>,
     storm: [u8; 1056],
+    bark: [u8; 48],
     column: [[f32; 4]; 16],
     wear: [u8; crate::wear::WEAR_BYTES],
     instances: wgpu::Buffer,
@@ -339,6 +341,7 @@ impl MeshRenderer {
             objective: None,
             arcs: None,
             storm: [0; 1056],
+            bark: [0; 48],
             column: [[0.; 4]; 16],
             wear: [0; crate::wear::WEAR_BYTES],
             instances,
@@ -411,6 +414,21 @@ impl MeshRenderer {
         Ok(())
     }
 
+    /// One bark scar with 32 damage samples and a bounded gas source index.
+    /// Calling set_reactive_scene resets this optional profile every frame.
+    pub fn set_bark_profile(&mut self, profile: Option<([u8; 32], u8)>) -> Result<(), MeshError> {
+        self.bark.fill(0);
+        if let Some((charred, src)) = profile {
+            if src >= 32 {
+                return Err(MeshError::InvalidColor);
+            }
+            self.bark[0..4].copy_from_slice(&1u32.to_le_bytes());
+            self.bark[4..8].copy_from_slice(&u32::from(src).to_le_bytes());
+            self.bark[16..].copy_from_slice(&charred);
+        }
+        Ok(())
+    }
+
     /// Impact XYZ, flash intensity, ground elevation, elapsed seconds,
     /// thermal display and presence of a volume. The map stores sqrt(potential).
     pub fn set_reactive_scene(
@@ -470,6 +488,7 @@ impl MeshRenderer {
             dst.copy_from_slice(&n.to_le_bytes());
         }
         self.storm[32..].copy_from_slice(map);
+        self.bark.fill(0);
         Ok(())
     }
 
@@ -576,6 +595,7 @@ impl MeshRenderer {
             self.atmosphere = [0.; 24];
             self.wear.fill(0);
             self.storm.fill(0);
+            self.bark.fill(0);
             self.arcs = None;
             self.column.fill([0.; 4]);
             self.mirror.current = None;
@@ -946,7 +966,8 @@ impl MeshRenderer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         if let Some(w) = self.weather {
-            frame_bytes[STORM_OFFSET..].copy_from_slice(&self.storm);
+            frame_bytes[STORM_OFFSET..BARK_OFFSET].copy_from_slice(&self.storm);
+            frame_bytes[BARK_OFFSET..].copy_from_slice(&self.bark);
             frame_bytes[400..COLUMN_OFFSET].copy_from_slice(&self.wear);
             for (dst, v) in frame_bytes[COLUMN_OFFSET..]
                 .chunks_exact_mut(4)

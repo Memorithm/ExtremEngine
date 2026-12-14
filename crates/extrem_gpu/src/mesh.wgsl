@@ -28,6 +28,7 @@ struct FrameUniforms {
     marks:array<Mark,88>,
     column:array<vec4f,16>,
     strike:vec4f,event:vec4f,potential:array<vec4u,64>,
+    scar:vec4u,bark_cells:array<vec4u,2>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -90,10 +91,24 @@ fn wind_at(p:vec3f,local_y:f32,height:f32)->vec3f{
 fn burning_tree()->bool{
     return frame.history.x>0u && frame.marks[0].response.y==7.;
 }
+fn local_scar()->bool{return burning_tree() && frame.scar.x!=0u;}
+fn bark_value(i:u32)->f32{
+    let packed=frame.bark_cells[i/16u][(i/4u)%4u];
+    return f32((packed>>((i%4u)*8u))&255u)/255.;
+}
+fn char_at(t:f32)->f32{
+    let x=clamp(t,0.,1.)*31.;
+    let i=min(u32(x),30u);
+    return mix(bark_value(i),bark_value(i+1u),x-f32(i));
+}
+fn scar_source()->vec3f{
+    return vec3f(.095,frame.marks[0].origin.w*f32(frame.scar.y)/31.,.274);
+}
 fn consumed(center:vec3f,pos:vec3f,color:vec3f)->f32{
     if !burning_tree(){return 0.;}
     let m=frame.marks[0];
     if distance(center,m.origin.xyz+vec3f(0,m.origin.w*.5,0))>.005{return 0.;}
+    if local_scar(){return select(0.,2.,color.g>color.r);}
     let rank=pos.y+.5+.22*length(pos.xz)+.065*sin(pos.x*46.+pos.y*27.)+.037*sin(pos.z*57.);
     let front=m.response.x*1.52-rank-.07;
     let damage=smoothstep(-.06,.14,front);
@@ -678,6 +693,7 @@ fn fire_light(p:vec3f,n:vec3f)->vec3f {
     if burning_tree(){
         let m=frame.marks[0];
         delta.y+=m.origin.w*m.response.x*.71;
+        if local_scar(){delta+=scar_source()-vec3f(0,.23,0);}
     }
     let d=dot(delta,delta);
     return vec3f(1.0,0.285,0.041)*frame.flame.w*(0.16+max(0.0,dot(n,safe_unit(delta))))/(0.18+d);
@@ -787,7 +803,8 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let eye=frame.camera_position_specular.xyz;
     let ray=point-eye;
     let axis=safe_unit(ray);
-    let tree=burning_tree();
+    let local_burn=local_scar();
+    let tree=burning_tree() && !local_burn;
     let burn=frame.marks[0].response.x;
     let height=frame.marks[0].origin.w;
     let spread=select(0.,smoothstep(.14,.58,burn),tree);
@@ -797,11 +814,11 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let size=sqrt(heat);
     let breadth=.61+.44*size+spread*3.1*size;
     let reach=select(0.,max(0.,height*min(1.02,burn*1.52)-lift)*size,tree);
-    let scale=vec3f(breadth,.15+1.12*size+reach,breadth);
+    let scale=select(vec3f(breadth,.15+1.12*size+reach,breadth),vec3f(.36,.09+.56*size,.36),local_burn);
     let t=frame.weather.x;
     let tilt=wind*(.129/(1.+.11*length(wind)))*select(1.,.28,tree);
     let lean=vec3f(tilt.x,0,tilt.y);
-    let local=eye-frame.flame.xyz-vec3f(0,lift,0);
+    let local=eye-frame.flame.xyz-select(vec3f(0,lift,0),scar_source(),local_burn);
     let start=(local-lean*local.y)/scale;
     let dir=(axis-lean*axis.y)/scale;
     let inv=vec3f(1.)/select(dir,vec3f(.000001),abs(dir)<vec3f(.000001));
@@ -1460,7 +1477,14 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let silver=mix(vec3f(.62,.78,.59),vec3f(1.07,1.11,1.01),marbling);
         albedo*=mix(vec3f(1.),silver,green);
         let light_leaf=.84*bounce_light(input.world_position,n)+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
-        let damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
+        var damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
+        let at=input.world_position-frame.strike.xyz;
+        let split=abs(at.x-.095-.062*sin(at.y*4.)-.092*(smooth_noise(at.xy*11.)-.5));
+        let path=(1.-smoothstep(.21,.46,length(at.xz)))*step(at.y,.04)*step(-.018,at.z);
+        if local_scar() && input.color.a<2.{
+            let m=frame.marks[0];
+            damage=char_at((input.world_position.y-m.origin.y)/max(.5,m.origin.w))*path*(1.-smoothstep(.045,.15,split));
+        }
         let grain3=input.world_position;
         let twist=smooth_noise(grain3.xy*13.+grain3.zy*7.);
         let fibre=vec2f(grain3.x*87.+grain3.z*39.+twist*1.7,grain3.y*21.+grain3.z*31.);
@@ -1470,17 +1494,16 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let dead=mix(albedo,vec3f(.33,.096,.014),smoothstep(.0,.31,damage));
         albedo=mix(dead,charred*(.33+.86*relief_color),smoothstep(.2,.82,damage));
         let residual=frame.optics.w;
-        if frame.event.y<99. && burning_tree() && input.color.a<2. {
-            let at=input.world_position-frame.strike.xyz;
-            let split=abs(at.x-.095-.082*sin(at.y*4.)-.13*(smooth_noise(at.xy*11.)-.5));
-            let scale=smooth_noise(at.xy*vec2f(126.,36.)+at.zy*69.);
+        if local_scar() && input.color.a<2. {
+            // Permanent, splintered edge. Its colour is independent of embers and heat.
+            let grain=smooth_noise(at.xy*vec2f(126.,36.)+at.zy*69.);
             let plate=smooth_noise(at.zy*vec2f(52.,9.)+at.xy*vec2f(46.,3.));
-            let chip=abs(split-.043-.028*(plate-.5));
-            let slit=(1.-smoothstep(.005,.022,chip))*(.2+.63*scale);
-            let stripe=max(slit,1.-smoothstep(.004,.029+.033*scale,split))*step(length(at.xz),.52)*step(at.y,.6);
-            albedo+=vec3f(.44,.21,.076)*slit*(1.-damage);
-            albedo=mix(albedo,vec3f(.007,.005,.003),stripe);
-            albedo+=stripe*vec3f(4.,.55,.09)*exp(-1.6*frame.event.y);
+            let rim=.009+.031*grain+.015*plate;
+            let peeled=(1.-smoothstep(rim*.52,rim,split))*path;
+            let groove=(1.-smoothstep(.001,.008+.005*plate,split))*path;
+            let wood=mix(vec3f(.26,.108,.042),vec3f(.81,.59,.32),grain);
+            albedo=mix(albedo,wood,peeled*(1.-damage));
+            albedo*=1.-.85*groove;
         }
         let ember=vec3f(1.49,.082,.003)*residual*damage*(1.36-.9*pores)*(1.-smoothstep(.21,.32,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));

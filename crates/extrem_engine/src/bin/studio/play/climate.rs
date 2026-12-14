@@ -1,6 +1,7 @@
 use super::*;
 use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
+use extrem_physics::bark::{Backend, Bark, CONTACT, Tissue};
 use extrem_physics::climate::{Front, Regime};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
@@ -87,6 +88,9 @@ pub(crate) struct Climate {
     age: f32,
     last_flash: f32,
     fuel: Fuel,
+    bark: Option<Bark>,
+    pub(crate) strike_tissue: Option<Tissue>,
+    pub(crate) continuing: u8,
     column: super::column::Column,
     open_hearth: bool,
     pub tree: Option<(Vec3, f32)>,
@@ -170,35 +174,39 @@ fn stroke(age: f32) -> f32 {
         .fold(0., f32::max)
 }
 impl Climate {
+    fn exposed(&self, cover: &[Bounds]) -> bool {
+        // The olive collider is part of the cover array for foot traffic.
+        // Exclude only the trunk itself from the rain test, never a roof above it.
+        cover.iter().all(|b| {
+            let trunk = self.tree.is_some_and(|(base, h)| {
+                (base + Vec3::Y * (0.5 * h) - b.center).length() < 0.001
+                    && (b.top - base.y - h).abs() < 0.001
+            });
+            trunk || !b.contains(self.hearth) || b.top <= self.hearth.y + 0.1
+        })
+    }
     pub fn strike(&mut self, ground: Vec3) {
         self.strike = ground;
         self.floor = ground.y;
         self.discharge = GroundPulse::default();
         self.age = 0.;
         if let Some((base, h)) = self.tree {
-            self.strike = base + Vec3::Y * h * 0.68;
+            self.strike = base + Vec3::Y * (h * CONTACT as f32 / 31.);
             self.floor = base.y;
-            for _ in 0..52 {
-                let r = &mut self.flame_seed;
-                let t = r.next() * std::f32::consts::TAU;
-                let speed = 0.8 + r.next() * 3.4;
-                self.clouds.push(Puff {
-                    condensate: 0.,
-                    body: Parcel {
-                        position: self.strike,
-                        velocity: Vec3::new(t.cos() * speed, 4. * r.next() - 2., t.sin() * speed),
-                        heat: 0.72,
-                    },
-                    age: 0.,
-                    life: 0.34 + 0.84 * r.next(),
-                    radius: 0.009 + 0.012 * r.next(),
-                    phase: r.next(),
-                    kind: ParticleKind::Ember,
+            // Do not ignite the separate hearth or emit incandescent particles on contact.
+            // Moisture is a visual proxy. A measured tissue/cavity profile can override it.
+            if self.bark.is_none() {
+                let moisture = (self.sky.ground.moisture.clamp(0., 1.) * 210.
+                    + self.wetness.clamp(0., 1.) * 45.) as u8;
+                let tissue = self.strike_tissue.unwrap_or(Tissue {
+                    moisture,
+                    cavity: None,
                 });
+                self.bark = Bark::new(tissue);
             }
-            self.heat = 0.36;
-            self.fire = true;
-            self.fuel.damage = self.fuel.damage.max(0.08);
+            if let Some(bark) = &mut self.bark {
+                bark.strike(self.continuing);
+            }
         } else if self.film.sample(xyz(ground)).unwrap_or(0.) > 0.01 {
             // Short ballistic spray on wet contact, with an independent seed.
             let mut rng = Noise(6491);
@@ -236,6 +244,12 @@ impl Climate {
                 &[0; 1024]
             },
         )?;
+        gpu.set_bark_profile(self.bark.as_ref().and_then(|b| {
+            self.tree.map(|_| {
+                let r = b.response();
+                (r.charred, r.source)
+            })
+        }))?;
         Ok(())
     }
     fn surface_step(&mut self) {
@@ -317,6 +331,9 @@ impl Climate {
             age: 100.,
             last_flash: 0.,
             fuel: Fuel::default(),
+            bark: None,
+            strike_tissue: None,
+            continuing: 0,
             column: Default::default(),
             open_hearth: false,
             tree: None,
@@ -480,9 +497,7 @@ impl Climate {
             pool.field.wind(wind.x, wind.z, tick);
             pool.field.advance(g)
         }
-        let exposed = !cover
-            .iter()
-            .any(|b| b.contains(self.hearth) && b.top > self.hearth.y + 0.1);
+        let exposed = self.exposed(cover);
         let submerged = self.pool.as_ref().is_some_and(|pool| {
             pool.coords(self.hearth).is_some_and(|(u, v)| {
                 pool.center.y + pool.field.height(u, v).unwrap_or_default() > self.hearth.y
@@ -494,26 +509,47 @@ impl Climate {
         } else {
             0.
         };
-        self.heat = self
-            .fuel
-            .advance(self.heat, self.fire, shower, submerged, self.tree.is_some());
-        // Start the hot front at the contact, then spread down the trunk.
-        let contact = (1. - self.age / 2.2).clamp(0., 1.);
-        let contact = contact * contact * (3. - 2. * contact);
+        let mut lift = 0.;
+        let mut emission = 0.;
+        if let (Some((_, height)), Some(b)) = (self.tree, &mut self.bark) {
+            if tick.is_multiple_of(4) || submerged {
+                let wind = front.wind_at(self.hearth).length();
+                b.tick(
+                    (shower * 255.) as u8,
+                    (wind * 20.) as u8,
+                    submerged,
+                    Backend::Native,
+                );
+            }
+            let r = b.response();
+            lift = height * f32::from(r.source) / 31.;
+            emission = f32::from(r.smoke) / 255.;
+            self.heat = f32::from(r.flame) / 255. * 0.42;
+            self.fuel.afterglow = emission * 0.52;
+            self.fuel.evaporation = f32::from(r.vapour) / 255.;
+        } else {
+            self.heat =
+                self.fuel
+                    .advance(self.heat, self.fire, shower, submerged, self.tree.is_some());
+            if let Some((_, height)) = self.tree {
+                lift = height * self.fuel.damage * 0.68;
+            }
+        }
         if submerged || !self.volumetric {
             self.reactor.clear();
         } else if tick.is_multiple_of(4) {
-            let elevation = if self.tree.is_some() {
-                (self.fuel.damage * 0.72).max(0.64 * contact)
+            let elevation = if self.bark.is_some() {
+                (lift / 4.7).clamp(0., 1.)
             } else {
-                0.
+                self.fuel.damage * 0.72
             };
-            self.reactor
-                .step(front.wind_at(self.hearth), self.heat, shower, elevation);
+            self.reactor.step(
+                front.wind_at(self.hearth),
+                self.heat.max(emission * 0.09),
+                shower,
+                elevation,
+            );
         }
-        let lift = self.tree.map_or(0., |(_, height)| {
-            height * self.fuel.damage.max(contact) * 0.68
-        });
         let seconds = (tick as f32 * STEP) % 65536.;
         self.column
             .step(front.wind_at(self.hearth), self.heat, submerged, seconds);
@@ -543,6 +579,7 @@ impl Climate {
         let q = self.heat;
         let canopy = self
             .tree
+            .filter(|_| self.bark.is_none())
             .map_or(0., |(_, h)| h * 0.18 * (self.fuel.damage * 2.).min(1.));
         let source = Vec3::new(self.column.0[6][0], 0., self.column.0[6][1]);
         if q > 0.045 && tick.is_multiple_of(3) && rng.next() < q * 0.68 {
@@ -598,8 +635,9 @@ impl Climate {
         }
         if self.gas
             && !submerged
-            && (q > 0.02 || self.fuel.afterglow > 0.06)
+            && (q > 0.02 || self.fuel.afterglow > 0.06 || emission > 0.)
             && tick.is_multiple_of(3)
+            && (self.bark.is_none() || rng.next() < emission * 0.45)
         {
             let phase = rng.next();
             let start = Vec3::new(
@@ -624,7 +662,11 @@ impl Climate {
                 },
                 age: 0.,
                 life: 2.9,
-                radius: 0.21 + 0.09 * phase + 0.41 * canopy,
+                radius: if self.bark.is_some() {
+                    0.10 + 0.05 * phase
+                } else {
+                    0.21 + 0.09 * phase + 0.41 * canopy
+                },
                 phase,
                 kind: ParticleKind::Smoke,
             });
@@ -775,6 +817,45 @@ impl Climate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trunk_does_not_block_its_own_rain() -> Result<()> {
+        let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
+        c.tree = Some((Vec3::ZERO, 4.));
+        let trunk = Bounds {
+            center: Vec3::Y * 2.,
+            half: Vec3::new(0.17, 2., 0.17),
+            top: 4.,
+        };
+        let roof = Bounds {
+            center: Vec3::Y * 5.,
+            half: Vec3::new(1., 0.1, 1.),
+            top: 5.1,
+        };
+        assert!(c.exposed(&[trunk]));
+        assert!(!c.exposed(&[roof, trunk]));
+        Ok(())
+    }
+    #[test]
+    fn strike_does_not_command_whole_tree_ignition() -> Result<()> {
+        let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
+        c.fire = false;
+        c.heat = 0.;
+        c.tree = Some((Vec3::ZERO, 4.));
+        c.strike(Vec3::ZERO);
+        assert!(c.clouds.is_empty() && !c.fire);
+        for i in 1..=240 {
+            c.step(i, 9.81, &[], Vec3::ZERO);
+            assert_eq!(c.heat, 0.);
+        }
+        assert_eq!(c.tree_mark().unwrap().strength, 0.);
+        assert!(c.bark.as_ref().unwrap().struck());
+        assert!(
+            !c.clouds
+                .iter()
+                .any(|f| matches!(f.kind, ParticleKind::Ember))
+        );
+        Ok(())
+    }
     #[test]
     fn spray_needs_water_and_does_not_depend_on_diagnostic_colors() -> Result<()> {
         let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;

@@ -1,5 +1,7 @@
+pub mod bark;
 pub mod climate;
 pub mod environment;
+pub mod grove;
 pub mod impact;
 pub mod rain;
 pub mod reactive;
