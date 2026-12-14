@@ -1059,7 +1059,7 @@ mod tests {
                 > 0.
         );
         let field = run.climate.gas_field.clone();
-        assert_eq!(field.len(), 48 * 40 * 32 * 2);
+        assert_eq!(field.len(), 96 * 80 * 64 * 2);
         run.control(Action::Pause);
         run.control(Action::Weather(1, -1));
         run.update(&mut w, &input, 0.5, false);

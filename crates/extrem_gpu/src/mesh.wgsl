@@ -153,6 +153,8 @@ fn vs_main(
 
 @group(1) @binding(4) var sun_flux:texture_2d<f32>;
 @group(1) @binding(5) var detail_map:texture_2d<f32>;
+@group(1) @binding(6) var measured:texture_2d_array<f32>;
+@group(1) @binding(7) var transport:texture_2d<f32>;
 
 struct SunVertex {
     @builtin(position) pos:vec4f,
@@ -185,8 +187,7 @@ fn fs_sun(f:SunVertex)->@location(0) vec4f{
     var oct=n.xy/max(dot(abs(n),vec3f(1)),0.00001);
     if n.z<0.0 {oct=(1.0-abs(oct.yx))*oct_sign(oct);}
     let code=round((oct*0.5+0.5)*15.0);
-    let facing=max(0.0,dot(n,safe_unit(frame.light_direction_intensity.xyz)));
-    return vec4f(f.diffuse*facing,(code.x+16.0*code.y)/255.0);
+    return vec4f(f.diffuse,(code.x+16.0*code.y)/255.0);
 }
 
 const DISK=array<vec2f,12>(
@@ -196,7 +197,7 @@ const DISK=array<vec2f,12>(
 );
 
 // Reconstruct the displacement to each sun-visible patch in world space.
-// This is one local bounce; occlusion between the patches is not resolved.
+// Collect both primary and re-reflected patch radiance. Only the front depth layer is known.
 fn bounce_light(point:vec3f,n:vec3f)->vec3f{
     if frame.landscape.x==0.0 || frame.options.x==0.0 {return vec3f(0);}
     let rows=transpose(frame.sun);
@@ -206,7 +207,7 @@ fn bounce_light(point:vec3f,n:vec3f)->vec3f{
     let pos=frame.sun*vec4f(point,1);
     let size=vec2i(textureDimensions(shadow_map));
     var sum=vec3f(0);
-    for(var i=0u;i<8u;i++){
+    for(var i=0u;i<12u;i++){
         let delta=DISK[i]*1.18;
         let uv=(pos.xy+delta*lens.xy)*vec2f(0.5,-0.5)+0.5;
         let at=vec2i(uv*vec2f(size));
@@ -223,9 +224,13 @@ fn bounce_light(point:vec3f,n:vec3f)->vec3f{
         if normal.z<0.0 {normal=vec3f((1.0-abs(oct.yx))*oct_sign(oct),normal.z);}
         let emit=max(0.0,dot(safe_unit(normal),-ray));
         let attenuation=receive*emit/(r2*(r2+0.13));
-        sum+=sample.rgb*attenuation*(1.0-smoothstep(1.0,3.24,r2));
+        let path=textureLoad(transport,at/4,0);
+        let match_depth=1.-smoothstep(.06,.24,abs(path.a-d)/lens.z);
+        let mid=vec2i(((uv+pos.xy*vec2f(.5,-.5)+.5)*.5)*vec2f(size));
+        if all(mid>=vec2i(0)) && all(mid<size) && textureLoad(shadow_map,mid,0)+.07*lens.z<(d+pos.z)*.5 {continue;}
+        sum+=path.rgb*match_depth*attenuation*(1.0-smoothstep(1.0,3.24,r2));
     }
-    return min(sum*0.078,vec3f(0.34))*frame.light_color_ambient.rgb*frame.light_direction_intensity.w;
+    return min(sum*.12,vec3f(.68));
 }
 
 fn visibility(point: vec3f, nl: f32) -> f32 {
@@ -371,7 +376,14 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let slope=facets*(1.0+0.51*flake)+pits.yz*0.047+sign(pos)*rim*0.41*fade+nd*pin*37.0
                   +vec2f(0.048*cos(phase)*weight*cut/cross_section,0.0);
         let rough=-0.038+0.192*age+0.11*pits.x+0.17*joint+0.12*knot+0.11*flake-0.31*head;
-        return FinishSample(tint,slope,rough);
+        let tex=uv*1.25+vec2f(.75*seed,.33*course);
+        let lod=clamp(log2(max(1.,1280.*max(footprint.x,footprint.y))),0.,10.);
+        let scan=textureSampleLevel(measured,albedo_sampler,tex,2,lod);
+        let norm=textureSampleLevel(measured,albedo_sampler,tex,3,lod);
+        let wood=clamp(scan.rgb*scan.rgb/vec3f(.45,.192,.075),vec3f(.15),vec3f(2.4));
+        let grain_color=mix(vec3f(1.),wood,.79)*(.87+.26*norm.a);
+        return FinishSample(tint*grain_color,slope*.76+(norm.xy*2.-1.)*vec2f(.86,-.86),
+            rough*.65+.61*(scan.a-.57));
     }
     if mode==2.0 {
         // Each sawn slab exposes a different part of a layered mineral bed.
@@ -702,10 +714,10 @@ fn thermal_pass(p:vec3f,bg:vec4f)->vec4f{
     let near=max(0.,-dot(at,dir)-1.48);
     let far=min(length(ray),near+3.4);
     if far<=near{return bg;}
-    let ds=(far-near)/42.;
+    let ds=(far-near)/84.;
     var glow=vec3f(0.);
     var tau=1.;
-    for(var i=0;i<42;i++){
+    for(var i=0;i<84;i++){
         let uv=gas_uv(at+dir*(near+ds*(f32(i)+.5)));
         let f=textureSampleLevel(reactor,edge_sampler,uv,0.);
         let slice=1.-smoothstep(.012,.065,abs(uv.z-.5));
@@ -800,7 +812,7 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let near=max(0.,max(lo.x,max(lo.y,lo.z)));
     let far=min(length(ray),min(hi.x,min(hi.y,hi.z)));
     if far<=near {return background;}
-    let steps=clamp(ceil((far-near)*76./breadth),3.,84.);
+    let steps=clamp(ceil((far-near)*118./breadth),4.,144.);
     let ds=(far-near)/steps;
     let shift=.5;
     var trans=1.;
@@ -895,7 +907,7 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
     let start=max(0.0,max(lo.x,max(lo.y,lo.z)));
     let end=min(length(ray),min(hi.x,min(hi.y,hi.z)));
     if end<=start{return background;}
-    let steps=clamp(ceil((end-start)*9.0),1.0,56.0);
+    let steps=clamp(ceil((end-start)*16.0),2.0,104.0);
     let ds=(end-start)/steps;
     var trans=1.0;
     var light=vec3f(0);
@@ -911,12 +923,21 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
         let curl=smooth_noise(uv*5.2+smooth_noise(uv*2.1)*2.8);
         let density=f.x*fade*(.22+curl*1.25)*select(1.,1.62,burning_tree());
         let absorb=1.0-exp(-density*ds*3.2);
-        let sun_depth=textureSampleLevel(plume,edge_sampler,sample_pos+sun*0.28/extent,0.0).r;
-        let lit=exp(-2.2*sun_depth);
+        // Integrate extinction towards the light inside the actual volume.
+        var sun_depth=0.;
+        for(var j=0;j<5;j++){
+            let probe=sample_pos+sun*(.085+.15*f32(j))/extent;
+            if any(probe<vec3f(0))||any(probe>=vec3f(1)){break;}
+            sun_depth+=.15*textureSampleLevel(plume,edge_sampler,probe,0.).r;
+        }
+        let lit=exp(-3.2*sun_depth);
         let tracer=clamp(f.y/f.x,0.,1.);
         let mist=smoothstep(.37,.95,tracer);
         let hot=min(1.,tracer/.36)*(1.-mist);
-        let glow=vec3f(.55,.114,.013)*frame.flame.w*pow(hot,3.)/(.54+at.y*at.y);
+        let local=vec3f(at.x-3.,at.y,at.z-2.);
+        let gas=textureSampleLevel(reactor,edge_sampler,gas_uv(local),0.);
+        let radiant=frame.event.w*min(1.,.51*gas.r+.86*gas.g);
+        let glow=vec3f(.61,.147,.024)*frame.flame.w*(pow(hot,3.)+.66*radiant)/(.54+dot(local,local));
         let smoke=mix(vec3f(0.029,0.036,0.042),mix(vec3f(.079,.081,.088),vec3f(.51,.57,.6),mist),lit*.81)*daylight()+glow;
         light+=smoke*trans*absorb;
         trans*=1.0-absorb;
@@ -1405,6 +1426,24 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
                 albedo=mix(albedo,mix(vec3f(.092,.038,.016),vec3f(.95,.52,.193)*(.45+grain),1.-smoothstep(.78,.93,d)),1.-smoothstep(.94,1.09,d));
             }
         }
+        // Two object-space projections keep the photographed furrows aligned with the trunk.
+        var relief_color=vec3f(1.);
+        var pores=0.;
+        if bark>0. {
+            let lod=clamp(log2(max(1.,1280.*max(span.y,max(span.x,span.z)))),0.,10.);
+            let weight=w.x/max(.0001,w.x+w.z);
+            let xy=p.xy*vec2f(1.25,-1.25);
+            let zy=p.zy*vec2f(1.25,-1.25)+.27;
+            let col=mix(textureSampleLevel(measured,albedo_sampler,xy,0,lod),textureSampleLevel(measured,albedo_sampler,zy,0,lod),weight);
+            let a=textureSampleLevel(measured,albedo_sampler,xy,1,lod);
+            let b=textureSampleLevel(measured,albedo_sampler,zy,1,lod);
+            let perturb=mix(input.basis_x*(2.*a.r-1.)+input.basis_y*(2.*a.g-1.),input.basis_z*(2.*b.r-1.)+input.basis_y*(2.*b.g-1.),weight);
+            n=safe_unit(n+.73*bark*(perturb-n*dot(n,perturb)));
+            pores=mix(a.a,b.a,weight);
+            relief_color=clamp(col.rgb*col.rgb*5.4,vec3f(.18),vec3f(2.6))*(.48+pores);
+            albedo=mix(albedo,.27*albedo+.171*relief_color,bark);
+            albedo*=1.+(.5-col.a)*.22;
+        }
         let ndl=dot(l,n);
         let light=visibility(input.world_position,abs(ndl));
         let transmission=pow(max(0.0,dot(-l,v)),3.0)*green;
@@ -1420,7 +1459,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let marbling=smooth_noise(p.xz*15.+p.y*7.);
         let silver=mix(vec3f(.62,.78,.59),vec3f(1.07,1.11,1.01),marbling);
         albedo*=mix(vec3f(1.),silver,green);
-        let light_leaf=fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
+        let light_leaf=.84*bounce_light(input.world_position,n)+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
         let damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
         let grain3=input.world_position;
         let twist=smooth_noise(grain3.xy*13.+grain3.zy*7.);
@@ -1429,7 +1468,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let flake=smooth_noise(grain3.xy*167.+grain3.zy*97.);
         let charred=vec3f(.046,.044,.043)*(.18+1.65*flake)+vec3f(.31,.28,.25)*smoothstep(.5,.91,fissure);
         let dead=mix(albedo,vec3f(.33,.096,.014),smoothstep(.0,.31,damage));
-        albedo=mix(dead,charred,smoothstep(.2,.82,damage));
+        albedo=mix(dead,charred*(.33+.86*relief_color),smoothstep(.2,.82,damage));
         let residual=frame.optics.w;
         if frame.event.y<99. && burning_tree() && input.color.a<2. {
             let at=input.world_position-frame.strike.xyz;
@@ -1443,7 +1482,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             albedo=mix(albedo,vec3f(.007,.005,.003),stripe);
             albedo+=stripe*vec3f(4.,.55,.09)*exp(-1.6*frame.event.y);
         }
-        let ember=vec3f(1.49,.082,.003)*residual*damage*(1.-smoothstep(.21,.32,fissure))*
+        let ember=vec3f(1.49,.082,.003)*residual*damage*(1.36-.9*pores)*(1.-smoothstep(.21,.32,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));
         return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember);
     }

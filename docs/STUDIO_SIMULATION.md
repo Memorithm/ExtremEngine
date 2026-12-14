@@ -129,7 +129,7 @@ Sous l’eau, le rendu combine absorption par canal, diffusion colorée et motif
 - Dans le nouveau pavillon, la surface moyenne est à 0,285 m et la margelle à 0,32 m. Le fond à 0,02 m et les trois marches à 0,09, 0,15 et 0,21 m sont des volumes éditables qui participent aux collisions. La profondeur optique varie de 26,5 à 7,5 cm au repos. Le solveur d’ondes conserve sa profondeur de référence uniforme. Les sauvegardes existantes gardent leur géométrie. Pour sortir du bassin, sautez par-dessus la margelle.
 - Pour chaque corps mobile dont le centre tombe dans l’emprise du bassin, la poussée verticale par unité de masse est égale à la gravité multipliée par la fraction de hauteur immergée divisée par la densité relative. Une traînée verticale est ajoutée. Les flotteurs ont une densité relative de 0,36. Les autres objets emploient 1,15 pour le bois lesté, 1,6 pour le sol, 2,4 pour la maçonnerie, 2,5 pour le verre et 7,8 pour l’acier. Ces valeurs effectives caractérisent les objets du jeu. En eau peu profonde, le personnage garde ses appuis sur les solides.
 - Les gouttes accélèrent sous la gravité jusqu’à 12 m/s. La pluie considère les sommets des boîtes fixes comme des abris. Le panache est formé de particules chaudes qui refroidissent, s’élèvent et dérivent. Les flammes, la lumière locale et leur atténuation par la pluie suivent un modèle visuel. Le gaz ne résout ni pression, ni confinement, ni chimie, ni toxicité. Les volumes ne prennent pas feu.
-- Le mode Volume reconstruit la densité et la chaleur des particules du panache dans 48 × 40 × 32 cellules de 12,5 cm centrées horizontalement sur le foyer. La grille mesure 6 × 5 × 4 m. Les bords sont ouverts. Le rendu intègre l’extinction et l’éclairage jusqu’à la première surface visible, avec un maximum de 56 échantillons par rayon. En désactivant Volume, les mêmes particules redeviennent des quadrilatères orientés vers la caméra. Le modèle ne simule pas le confinement des gaz.
+- Le mode Volume reconstruit la densité et la chaleur des particules du panache dans 96 × 80 × 64 cellules de 6,25 cm centrées horizontalement sur le foyer. La grille mesure 6 × 5 × 4 m. Les bords sont ouverts. Le rendu intègre l’extinction et l’éclairage jusqu’à la première surface visible, avec un maximum de 104 échantillons par rayon. En désactivant Volume, les mêmes particules redeviennent des quadrilatères orientés vers la caméra. Le modèle ne simule pas le confinement des gaz.
 - Les particules sont triées par distance et rendues avec test de profondeur dans le pipeline WGPU. La limite est de 4 096 particules par image, dont 1 800 gouttes au plus. Les réglages de météo sont réinitialisés à chaque session.
 
 ## Reproduire les contrôles
@@ -199,7 +199,7 @@ Les deux plans conservent leurs cadrages, leurs durées et leurs commandes mét�
 
 À 120 Hz, une colonne de 16 niveaux transporte la dérive horizontale, une chaleur relative et une oscillation. Chaque niveau lit l’état précédent de son voisin inférieur. Le vent exerce aussi un cisaillement instantané sur le volume. Une immersion efface la colonne. L’humidité accélère la perte de luminosité résiduelle du bois.
 
-Le shader intègre l’émission et l’absorption le long de chaque rayon jusqu’à la surface opaque. Les zones de forte émission sont concentrées sur des fronts irréguliers. Le cœur laisse entrevoir les bûches et les branches. La grille de fumée conserve ses 48 × 40 × 32 cellules. Sa hauteur passe de 5 à 9 m pour l’arbre. La densité et la chaleur des particules sont interpolées dans cette grille. Les fissures lumineuses sont ancrées au bois.
+Le shader intègre l’émission et l’absorption le long de chaque rayon jusqu’à la surface opaque. Les zones de forte émission sont concentrées sur des fronts irréguliers. Le cœur laisse entrevoir les bûches et les branches. La grille de fumée conserve ses 96 × 80 × 64 cellules. Sa hauteur passe de 5 à 9 m pour l’arbre. La densité et la chaleur des particules sont interpolées dans cette grille. Les fissures lumineuses sont ancrées au bois.
 
 Les paramètres de couleur, de mouvement et d’extinction sont artistiques. Cette approximation ne résout pas la chimie de la flamme, le rayonnement spectral ou les équations complètes de la dynamique des fluides. Les références suivantes motivent la séparation des zones lumineuses, du mouvement et des fumées.
 
@@ -219,7 +219,7 @@ cargo run --locked -p extrem_engine --bin studio -- --studies storm | \
 
 Le flux contient 580 images RGBA non compressées. Pour le contrôle visuel, remplacer `storm` par `storm-check` afin de conserver uniquement les images 70, 98, 118, 141, 174, 232, 234, 237, 265, 323, 480, 482, 485, 494 et 520 (indices à partir de zéro). Deux séries de flashs lumineux commencent à 11,6 s et 24 s.
 
-- **0 à 10 s** — Brasero, vent puis averse. De 1,60 s à 2,90 s, la coupe en fausses couleurs montre la chaleur relative du violet au blanc. Le mode volumétrique transporte chaleur, vapeur combustible et oxygène dans une grille de 18 × 26 × 18 cellules avec bord à l'ambiante. À 30 Hz, le transport suit le vent et la poussée thermique, avec diffusion entre six voisins et réaction locale. Le bois échange de la chaleur avec le gaz avec un rapport de capacités de 4 pour 1. Le rendu échantillonne la texture 3D quantifiée sur 8 bits par canal.
+- **0 à 10 s** — Brasero, vent puis averse. De 1,60 s à 2,90 s, la coupe en fausses couleurs montre la chaleur relative du violet au blanc. Le mode volumétrique transporte chaleur, vapeur combustible et oxygène dans une grille de 36 × 52 × 36 cellules avec bord à l'ambiante. À 30 Hz avec deux sous-pas, le transport suit le vent et la poussée thermique, avec diffusion entre six voisins et réaction locale. Le bois échange de la chaleur avec le gaz avec un rapport de capacités de 4 pour 1. Le rendu échantillonne la texture 3D quantifiée sur 8 bits par canal.
 - **10 à 22 s** — Impact programmé sur un olivier, départ de feu près du contact, propagation visuelle le long du tronc et gros plan sur le bois noirci. Les dégâts et la quantité de bois restante suivent le modèle global du foyer. La grille ne résout ni la pression ni la chimie détaillée. Les temps de combustion sont illustratifs.
 - **22 à 29 s** — Impact programmé sur le dallage sous la pluie. La carte représente un potentiel relatif, avec contours et intensité accrue près de la source. Les trois impulsions alimentent un réseau de 32 × 32 cellules espacées de 16 cm. Les échanges entre quatre voisins dépendent du film d'eau. Trois zones drainées sont imposées dans cette étude pour rendre les discontinuités visibles.
 
@@ -254,3 +254,21 @@ cargo run --locked -p extrem_engine --bin studio -- --studies cinema | \
 La passe GPU optionnelle de capture utilise une profondeur perspective (plans à 0,045 et 900), une ouverture simulée par un disque de 20 échantillons, de la diffusion, un vignettage et un grain discret. Le traitement utilise la couleur RGBA8 déjà rendue. La profondeur provient des surfaces opaques. La netteté des volumes lumineux et des gouttes est donc approximative. La cadence de sortie ne constitue pas une mesure de rendu en temps réel.
 
 Pour contrôler le rendu, `--studies cinema-check` restitue les images 23, 68, 98, 115, 146, 232, 234, 265, 323, 425, 464, 480, 482, 485 et 517 (indices à partir de zéro). Utiliser le même adaptateur et les mêmes versions pour une comparaison octet par octet.
+
+## Matériaux, lumière indirecte et volumes
+
+La commande ci-dessous enregistre six secondes de gros plans en plein jour, suivies du film cinéma de 29 secondes. Les flashs commencent à 17,6 s et 30 s dans ce montage. Le calcul est effectué par le moteur graphique natif. FFmpeg ne fait que l'encodage.
+
+```bash
+set -eo pipefail
+cargo build --locked -p extrem_engine --bin studio
+( target/debug/studio --studies scans && target/debug/studio --studies cinema ) | \
+  ffmpeg -f rawvideo -pix_fmt rgba -s 1280x720 -r 20 -i - \
+  -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart lumiere.mp4
+```
+
+Le plan des lames puis celui du tronc utilisent [Wood 092 et Bark 016](../crates/extrem_gpu/scans/README.md). Pour isoler la contribution indirecte, comparer `--studies scans-direct` et `--studies scans`. La caméra, le soleil, l'éclairage ambiant et les matériaux sont identiques. Les modes `scans-check` et `scans-direct-check` émettent cinq vues par plan (0, 15, 30, 45, 59).
+
+L'illumination globale diffuse est approchée dans la projection de la lumière directionnelle. Un premier échange entre surfaces est stocké à 384 × 384. La caméra et son reflet réutilisent cette carte pour un second rebond. Le calcul exige les ombres et la commande de rebond activées. Il est limité aux surfaces visibles depuis cette projection et à des voisinages locaux. Un test de profondeur au milieu de chaque trajet réduit les fuites de lumière.
+
+La combustion transporte les gaz sur 67 392 cellules. Deux sous-pas et une dérive tangentielle le long des gradients thermiques accompagnent le changement de maille. Le champ de fumée et de condensat contient 491 520 cellules. Le rendu utilise jusqu'à 144 échantillons pour la flamme, 104 pour les fumées et cinq sondes supplémentaires vers la lumière pour leur auto-ombrage. Ces limites de calcul ne constituent pas une mesure de cadence ou de précision physique.

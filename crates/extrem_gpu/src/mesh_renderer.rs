@@ -79,6 +79,7 @@ pub struct MeshRenderer {
     sun_pipeline: wgpu::RenderPipeline,
     sun_bind: wgpu::BindGroup,
     maps: crate::surface_light::Maps,
+    scans: wgpu::TextureView,
     mirror: reflection::Mirror,
     optics: pool::Optics,
     bounce: bool,
@@ -291,10 +292,12 @@ impl MeshRenderer {
                 resource: frame_uniforms.as_entire_binding(),
             }],
         });
+        let scans = crate::surface_light::scans::upload(device, context.queue())?;
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
             &pipeline,
+            (&frame_uniforms, &scans),
             None,
             None,
             false,
@@ -327,6 +330,7 @@ impl MeshRenderer {
             sun_pipeline,
             sun_bind,
             maps,
+            scans,
             mirror,
             optics,
             bounce: false,
@@ -426,7 +430,8 @@ impl MeshRenderer {
             return Err(MeshError::InvalidColor);
         }
         if let Some(data) = gas {
-            if data.len() != 18 * 26 * 18 * 4 {
+            let grid = reflection::REACTOR;
+            if data.len() != (grid.width * grid.height * grid.depth_or_array_layers * 4) as usize {
                 return Err(MeshError::Capacity);
             }
             self.context.queue().write_texture(
@@ -434,8 +439,8 @@ impl MeshRenderer {
                 data,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(72),
-                    rows_per_image: Some(26),
+                    bytes_per_row: Some(4 * grid.width),
+                    rows_per_image: Some(grid.height),
                 },
                 reflection::REACTOR,
             );
@@ -517,6 +522,7 @@ impl MeshRenderer {
             device,
             self.context.queue(),
             &self.pipeline,
+            (&self.frame_uniforms, &self.scans),
             source,
             detail,
             shadows,
@@ -630,7 +636,7 @@ impl MeshRenderer {
         Ok(())
     }
     /// One horizontal pool, accumulated surface wetness, and an optional
-    /// 48×40×32 density / heat field (interleaved RG8, X fastest).
+    /// 96×80×64 density / heat field (interleaved RG8, X fastest).
     pub fn set_environment(
         &mut self,
         reflections: bool,
@@ -1099,6 +1105,9 @@ impl MeshRenderer {
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
             });
+        }
+        if shadows && self.bounce {
+            self.maps.transport.gather(&mut encoder);
         }
         let mut encoded_draw_calls = 0;
         // The two auxiliary cameras use disjoint placeholder textures so no

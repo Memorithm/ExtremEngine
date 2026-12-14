@@ -172,20 +172,31 @@ fn macro_phase(frame: usize) -> f32 {
     -(0.19 + 0.36 * t)
 }
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
-    let cinema = matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
+    let scans = matches!(
+        arg.as_deref(),
+        Some("scans" | "scans-check" | "scans-direct" | "scans-direct-check")
+    );
+    let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
+    let cinema = scans || matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
     let storm = cinema || matches!(arg.as_deref(), Some("storm" | "storm-check"));
     let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
     let close = matches!(arg.as_deref(), Some("ice" | "ice-check"));
-    let sample = arg.as_deref() == Some("cinema-check")
-        || matches!(
-            arg.as_deref(),
-            Some("storm-check" | "check" | "ice-check" | "fire-check")
-        );
+    let sample = matches!(
+        arg.as_deref(),
+        Some("cinema-check" | "scans-check" | "scans-direct-check")
+    ) || matches!(
+        arg.as_deref(),
+        Some("storm-check" | "check" | "ice-check" | "fire-check")
+    );
     let (width, height) = if cinema || close { (1280, 720) } else { (W, H) };
     if !matches!(
         arg.as_deref(),
         None | Some(
-            "cinema"
+            "scans"
+                | "scans-check"
+                | "scans-direct"
+                | "scans-direct-check"
+                | "cinema"
                 | "cinema-check"
                 | "storm"
                 | "storm-check"
@@ -201,13 +212,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     ) {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check]"
                 .into(),
         );
     }
     let mut out = std::io::stdout().lock();
     for scene in 0..4 {
-        let ground = storm && scene == 2;
+        let ground = !scans && storm && scene == 2;
         if fire && scene > 1 && !ground {
             continue;
         }
@@ -270,6 +281,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 .clock
                 .set_minutes(18 * 60 + if cinema { 29 } else { 17 });
         }
+        if scans {
+            run.bounce = !direct;
+            run.climate.sky.fog = 0;
+            run.climate.fire = false;
+            run.climate.heat = 0.;
+            run.climate.gas = false;
+            run.climate.volumetric = false;
+            run.climate.sky.clock.set_minutes(15 * 60 + 38);
+        }
         let view = if cinema && ground {
             look(site + Vec3::new(0.92, 1.28, 5.75), site + Vec3::Y * 1.76)
         } else if cinema && !tree {
@@ -310,7 +330,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             ][scene as usize];
             look(center + offset, center)
         };
-        for frame in 0..if ground {
+        for frame in 0..if scans {
+            60
+        } else if ground {
             140
         } else if tree {
             240
@@ -336,7 +358,10 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             };
             let run = app.session.as_mut().unwrap();
             run.climate.wind = wind;
-            if storm && (tree || ground) {
+            if scans {
+                run.climate.wind = 1;
+                run.climate.rain = 0;
+            } else if storm && (tree || ground) {
                 run.climate.wind = if tree { 2 } else { 4 };
                 run.climate.rain = if ground {
                     3
@@ -380,7 +405,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.drains();
                 }
             }
-            let keyframes = if cinema {
+            let keyframes = if scans {
+                [0, 15, 30, 45, 59]
+            } else if cinema {
                 if ground {
                     [24, 40, 42, 45, 77]
                 } else if tree {
@@ -407,7 +434,20 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             app.update_view(width, height, &Input::default(), 0.)?;
             let run = app.session.as_mut().unwrap();
             let w = app.engine.world_mut();
-            let shot = if cinema && !ground && !tree {
+            let mut macro_focus = 1.;
+            let shot = if scans {
+                let u = frame as f32 / 59.;
+                let (eye, aim) = if tree {
+                    let (base, _) = run.climate.tree.ok_or("olive absent")?;
+                    let aim = base + Vec3::new(0.095, 0.52 + 0.29 * u, 0.07);
+                    (aim + Vec3::new(0.34 - 0.47 * u, 0.06, 0.55), aim)
+                } else {
+                    let aim = Vec3::new(-1.73 + u * 0.49, 0.96, 5.63 - 0.22 * u);
+                    (aim + Vec3::new(0.32, 0.28, 0.56), aim)
+                };
+                macro_focus = (eye - aim).length();
+                look(eye, aim)
+            } else if cinema && !ground && !tree {
                 let t = time / 10.;
                 let pit = run.climate.hearth;
                 look(
@@ -429,7 +469,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let scar = hit.as_ref().and_then(|strike| strike.pose(w, time));
             let gpu = app.engine.renderer_mut().gpu_mut();
             if cinema {
-                let focus = if tree {
+                let focus = if scans {
+                    macro_focus
+                } else if tree {
                     let (base, h) = run.climate.tree.ok_or("olive absent")?;
                     (shot.translation - (base + Vec3::Y * (h * 0.35))).length()
                 } else if ground {
@@ -439,7 +481,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 };
                 gpu.set_capture_lens(
                     focus,
-                    if tree {
+                    if scans {
+                        3.4
+                    } else if tree {
                         13.
                     } else if ground {
                         14.

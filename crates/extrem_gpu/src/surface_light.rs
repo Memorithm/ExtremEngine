@@ -1,6 +1,10 @@
 //! Opt-in GGX materials and orthographic shadow projection.
 use crate::{MeshDraw, MeshError, TextureColorSpace, TextureData};
 use std::sync::Arc;
+#[path = "radiosity.rs"]
+mod radiosity;
+#[path = "scans.rs"]
+pub(crate) mod scans;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -102,6 +106,7 @@ pub(crate) fn projection(
 }
 
 pub(crate) struct Maps {
+    pub transport: radiosity::Transport,
     pub group: wgpu::BindGroup,
     pub depth: wgpu::TextureView,
     pub flux: wgpu::TextureView,
@@ -115,6 +120,7 @@ impl Maps {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipeline: &wgpu::RenderPipeline,
+        inputs: (&wgpu::Buffer, &wgpu::TextureView),
         source: Option<Arc<TextureData>>,
         detail: Option<Arc<TextureData>>,
         shadows: bool,
@@ -223,6 +229,7 @@ impl Maps {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
@@ -241,10 +248,19 @@ impl Maps {
             view_formats: &[],
         });
         let water_view = water.create_view(&Default::default());
+        let transport = radiosity::Transport::new(device, inputs.0, &depth, &flux, side);
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Surface maps"),
             layout: &pipeline.get_bind_group_layout(1),
             entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(inputs.1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&transport.view),
+                },
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&flux),
@@ -272,6 +288,7 @@ impl Maps {
             ],
         });
         Self {
+            transport,
             depth,
             flux,
             detail,

@@ -367,7 +367,7 @@ mod tests {
 }
 
 /// Reconstruct a local optical field from moving thermal parcels. The origin
-/// is at the centre of the base. Cells are cubic with an edge of 0.125 m.
+/// is at the centre of the base. Cells are cubic with an edge of 0.0625 m.
 /// Components store optical density and density-weighted excess heat.
 pub struct Plume {
     cells: Vec<[f32; 2]>,
@@ -375,7 +375,7 @@ pub struct Plume {
 impl Default for Plume {
     fn default() -> Self {
         Self {
-            cells: vec![[0.; 2]; 48 * 40 * 32],
+            cells: vec![[0.; 2]; 96 * 80 * 64],
         }
     }
 }
@@ -392,23 +392,23 @@ impl Plume {
         {
             return;
         }
-        let center = local * 8. + Vec3::new(23.5, -0.5, 15.5);
-        let r = radius * 8.;
+        let center = local * 16. + Vec3::new(47.5, -0.5, 31.5);
+        let r = radius * 16.;
         let inv = 1. / (r * r);
         let range = |c: f32, n: usize| {
             ((c - r).ceil() as usize).min(n)..((c + r + 1.).floor() as usize).min(n)
         };
-        for z in range(center.z, 32) {
+        for z in range(center.z, 64) {
             let dz = (z as f32 - center.z).powi(2);
-            for y in range(center.y, 40) {
+            for y in range(center.y, 80) {
                 let dy = dz + (y as f32 - center.y).powi(2);
-                for x in range(center.x, 48) {
+                for x in range(center.x, 96) {
                     let w = 1. - (dy + (x as f32 - center.x).powi(2)) * inv;
                     if w <= 0. {
                         continue;
                     }
                     let a = w * w * amount;
-                    let cell = &mut self.cells[(z * 40 + y) * 48 + x];
+                    let cell = &mut self.cells[(z * 80 + y) * 96 + x];
                     cell[0] += a;
                     cell[1] += heat * a;
                 }
@@ -443,15 +443,15 @@ mod plume_tests {
         field.deposit(Vec3::X * 100., 0.4, 1., 1.);
         field.encode(&mut out);
         assert!(out.is_empty());
-        let p = Vec3::new(0.0625, 1.0625, 0.0625);
+        let p = Vec3::new(0.03125, 1.03125, 0.03125);
         field.deposit(p, 0.4, 1., 0.25);
         field.deposit(p, 0.4, 1., 0.75);
         field.encode(&mut out);
-        let i = 2 * ((16 * 40 + 8) * 48 + 24);
-        assert_eq!(out.len(), 48 * 40 * 32 * 2);
+        let i = 2 * ((32 * 80 + 16) * 96 + 48);
+        assert_eq!(out.len(), 96 * 80 * 64 * 2);
         assert_eq!(&out[i..i + 2], &[170, 85]);
         assert_eq!(out[i - 2], out[i + 2]);
-        assert_eq!(out[i - 2], out[i + 2 * 48]);
+        assert_eq!(out[i - 2], out[i + 2 * 96]);
         field.clear();
         field.encode(&mut out);
         assert!(out.is_empty());
