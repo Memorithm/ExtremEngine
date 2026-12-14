@@ -1,5 +1,9 @@
 // Opaque vertex-color material with one directional Blinn-Phong light.
 // Specular intensity 0 or shininess 0 reproduces the prior Lambert path.
+struct Mark {
+    origin:vec4f, // centre + radius
+    response:vec4f, // intensity, type, reserved
+}
 struct FrameUniforms {
     view_projection: mat4x4<f32>,
     light_direction_intensity: vec4<f32>,
@@ -20,6 +24,8 @@ struct FrameUniforms {
     season:vec4f, // season, soil moisture, snow, drought
     lunar:vec4f, // direction, phase index
     optics:vec4f, // celestial glints, stars, reserved
+    history:vec4u,
+    marks:array<Mark,48>,
 };
 
 @group(0) @binding(0) var<uniform> frame: FrameUniforms;
@@ -230,29 +236,108 @@ fn noise2(p:vec2f) -> f32 {
     return fract((b.x+b.y)*b.z);
 }
 
-// Pattern coordinates stay attached to the object when it moves or turns.
-fn pattern(uv:vec2f, mode:f32) -> vec3f {
-    if mode < 0.5 { return vec3f(1.0); }
-    if mode < 1.5 {
-        let q = uv * vec2f(4.0,1.0);
-        let plank = floor(q.x);
-        let phase = q.x * 17.0 + 1.6 * sin(q.y*3.0+plank) + sin(q.y*6.0);
-        let grain = 0.78 + 0.11*sin(phase) + 0.09*sin(phase*1.95);
-        return vec3f(grain*(0.78+0.3*noise2(vec2f(plank,2.0)))*mix(0.44,1.0,smoothstep(0.0,0.043,fract(q.x))));
+struct FinishSample {
+    tint:vec3f,
+    slope:vec2f,
+    rough_delta:f32,
+}
+
+// Centred value noise with analytical slopes in lattice coordinates.
+// Attenuate each octave separately once its cells are smaller than a pixel.
+fn relief(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
+    let span=footprint*rate;
+    let weight=1.0-smoothstep(0.33,1.0,max(span.x,span.y));
+    if weight==0.0 {return vec3f(0);}
+    let p=uv*rate;
+    let a=floor(p);
+    let f=fract(p);
+    let t=f*f*(3.0-2.0*f);
+    let dt=6.0*f*(1.0-f);
+    let h00=noise2(a);
+    let h10=noise2(a+vec2f(1,0));
+    let h01=noise2(a+vec2f(0,1));
+    let h11=noise2(a+vec2f(1));
+    let lo=mix(h00,h10,t.x);
+    let hi=mix(h01,h11,t.x);
+    let grad=vec2f(mix(h10-h00,h11-h01,t.y),hi-lo)*dt;
+    return vec3f(mix(lo,hi,t.y)-0.5,grad)*weight;
+}
+
+// Coordinates and knot seeds are object-local. The same fibres and pores
+// influence colour, micro-normal and roughness, including in the mirror.
+fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSample{
+    if mode==0.0 {
+        if metal<0.55 {return FinishSample(vec3f(1),vec2f(0),0.0);}
+        let polish=relief(uv,footprint,vec2f(7,2));
+        let brush=relief(uv,footprint,vec2f(76,3));
+        let fine=relief(uv,footprint,vec2f(215,9));
+        let line=brush.x*0.28+fine.x*0.19;
+        let sheen=1.0+line+polish.x*0.17;
+        let slope=vec2f(0.034*brush.y+0.023*fine.y,0.004*brush.z);
+        return FinishSample(vec3f(sheen),slope,0.08*polish.x-0.31*line);
     }
-    if mode < 2.5 {
-        let dist = abs(fract(uv)-vec2f(0.5));
-        let grout = smoothstep(0.473,0.5,max(dist.x,dist.y));
-        return vec3f(mix(0.85+0.14*noise2(floor(uv)),0.34,grout));
+    if mode==1.0 {
+        // Longitudinal fibres curl around an occasional elliptical knot.
+        let q=uv.x*4.0+0.5;
+        let plank=floor(q);
+        let seed=noise2(vec2f(plank,5.3));
+        let along=uv.y*0.57+seed;
+        let knot_id=vec2f(plank,floor(along));
+        let delta=vec2f(fract(q)-0.3-0.4*noise2(knot_id),
+                        (fract(along)-0.5)*3.6);
+        let radius=length(delta);
+        let knot=(1.0-smoothstep(0.0,0.27,radius))*smoothstep(0.57,0.92,noise2(knot_id+0.9));
+        let bend=relief(uv,footprint,vec2f(3.4,1.5));
+        let fibre_uv=uv+vec2f(0.029*bend.x+0.19*knot*delta.x,0.0);
+        let fibres=relief(fibre_uv,footprint,vec2f(117,5));
+        let phase=fibre_uv.x*113.0+seed*22.0+sin(4.0*uv.y+seed*6.0);
+        let weight=1.0-smoothstep(0.010,0.031,footprint.x);
+        let rings=(sin(phase)+0.4*sin(phase*2.0))*weight;
+        let joint=smoothstep(0.466,0.5,abs(fract(q)-0.5))*weight;
+        let value=(0.79+0.23*seed+0.16*bend.x+0.37*fibres.x+0.096*rings)
+                  *(1.0-0.49*knot*weight)*(1.0-0.76*joint);
+        let slope=vec2f(0.051*fibres.y+0.03*cos(phase)*weight,0.007*fibres.z);
+        return FinishSample(vec3f(1.0,0.94+0.1*seed,0.86+0.2*seed)*value,
+                            slope,0.086*fibres.x+0.12*joint+0.07*knot);
     }
-    if mode < 3.5 {
-        return vec3f(0.72+0.2*noise2(floor(uv*22.0))+0.08*noise2(floor(uv*4.0)));
+    if mode==2.0 {
+        let slab=noise2(floor(uv));
+        let clouds=relief(uv,footprint,vec2f(3.7));
+        let sand=relief(uv,footprint,vec2f(32));
+        let grit=relief(uv,footprint,vec2f(134));
+        let pores=smoothstep(0.19,0.48,grit.x+0.27*sand.x);
+        let edge=fract(uv)-0.5;
+        let width=clamp(0.5*footprint,vec2f(0.002),vec2f(0.025));
+        let fade=1.0-smoothstep(vec2f(0.014),vec2f(0.07),footprint);
+        let mortar=smoothstep(vec2f(0.485)-width,vec2f(0.492)+width,abs(edge))*fade;
+        let joint=max(mortar.x,mortar.y);
+        let bevel=smoothstep(vec2f(0.466),vec2f(0.487),abs(edge))*fade*(1.0-mortar);
+        let slope=sign(edge)*bevel*0.18-sand.yz*0.024+grit.yz*(0.029+0.075*pores);
+        let value=0.82+0.16*slab+0.13*clouds.x+0.19*sand.x+0.22*grit.x-0.34*pores;
+        return FinishSample(vec3f(mix(value,0.26+0.17*sand.x,joint)),slope,
+                            0.08*clouds.x+0.07*grit.x+0.1*pores+0.11*joint);
     }
-    if mode < 4.5 {
-        let wave = sin(uv.x*10.0+sin(uv.y*8.0))+cos(uv.y*12.0+cos(uv.x*6.0));
-        return vec3f(0.78 + 0.14*wave + 0.3*smoothstep(1.6,2.0,wave));
+    if mode==3.0 {
+        let bed=relief(uv,footprint,vec2f(1.6));
+        let grains=relief(uv,footprint,vec2f(18));
+        let grit=relief(uv,footprint,vec2f(92));
+        // Grass and earth share the legacy Stone slot. Keep green tints
+        // free of the wind-shaped sand profile.
+        let mineral=1.0-smoothstep(0.01,0.10,color.g-color.r);
+        let dry=select(0.42,1.0-frame.season.y,frame.solar.w>0.0)*mineral;
+        let phase=dot(uv,vec2f(8.0,31.0))+4.0*bed.x+0.4*grains.x;
+        let ripple=dry*(1.0-smoothstep(0.026,0.10,footprint.y));
+        let ridge=sin(phase)*ripple;
+        let value=0.85+0.29*bed.x+0.31*grains.x+0.42*grit.x+0.085*ridge;
+        let tint=mix(vec3f(1),vec3f(1.37,1.07,0.72),dry);
+        let slope=-0.093*grains.yz-0.072*grit.yz-vec2f(0.031,0.12)*cos(phase)*ripple;
+        return FinishSample(tint*value,slope,0.08*grains.x+0.052*dry);
     }
-    return textureSampleLevel(albedo_map,albedo_sampler,uv,0.0).rgb;
+    if mode==4.0 {
+        let wave=sin(uv.x*10.0+sin(uv.y*8.0))+cos(uv.y*12.0+cos(uv.x*6.0));
+        return FinishSample(vec3f(0.78+0.14*wave+0.3*smoothstep(1.6,2.0,wave)),vec2f(0),0.0);
+    }
+    return FinishSample(textureSampleLevel(albedo_map,albedo_sampler,uv,0.0).rgb,vec2f(0),0.0);
 }
 
 fn safe_unit(v:vec3f)->vec3f{
@@ -422,15 +507,84 @@ fn fire_light(p:vec3f,n:vec3f)->vec3f {
     return vec3f(1.0,0.285,0.041)*frame.flame.w*(0.16+max(0.0,dot(n,safe_unit(delta))))/(0.18+d);
 }
 
+// A sheared volume in hearth space. The opaque hit clips the integration,
+// including in the reflected camera, so no billboard faces the observer.
+fn flame_volume(point:vec3f,background:vec4f)->vec4f{
+    let heat=frame.flame.w;
+    if heat<0.035 || frame.options.z==0.0 {return background;}
+    let eye=frame.camera_position_specular.xyz;
+    let ray=point-eye;
+    let axis=safe_unit(ray);
+    let local=eye-frame.flame.xyz;
+    let wind=flow(frame.flame.xyz);
+    let tilt=wind*(0.105/(1.0+0.105*length(wind)));
+    let size=sqrt(heat);
+    let scale=vec3f(0.55+0.45*size,0.12+0.99*size,0.55+0.45*size);
+    let lean=vec3f(tilt.x,0,tilt.y);
+    let start=(local-lean*local.y)/scale;
+    let dir=(axis-lean*axis.y)/scale;
+    let inv=vec3f(1.0)/select(dir,vec3f(0.000001),abs(dir)<vec3f(0.000001));
+    let a=(vec3f(-0.445,0,-0.445)-start)*inv;
+    let b=(vec3f(0.445,1.08,0.445)-start)*inv;
+    let lo=min(a,b);
+    let hi=max(a,b);
+    let near=max(0.0,max(lo.x,max(lo.y,lo.z)));
+    let far=min(length(ray),min(hi.x,min(hi.y,hi.z)));
+    if far<=near {return background;}
+    let steps=clamp(ceil((far-near)*33.0),2.0,32.0);
+    let ds=(far-near)/steps;
+    let t=frame.weather.x;
+    var trans=1.0;
+    var light=vec3f(0);
+    for(var i=0u;i<u32(steps);i++){
+        let at=start+dir*(near+(f32(i)+0.5)*ds);
+        let h=at.y;
+        let radial=length(at.xz);
+        if radial>0.435 {continue;}
+        // Two moving projections warp the column. Finer streaks travel
+        // upwards through it, breaking the luminous shell into tongues.
+        let rise=3.3*h-3.1*t;
+        let curl=vec2f(smooth_noise(vec2f(4.6*at.z+0.4*t,rise+at.x)),
+                        smooth_noise(vec2f(4.2*at.x-0.7*t,rise+at.z+8.0)))-0.5;
+        let p=at.xz+curl*(0.066+0.28*h);
+        let coarse=smooth_noise(vec2f(9.0*p.x+3.1*p.y,rise*1.35-4.2*p.y));
+        let fine=smooth_noise(vec2f(19.0*p.y-10.0*p.x,8.0*p.x+2.6*rise));
+        let filament=smooth_noise(vec2f(27.0*p.x-4.1*p.y+2.3*coarse,4.2*rise+1.6*fine));
+        // The base stays connected. Higher up, two curling lobes separate
+        // and the small-scale flow tears fine ribbons off their edges.
+        let fork=min(length(p-vec2f(0.107,0.038)),length(p+vec2f(0.098,0.021)));
+        let width=mix(length(p),fork+0.026,smoothstep(0.12,0.61,h));
+        let plume=0.59*coarse+0.41*fine;
+        let edge=max(0.205-length(p)-1.1*h,0.295-0.334*h-width
+                     +(plume-0.5)*(0.21+0.21*h)+(filament-0.5)*(0.043+0.083*h));
+        let fade=(1.0-smoothstep(0.32,0.43,radial))*(1.0-smoothstep(0.86,1.08,h));
+        let density=smoothstep(-0.014,0.021,edge)*fade;
+        if density<0.001 {continue;}
+        let coal=1.0-smoothstep(0.0,0.18,h);
+        let core=clamp(0.14+3.9*edge-0.28*h+0.42*(fine-0.5)
+                       +0.22*(filament-0.5)+0.17*coal,0.0,1.0);
+        let amber=mix(vec3f(1.85,0.069,0.001),vec3f(2.8,0.68,0.018),smoothstep(0.0,0.45,core));
+        let emission=mix(amber,vec3f(3.3,1.84,0.47),smoothstep(0.31,0.95,core));
+        let absorb=1.0-exp(-density*ds*7.4);
+        light+=trans*absorb*emission*(0.4+0.72*heat);
+        trans*=1.0-absorb;
+        if trans<0.012 {break;}
+    }
+    if trans==1.0 {return background;}
+    var base=background.rgb;
+    if frame.options.y==0.0 {base=pow(base,vec3f(2.2));}
+    return output_rgb(base*trans+light);
+}
+
 // Composite just the portion of the optical field in front of this fragment.
 // The two channels are reconstructed from the same moving gas parcels.
-fn smoke_layer(point:vec3f,background:vec4f)->vec4f{
+fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
     if frame.landscape.w==2.0 && frame.options.w==0.0{
         let d=distance(point,frame.camera_position_specular.xyz);
         let murk=frame.volume.y;
         let extinction=vec3f(0.73,0.22,0.135)+murk*vec3f(0.9,0.71,0.68);
         let trans=exp(-d*extinction);
-        var base=background.rgb;
+        var base=surface.rgb;
         if frame.options.y==0.0{base=pow(base,vec3f(2.2));}
         let t=frame.weather.x;
         let q=(point.xz+point.y*vec2f(0.73,0.45))*10.0;
@@ -439,6 +593,7 @@ fn smoke_layer(point:vec3f,background:vec4f)->vec4f{
         let scatter=mix(vec3f(0.016,0.23,0.27),vec3f(0.08,0.19,0.12),murk);
         return output_rgb(base*trans*(0.79+bands)+scatter*daylight()*(vec3f(1)-trans));
     }
+    let background=flame_volume(point,surface);
     if frame.volume.x==0.0 {return background;}
     let extent=vec3f(6,5,4);
     let eye=frame.camera_position_specular.xyz;
@@ -465,13 +620,15 @@ fn smoke_layer(point:vec3f,background:vec4f)->vec4f{
         if f.x<0.003 {continue;}
         let edge=min(sample_pos,vec3f(1)-sample_pos);
         let fade=smoothstep(0.0,0.10,min(edge.x,min(edge.z,1.0-sample_pos.y)));
-        let density=f.x*fade;
+        let uv=vec2f(at.x+0.7*at.z,at.y-1.3*frame.weather.x);
+        let curl=smooth_noise(uv*5.2);
+        let density=f.x*fade*(0.38+curl*0.98);
         let absorb=1.0-exp(-density*ds*3.2);
         let sun_depth=textureSampleLevel(plume,edge_sampler,sample_pos+sun*0.28/extent,0.0).r;
         let lit=exp(-2.2*sun_depth);
         let hot=f.y/f.x;
         let glow=vec3f(1.0,0.28,0.044)*frame.flame.w*pow(hot,3.0)/(0.52+at.y*at.y);
-        let smoke=mix(vec3f(0.036,0.045,0.058),vec3f(0.31,0.34,0.38),lit*0.73)+glow;
+        let smoke=mix(vec3f(0.036,0.045,0.058),vec3f(0.31,0.34,0.38),lit*0.73)*daylight()+glow;
         light+=smoke*trans*absorb;
         trans*=1.0-absorb;
         if trans<0.018{break;}
@@ -680,7 +837,66 @@ fn rain_at(world:vec3f)->vec3f {
     return vec3f(1.0-exp(-3.2*here.b),wave*0.31);
 }
 
-fn shade_surface(input:VertexOutput) -> vec4f {
+// A point belongs to a mark only at the receiver elevation. Scorch marks
+// can extend down to the adjacent floor. Disturb both colour and microsurface.
+struct Weathering{
+    tint:vec3f,
+    slope:vec2f,
+    rough:f32,
+}
+fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{
+    var out=Weathering(tint,vec2f(0),roughness);
+    if n.y<0.44 {return out;}
+    for(var i=0u;i<frame.history.x;i++){
+        let m=frame.marks[i];
+        let delta=p-m.origin.xyz;
+        let kind=m.response.y;
+        let soot=kind==3.0;
+        if abs(delta.y)>select(0.018,0.42,soot) || (soot && delta.y>0.02){continue;}
+        let q=delta.xz/m.origin.w;
+        let d2=dot(q,q);
+        if d2>=1.0 {continue;}
+        let grit=smooth_noise(p.xz*53.0);
+        let edge=0.76+0.38*smooth_noise(q*6.8);
+        let r=sqrt(d2)/edge;
+        let amount=m.response.x*(1.0-smoothstep(0.52,0.98,r));
+        let axis=q/max(0.05,length(q));
+        if kind==0.0 {
+            let fibre=sin(74.0*q.y+9.0*q.x+grit*6.0);
+            let scratch=amount*(0.39+0.61*smoothstep(-0.02,0.72,fibre));
+            out.tint=mix(out.tint,vec3f(0.58,0.36,0.16),scratch);
+            out.rough=mix(out.rough,0.96,scratch);
+            out.slope+=vec2f(0.12,0.36)*scratch*fibre;
+        }else if kind==1.0{
+            let rim=exp(-92.0*(r-0.64)*(r-0.64));
+            out.tint*=1.0-amount*0.68+0.38*m.response.x*rim;
+            out.slope-=axis*(0.63*amount-0.36*rim*m.response.x);
+            out.rough=mix(out.rough,0.89,amount);
+        }else if kind==2.0{
+            let a=atan2(q.y,q.x+0.00001);
+            let rays=abs(sin(a*5.0+2.7*smooth_noise(q*5.0)+0.32*grit))*r;
+            let cracks=1.0-smoothstep(0.016,0.067,rays);
+            let chips=smoothstep(0.27,0.76,grit)*(1.0-smoothstep(0.21,0.68,r));
+            out.tint=mix(out.tint,vec3f(0.024,0.019,0.017),min(1.0,amount*(cracks+chips)));
+            out.rough=mix(out.rough,0.98,amount);
+            out.slope+=axis*amount*(chips-cracks)*0.43;
+        }else if soot {
+            let scorch=amount*(0.71+0.29*grit);
+            let charred=mix(vec3f(0.014,0.009,0.007),vec3f(0.16,0.047,0.013),r);
+            out.tint=mix(out.tint,charred,scorch*select(0.74,1.0,mode==1.0));
+            out.rough=mix(out.rough,0.95,scorch);
+        }else if kind==4.0{
+            out.tint*=1.0-0.41*amount;
+            out.rough=mix(out.rough,0.13,amount);
+        }else{
+            out.tint=mix(out.tint,vec3f(0.64,0.39,0.15)*(0.72+grit*0.48),amount);
+            out.rough=mix(out.rough,0.97,amount);
+        }
+    }
+    return out;
+}
+
+fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     var n=safe_unit(input.world_normal);
     let l=safe_unit(frame.light_direction_intensity.xyz);
     let v=safe_unit(frame.camera_position_specular.xyz-input.world_position);
@@ -688,10 +904,25 @@ fn shade_surface(input:VertexOutput) -> vec4f {
     let mode=input.surface.w;
     let w=abs(input.local_normal);
     var uv=p.xy;
+    var footprint=span.xy;
     var tangent=input.basis_x;
     var bitangent=input.basis_y;
-    if w.y>=max(w.x,w.z){uv=p.xz;bitangent=input.basis_z;}
-    else if w.x>w.z{uv=p.zy;tangent=input.basis_z;}
+    if w.y>=max(w.x,w.z){
+        if mode==1.0 {
+            uv=p.zx;
+            footprint=span.zx;
+            tangent=input.basis_z;
+            bitangent=input.basis_x;
+        }else{
+            uv=p.xz;
+            footprint=span.xz;
+            bitangent=input.basis_z;
+        }
+    }else if w.x>w.z{
+        uv=p.zy;
+        footprint=span.zy;
+        tangent=input.basis_z;
+    }
     if mode==8.0 {
         // Thin two-sided leaves transmit warm backlight. The trunk uses
         // darker, less green vertex colours and receives little transmission.
@@ -706,20 +937,13 @@ fn shade_surface(input:VertexOutput) -> vec4f {
         let lit=leaf*(frame.light_color_ambient.w*0.84+sun*(diffuse*0.40+edge*vec3f(0.67,0.48,0.12)));
         return output_rgb(lit+input.color.rgb*fire_light(input.world_position,n));
     }
-    var micro=input.surface.y;
-    var slope=vec2f(0);
+    let finish=pattern(uv,footprint,mode,input.surface.z,input.color.rgb);
+    var micro=clamp(input.surface.y+finish.rough_delta,0.08,1.0);
+    var slope=finish.slope;
     if mode==5.0 && frame.landscape.z>0.0{
         let detail=textureSampleLevel(detail_map,albedo_sampler,uv,0.0).rgb;
         slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
         micro=clamp(micro*detail.b,0.08,1.0);
-    }else if mode==1.0{
-        let grain=uv.x*145.0+2.1*sin(uv.y*8.0);
-        slope=vec2f(0.055*cos(grain)+0.017*sin(3.0*grain),0.008*cos(uv.y*38.0));
-        micro=clamp(micro+0.07*sin(grain),0.08,1.0);
-    }else if mode==2.0{
-        let seam=fract(uv)-0.5;
-        let bevel=smoothstep(vec2f(0.445),vec2f(0.485),abs(seam));
-        slope=sign(seam)*bevel*0.16;
     }
     if dot(slope,slope)>0.0 {
         let u=safe_unit(tangent-n*dot(n,tangent));
@@ -738,6 +962,16 @@ fn shade_surface(input:VertexOutput) -> vec4f {
         film=wet*smoothstep(0.38,0.69,streak+wet*0.13);
     }
     n=safe_unit(n+vec3f(rain.y,0,rain.z)*film);
+    var base = input.color.rgb*finish.tint;
+    if mode==1.0 || mode==3.0 {
+        base*=mix(vec3f(1),vec3f(0.73,0.66,0.58),wet);
+    }
+    if frame.history.x>0u {
+        let worn=weathering(input.world_position,n,micro,base,mode);
+        base=worn.tint;
+        micro=worn.rough;
+        n=safe_unit(n+vec3f(worn.slope.x,0,worn.slope.y));
+    }
     let h = safe_unit(l+v);
     let nv = clamp(dot(n,v),0.0001,1.0);
     let nl = clamp(dot(n,l),0.0,1.0);
@@ -745,7 +979,6 @@ fn shade_surface(input:VertexOutput) -> vec4f {
     let vh = clamp(dot(v,h),0.0,1.0);
     let rough = mix(micro,max(0.085,micro*0.24),wet);
     let metal = input.surface.z;
-    var base = input.color.rgb*pattern(uv,mode);
     if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
         let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
         if all(cell>=vec2i(0)) && all(cell<vec2i(textureDimensions(rain_film))) {
@@ -791,17 +1024,19 @@ fn shade_surface(input:VertexOutput) -> vec4f {
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    // Take derivatives in uniform control flow, ahead of any discard.
+    let span=fwidth(input.local)*input.surface.x;
     if frame.options.w<0.0 {
         if input.surface.w==6.0 || input.surface.w==7.0 { discard; }
         let uv=water_uv(pool_uv(input.world_position.xz));
         let height=textureSampleLevel(water_map,albedo_sampler,uv,0.0).x;
         if input.world_position.y>frame.weather.w+(height*255.0-128.0)/1200.0 { discard; }
-        if input.surface.y>0.0 {return shade_surface(input);}
+        if input.surface.y>0.0 {return shade_surface(input,span);}
     }
     if frame.options.w>0.0 && (input.surface.w==6.0 || input.world_position.y<=frame.weather.w+0.0001){discard;}
     if input.surface.w==7.0 {return through_gas(input.world_position,output_rgb(sky_color(safe_unit(input.world_position-frame.camera_position_specular.xyz))));}
     if input.surface.w==6.0 {return through_gas(input.world_position,shade_pool(input));}
-    if input.surface.y > 0.0 {return through_gas(input.world_position,shade_surface(input));}
+    if input.surface.y > 0.0 {return through_gas(input.world_position,shade_surface(input,span));}
     let normal = normalize(input.world_normal);
     let direction_to_light = normalize(frame.light_direction_intensity.xyz);
     let diffuse = max(dot(normal, direction_to_light), 0.0) * frame.light_direction_intensity.w;

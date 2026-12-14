@@ -169,6 +169,28 @@ pub(super) fn moon_checks(path: &str) -> Result<()> {
     assert!(app.ui.hit(Vec3::new(198., 135., 0.)).is_none());
     let full = pixels(&mut app)?;
     save(path, "moon", &full)?;
+    let heat = app.session.as_ref().unwrap().climate.heat;
+    app.session.as_mut().unwrap().climate.heat = 0.;
+    let cold = pixels(&mut app)?;
+    save(path, "cold", &cold)?;
+    let flames = full
+        .chunks_exact(4)
+        .zip(cold.chunks_exact(4))
+        .enumerate()
+        .filter(|(i, (hot, off))| {
+            let x = i % WIDTH as usize;
+            let y = i / WIDTH as usize;
+            (270..500).contains(&x)
+                && (355..545).contains(&y)
+                && hot[0].saturating_sub(off[0]) > 70
+                && hot[0] > 175
+        })
+        .count();
+    println!("Studio 12: {flames} hot pixels at the hearth");
+    assert!(flames > 800);
+    app.session.as_mut().unwrap().climate.heat = heat;
+    assert!(pixels(&mut app)? == full);
+
     for (name, c, undo) in [
         ("matte", C::Glints, C::Glints),
         ("starless", C::Stars, C::Stars),
@@ -241,6 +263,122 @@ pub(super) fn moon_reel() -> Result<()> {
             _ => {}
         }
         app.advance(WIDTH, HEIGHT, &Input::default(), 1. / 24.)?;
+        pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
+    }
+    Ok(())
+}
+
+fn yard() -> Result<App> {
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Workshop)?;
+    let mut input = Input::default();
+    input.keys.press(KeyCode::F5);
+    app.advance(WIDTH, HEIGHT, &input, 0.)?;
+    assert!(app.session.is_some());
+    Ok(app)
+}
+
+fn simulate(app: &mut App, steps: usize) {
+    let run = app.session.as_mut().unwrap();
+    let input = Input::default();
+    for _ in 0..steps {
+        run.update(
+            app.engine.world_mut(),
+            &input,
+            extrem_physics::environment::STEP,
+            false,
+        );
+    }
+}
+
+pub(super) fn yard_checks(path: &str) -> Result<()> {
+    let mut app = yard()?;
+    assert_eq!(app.ui.hit(Vec3::new(78., 870., 0.)), Some(Action::Again));
+    photo(&mut app)?;
+    simulate(&mut app, 104);
+    let impact = pixels(&mut app)?;
+    save(path, "impact", &impact)?;
+    let run = app.session.as_ref().unwrap();
+    println!(
+        "Studio 12 at tick {}: {} landings, {} entries, {} marks, {} airborne",
+        run.tick,
+        run.impacts.landed,
+        run.impacts.water,
+        run.impacts.marks.len(),
+        run.airborne.count()
+    );
+    assert!(run.impacts.water >= 2 && run.impacts.landed >= 3);
+    simulate(&mut app, 204);
+    let wind = pixels(&mut app)?;
+    save(path, "sand", &wind)?;
+    let compare = |a: &[u8], b: &[u8]| {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 6))
+            .count()
+    };
+    app.session.as_mut().unwrap().airborne.show_wind = false;
+    let still = pixels(&mut app)?;
+    save(path, "wear", &still)?;
+    app.session.as_mut().unwrap().airborne.show_wear = false;
+    let bare = pixels(&mut app)?;
+    save(path, "clean", &bare)?;
+    let dust = compare(&wind, &still);
+    let scars = compare(&still, &bare);
+    println!("Studio 12: windborne particles {dust} pixels, surface history {scars} pixels");
+    assert!(dust > 300 && scars > 150);
+    let run = app.session.as_mut().unwrap();
+    run.airborne.show_wind = true;
+    run.airborne.show_wear = true;
+    assert!(pixels(&mut app)? == wind);
+    photo(&mut app)?;
+    save(path, "atelier", &pixels(&mut app)?)?;
+    let mut click = Input::default();
+    click.mouse.move_to(78., 870.);
+    click.mouse_buttons.press(MouseButton::Left);
+    app.advance(WIDTH, HEIGHT, &click, 0.)?;
+    simulate(&mut app, 110);
+    let run = app.session.as_mut().unwrap();
+    assert!(run.impacts.water >= 4 && run.impacts.landed >= 6);
+    run.climate.rain = 3;
+    simulate(&mut app, 410);
+    assert_eq!(app.session.as_ref().unwrap().airborne.count(), 0);
+    save(path, "wet", &pixels(&mut app)?)?;
+    Ok(())
+}
+
+pub(super) fn yard_reel() -> Result<()> {
+    use std::io::Write;
+    let mut pipe = std::io::stdout().lock();
+    let mut app = yard()?;
+    photo(&mut app)?;
+    for i in 0..192 {
+        if i == 56 {
+            app.session
+                .as_mut()
+                .unwrap()
+                .drop_again(app.engine.world_mut());
+        }
+        if i == 128 {
+            app = bay()?;
+            photo(&mut app)?;
+        }
+        let mut input = Input::default();
+        if (52..105).contains(&i) {
+            input.mouse_buttons.press(MouseButton::Right);
+            input.mouse.delta = (0.45, 0.51);
+            input.mouse.wheel = 0.082;
+        }
+        if i >= 128 {
+            input.mouse_buttons.press(MouseButton::Right);
+            input.mouse.delta = (-0.7, 0.17);
+            input.mouse.wheel = 0.034;
+        }
+        let dt = if (12..36).contains(&i) || (68..98).contains(&i) {
+            1. / 60.
+        } else {
+            1. / 24.
+        };
+        app.advance(WIDTH, HEIGHT, &input, dt)?;
         pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
     }
     Ok(())

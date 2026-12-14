@@ -48,7 +48,7 @@ struct Puff {
 }
 // The interval is closed at both ends to catch a crossing on the very
 // first integration step. The first intersecting surface is the highest.
-fn rain_surface(cover: &[Bounds], p: Vec3, last: f32) -> f32 {
+pub(super) fn rain_surface(cover: &[Bounds], p: Vec3, last: f32) -> f32 {
     let start = cover.partition_point(|b| b.top > last);
     for b in &cover[start..] {
         if b.top < p.y || b.top <= 0. {
@@ -93,6 +93,7 @@ pub(crate) struct Climate {
     pub drops: usize,
     pub gas_count: usize,
     seed: Noise,
+    flame_seed: Noise,
     clouds: Vec<Puff>,
     splashes: Vec<Puff>,
     falling: Vec<(Vec3, f32)>,
@@ -146,6 +147,7 @@ impl Climate {
             drops: 0,
             gas_count: 0,
             seed: Noise(5977),
+            flame_seed: Noise(9449),
             falling: Vec::new(),
             clouds: Vec::new(),
             splashes: Vec::new(),
@@ -284,6 +286,11 @@ impl Climate {
         let exposed = !cover
             .iter()
             .any(|b| b.contains(self.hearth) && b.top > self.hearth.y + 0.1);
+        let submerged = self.pool.as_ref().is_some_and(|pool| {
+            pool.coords(self.hearth).is_some_and(|(u, v)| {
+                pool.center.y + pool.field.height(u, v).unwrap_or_default() > self.hearth.y
+            })
+        });
         let target = if !self.fire {
             0.
         } else if exposed {
@@ -291,65 +298,81 @@ impl Climate {
         } else {
             1.
         };
-        self.heat += (target - self.heat) * 0.016;
+        // Rain progressively cools the fuel bed. Direct immersion quenches
+        // the source at once. Allow time for it to rekindle on emergence.
+        if submerged {
+            self.heat = 0.;
+        } else {
+            self.heat += (target - self.heat) * 0.016;
+        }
+        let seconds = (tick as f32 * STEP) % 65536.;
+        let eddy = Vec3::new(
+            0.38 * (seconds * 4.9).sin(),
+            0.,
+            0.22 * (seconds * 6.2).cos(),
+        );
         self.clouds.retain_mut(|f| {
             f.age += STEP;
-            let drift = match f.kind {
-                ParticleKind::Smoke => 0.72,
-                _ => 0.31,
-            };
+            let smoke = matches!(f.kind, ParticleKind::Smoke);
+            if f.age >= f.life || (submerged && !smoke) {
+                return false;
+            }
+            let drift = if smoke { 0.72 } else { 0.37 };
             let air = Vec3::new(
-                0.25 * (f.phase * 23. + f.age * 5.).sin(),
+                0.29 * (f.phase * 23. + f.age * 5.).sin(),
                 0.,
-                0.16 * (f.phase * 31. + f.age * 6.).cos(),
+                0.23 * (f.phase * 31. + f.age * 6.).cos(),
             );
-            f.age < f.life
-                && f.body
-                    .advance(air + front.wind_at(f.body.position) * drift, g)
+            f.body
+                .advance(eddy + air + front.wind_at(f.body.position) * drift, g)
         });
-        let mut spawn = |kind, heat, life, radius, up, width| {
+        // The flame itself is a continuous emitting volume on the GPU.
+        // Its independent parcel stream must never disturb rain trajectories.
+        let rng = &mut self.flame_seed;
+        let q = self.heat;
+        if q > 0.045 && tick.is_multiple_of(3) && rng.next() < q * 0.68 {
             let phase = rng.next();
-            let start = Vec3::new((rng.next() - 0.5) * width, 0., (rng.next() - 0.5) * width);
-            let body = Parcel {
-                position: self.hearth + start,
-                velocity: Vec3::new((rng.next() - 0.5) * 0.51, up, 0.),
-                heat,
-            };
+            let start = Vec3::new((rng.next() - 0.5) * 0.46, 0.06, (rng.next() - 0.5) * 0.46);
             self.clouds.push(Puff {
-                body,
+                body: Parcel {
+                    position: self.hearth + start,
+                    velocity: Vec3::new(
+                        (rng.next() - 0.5) * 1.2,
+                        1.3 + 1.6 * phase,
+                        (rng.next() - 0.5) * 1.2,
+                    ),
+                    heat: q,
+                },
                 age: 0.,
-                life,
-                radius,
+                life: 0.43 + 0.69 * rng.next(),
+                radius: 0.007 + 0.008 * rng.next(),
                 phase,
-                kind,
+                kind: ParticleKind::Ember,
             });
-        };
-        if self.heat > 0.045 {
-            let q = self.heat;
-            let flicker = ((tick as f32 * 0.173).sin() + 1.) * 0.5;
-            for _ in 0..2 {
-                spawn(
-                    ParticleKind::Flame,
-                    q,
-                    (0.31 + flicker * 0.23) * q,
-                    0.17 * q,
-                    1.1 + flicker * 0.54,
-                    0.5,
-                )
-            }
-            if tick.is_multiple_of(7) {
-                spawn(ParticleKind::Ember, q, 0.88, 0.015, 2.4, 0.53)
-            }
         }
-        if self.gas && tick.is_multiple_of(3) {
-            spawn(
-                ParticleKind::Smoke,
-                0.35 + 0.65 * self.heat,
-                2.9,
-                0.26,
-                0.34 + 0.63 * self.heat,
-                0.29,
-            )
+        if self.gas && !submerged && tick.is_multiple_of(3) {
+            let phase = rng.next();
+            let start = Vec3::new(
+                (rng.next() - 0.5) * 0.27,
+                0.31 * q,
+                (rng.next() - 0.5) * 0.27,
+            );
+            self.clouds.push(Puff {
+                body: Parcel {
+                    position: self.hearth + start,
+                    velocity: Vec3::new(
+                        (rng.next() - 0.5) * 0.63,
+                        0.34 + 0.65 * q + 0.25 * phase,
+                        (rng.next() - 0.5) * 0.63,
+                    ),
+                    heat: 0.35 + 0.65 * q,
+                },
+                age: 0.,
+                life: 2.9,
+                radius: 0.18 + 0.076 * phase,
+                phase,
+                kind: ParticleKind::Smoke,
+            });
         }
         self.gas_count = self
             .clouds
@@ -358,7 +381,7 @@ impl Climate {
             .count();
     }
 
-    pub fn render(&mut self, eye: Vec3, tick: u64) -> Weather {
+    pub fn render(&mut self, tick: u64) -> Weather {
         let seconds = tick as f32 * STEP;
         if let Some(pool) = &self.pool {
             pool.field.encode_foam(&mut self.field)
@@ -378,7 +401,7 @@ impl Climate {
                 }
                 let t = f.age / f.life;
                 let local = f.body.position - self.hearth;
-                let density = (1. - t).powi(2) * (t * 12.).min(1.) * (0.39 + 0.29 * f.phase);
+                let density = (1. - t).powi(2) * (t * 12.).min(1.) * (0.19 + 0.25 * f.phase);
                 self.plume
                     .deposit(local, f.radius * (0.83 + 2.35 * t), density, f.body.heat);
             }
@@ -410,7 +433,7 @@ impl Climate {
                     f.radius * (0.55 + 1.94 * t),
                     (0.45 + 0.44 * f.phase) * (1. - t) * (t * 7.).min(1.),
                 ),
-                ParticleKind::Flame => (f.radius * (1. - t * 0.63), 0.65 * (1. - t * t)),
+                ParticleKind::Ember => (f.radius * (1. - 0.42 * t), 1. - t * t),
                 _ => (f.radius, 1. - t),
             };
             self.sprites.push(Particle {
@@ -422,17 +445,13 @@ impl Climate {
                 opacity,
             });
         }
-        self.sprites.sort_unstable_by(|a, b| {
-            let depth = |s: &Particle| (vec(s.position) - eye).length_squared();
-            depth(b).total_cmp(&depth(a))
-        });
         Weather {
             seconds: seconds % 65536.,
             wind: front.prevailing.x,
             rain: front.precipitation as f32 / 3.,
             flame: xyz(self.hearth),
             intensity: self.heat
-                * (0.84 + 0.10 * (seconds * 19.).sin() + 0.055 * (seconds * 37.).sin()),
+                * (0.87 + 0.07 * (seconds * 8.3).sin() + 0.045 * (seconds * 17.8).sin()),
         }
     }
 }
@@ -440,6 +459,65 @@ impl Climate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn submerged_hearth_extinguishes_and_rekindles_in_air() -> Result<()> {
+        let pool = Pool {
+            center: Vec3::Y,
+            size: Vec3::new(4., 1., 4.),
+            field: Water::new(4., 4.).unwrap(),
+        };
+        let mut c = Climate::new(Some(pool), Vec3::ZERO, &[], Vec3::ZERO)?;
+        c.rain = 0;
+        for tick in 1..=12 {
+            c.step(tick, 9.81, &[], Vec3::ZERO);
+        }
+        assert_eq!(c.render(12).intensity, 0.);
+        assert!(c.clouds.is_empty());
+        c.hearth = Vec3::Y * 2.;
+        for tick in 13..=180 {
+            c.step(tick, 9.81, &[], Vec3::ZERO);
+        }
+        let lit = c.render(180);
+        assert!(lit.intensity > 0.65 && lit.intensity <= 1.);
+        assert!(
+            c.sprites
+                .iter()
+                .any(|p| matches!(p.kind, ParticleKind::Ember))
+        );
+        c.hearth = Vec3::ZERO;
+        c.step(181, 9.81, &[], Vec3::ZERO);
+        assert_eq!(c.render(181).intensity, 0.);
+        assert!(
+            !c.sprites
+                .iter()
+                .any(|p| matches!(p.kind, ParticleKind::Ember))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn roof_keeps_fire_hot_without_disturbing_precipitation() -> Result<()> {
+        let roofs = [Bounds {
+            center: Vec3::Y * 3.,
+            half: Vec3::ONE,
+            top: 4.,
+        }];
+        let mut a = Climate::new(None, Vec3::ZERO, &roofs, Vec3::ZERO)?;
+        let mut b = Climate::new(None, Vec3::ZERO, &roofs, Vec3::ZERO)?;
+        a.rain = 3;
+        b.rain = 3;
+        b.fire = false;
+        b.gas = false;
+        for tick in 1..=200 {
+            a.step(tick, 9.81, &roofs, Vec3::ZERO);
+            b.step(tick, 9.81, &roofs, Vec3::ZERO);
+        }
+        assert_eq!(a.heat, 1.);
+        assert!(b.heat < 0.05);
+        assert_eq!(a.falling, b.falling);
+        Ok(())
+    }
+
     #[test]
     fn swept_rain_chooses_first_intersected_roof() {
         let slab = |top| Bounds {

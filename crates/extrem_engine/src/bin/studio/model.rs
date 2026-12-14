@@ -334,3 +334,96 @@ pub fn bay(world: &mut World) -> Result<Scene> {
     world.insert(start, BodyRole::Start)?;
     Ok(scene)
 }
+
+/// Outdoor materials yard. Every surface and drop is an editable root.
+pub fn workshop(world: &mut World) -> Result<Scene> {
+    let mut scene = Scene::new("Atelier");
+    let mut add =
+        |m: usize, [x, y, z]: [f32; 3], [w, h, d]: [f32; 3], role: BodyRole| -> Result<()> {
+            let name = format!("{} {:02}", MATERIALS[m].0, scene.roots.len() + 1);
+            let id = scene.spawn_entity(
+                world,
+                name,
+                Transform {
+                    translation: Vec3::new(x, y, z),
+                    scale: Vec3::new(w, h, d),
+                    ..Transform::IDENTITY
+                },
+            )?;
+            if role != BodyRole::Fixed {
+                world.insert(id, role)?;
+            }
+            if m == 6 || m == 1 {
+                let rgb = if m == 6 {
+                    [215, 171, 109]
+                } else if role == BodyRole::Heavy {
+                    [154, 168, 173]
+                } else {
+                    [72, 81, 91]
+                };
+                world.insert(
+                    id,
+                    Appearance::Surface(Finish {
+                        rgb,
+                        ..lighting::preset(m)
+                    }),
+                )?;
+            }
+            Ok(())
+        };
+    use BodyRole::*;
+    add(0, [0., -0.18, 1.], [20., 0.36, 19.], Fixed)?;
+    // Pool inside the stone apron with an open view of the mountains.
+    add(4, [2.45, 0.87, 1.], [4.5, 0.12, 5.], Fixed)?;
+    add(0, [2.45, 0.48, -2.14], [4.5, 0.96, 1.28], Fixed)?;
+    add(0, [5.08, 0.48, 1.], [0.76, 0.96, 5.], Fixed)?;
+    add(0, [2.45, 0.48, 4.], [4.5, 0.96, 1.], Fixed)?;
+    add(0, [-0.8, 0.48, 0.], [2., 0.96, 3.8], Fixed)?;
+    add(3, [-0.8, 0.48, 3.2], [2., 0.96, 2.6], Fixed)?;
+    add(3, [0., 0.48, 7.], [10.92, 0.96, 5.], Fixed)?;
+    add(0, [5.08, 0.48, 4.], [0.76, 0.96, 1.], Fixed)?;
+    add(0, [-0.8, 0.48, -2.34], [2., 0.96, 0.88], Fixed)?;
+    add(6, [-4.5, 0.48, -2.34], [5.4, 0.96, 0.88], Fixed)?;
+    for x in [-4.94, 4.94] {
+        for z in [4.76, 6.56, 8.36] {
+            add(1, [x, 1.34, z], [0.14, 0.76, 0.14], Fixed)?;
+        }
+        add(3, [x, 1.77, 6.56], [0.20, 0.1, 3.8], Fixed)?;
+    }
+    add(6, [-4.5, 0.48, 1.3], [5.4, 0.96, 6.4], Fixed)?;
+    add(6, [0., 0.46, -5.], [17., 0.92, 4.4], Fixed)?;
+    add(1, [0.13, 0.995, 1.], [0.14, 0.07, 5.], Fixed)?;
+    for (x, z, h) in [
+        (-5.3, -1.2, 4.8),
+        (-4.1, -3.9, 3.4),
+        (-6.3, 3.8, 4.6),
+        (5.15, 0.1, 4.2),
+        (4.5, -4., 3.7),
+        (1.6, -5.2, 2.9),
+    ] {
+        add(7, [x, 0.96 + h * 0.5, z], [h * 0.87, h, h * 0.87], Fixed)?;
+    }
+    // A real hearth and low steel rim. The origin of heat is its upper face.
+    add(1, [-1.95, 1.1, 4.66], [0.94, 0.28, 0.9], Hearth)?;
+    for x in [-2.4, -1.5] {
+        add(1, [x, 1.26, 4.66], [0.07, 0.14, 0.9], Fixed)?;
+    }
+    for z in [4.23, 5.09] {
+        add(1, [-1.95, 1.26, z], [0.9, 0.14, 0.07], Fixed)?;
+    }
+    for i in 0..3 {
+        add(
+            3,
+            [-2.2 + i as f32 * 0.25, 1.28, 4.66],
+            [0.16, 0.08, 0.74],
+            Fixed,
+        )?;
+    }
+    add(1, [-0.81, 3.15, 0.83], [0.54, 0.54, 0.54], Heavy)?;
+    add(0, [-0.87, 4.15, 3.15], [0.56, 0.56, 0.56], Heavy)?;
+    add(1, [-2.78, 3.7, 1.1], [0.55, 0.55, 0.55], Heavy)?;
+    add(3, [1.05, 3.15, 2.45], [0.86, 0.4, 0.64], Floating)?;
+    add(1, [2.75, 4.17, 1.63], [0.58, 0.58, 0.58], Heavy)?;
+    add(1, [0., 0.96, 5.52], [0.24, 0.04, 0.24], Start)?;
+    Ok(scene)
+}

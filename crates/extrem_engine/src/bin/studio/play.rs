@@ -4,8 +4,11 @@ use super::*;
 use extrem_engine::{BoxCollider, Gravity, PhysicsStats, RigidBody, Time, Velocity};
 use extrem_gpu::{PbrMaterial, SurfacePattern};
 use extrem_physics::environment::{STEP, Water, buoyancy};
+use extrem_physics::impact::Material;
+pub(crate) mod airborne;
 mod avatar;
 mod climate;
+pub(crate) mod impacts;
 pub(crate) mod sky;
 use climate::{Climate, Pool};
 
@@ -135,6 +138,34 @@ struct Immersion {
     id: Entity,
     density: f32,
     wet: bool,
+    material: Material,
+    half: Vec3,
+    incoming: f32,
+    origin: Option<Vec3>,
+}
+impl Immersion {
+    fn new(
+        w: &mut World,
+        id: Entity,
+        half: Vec3,
+        material: Material,
+        density: f32,
+        origin: Option<Vec3>,
+    ) -> Result<Self> {
+        body(w, id, half)?;
+        w.insert(id, material)?;
+        let volume = 8. * half.x * half.y * half.z;
+        w.get_mut::<RigidBody>(id).unwrap().mass = volume * density * 1000.;
+        Ok(Self {
+            id,
+            half,
+            density,
+            material,
+            origin,
+            wet: false,
+            incoming: 0.,
+        })
+    }
 }
 pub(super) struct Session {
     pub edit: World,
@@ -142,6 +173,8 @@ pub(super) struct Session {
     pub tick: u64,
     pub gravity: usize,
     pub climate: Climate,
+    pub impacts: impacts::Impacts,
+    pub airborne: airborne::Airborne,
     pub contact: PhysicsStats,
     pub grounded: bool,
     pub swimming: bool,
@@ -177,6 +210,7 @@ impl Session {
         let w = &mut scene;
         let mut cover = Vec::new();
         let mut props = Vec::new();
+        let mut soils = Vec::new();
         let mut pool = None;
         let mut hearth = None;
         let mut start = None;
@@ -235,14 +269,25 @@ impl Session {
             if mat.pattern == SurfacePattern::Pool {
                 continue;
             }
+            let name = original
+                .get::<Name>(source)
+                .map_or("", |name| name.0.as_str());
+            let material = impacts::material(mat, name);
             if matches!(role, BodyRole::Heavy | BodyRole::Floating) {
-                body(w, id, b.half)?;
-                props.push(Immersion {
+                let density = material.density(role == BodyRole::Floating);
+                props.push(Immersion::new(
+                    w,
                     id,
-                    density: if role == BodyRole::Heavy { 2.4 } else { 0.36 },
-                    wet: false,
-                });
+                    b.half,
+                    material,
+                    density,
+                    Some(t.translation),
+                )?);
             } else {
+                if role == BodyRole::Fixed && material == Material::Soil {
+                    soils.push(b);
+                }
+                w.insert(id, material)?;
                 w.insert(
                     id,
                     BoxCollider {
@@ -310,12 +355,14 @@ impl Session {
                     Vec3::ONE,
                     0xffffff,
                 )?;
-                body(w, buoy, Vec3::new(0.30, 0.055, 0.30))?;
-                props.push(Immersion {
-                    id: buoy,
-                    density: 0.36,
-                    wet: false,
-                });
+                props.push(Immersion::new(
+                    w,
+                    buoy,
+                    Vec3::new(0.30, 0.055, 0.30),
+                    Material::Wood,
+                    0.36,
+                    None,
+                )?);
             }
         }
         let mut pos = start.unwrap_or(Vec3::new(-0.35, 0., 4.18));
@@ -359,6 +406,8 @@ impl Session {
             tick: 0,
             gravity: 2,
             climate,
+            impacts: impacts::Impacts::default(),
+            airborne: airborne::Airborne::new(&cover, &soils),
             contact: PhysicsStats::default(),
             grounded: false,
             swimming: false,
@@ -386,6 +435,28 @@ impl Session {
             accumulator: 0.,
             jump: false,
         })
+    }
+
+    pub fn workshop(&mut self) {
+        self.yaw = 0.;
+        self.pitch = 0.375;
+        self.distance = 3.8;
+        self.climate.rain = 0;
+        self.climate.wind = 10;
+        self.climate.sky.enabled = false;
+    }
+
+    /// Reset authored drop positions only. Surface wear, water, climate,
+    /// the moving player and any auto-generated buoy stay in the session.
+    pub fn drop_again(&mut self, w: &mut World) {
+        for prop in &mut self.props {
+            if let Some(origin) = prop.origin {
+                w.get_mut::<Transform>(prop.id).unwrap().translation = origin;
+                w.get_mut::<Velocity>(prop.id).unwrap().0 = Vec3::ZERO;
+                prop.wet = false;
+                prop.incoming = 0.;
+            }
+        }
     }
 
     pub fn moonlit(&mut self) {
@@ -511,33 +582,37 @@ impl Session {
             v.y = 4.75
         }
         self.jump = false;
+        self.impacts
+            .advance(g, &self.cover, self.climate.pool.as_ref());
         if let Some(pool) = &mut self.climate.pool {
             for prop in &mut self.props {
                 let id = prop.id;
-                let was_wet = std::mem::take(&mut prop.wet);
+                prop.incoming = 0.;
                 let p = w.get::<Transform>(id).unwrap().translation;
                 let half = w.get::<BoxCollider>(id).unwrap().half_extents.y;
                 if let Some((u, v)) = pool.coords(p) {
                     let surface = pool.center.y + pool.field.height(u, v).unwrap();
                     let immersed = ((surface - p.y + half) / (2. * half)).clamp(0., 1.);
                     let vel = &mut w.get_mut::<Velocity>(id).unwrap().0;
-                    // A splash occurs on entry, not on every submerged solver step.
-                    // Continuous impulses excite the same wave under the floating body.
-                    prop.wet = immersed > 0.;
-                    if prop.wet && !was_wet && vel.y < -0.14 {
-                        pool.field.impact(u, v, -vel.y * 0.23)
-                    }
+                    prop.incoming = -vel.y;
                     vel.y += STEP * buoyancy(immersed, prop.density, g, vel.y).unwrap_or(0.);
                 }
             }
         }
-        extrem_physics::step_physics(
+        extrem_physics::step_physics_with_landings(
             w,
             Time {
                 fixed_delta_seconds: STEP,
                 ..Time::default()
             },
+            &mut self.impacts.events,
         );
+        if let Some(pool) = &mut self.climate.pool {
+            for prop in &mut self.props {
+                self.impacts.enter(pool, prop, w);
+            }
+        }
+        self.impacts.land(w, &mut self.climate);
         self.contact = *w.get_resource::<PhysicsStats>().unwrap();
         let p = w.get::<Transform>(self.player).unwrap().translation;
         let mut v = w.get::<Velocity>(self.player).unwrap().0;
@@ -574,6 +649,7 @@ impl Session {
         }
         self.tick += 1;
         self.climate.step(self.tick, g, &self.cover, p);
+        self.airborne.step(w, &self.climate, p, self.tick);
     }
 
     pub fn update(&mut self, w: &mut World, input: &Input, dt: f32, single: bool) {
@@ -642,7 +718,19 @@ impl Session {
     }
     pub fn weather(&mut self, w: &World) -> extrem_gpu::Weather {
         let eye = w.get::<Transform>(self.camera).unwrap().translation;
-        self.climate.render(eye, self.tick)
+        let weather = self.climate.render(self.tick);
+        let sprites = &mut self.climate.sprites;
+        sprites.extend(self.impacts.particles());
+        sprites.extend(self.airborne.particles());
+        sprites.truncate(4096);
+        sprites.sort_unstable_by(|a, b| {
+            let depth = |s: &extrem_gpu::Particle| (vec(s.position) - eye).length_squared();
+            depth(b).total_cmp(&depth(a))
+        });
+        weather
+    }
+    pub fn surface_marks(&self) -> Vec<extrem_gpu::SurfaceMark> {
+        self.airborne.marks(&self.climate, &self.impacts)
     }
 }
 

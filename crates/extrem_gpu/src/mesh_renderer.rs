@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 400;
+const FRAME_UNIFORM_BYTES: usize = 400 + crate::wear::WEAR_BYTES;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -65,6 +65,7 @@ pub struct MeshRenderer {
     bounce: bool,
     sway: bool,
     atmosphere: [f32; 24],
+    wear: [u8; crate::wear::WEAR_BYTES],
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
@@ -263,6 +264,7 @@ impl MeshRenderer {
             bounce: false,
             sway: true,
             atmosphere: [0.; 24],
+            wear: [0; crate::wear::WEAR_BYTES],
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
@@ -283,6 +285,10 @@ impl MeshRenderer {
         self.set_material_maps(source, None, shadows)
     }
 
+    pub fn set_surface_marks(&mut self, marks: &[crate::SurfaceMark]) -> Result<(), MeshError> {
+        self.wear = crate::wear::encode(marks)?;
+        Ok(())
+    }
     /// Update sky and aerial scattering for the weather pass. Invalid input
     /// leaves the previous frame intact. None restores the authored light path.
     pub fn set_atmosphere(&mut self, state: Option<crate::Atmosphere>) -> Result<(), MeshError> {
@@ -392,6 +398,7 @@ impl MeshRenderer {
             self.mirror.wet = 0.;
             self.mirror.mapping = None;
             self.atmosphere = [0.; 24];
+            self.wear.fill(0);
             self.mirror.current = None;
             self.optics.current = None;
         }
@@ -758,6 +765,7 @@ impl MeshRenderer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         if let Some(w) = self.weather {
+            frame_bytes[400..].copy_from_slice(&self.wear);
             for (dst, n) in frame_bytes[304..].chunks_exact_mut(4).zip(self.atmosphere) {
                 dst.copy_from_slice(&n.to_le_bytes());
             }

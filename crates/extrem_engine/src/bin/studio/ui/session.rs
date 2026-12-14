@@ -126,7 +126,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO 11", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO 12", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -450,12 +450,36 @@ impl Ui {
             }
         }
         self.rect([0., h - 45., w, 45.], BG);
+        self.button([18., h - 38., 114., 31.], "Relâcher", Action::Again, false);
+        self.button(
+            [140., h - 38., 89., 31.],
+            "Usure",
+            Action::Wear,
+            s.airborne.show_wear,
+        );
+        self.button(
+            [237., h - 38., 112., 31.],
+            "Poussière",
+            Action::Dust,
+            s.airborne.show_wind,
+        );
+        self.text(
+            368.,
+            h - 32.,
+            &format!(
+                "Sol  {}    Eau  {}    Grains  {}",
+                s.impacts.landed,
+                s.impacts.water,
+                s.airborne.count()
+            ),
+            SKY,
+        );
         let hint = if s.swimming {
-            "ZQSD    Nager      Ctrl    Plonger      Espace    Remonter / sortir      Clic droit    Regarder"
+            "Ctrl   Plonger     Espace   Remonter"
         } else {
-            "ZQSD / Flèches    Marcher       Maj    Courir       Espace    Sauter       Clic droit    Orbite       Molette    Zoom"
+            "ZQSD   Marcher     R   Vue photo"
         };
-        self.text(21., h - 32., hint, INK);
+        self.text(w - 486., h - 32., hint, INK);
         let note = if s.missed > 0 {
             format!("{} trames limitées", s.missed)
         } else {
