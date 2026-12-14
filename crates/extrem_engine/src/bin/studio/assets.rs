@@ -56,12 +56,15 @@ fn fingerprint(mut hash: u64, data: &[u8]) -> u64 {
 }
 
 impl Catalog {
-    pub fn scan(dir: &Path) -> Result<Self> {
+    pub fn examples() -> Result<Self> {
         let mut items = Vec::new();
         for (name, data) in EXAMPLES {
             items.push(Asset::decode(&format!("demo/{name}"), data, None)?);
         }
-        let mut catalog = Self { items, skipped: 0 };
+        Ok(Self { items, skipped: 0 })
+    }
+    pub fn scan(dir: &Path) -> Result<Self> {
+        let mut catalog = Self::examples()?;
         if !dir.try_exists()? {
             return Ok(catalog);
         }

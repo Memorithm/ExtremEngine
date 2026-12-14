@@ -77,7 +77,19 @@ impl Studio {
     fn install(w: &mut World, scene: Scene, dir: PathBuf) -> Result<Self> {
         let cube = MeshData::unit_cube()?;
         let path = dir.with_file_name("Assets");
-        let catalog = assets::Catalog::scan(&path)?;
+        let (catalog, status) = match assets::Catalog::scan(&path) {
+            Ok(models) => (
+                models,
+                "Pavillon   /   Choisissez un modèle puis cliquez au sol",
+            ),
+            Err(err) => {
+                eprintln!("Assets: {err}");
+                (
+                    assets::Catalog::examples()?,
+                    "Dossier Assets indisponible   /   Exemples uniquement",
+                )
+            }
+        };
         catalog.verify(w)?;
         for &id in &scene.roots {
             let key = &w.get::<Name>(id).unwrap().0;
@@ -127,7 +139,7 @@ impl Studio {
             snap: true,
             scroll: 0,
             confirm: None,
-            status: "Pavillon   /   Sélectionnez un volume ou glissez un axe".into(),
+            status: status.into(),
             drag: None,
         })
     }
@@ -225,8 +237,15 @@ impl Studio {
             Refresh => {
                 let path = self.dir.with_file_name("Assets");
                 std::fs::create_dir_all(&path)?;
-                let catalog = assets::Catalog::scan(&path)?;
+                let mut catalog = assets::Catalog::scan(&path)?;
                 catalog.verify(w)?;
+                // The GPU accounts for distinct Arc allocations. Keep a single
+                // allocation across refreshes and later placements of the same mesh.
+                for item in &mut catalog.items {
+                    if let Ok(old) = self.catalog.find(&item.key) {
+                        item.geometry = Arc::clone(&old.geometry);
+                    }
+                }
                 self.page = usize::from(catalog.items.len() > assets::PAGE);
                 self.shelf = true;
                 self.status = format!(
@@ -573,19 +592,51 @@ impl App {
 }
 const WIDTH: u32 = 1440;
 const HEIGHT: u32 = 900;
+fn viewport(v: &[u8]) -> Vec<u8> {
+    v.chunks_exact(WIDTH as usize * 4)
+        .skip(120)
+        .take(720)
+        .map(|row| &row[240 * 4..1200 * 4])
+        .collect::<Vec<_>>()
+        .concat()
+}
+fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "extrem-render-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir)?;
+    app.studio.dir = dir.join("Scenes");
+    let result = (|| -> Result<()> {
+        let world = app.engine.world_mut();
+        app.studio.action(world, Action::Save)?;
+        let selected = app.studio.editor.selection.ok_or("selection")?;
+        app.studio.action(world, Action::Show(selected))?;
+        app.studio.action(world, Action::Load)?;
+        app.studio.action(world, Action::Load)?;
+        let last = *app.studio.scene.roots.last().ok_or("missing model")?;
+        assert!(visible(world, last));
+        app.studio.action(world, Action::Select(last))?;
+        app.extent = (0, 0);
+        app.frame(WIDTH, HEIGHT, &Input::default())?;
+        let restored = viewport(&app.engine.renderer().gpu().read_rgba()?);
+        assert!(
+            restored == pixels,
+            "saved model changed the rendered viewport"
+        );
+        Ok(())
+    })();
+    std::fs::remove_dir_all(dir)?;
+    result
+}
 fn capture(path: String) -> Result<()> {
     let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?)?;
     let mut input = Input::default();
     app.frame(WIDTH, HEIGHT, &input)?;
     let pixels = app.engine.renderer().gpu().read_rgba()?;
-    let viewport = |v: &[u8]| {
-        v.chunks_exact(WIDTH as usize * 4)
-            .skip(120)
-            .take(720)
-            .map(|row| &row[240 * 4..1200 * 4])
-            .collect::<Vec<_>>()
-            .concat()
-    };
     let before = viewport(&pixels);
     assert!(before.chunks_exact(4).any(|p| p[1] > 130 && p[2] > 130));
     assert_eq!(&pixels[..3], &[20, 24, 32]);
@@ -628,11 +679,23 @@ fn capture(path: String) -> Result<()> {
     for (x, y) in [
         (670.0, 30.0),
         (400.0, 810.0),
-        (395.0, 504.0),
+        (378.0, 492.0),
         (985.0, 810.0),
-        (918.0, 575.0),
+        (851.0, 596.0),
+        // Raise the vase onto the terrace and resize it through the inspector.
+        (1405.0, 271.0),
+        (1367.0, 370.0),
+        (1367.0, 370.0),
+        (1367.0, 404.0),
+        (1367.0, 404.0),
+        (1367.0, 404.0),
+        (1367.0, 404.0),
+        (1367.0, 436.0),
+        (1367.0, 436.0),
+        (1367.0, 271.0),
+        (1367.0, 271.0),
         (400.0, 810.0),
-        (1021.0, 489.0),
+        (988.0, 566.0),
     ] {
         input.mouse.move_to(x, y);
         input.mouse_buttons.press(MouseButton::Left);
@@ -644,7 +707,8 @@ fn capture(path: String) -> Result<()> {
     assert_eq!(app.studio.scene.roots.len(), 38);
     let pixels = app.engine.renderer().gpu().read_rgba()?;
     assert!(viewport(&pixels) != before);
-    println!("Studio 3: shelf and three placed static models verified");
+    verify_saved_frame(&mut app, &viewport(&pixels))?;
+    println!("Studio 3: shelf, three placements and pixel-identical restored viewport verified");
     let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
     for pixel in pixels.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3])
@@ -721,6 +785,15 @@ mod tests {
         let vertices = asset.geometry.vertices().to_vec();
         let key = asset.key.clone();
         s.place(&mut world, 3, t)?;
+        s.action(&mut world, Action::Refresh)?;
+        assert_eq!(s.page, 1);
+        assert!(Arc::ptr_eq(
+            &s.catalog.items[3].geometry,
+            &world
+                .get::<MeshInstance>(s.scene.roots[0])
+                .unwrap()
+                .geometry
+        ));
         s.action(&mut world, Action::Copy)?;
         s.action(&mut world, Action::Save)?;
         s.action(&mut world, Action::Load)?;
