@@ -149,3 +149,19 @@ Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionn
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio -- --reel-rgba | ffmpeg -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - -c:v libx264 -crf 16 -pix_fmt yuv420p studio.mp4
 ```
+
+## Quatre études en caméra fixe
+
+Le mode `--studies` écrit sur la sortie standard quatre séquences RGBA de 100 images, sans en-tête, à 960 × 540. Le pas de simulation reste de 1/120 s et la capture prend une image tous les six pas. Exemple sous Bash avec FFmpeg installé et un adaptateur WGPU disponible.
+
+```bash
+set -o pipefail
+cargo run --release --locked -p extrem_engine --bin studio -- --studies | ffmpeg -f rawvideo -pix_fmt rgba -s 960x540 -r 20 -i - -c:v libx264 -crf 15 -pix_fmt yuv420p etudes.mp4
+```
+
+Ajouter un numéro après `--studies` pour isoler une séquence, ou `check` pour ne sortir que les images 0, 32, 41, 74 et 99 de chaque plan. Les titres sont ajoutés au montage. La prise de vue retire les corps mobiles du bassin et coupe la pluie.
+
+- **0 · Vent.** La consigne locale passe du calme à 6 m/s. Le champ de vitesse de l’eau reçoit des impulsions opposées sur des cellules voisines. Cette action est aussi active dans le jeu. Les petites rides du shader complètent les vagues résolues sur la grille.
+- **1 · Gel.** Un front irrégulier progresse des parois vers le milieu en accéléré. L’indice de glace pilote la surface visible. Il ne modifie ni la portance ni la masse de l’eau. La durée ne représente aucun temps de congélation mesuré.
+- **2 · Ébullition.** La montée en intensité commande les bulles procédurales, les impulsions dans le bassin et les particules de vapeur. Aucun bilan thermique ou changement de masse n’est calculé.
+- **3 · Impact.** Le point de contact provient d’une intersection avec les triangles de l’olivier. Le choc intervient à 1,6 s. L’approche puis le rebond sont ralentis. La vitesse de restitution, les 49 éclats et la marque de bois mis à nu sont scénarisés. Il n’y a pas de calcul de rupture du tronc.

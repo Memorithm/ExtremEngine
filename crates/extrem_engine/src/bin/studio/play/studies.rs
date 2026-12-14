@@ -1,0 +1,289 @@
+//! Fixed-camera studies using the workshop scene, water solver and WGPU passes.
+use super::*;
+use extrem_gpu::{Particle, ParticleKind, SurfaceMark};
+use std::io::Write;
+const W: u32 = 960;
+const H: u32 = 540;
+
+fn rand(i: usize) -> f32 {
+    let mut x = (i as u32).wrapping_mul(2654435761);
+    x = (x ^ (x >> 16)).wrapping_mul(2246822519);
+    (x >> 8) as f32 / 16777216.
+}
+fn look(eye: Vec3, aim: Vec3) -> Transform {
+    let n = (eye - aim).normalized();
+    Transform {
+        translation: eye,
+        rotation: Quat::from_euler(-n.y.asin(), n.x.atan2(n.z), 0.),
+        scale: Vec3::ONE,
+    }
+}
+// First intersection of a horizontal ray with the actual bark triangles.
+fn bark(mesh: &MeshData, t: Transform, y: f32, z: f32) -> Result<Vec3> {
+    let mut x = f32::INFINITY;
+    for ids in mesh.indices().chunks_exact(3) {
+        let vertex = |k: usize| t.transform_point(vec(mesh.vertices()[ids[k] as usize].position));
+        let a = vertex(0);
+        let b = vertex(1) - a;
+        let c = vertex(2) - a;
+        let det = b.y * c.z - b.z * c.y;
+        if det.abs() < 1e-10 {
+            continue;
+        }
+        let u = ((y - a.y) * c.z - (z - a.z) * c.y) / det;
+        let v = ((z - a.z) * b.y - (y - a.y) * b.z) / det;
+        if u >= 0. && v >= 0. && u + v <= 1. {
+            x = x.min(a.x + b.x * u + c.x * v);
+        }
+    }
+    if !x.is_finite() {
+        return Err("ray missed trunk".into());
+    }
+    Ok(Vec3::new(x, y, z))
+}
+
+struct Strike {
+    hit: Vec3,
+    stone: Entity,
+    chips: Vec<Entity>,
+    tree: Entity,
+    rest: Transform,
+}
+fn trajectory(t: f32) -> Vec3 {
+    let speed = if t < 0. { 3.6 } else { -1.32 };
+    Vec3::new(t * speed, t * (-0.45 - 4.905 * t), t.max(0.) * 0.83)
+}
+impl Strike {
+    fn new(w: &mut World, olive: &Arc<MeshData>) -> Result<Self> {
+        let tree = w
+            .iter::<MeshInstance>()
+            .find(|(id, m)| {
+                Arc::ptr_eq(&m.geometry, olive)
+                    && w.get::<Transform>(*id)
+                        .is_some_and(|t| (t.translation.x + 5.3).abs() < 0.01)
+            })
+            .ok_or("missing tree")?
+            .0;
+        let rest = *w.get::<Transform>(tree).unwrap();
+        let hit = bark(olive, rest, 1.66, rest.translation.z)?;
+        let base = avatar::bevel(0.47)?;
+        let mut vertices = base.vertices().to_vec();
+        for v in &mut vertices {
+            let [x, y, z] = v.position;
+            let a = (x * 15. + z * 8. + y * 4.).sin();
+            v.position = v.position.map(|p| p * (0.937 + 0.063 * a));
+            v.color = [0.78 + a * 0.21; 3];
+        }
+        let mesh =
+            MeshData::new_with_normals(vertices, base.normals().to_vec(), base.indices().to_vec())?;
+        let stone = prop(w, &mesh, hit, Vec3::new(0.205, 0.154, 0.192), 0x928779)?;
+        w.get_mut::<PbrMaterial>(stone).unwrap().pattern = SurfacePattern::Stone;
+        let cube = avatar::bevel(0.17)?;
+        let mut chips = Vec::new();
+        for i in 0..49 {
+            let s = 0.005 + rand(i) * 0.018;
+            chips.push(prop(
+                w,
+                &cube,
+                hit,
+                Vec3::new(s, s * 2.7, s * 0.46),
+                if i % 3 == 0 { 0x814729 } else { 0xd0985c },
+            )?);
+        }
+        Ok(Self {
+            hit,
+            stone,
+            chips,
+            tree,
+            rest,
+        })
+    }
+    fn pose(&self, w: &mut World, time: f32) -> Option<SurfaceMark> {
+        // Slow the clock around first contact, preserving ballistic acceleration.
+        let t = if time < 1.6 {
+            (time - 1.6) * 0.30
+        } else {
+            (time - 1.6) * 0.152
+        };
+        let rock = w.get_mut::<Transform>(self.stone).unwrap();
+        rock.translation = self.hit - Vec3::X * 0.097 + trajectory(t);
+        rock.rotation = Quat::from_euler(t * 5., t * 7., t * 4.);
+        let swing = 0.019 * (t.max(0.) * 43.).sin() * (-t.abs() * 10.).exp();
+        let tree = w.get_mut::<Transform>(self.tree).unwrap();
+        tree.translation = self.rest.translation + Vec3::X * swing;
+        for (i, id) in self.chips.iter().enumerate() {
+            let pose = w.get_mut::<Transform>(*id).unwrap();
+            let speed = Vec3::new(
+                -0.2 - 2.7 * rand(i + 67),
+                -1. + 3.45 * rand(i + 120),
+                3.7 * (rand(i + 220) - 0.44),
+            );
+            let p = self.hit + speed * t - Vec3::Y * (4.905 * t * t);
+            pose.translation = if t < 0. || p.y < 0.99 {
+                Vec3::Y * (-8.)
+            } else {
+                p
+            };
+            pose.rotation = Quat::from_euler(i as f32 + t * 27., t * 39., t * 19.);
+        }
+        (t >= 0.).then_some(SurfaceMark {
+            center: xyz(self.hit + Vec3::X * swing),
+            kind: 6,
+            radius: 0.121,
+            strength: 1.,
+        })
+    }
+}
+
+fn settings(scene: u32, time: f32) -> (i32, f32) {
+    let u = ((time - 0.45) / 3.96).clamp(0., 1.);
+    match scene {
+        0 => (((time - 0.76) * 5.).clamp(0., 12.) as i32, 0.),
+        1 => (1, -u),
+        2 => (0, (u * 1.42).min(1.)),
+        _ => (1, 0.),
+    }
+}
+
+fn steam(c: &mut Climate, t: f32, heat: f32) {
+    for i in 0..200 {
+        let age = (t * (0.46 + rand(i) * 0.55) + rand(i + 315)).fract();
+        let x = 2.45 + (rand(i + 578) - 0.5) * 1.8;
+        let z = 1. + (rand(i + 932) - 0.5) * 1.45;
+        let base = Vec3::new(x, 0.93, z);
+        c.sprites.push(Particle {
+            kind: ParticleKind::Smoke,
+            position: xyz(base
+                + Vec3::new(
+                    age * (0.22 + 0.12 * (x * 13. + t * 3.).sin()),
+                    age * 0.93,
+                    0.,
+                )),
+            age,
+            radius: 0.063 + 0.28 * age,
+            phase: rand(i + 777),
+            opacity: heat * 0.30 * (age * std::f32::consts::PI).sin().max(0.),
+        });
+    }
+}
+pub(crate) fn record(arg: Option<String>) -> Result<()> {
+    let sample = arg.as_deref() == Some("check");
+    if !matches!(arg.as_deref(), None | Some("check" | "0" | "1" | "2" | "3")) {
+        return Err("expected --studies [0|1|2|3|check]".into());
+    }
+    let mut out = std::io::stdout().lock();
+    for scene in 0..4 {
+        if !sample && arg.as_ref().is_some_and(|n| n != &scene.to_string()) {
+            continue;
+        }
+        let mut app = App::new(MeshRenderer::headless(W, H)?, Demo::Workshop)?;
+        let w = app.engine.world_mut();
+        app.studio.scene.roots.retain(|&id| {
+            !matches!(
+                w.get::<BodyRole>(id),
+                Some(BodyRole::Heavy | BodyRole::Floating)
+            )
+        });
+        let mut keys = Input::default();
+        keys.keys.press(KeyCode::F5);
+        app.update_view(W, H, &keys, 0.)?;
+        let w = app.engine.world_mut();
+        let run = app.session.as_mut().unwrap();
+        run.photo = true;
+        run.climate.rain = 0;
+        for body in run.props.drain(..) {
+            w.despawn(body.id)?;
+        }
+        run.avatar.show(w, false);
+        run.climate.fire = false;
+        run.climate.gas = false;
+        run.climate.volumetric = false;
+        run.climate.sky.fog = 0;
+        run.climate.sky.clock.set_minutes(15 * 60);
+        let hit = if scene == 3 {
+            Some(Strike::new(w, &app.studio.olive)?)
+        } else {
+            None
+        };
+        let view = if let Some(strike) = &hit {
+            look(
+                strike.hit + Vec3::new(-1.03, 0.075, 0.76),
+                strike.hit - Vec3::X * 0.215,
+            )
+        } else {
+            let center = Vec3::new(2.45, 0.93, 1.);
+            let offset = [
+                Vec3::new(0.56, 0.66, 2.38),
+                Vec3::new(0., 3.42, 2.44),
+                Vec3::new(0.12, 0.55, 0.87),
+            ][scene as usize];
+            look(center + offset, center)
+        };
+        for frame in 0..100 {
+            let time = frame as f32 / 20.;
+            let (wind, phase) = settings(scene, time);
+            let run = app.session.as_mut().unwrap();
+            run.climate.wind = wind;
+            for k in 0..6 {
+                if phase > 0. {
+                    for j in 0..6 {
+                        let i = frame * 36 + k * 6 + j;
+                        run.climate.pool.as_mut().unwrap().field.impact(
+                            0.32 + 0.36 * rand(i),
+                            0.38 + 0.24 * rand(i + 127),
+                            -phase * 0.64,
+                        );
+                    }
+                }
+                run.update(app.engine.world_mut(), &Input::default(), STEP, false);
+            }
+            if sample && ![0, 32, 41, 74, 99].contains(&frame) {
+                continue;
+            }
+            app.update_view(W, H, &Input::default(), 0.)?;
+            let run = app.session.as_mut().unwrap();
+            let w = app.engine.world_mut();
+            *w.get_mut::<Transform>(run.camera).unwrap() = view;
+            let scar = hit.as_ref().and_then(|strike| strike.pose(w, time));
+            let gpu = app.engine.renderer_mut().gpu_mut();
+            gpu.set_water_phase(phase)?;
+            if hit.is_some() {
+                gpu.set_surface_marks(scar.as_slice())?;
+            }
+            if phase > 0. {
+                let c = &mut run.climate;
+                let weather = c.render(run.tick);
+                steam(c, time, phase);
+                gpu.set_weather(Some(weather), &c.field, &c.sprites)?;
+            }
+            app.engine.tick(0.)?;
+            app.engine
+                .renderer()
+                .last_mesh_result()
+                .ok_or("missing frame")?
+                .clone()?;
+            out.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cooling_and_heating_are_exclusive() {
+        for n in 0..100 {
+            let t = n as f32 / 20.;
+            assert!(settings(1, t).1 <= settings(1, t - 0.05).1);
+            assert!(settings(2, t).1 >= settings(2, t - 0.05).1);
+        }
+        assert_eq!(settings(1, 5.).1, -1.);
+        assert_eq!(settings(2, 5.).1, 1.);
+    }
+    #[test]
+    fn rock_rebounds_then_falls() {
+        assert_eq!(trajectory(0.), Vec3::ZERO);
+        assert!(trajectory(-0.1).x < trajectory(0.).x);
+        assert!(trajectory(0.1).x < 0. && trajectory(0.4).y < -0.8);
+    }
+}

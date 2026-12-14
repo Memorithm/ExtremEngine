@@ -10,6 +10,7 @@ mod avatar;
 mod climate;
 pub(crate) mod impacts;
 pub(crate) mod sky;
+pub(crate) mod studies;
 mod tracks;
 use climate::{Climate, Pool};
 
@@ -996,6 +997,7 @@ mod tests {
     fn buoy_clears_the_bottom_and_stays_partly_submerged() -> Result<()> {
         let (mut run, mut w) = sample()?;
         run.climate.rain = 0;
+        run.climate.wind = 0; // Hydrostatic test in still water.
         for _ in 0..330 {
             run.update(&mut w, &Input::default(), STEP, false)
         }

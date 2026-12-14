@@ -27,7 +27,7 @@ pub struct SurfaceMark {
     pub center: [f32; 3],
     pub radius: f32,
     pub strength: f32,
-    /// Scuff, dent, fracture, soot, water or sand.
+    /// Scuff, dent, fracture, soot, water, sand or stripped bark.
     pub kind: u8,
 }
 
@@ -44,7 +44,7 @@ pub(crate) fn scene(
     let mut buffer = [0; WEAR_BYTES];
     buffer[..4].copy_from_slice(&(marks.len() as u32).to_le_bytes());
     for (out, m) in buffer[16..].chunks_exact_mut(32).zip(marks) {
-        if m.kind > 5
+        if m.kind > 6
             || !(0.0..=1.).contains(&m.strength)
             || !(0.001..=50.).contains(&m.radius)
             || !m.center.iter().all(|v| v.abs() <= 1e5)
@@ -146,7 +146,7 @@ mod tests {
                 strength: f32::NAN,
                 ..m
             },
-            SurfaceMark { kind: 6, ..m },
+            SurfaceMark { kind: 7, ..m },
             SurfaceMark {
                 center: [f32::INFINITY; 3],
                 ..m

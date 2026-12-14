@@ -331,6 +331,16 @@ impl MeshRenderer {
             .unwrap_or([0.; 24]);
         Ok(())
     }
+    /// Set after atmosphere. Negative values advance a freezing front,
+    /// positive values control nucleation. Zero disables both effects.
+    pub fn set_water_phase(&mut self, phase: f32) -> Result<(), MeshError> {
+        if !(-1.0..=1.0).contains(&phase) {
+            return Err(MeshError::InvalidColor);
+        }
+        self.atmosphere[22] = phase;
+        Ok(())
+    }
+
     /// Opt in to one diffuse bounce from the sun map and vegetation sway.
     pub fn set_landscape(&mut self, bounce: bool, sway: bool) {
         self.bounce = bounce;

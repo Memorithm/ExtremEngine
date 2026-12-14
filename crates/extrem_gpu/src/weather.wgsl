@@ -186,6 +186,7 @@ fn fs(p:Sprite)->@location(0) vec4f {
     } else if a.x>=1.5 && a.x<2.5 {
         let cloud=eddies(q,a.y,a.z);
         c=mix(vec3f(0.23,0.24,0.27),vec3f(0.66,0.70,0.75),cloud)*daylight;
+        if frame.optics.z>0. {c=vec3f(.86,.92,.99)*daylight;}
         k*=0.42*smoothstep(0.05,0.75,cloud);
     } else if a.x>=2.5 && a.x<3.5 {
         c=mix(vec3f(1,0.97,0.51),vec3f(1.0,0.26,0.02),a.y);
