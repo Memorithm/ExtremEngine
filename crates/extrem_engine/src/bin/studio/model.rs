@@ -2,7 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const MATERIALS: [(&str, u32); 7] = [
+pub const MATERIALS: [(&str, u32); 8] = [
     ("Béton", 0xe7e1d5),
     ("Acier", 0x344358),
     ("Verre", 0x39798b),
@@ -10,6 +10,7 @@ pub const MATERIALS: [(&str, u32); 7] = [
     ("Eau", 0x32c7d4),
     ("Végétation", 0x68a886),
     ("Terre", 0x9ca9a1),
+    ("Olivier", 0xb3ce75),
 ];
 
 pub fn material(name: &str) -> usize {
@@ -91,14 +92,19 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     for i in 0..4 {
         add(1, [3.96, 1.65, -3.3 + i as f32 * 1.2], [0.09, 2.33, 0.06])?;
     }
+    // Each tree is one instanced mesh. Vary scale and orientation without
+    // adding mesh allocations or changing the rest of the root ordering.
     for (x, z, h) in [
-        (-5.6, -2.8, 2.6),
-        (-5.6, 1.0, 1.9),
-        (5.4, -2.2, 2.9),
-        (5.5, -0.8, 1.8),
+        (-5.85, -3.15, 4.7),
+        (-5.71, 0.68, 3.8),
+        (5.68, -3.1, 4.6),
+        (5.74, 0.65, 4.05),
+        (-3.82, -4.55, 4.9),
+        (-0.74, -4.6, 4.3),
+        (2.97, -4.54, 5.2),
+        (5.95, 3.6, 2.95),
     ] {
-        add(3, [x, 0.85, z], [0.18, 1.4, 0.18])?;
-        add(5, [x, h * 0.5 + 1.0, z], [1.12, h, 1.1])?;
+        add(olive::INDEX, [x, h * 0.5, z], [h * 0.82, h, h * 0.82])?;
     }
     // Leave the original root order intact. Four slabs surround the pool
     // instead of one large collider intersecting the entire water volume.
@@ -110,6 +116,10 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
     add(0, [-1.2, 0.005, 2.8], [7.9, 0.03, 2.35])?;
     for (x, top) in [(1.25, 0.09), (1.85, 0.15), (2.45, 0.21)] {
         add(0, [x, (top + 0.02) * 0.5, 2.8], [0.6, top - 0.02, 2.35])?;
+    }
+    for (i, &id) in scene.roots[27..35].iter().enumerate() {
+        world.get_mut::<Transform>(id).unwrap().rotation =
+            Quat::from_axis_angle(Vec3::Y, i as f32 * 1.93);
     }
     for (i, &id) in scene.roots[38..].iter().enumerate() {
         let finish = Finish {
@@ -123,6 +133,30 @@ pub fn pavilion(world: &mut World) -> Result<Scene> {
             ..lighting::preset(0)
         };
         world.insert(id, Appearance::Surface(finish))?;
+    }
+    Ok(scene)
+}
+
+/// Editable deep-water variant. The basin bottom stays at Y=0.02 and
+/// the four walls grow upwards. All objects are ordinary Studio roots.
+pub fn lagoon(world: &mut World) -> Result<Scene> {
+    let scene = pavilion(world)?;
+    let rise = 2.4;
+    for (i, &id) in scene.roots.iter().enumerate() {
+        let t = world.get_mut::<Transform>(id).unwrap();
+        match i {
+            0 | 38 => {}
+            1 | 35..=37 => {
+                t.scale.y += rise;
+                t.translation.y += rise * 0.5;
+            }
+            39..=41 => {
+                let lift = rise * (i - 38) as f32 / 4.;
+                t.scale.y += lift;
+                t.translation.y += 0.5 * lift;
+            }
+            _ => t.translation.y += rise,
+        }
     }
     Ok(scene)
 }

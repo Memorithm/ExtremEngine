@@ -143,10 +143,16 @@ pub(super) struct Session {
     pub climate: Climate,
     pub contact: PhysicsStats,
     pub grounded: bool,
+    pub swimming: bool,
+    pub diving: bool,
+    pub depth: f32,
+    exiting: bool,
     pub speed: f32,
     pub height: f32,
     pub missed: u64,
     pub panel: bool,
+    pub bounce: bool,
+    pub sway: bool,
     player: Entity,
     avatar: avatar::Pilot,
     props: Vec<Immersion>,
@@ -193,7 +199,16 @@ impl Session {
             let mut mat = *original
                 .get::<PbrMaterial>(source)
                 .ok_or("matériau absent")?;
-            let b = bounds(t)?;
+            let mut b = bounds(t)?;
+            // Keep the path under an upright crown open, even when re-tinted.
+            if role == BodyRole::Fixed
+                && Arc::ptr_eq(&mesh.geometry, &studio.olive)
+                && t.rotation.rotate_vec3(Vec3::Y).y > 0.9999
+            {
+                let radius = t.scale.x.max(t.scale.z) * 0.05;
+                b.half.x = radius;
+                b.half.z = radius;
+            }
             if mat.pattern == SurfacePattern::Water
                 && pool.is_none()
                 && role == BodyRole::Fixed
@@ -343,10 +358,16 @@ impl Session {
             climate: Climate::new(pool, fire),
             contact: PhysicsStats::default(),
             grounded: false,
+            swimming: false,
+            diving: false,
+            depth: 0.,
+            exiting: false,
             speed: 0.,
             height: pos.y - HALF,
             missed: 0,
             panel: true,
+            bounce: true,
+            sway: true,
             player,
             avatar,
             props,
@@ -379,6 +400,8 @@ impl Session {
                 6 => self.climate.reflections = !self.climate.reflections,
                 7 => self.climate.volumetric = !self.climate.volumetric,
                 8 => self.climate.refraction = !self.climate.refraction,
+                11 => self.bounce = !self.bounce,
+                12 => self.sway = !self.sway,
                 9 => self.climate.foam = !self.climate.foam,
                 10 => self.climate.turbidity = (self.climate.turbidity + d * 10).clamp(0, 100),
                 _ => {}
@@ -399,12 +422,46 @@ impl Session {
             axis(S, ArrowDown) - axis(W, ArrowUp),
         )
         .normalized();
-        let speed = if keys.pressed(Shift) { 5.6 } else { 3.1 };
+        let pos = w.get::<Transform>(self.player).unwrap().translation;
+        let level = self.climate.pool.as_ref().and_then(|pool| {
+            let (x, z) = pool.coords(pos)?;
+            Some(pool.center.y + pool.field.height(x, z)?)
+        });
+        let depth = level.map_or(-HALF, |h| h - pos.y);
+        let speed = if self.swimming {
+            if keys.pressed(Shift) { 2.4 } else { 1.5 }
+        } else if keys.pressed(Shift) {
+            5.6
+        } else {
+            3.1
+        };
         let target = Quat::from_axis_angle(Vec3::Y, self.yaw).rotate_vec3(wish) * speed;
         let v = &mut w.get_mut::<Velocity>(self.player).unwrap().0;
         v.x = target.x;
         v.z = target.z;
-        if self.jump && self.grounded {
+        if depth < 0. || v.y <= 0. {
+            self.exiting = false;
+        }
+        // Hysteresis keeps surface waves from flipping locomotion modes.
+        self.swimming = !self.exiting && depth > if self.swimming { 0.06 } else { 0.19 };
+        if self.swimming {
+            if self.jump && depth < 0.69 {
+                // Reach over the rim even when the feet start below the surface.
+                v.y = (2. * g * (depth + HALF + 0.65)).sqrt();
+                self.swimming = false;
+                self.exiting = true;
+            } else {
+                let target_y = if keys.pressed(Control) {
+                    -1.65
+                } else if keys.pressed(Space) && depth > 0.52 {
+                    2.15
+                } else {
+                    ((depth - 0.44) * 4.).clamp(-1.5, 1.9)
+                };
+                // Counteract gravity before the shared contact solver integrates it.
+                v.y += STEP * (g + 9. * (target_y - v.y));
+            }
+        } else if self.jump && self.grounded {
             v.y = 4.75
         }
         self.jump = false;
@@ -452,7 +509,13 @@ impl Session {
         self.height = p.y - HALF;
         v.y = 0.;
         self.speed = v.length();
-        self.avatar.advance(v, self.grounded);
+        self.avatar.advance(v, self.grounded, self.swimming);
+        self.depth = level.map_or(0., |h| (h - p.y).max(0.));
+        let diving = self.swimming && self.depth > if self.diving { 0.67 } else { 0.84 };
+        if diving != self.diving {
+            self.avatar.show(w, !diving);
+            self.diving = diving;
+        }
         if let Some(pool) = &mut self.climate.pool {
             if let Some((a, b)) = pool.coords(p) {
                 if self.height <= pool.center.y + 0.02
@@ -471,7 +534,8 @@ impl Session {
         if !self.paused {
             if input.mouse_buttons.pressed(MouseButton::Right) {
                 self.yaw -= input.mouse.delta.0 * 0.005;
-                self.pitch = (self.pitch + input.mouse.delta.1 * 0.004).clamp(-0.08, 1.2);
+                self.pitch = (self.pitch + input.mouse.delta.1 * 0.004)
+                    .clamp(if self.diving { -1.2 } else { -0.08 }, 1.2);
             }
             self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
             self.jump |= input.keys.just_pressed(KeyCode::Space);
@@ -492,6 +556,9 @@ impl Session {
         let p = w.get::<Transform>(self.player).unwrap().translation;
         self.avatar.pose(w, p);
         let focus = p + Vec3::Y * 0.38;
+        if !self.diving {
+            self.pitch = self.pitch.max(-0.08);
+        }
         let r = Quat::from_euler(-self.pitch, self.yaw, 0.);
         let back = r.rotate_vec3(Vec3::Z);
         let d = self
@@ -500,7 +567,11 @@ impl Session {
             .map(|b| b.clip(focus, back, self.distance))
             .fold(self.distance, f32::min)
             .clamp(0.24, self.distance);
-        let eye = focus + back * d;
+        let eye = if self.diving {
+            p + Vec3::Y * 0.55
+        } else {
+            focus + back * d
+        };
         w.get_mut::<Transform>(self.sky).unwrap().translation = eye;
         *w.get_mut::<Transform>(self.camera).unwrap() = Transform {
             translation: eye,
@@ -555,6 +626,46 @@ mod tests {
         a.control(Action::Pause);
         a.update(&mut w, &input, 5., false);
         assert!(a.tick <= 133 && a.missed == 1);
+        Ok(())
+    }
+    #[test]
+    fn lagoon_enters_dives_resurfaces_and_jumps() -> Result<()> {
+        let mut w = World::new();
+        let scene = model::lagoon(&mut w)?;
+        let studio = Studio::install(&mut w, scene, PathBuf::new())?;
+        studio.sync_lighting(&mut w)?;
+        let mut run = Session::start(&studio, &mut w)?;
+        let mut keys = Input::default();
+        keys.keys.press(KeyCode::W);
+        for _ in 0..52 {
+            run.update(&mut w, &keys, STEP, false);
+        }
+        let mut dive = Input::default();
+        dive.keys.press(KeyCode::Control);
+        for _ in 0..185 {
+            run.update(&mut w, &dive, STEP, false);
+        }
+        assert!(
+            run.swimming && run.diving && run.depth > 1.3,
+            "depth={}",
+            run.depth
+        );
+        let before = run.depth;
+        run.control(Action::Pause);
+        run.update(&mut w, &Input::default(), 1.0, false);
+        assert_eq!(before, run.depth);
+        run.control(Action::Pause);
+        for _ in 0..240 {
+            run.update(&mut w, &Input::default(), STEP, false);
+        }
+        assert!(run.swimming && !run.diving && (run.depth - 0.44).abs() < 0.1);
+        let mut leap = Input::default();
+        leap.keys.press(KeyCode::Space);
+        run.update(&mut w, &leap, STEP, false);
+        for _ in 0..66 {
+            run.update(&mut w, &Input::default(), STEP, false);
+        }
+        assert!(!run.swimming && run.height > 2.72);
         Ok(())
     }
     #[test]

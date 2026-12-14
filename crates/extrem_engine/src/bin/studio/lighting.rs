@@ -22,10 +22,15 @@ pub fn preset(m: usize) -> Finish {
         2 => (14, 26, 0, 10),
         3 => (56, 0, 1, 7),
         4 => (17, 12, 4, 9),
+        olive::INDEX => (82, 0, 0, 10),
         _ => (88, 0, 3, 10),
     };
     Finish {
-        rgb: [r, g, b],
+        rgb: if m == olive::INDEX {
+            [255; 3]
+        } else {
+            [r, g, b]
+        },
         roughness,
         metallic,
         pattern,
@@ -42,14 +47,43 @@ pub fn surface(w: &World, id: Entity) -> Finish {
 pub struct Image {
     pub texture: Arc<TextureData>,
     pub fingerprint: u64,
+    pub detail: Option<Arc<TextureData>>,
+    detail_hash: Option<u64>,
 }
 
 impl Image {
-    pub fn load(dir: &Path) -> Result<Self> {
+    fn load(dir: &Path, use_detail: bool) -> Result<Self> {
+        let mut img = Self::read(dir, "Albedo.bmp")?;
+        if use_detail {
+            let path = dir.with_file_name("Assets").join("Relief.bmp");
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+                Ok(_) => {
+                    let map = Self::read(dir, "Relief.bmp")?;
+                    let tex = map.texture;
+                    if tex.width() != img.texture.width() || tex.height() != img.texture.height() {
+                        return Err(
+                            "Relief.bmp et Albedo.bmp doivent avoir les mêmes dimensions".into(),
+                        );
+                    }
+                    img.detail = Some(TextureData::new_rgba8(
+                        tex.width(),
+                        tex.height(),
+                        tex.rgba8().to_vec(),
+                        TextureColorSpace::Linear,
+                    )?);
+                    img.detail_hash = Some(map.fingerprint);
+                }
+            }
+        }
+        Ok(img)
+    }
+    fn read(dir: &Path, name: &str) -> Result<Self> {
         let folder = dir.with_file_name("Assets");
-        let path = folder.join("Albedo.bmp");
+        let path = folder.join(name);
         if !folder.symlink_metadata()?.is_dir() || !path.symlink_metadata()?.is_file() {
-            return Err("Assets/Albedo.bmp absent".into());
+            return Err(format!("Assets/{name} absent ou invalide").into());
         }
         let mut data = Vec::new();
         std::fs::File::open(path)?
@@ -89,6 +123,8 @@ impl Image {
         }
         Ok(Self {
             texture: TextureData::new_rgba8(width, height, rgba, TextureColorSpace::Srgb)?,
+            detail: None,
+            detail_hash: None,
             fingerprint: assets::fingerprint(0xcbf29ce484222325, b),
         })
     }
@@ -103,17 +139,21 @@ struct Document {
     roles: Vec<BodyRole>,
     sun: Sun,
     image: Option<u64>,
+    #[serde(default)]
+    detail: Option<u64>,
 }
-const HEADER: &str = "// Extrem Studio 5\n";
+const HEADER: &str = "// Extrem Studio 8\n";
+const V5: &str = "// Extrem Studio 5\n";
 const V4: &str = "// Extrem Studio 4\n";
 pub fn encode(app: &Studio, w: &World) -> Result<String> {
     let surfaces: Vec<_> = app.scene.roots.iter().map(|&id| surface(w, id)).collect();
     let image = if surfaces.iter().any(|f| f.pattern == 5) {
-        let hash = Image::load(&app.dir)?.fingerprint;
-        if app.image.as_ref().map(|img| img.fingerprint) != Some(hash) {
-            return Err("Albedo.bmp modifié".into());
+        let current = app.image.as_ref().ok_or("texture absente")?;
+        let disk = Image::load(&app.dir, current.detail.is_some())?;
+        if current.fingerprint != disk.fingerprint || current.detail_hash != disk.detail_hash {
+            return Err("Albedo.bmp ou Relief.bmp modifié".into());
         }
-        Some(hash)
+        Some(current.fingerprint)
     } else {
         None
     };
@@ -128,6 +168,7 @@ pub fn encode(app: &Studio, w: &World) -> Result<String> {
             .collect(),
         sun: app.sun_settings(w),
         image,
+        detail: image.and_then(|_| app.image.as_ref()?.detail_hash),
     };
     let text = format!(
         "{HEADER}{}",
@@ -145,13 +186,18 @@ pub fn decode(
     limits: extrem_engine::SceneLoadLimits,
     dir: &Path,
 ) -> Result<Scene> {
-    let Some(body) = data.strip_prefix(HEADER).or_else(|| data.strip_prefix(V4)) else {
+    let Some(body) = data
+        .strip_prefix(HEADER)
+        .or_else(|| data.strip_prefix(V5))
+        .or_else(|| data.strip_prefix(V4))
+    else {
         return Ok(Scene::from_ron_with_limits(data, w, limits)?);
     };
     let doc: Document = ron::from_str(body)?;
     let scene = Scene::from_ron_with_limits(&doc.scene_ron, w, limits)?;
     if doc.surfaces.len() != scene.roots.len()
-        || (data.starts_with(HEADER) && doc.roles.len() != scene.roots.len())
+        || (!data.starts_with(V4) && doc.roles.len() != scene.roots.len())
+        || (doc.detail.is_some() && (!data.starts_with(HEADER) || doc.image.is_none()))
         || (data.starts_with(V4) && !doc.roles.is_empty())
         || !Appearance::Light(doc.sun).valid()
         || doc.image.is_some() != doc.surfaces.iter().any(|s| s.pattern == 5)
@@ -159,9 +205,9 @@ pub fn decode(
         return Err("paramètres incohérents".into());
     }
     if let Some(expected) = doc.image {
-        let img = Image::load(dir)?;
-        if img.fingerprint != expected {
-            return Err("Albedo.bmp modifié".into());
+        let img = Image::load(dir, doc.detail.is_some())?;
+        if img.fingerprint != expected || img.detail_hash != doc.detail {
+            return Err("Albedo.bmp ou Relief.bmp modifié".into());
         }
         w.insert_resource(img);
     }
@@ -213,13 +259,12 @@ impl Studio {
                 5 => {
                     f.pattern = (i32::from(f.pattern) + d).rem_euclid(6) as u8;
                     if f.pattern == 5 && self.image.is_none() {
-                        match Image::load(&self.dir) {
+                        match Image::load(&self.dir, true) {
                             Ok(img) => self.image = Some(img),
                             Err(_) => {
                                 f.pattern = if d > 0 { 0 } else { 4 };
                                 self.status =
-                                    "Image ignorée   /   Assets/Albedo.bmp absent ou invalide"
-                                        .into();
+                                    "Vérifiez Albedo.bmp et Relief.bmp dans Assets".into();
                             }
                         }
                     }
@@ -243,7 +288,13 @@ impl Studio {
                 roughness: f32::from(f.roughness) / 100.,
                 metallic: f32::from(f.metallic) / 100.,
                 repeat: f32::from(f.repeat) / 10.,
-                pattern: PATTERNS[f.pattern as usize],
+                pattern: if f.pattern == 0
+                    && Arc::ptr_eq(&w.get::<MeshInstance>(id).unwrap().geometry, &self.olive)
+                {
+                    SurfacePattern::Foliage
+                } else {
+                    PATTERNS[f.pattern as usize]
+                },
             };
             if w.get::<PbrMaterial>(id) != Some(&mat) {
                 w.insert(id, mat)?;

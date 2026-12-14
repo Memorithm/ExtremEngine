@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 272;
+const FRAME_UNIFORM_BYTES: usize = 288;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -62,6 +62,8 @@ pub struct MeshRenderer {
     maps: crate::surface_light::Maps,
     mirror: reflection::Mirror,
     optics: pool::Optics,
+    bounce: bool,
+    sway: bool,
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
@@ -183,7 +185,16 @@ impl MeshRenderer {
                 },
             }),
             multisample: Default::default(),
-            fragment: None,
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_sun"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
             multiview_mask: None,
             cache: None,
         });
@@ -211,8 +222,14 @@ impl MeshRenderer {
                 resource: frame_uniforms.as_entire_binding(),
             }],
         });
-        let maps =
-            crate::surface_light::Maps::create(device, context.queue(), &pipeline, None, false);
+        let maps = crate::surface_light::Maps::create(
+            device,
+            context.queue(),
+            &pipeline,
+            None,
+            None,
+            false,
+        );
         let optics = pool::Optics::new(device, &pipeline, format);
         let mirror = reflection::Mirror::new(device, &pipeline, format);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
@@ -242,6 +259,8 @@ impl MeshRenderer {
             maps,
             mirror,
             optics,
+            bounce: false,
+            sway: true,
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
@@ -259,12 +278,43 @@ impl MeshRenderer {
         source: Option<Arc<crate::TextureData>>,
         shadows: bool,
     ) -> Result<(), MeshError> {
-        let same = match (&source, &self.maps.source) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if same && self.maps.shadows == shadows {
+        self.set_material_maps(source, None, shadows)
+    }
+
+    /// Opt in to one diffuse bounce from the sun map and vegetation sway.
+    pub fn set_landscape(&mut self, bounce: bool, sway: bool) {
+        self.bounce = bounce;
+        self.sway = sway;
+    }
+
+    /// The optional linear detail texture packs tangent X/Y and roughness
+    /// into RGB. Both textures use the same local box projection.
+    pub fn set_material_maps(
+        &mut self,
+        source: Option<Arc<crate::TextureData>>,
+        detail: Option<Arc<crate::TextureData>>,
+        shadows: bool,
+    ) -> Result<(), MeshError> {
+        if let Some(t) = &detail {
+            if t.color_space() != crate::TextureColorSpace::Linear
+                || source
+                    .as_ref()
+                    .is_none_or(|a| a.width() != t.width() || a.height() != t.height())
+            {
+                return Err(MeshError::InvalidColor);
+            }
+        }
+        let same =
+            |a: &Option<Arc<crate::TextureData>>, b: &Option<Arc<crate::TextureData>>| match (a, b)
+            {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+        if same(&source, &self.maps.source)
+            && same(&detail, &self.maps.detail)
+            && self.maps.shadows == shadows
+        {
             return Ok(());
         }
         let device = self.context.device();
@@ -281,6 +331,7 @@ impl MeshRenderer {
             self.context.queue(),
             &self.pipeline,
             source,
+            detail,
             shadows,
         );
         scope.check()?;
@@ -500,7 +551,7 @@ impl MeshRenderer {
             return Err(MeshError::InvalidMatrix);
         }
         validate_lit_frame(&camera, light, draws)?;
-        let mut kept_indices = crate::frustum::retain_draws_in_frustum(&camera, draws)?;
+        let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
         let shadows = self.maps.shadows
@@ -517,6 +568,21 @@ impl MeshRenderer {
                 .copied()
                 .flatten()
                 .is_some_and(|m| m.pattern == crate::SurfacePattern::Pool)
+        });
+        // A submerged eye can look straight down with the surface behind it.
+        // Discover the medium independently of surface visibility.
+        let medium = materials.iter().zip(draws).find_map(|(mat, draw)| {
+            if !mat.is_some_and(|m| m.pattern == crate::SurfacePattern::Pool)
+                || self.weather.is_none()
+            {
+                return None;
+            }
+            let m = &draw.model;
+            let [x, z, u, v] = pool::Projection::from_model(m)?.bounds;
+            (camera_position[1] < m[13]
+                && (camera_position[0] - x).abs() * u < 0.5
+                && (camera_position[2] - z).abs() * v < 0.5)
+                .then_some(m[13])
         });
         let level = pool_index.map(|i| draws[i].model[13]);
         let bed = pool_index
@@ -535,7 +601,7 @@ impl MeshRenderer {
                 visible[i] = true;
             }
             for vp in reflected.into_iter().chain(bed.map(|p| p.matrix)) {
-                for i in crate::frustum::retain_draws_in_frustum(&vp, draws)? {
+                for i in crate::frustum::retain_materials(&vp, draws, materials)? {
                     if !visible[i] {
                         kept_indices.push(i);
                         visible[i] = true;
@@ -664,7 +730,7 @@ impl MeshRenderer {
                 w.seconds,
                 w.rain,
                 w.wind,
-                level.unwrap_or(0.),
+                medium.or(level).unwrap_or(0.),
                 w.flame[0],
                 w.flame[1],
                 w.flame[2],
@@ -679,6 +745,18 @@ impl MeshRenderer {
             for (dst, n) in frame_bytes[256..].chunks_exact_mut(4).zip(p.bounds) {
                 dst.copy_from_slice(&n.to_le_bytes());
             }
+        }
+        let landscape = [
+            self.bounce && shadows,
+            self.sway,
+            self.maps.detail.is_some(),
+            level.is_some() && self.weather.is_some(),
+        ];
+        for (dst, flag) in frame_bytes[272..].chunks_exact_mut(4).zip(landscape) {
+            dst.copy_from_slice(&(if flag { 1.0f32 } else { 0.0 }).to_le_bytes());
+        }
+        if medium.is_some() {
+            frame_bytes[284..288].copy_from_slice(&2f32.to_le_bytes());
         }
         let light_values = [
             light.direction_to_light[0],
@@ -744,7 +822,15 @@ impl MeshRenderer {
         if shadows {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("Directional shadow map"),
-                color_attachments: &[],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.maps.flux,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.maps.depth,
                     depth_ops: Some(wgpu::Operations {
@@ -840,7 +926,11 @@ impl MeshRenderer {
                 continue;
             }
             encoded_draw_calls = calls;
-            if let Some(layer) = self.particles.as_ref().filter(|_| self.weather.is_some()) {
+            if let Some(layer) = self
+                .particles
+                .as_ref()
+                .filter(|_| self.weather.is_some() && medium.is_none())
+            {
                 layer.draw(&mut pass)
             }
             if let Some(layer) = &self.overlay {

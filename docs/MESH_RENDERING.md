@@ -8,6 +8,12 @@ ExtremEngine renders ECS geometry through the existing WGPU context/surface auth
 
 The directional depth pass fits a single orthographic projection to the authored bounds. Off-camera PBR objects still cast shadows. A 3×3 depth comparison filter softens the edges. Large scene extents reduce resolution and the grid is excluded. The Studio headless check changes tint, pattern, sun angle and shadows via UI clicks, verifies undo by pixel comparison and compares a saved and reloaded viewport.
 
+### Studio 8 lighting, wind and material details
+
+The shadow pass writes one additional RGBA8 target (9 MiB at 1536²). RGB stores vertex colour multiplied by diffuse tint and incident cosine. Alpha holds an octahedral normal with four bits per axis. The colour pass estimates a single diffuse bounce using eight nearby samples in the directional light projection. It reconstructs their world offsets, uses facing and distance terms, and cuts off contributions beyond 1.8 m. This is a local approximation without secondary visibility or texture sampling at emitters. Shadows use four blocker samples and a twelve-point disk. The shadow map and both other views use identical wind displacements. Culling reserves 16 cm horizontally for the canopy and 11 cm vertically for waves.
+
+`set_landscape` controls the bounce and wind. `set_material_maps` accepts an optional second linear RGBA8 texture matching the dimensions of the albedo. RG encodes signed X/Y of the tangent normal around 128, blue scales roughness. The positive Z component is reconstructed. The basis follows the object's box-projected local axes, not imported UV coordinates. The original `set_surface_maps` entry point remains available without detail.
+
 ### Studio 7 submerged surfaces
 
 `set_pool_optics` controls refraction, foam and a normalized turbidity coefficient. An overhead orthographic pass captures the first horizontal pool's submerged meshes in colour and Depth32Float. The supported grid is a centred unit XZ plane scaled along world axes. Depth is measured from 10 cm above the mean level over 16 m. A fragment above the sampled wave height is rejected. Two independent cameras read placeholders in the auxiliary passes. The main view binds the resulting textures and combines refracted bed radiance, planar reflection, highlights and foam before gas integration.
