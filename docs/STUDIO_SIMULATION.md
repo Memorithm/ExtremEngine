@@ -165,3 +165,14 @@ Ajouter un numéro après `--studies` pour isoler une séquence, ou `check` pour
 - **1 · Gel.** Un front irrégulier progresse des parois vers le milieu en accéléré. L’indice de glace pilote la surface visible. Il ne modifie ni la portance ni la masse de l’eau. La durée ne représente aucun temps de congélation mesuré.
 - **2 · Ébullition.** La montée en intensité commande les bulles procédurales, les impulsions dans le bassin et les particules de vapeur. Aucun bilan thermique ou changement de masse n’est calculé.
 - **3 · Impact.** Le point de contact provient d’une intersection avec les triangles de l’olivier. Le choc intervient à 1,6 s. L’approche puis le rebond sont ralentis. La vitesse de restitution, les 49 éclats et la marque de bois mis à nu sont scénarisés. Il n’y a pas de calcul de rupture du tronc.
+
+### Gel en gros plan
+
+`--studies ice` utilise le même bassin et le même shader de surface que le plan 1. La caméra reste à 27,4 cm au-dessus du niveau de repos. Le moteur cadre une bande du bassin et parcourt uniquement la partie de la transition qui traverse ce champ. Il produit 200 images RGBA de 1280 × 720, à lire à 20 images/s. Le mode `ice-check` extrait les images 0, 55, 96, 132 et 199.
+
+```bash
+set -o pipefail
+cargo run --locked -p extrem_engine --bin studio -- --studies ice | ffmpeg -f rawvideo -pix_fmt rgba -s 1280x720 -r 20 -i - -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart gel.mp4
+```
+
+Le shader WGSL détermine en coordonnées du monde un ordre de solidification autour de germes fixes. Les branches, les interfaces entre grains et les inclusions d’air modulent les normales, la transmission et la lumière réfléchie. La transition atténue les rides selon la couverture de glace. Le temps est un paramètre artistique sans correspondance en secondes de refroidissement réel. La glace est un effet de surface sans épaisseur mécanique. FFmpeg ne fait que convertir le format de pixels et encoder les images.
