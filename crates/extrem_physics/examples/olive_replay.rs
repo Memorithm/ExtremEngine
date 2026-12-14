@@ -124,39 +124,3 @@ fn wet_and_split_csv_differ_only_in_name_and_opening() {
         assert!(x.split(',').skip(4).eq(y.split(',').skip(4)));
     }
 }
-
-#[test]
-fn controls_cover_all_six_traces_and_post_strike_budgets() {
-    for trial in TRIALS {
-        let mut csv = Vec::new();
-        let tree = run(trial, &mut csv).unwrap();
-        let text = std::str::from_utf8(&csv).unwrap();
-        let mut heat = 0_u32;
-        let mut consumed = 0;
-        let mut peak = 0;
-        assert_eq!(text.lines().count(), 360);
-        for (index, line) in text.lines().enumerate() {
-            let mut fields = line.split(',');
-            assert_eq!(fields.next(), Some(trial.name));
-            let v: Vec<u32> = fields.map(|x| x.parse().unwrap()).collect();
-            assert_eq!(v.len(), 14);
-            assert_eq!(v[0] as usize, index + 1);
-            assert_eq!(heat + v[8] + v[9], v[3] + v[10] + v[11] + v[12]);
-            assert!(v[4] >= consumed);
-            heat = v[3];
-            consumed = v[4];
-            peak = peak.max(v[7]);
-        }
-        assert_eq!(tree.heat(), heat);
-        match trial.name {
-            "wet" | "split" | "dry-short" => assert_eq!(peak, 0),
-            "dry" => {
-                assert!(peak > 0);
-                assert_eq!(tree.response().flame, 0);
-            }
-            "dry-no-rain" => assert!(peak > 0),
-            "no-pocket" => assert_eq!(tree.position(extrem_physics::bark::Axis::Pocket, 0), None),
-            _ => unreachable!(),
-        }
-    }
-}

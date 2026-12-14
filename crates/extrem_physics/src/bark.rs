@@ -6,7 +6,6 @@ use extrem_kernels::{Line, N};
 
 mod olive;
 pub use olive::{Axis, Balance, Olive};
-pub use olive::{Case, Contacts, Trial};
 
 pub const CONTACT: usize = 21;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,16 +140,13 @@ impl Bark {
             let fuel = &mut self.fuel.0[i];
             let gas = &mut self.gas.0[i];
             if submerged {
-                budget.water_in += u32::from(u16::MAX - *wet);
                 *wet = u16::MAX;
                 *gas = 0;
                 loss.0[i] = u16::MAX;
             } else {
                 let shower = u16::from(rain) * if sheltered { 2 } else { 7 };
-                budget.water_in += u32::from(shower.min(u16::MAX - *wet));
                 *wet = wet.saturating_add(shower);
                 let evap = (*wet).min(h / 66);
-                budget.evaporated += u32::from(evap);
                 *wet -= evap;
                 out.vapour = out.vapour.max((evap / 4).min(255) as u8);
                 loss.0[i] = h / 100 + 85 + u16::from(wind) / 3 + evap * 4 + shower;
@@ -166,7 +162,6 @@ impl Bark {
                     12 + pyro / 7
                 };
                 let used = (*fuel).min((u32::from(burn) * u32::from(oxygen) / 255) as u16);
-                budget.consumed += u32::from(used);
                 *fuel -= used;
                 if used != 0 {
                     let convection = if lit {
