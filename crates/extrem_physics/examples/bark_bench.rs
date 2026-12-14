@@ -1,6 +1,6 @@
 //! Paired benchmark. All initialization, checksums and comparisons are outside timed loops.
 use extrem_kernels::{Backend, Line};
-use extrem_physics::bark::{Bark, Tissue};
+use extrem_physics::bark::{Bark, Olive, Tissue};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -34,6 +34,29 @@ fn model(which: Backend) -> (Times, Vec<Bark>) {
             })
             .unwrap();
             b.strike((j * 67) as u8);
+            b
+        })
+        .collect();
+    let mut measurements = [0; TICKS];
+    for (i, ns) in measurements.iter_mut().enumerate() {
+        let t = Instant::now();
+        for b in &mut trees {
+            b.tick(if i >= 126 { 255 } else { 0 }, (i * 5) as u8, false, which);
+        }
+        black_box(&trees);
+        *ns = t.elapsed().as_nanos();
+    }
+    (measurements, trees)
+}
+fn olive(which: Backend) -> (Times, Vec<Olive>) {
+    let mut trees: Vec<_> = (0..ROWS)
+        .map(|j| {
+            let mut b = Olive::new(Tissue {
+                moisture: (j * 43) as u8,
+                cavity: (j % 2 == 0).then_some((j % 21) as u8),
+            })
+            .unwrap();
+            b.strike(255, (j * 67) as u8);
             b
         })
         .collect();
@@ -88,11 +111,12 @@ fn report<T: Eq>(what: &str, run: fn(Backend) -> (Times, T)) {
         let pct = |p: usize| durations[(count * p).div_ceil(100) - 1];
         let rate = (ROWS * count) as f64 * 1e9 / durations.iter().sum::<u128>().max(1) as f64;
         println!(
-            "{what} {} p50_ns={} p95_ns={} p99_ns={} rows_s={rate:.0}",
+            "{what} {} p50_ns={} p95_ns={} p99_ns={} iqr_ns={} rows_s={rate:.0}",
             backend.name(),
             pct(50),
             pct(95),
-            pct(99)
+            pct(99),
+            pct(75) - pct(25)
         );
     }
     paired.sort_by(f64::total_cmp);
@@ -102,4 +126,6 @@ fn main() {
     println!("rows={ROWS} ticks={TICKS} paired_trials={TRIALS} warmup_pairs=1");
     report("transport", kernel);
     report("bark", model);
+    println!("olive_bytes={}", size_of::<Olive>());
+    report("olive", olive);
 }
