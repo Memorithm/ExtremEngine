@@ -237,6 +237,58 @@ impl RenderGraph {
         Ok(plan)
     }
 
+    /// Selects the requested passes and their transitive prerequisites in plan order.
+    ///
+    /// The caller must include all observable effects (presentation, readback,
+    /// history updates, etc.) as roots. Only explicit dependencies are followed.
+    /// Empty roots select nothing. Duplicate roots and their order do not matter.
+    /// The returned snapshot neither changes the cached full plan nor submits work.
+    ///
+    /// # Errors
+    /// Validates the entire graph, even discarded branches, before checking roots.
+    /// A missing root returns `MissingPass`. Use IDs from this graph only, since
+    /// equal indices from different graphs cannot be distinguished.
+    ///
+    /// # Examples
+    /// ```
+    /// use extrem_render::{RenderGraph, RenderGraphError};
+    /// let mut graph = RenderGraph::new();
+    /// let depth = graph.add_pass("depth");
+    /// let screen = graph.add_pass("screen");
+    /// let capture = graph.add_pass("depth readback");
+    /// graph.add_dependency(screen, depth)?;
+    /// graph.add_dependency(capture, depth)?;
+    /// assert_eq!(graph.required_passes(&[capture])?, [depth, capture]);
+    /// assert_eq!(graph.required_passes(&[screen])?, [depth, screen]);
+    /// # Ok::<(), RenderGraphError>(())
+    /// ```
+    pub fn required_passes(
+        &mut self,
+        outputs: &[RenderPassId],
+    ) -> Result<Vec<RenderPassId>, RenderGraphError> {
+        let plan = self.compile_shared()?;
+        let mut live = vec![false; self.passes.len()];
+        for &root in outputs {
+            let Some(flag) = live.get_mut(root.0) else {
+                return Err(RenderGraphError::MissingPass(root));
+            };
+            *flag = true;
+        }
+
+        // Every consumer precedes its dependencies in reverse plan order.
+        let mut selected = Vec::new();
+        for &id in plan.execution_order.iter().rev() {
+            if live[id.0] {
+                selected.push(id);
+                for dependency in &self.passes[id.0].dependencies {
+                    live[dependency.0] = true;
+                }
+            }
+        }
+        selected.reverse();
+        Ok(selected)
+    }
+
     fn invalidate(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.cached_plan = None;

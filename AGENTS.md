@@ -4,6 +4,10 @@
 
 The shared product trunk is `main`. Start from its current head and explicitly target pull requests at `main`. Refresh that head after every merge. The historical `agent/initial-engine` branch is retained for traceability.
 
+## Project writing
+
+Describe ExtremEngine in its own terms. Do not name, compare with or allude to third-party software in project prose, diagrams, code comments, filenames, commit messages or pull requests.
+
 ## Engineering boundaries
 
 - Preserve the existing crate architecture; avoid parallel rewrites of capabilities already owned by another crate.
