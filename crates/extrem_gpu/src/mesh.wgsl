@@ -907,28 +907,69 @@ fn celestial_trail(p:vec3f,n:vec3f,v:vec3f,shade:f32)->vec3f{
     return tint*(0.43*streak+1.24*glint)*energy*(1.0-0.78*frame.weather.y);
 }
 
-// Two nearest crystal seeds delimit a network of fissures. The warped
-// distance field is stationary, even as the cold front crosses the basin.
-fn ice_surface(p:vec2f,depth:f32)->vec3f{
-    let grain=smooth_noise(p*96.);
-    let drift=smooth_noise(p*5.)+.36*smooth_noise(p*27.);
-    let q=p*4.2+drift*.29+grain*.049;
-    var near=3.; var next=3.;var delta=vec2f(0);var seed=0.;
+// Fixed world-space arrival field. Growth along a spine costs less than
+// filling its sides. Only the threshold moves, so branches never slide.
+fn crystal(p:vec2f,clock:f32,pixel:f32)->vec4f {
+    let grain=smooth_noise(p*655.);
+    let w=vec2f(smooth_noise(p*35.),smooth_noise(p*29.+13.))-.5;
+    let q=(p+.006*w+.00038*grain)*6.8;
+    var best=4.;
+    var second=4.;
+    var ribs=0.;
+    var axis=0.;
     for(var i=-1;i<=1;i++){
         for(var j=-1;j<=1;j++){
             let id=floor(q)+vec2f(f32(i),f32(j));
-            let x=noise2(id);
-            let d=q-id-.12-.76*vec2f(x,noise2(id+7.13));
-            let r=length(d);
-            if r<near{next=near;near=r;delta=d;seed=x;}else{next=min(next,r);}
+            let seed=noise2(id+7.86);
+            let origin=id+.15+.7*vec2f(noise2(id),noise2(id-3.61));
+            let delta=q-origin;
+            let radius=length(delta);
+            if radius>1.3 {continue;}
+            let polar=atan2(delta.y,delta.x)+seed*4.;
+            let sector=floor(polar*.95492966+.5);
+            let a=polar-sector*1.04719755;
+            let local=radius*vec2f(cos(a),abs(sin(a)));
+            let s=noise2(id+sector*1.72);
+            let pitch=.033+.064*s;
+            let branch=local.x-.57735*local.y;
+            let line=branch/pitch+.37*sin(branch*32.+s*14.)+.17*sin(branch*66.);
+
+            let arm=noise2(vec2f(floor(line+.5),seed+sector));
+            let tip=.014+(.035+.38*arm*arm)*smoothstep(.0,.38,local.x);
+            let side=abs(fract(line+.5)-.5)*pitch;
+            let angle=local.y-.58*side;
+            let twig=abs(fract(angle*(44.+20.*s))-.5)*.018;
+            let spur=min(side,.45*side+twig);
+            let gap=min(local.y,spur+min(.075,.52*max(0.,local.y-tip)));
+            let d=radius*(.066+.026*s)+gap*.67+twig*.25+seed*.04+.15*smoothstep(.86,1.3,radius);
+            if d<best{
+                second=best;
+                best=d;
+                let width=max(.003,pixel*6.8);
+                ribs=(.29+.59*arm)*(1.-smoothstep(.0008,.005+width,gap))+.45*(1.-smoothstep(.0,.003+width,twig))*(1.-smoothstep(.005,.024,gap));
+                ribs+=.47*(1.-smoothstep(.001,.006+width,local.y));
+                axis=seed;
+            }else{second=min(second,d);}
         }
     }
-    let crack=1.-smoothstep(.001,.024,next-near);
-    let star=abs(cos(3.*atan2(delta.y,delta.x)+seed*5.));
-    let frost=smoothstep(.72,1.08,star+grain*.28)*(1.-smoothstep(.07,.55,near));
-    let dust=.36*drift+.14*grain+.16*seed+.24*frost;
-    let base=mix(vec3f(.047,.154,.24),vec3f(.65,.85,.98),dust);
-    return base+vec3f(.43,.51,.55)*(crack*.78+.61*(1.-smoothstep(0.,.042,depth)));
+    let bands=smooth_noise(p*vec2f(18.,12.))-.5;
+    let age=clock+.077-best+.030*bands+.003*(grain-.5);
+    let seam=1.-smoothstep(.0001,.00085+pixel,second-best);
+    return vec4f(age,ribs,seam,axis);
+}
+
+// Small lenticular inclusions with an offset dark rim and a sun-facing glint.
+fn air_pockets(uv:vec2f,pixel:f32)->f32{
+    let id=floor(uv);
+    let seed=noise2(id+9.);
+    let q=fract(uv)-.22-.56*vec2f(noise2(id),noise2(id+1.));
+    let r=.024+.155*seed*seed*seed;
+    let d=length(q);
+    let aa=max(.009,pixel);
+    let ring=1.-smoothstep(.005,.013+aa,abs(d-r));
+    let cap=1.-smoothstep(r-aa,r+aa,d);
+    let shine=1.-smoothstep(.0,.48*r+aa,length(q+vec2f(.36,.43)*r));
+    return smoothstep(.44,.81,seed)*(.64*ring+1.55*shine-.34*cap);
 }
 
 // Each site cycles independently through growth, rupture and a receding ring.
@@ -967,16 +1008,23 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let tiny=vec2f(smooth_noise(p.xz*12.0-drift*t*0.27),smooth_noise(p.zx*17.0-drift.yx*t*0.22))-0.5;
     let phase=frame.optics.z;
     let speed=length(drift);
-    let distance=2.*max(abs(uv.x-.5),abs(uv.y-.5));
-    let edge=distance+(.16*smooth_noise(p.xz*4.)+.06*smooth_noise(p.xz*22.)-.11);
-    let depth=edge-1.15-phase*1.32;
-    let frozen=smoothstep(-.017,.017,depth);
+    let pixel=max(.00001,length(fwidth(p.xz))*.58);
+    var ice=vec4f(-1.,0.,0.,0.);
+    if phase<0. {
+        let wall=2.*max(abs(uv.x-.5),abs(uv.y-.5));
+        ice=crystal(p.xz,wall-1.15-phase*1.32,pixel);
+    }
+    let frozen=smoothstep(-.002-pixel,.002+pixel,ice.x);
     let along=drift/max(speed,.001);
     let x=dot(p.xz,along);
     let z=dot(p.xz,vec2f(-along.y,along.x));
     let fetch=smoothstep(.1,8.,speed);
     let chop=sin(14.*x+1.6*sin(z*3.)-10.*t)+.67*sin(28.*x-7.*z-14.*t)+.29*sin(53.*x+14.*z-18.*t);
     var ripple=(grad*1.35+wave*.004+fetch*(tiny*.16+along*.063*chop))*(1.-frozen);
+    if frozen>0. {
+        let slope=vec2f(smooth_noise(p.xz*36.),smooth_noise(p.zx*31.))-.5;
+        ripple+=frozen*(slope*.021+vec2f(ice.w-.5,ice.y-.3)*.016);
+    }
     var peaks=vec4f(0.);
     if phase>0. {
         peaks=boil(p.xz*8.,t,phase)+boil(p.xz*18.7+3.,t*1.33,phase)*.72;
@@ -1002,7 +1050,7 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let reflected_light=reflection_color(input.clip_position.xy,ripple,r);
     var specular=vec3f(pow(max(0.0,dot(r,l)),320.0)*shade*frame.light_direction_intensity.w);
     if frame.solar.w>0.0 {
-        specular=celestial_trail(p,n,v,shade);
+        specular=celestial_trail(p,n,v,shade)*(1.-frozen)+specular*frozen;
     }
     var foam=0.0;
     if frame.volume.z>0.0 {
@@ -1012,7 +1060,20 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
     let clear=mix(pool*daylight(),reflected_light,fresnel)+specular+fire;
     var result=mix(clear,vec3f(0.86,0.97,1)*(0.58+0.39*shade)*daylight(),foam*0.95);
-    if frozen>0. {result=mix(result,ice_surface(p.xz,depth)*daylight()*(.65+.35*shade),frozen);}
+    if frozen>0. {
+        let age=smoothstep(.0,.21,ice.x);
+        let under=p.xz-v.xz*.012;
+        let cloud=smooth_noise(p.xz*15.)*.55+smooth_noise(p.xz*64.)*.3+smooth_noise(p.xz*317.)*.15;
+        let air=air_pockets(under*48.,pixel*48.)+.56*air_pockets(under*113.,pixel*113.);
+        let ridge=(1.-smoothstep(.0,.005,ice.x))*.25;
+        let vein=(.31*ice.y+.26*ice.z)*(.20+cloud)*(.98-.54*age)+ridge;
+        let light=daylight()*(.52+.48*shade);
+        let haze=age*(.08+.64*cloud*cloud);
+        let glass=mix(pool*vec3f(.49,.72,.90)*daylight(),reflected_light,.15+.72*fresnel);
+        let slab=mix(glass,vec3f(.39,.65,.78)*light,haze)+specular*.36;
+        let inclusion=(.03+.48*age)*air*(.08+cloud);
+        result=mix(result,slab+vec3f(.77,.94,1.)*light*(vein+inclusion),frozen);
+    }
     if phase>0. {result=result*(1.-.4*min(1.,peaks.z))+peaks.w*vec3f(.83,.94,1.);}
     return output_rgb(result);
 }

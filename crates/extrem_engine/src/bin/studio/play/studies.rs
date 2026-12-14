@@ -166,17 +166,30 @@ fn steam(c: &mut Climate, t: f32, heat: f32) {
         });
     }
 }
+// Inspect a strip of the same pool front, without changing its spatial scale.
+fn macro_phase(frame: usize) -> f32 {
+    let t = (frame as f32 / 199.).clamp(0., 1.);
+    -(0.19 + 0.36 * t)
+}
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
-    let sample = arg.as_deref() == Some("check");
-    if !matches!(arg.as_deref(), None | Some("check" | "0" | "1" | "2" | "3")) {
-        return Err("expected --studies [0|1|2|3|check]".into());
+    let close = matches!(arg.as_deref(), Some("ice" | "ice-check"));
+    let sample = matches!(arg.as_deref(), Some("check" | "ice-check"));
+    let (width, height) = if close { (1280, 720) } else { (W, H) };
+    if !matches!(
+        arg.as_deref(),
+        None | Some("ice" | "ice-check" | "check" | "0" | "1" | "2" | "3")
+    ) {
+        return Err("expected --studies [0|1|2|3|check|ice|ice-check]".into());
     }
     let mut out = std::io::stdout().lock();
     for scene in 0..4 {
-        if !sample && arg.as_ref().is_some_and(|n| n != &scene.to_string()) {
+        if close && scene != 1 {
             continue;
         }
-        let mut app = App::new(MeshRenderer::headless(W, H)?, Demo::Workshop)?;
+        if !close && !sample && arg.as_ref().is_some_and(|n| n != &scene.to_string()) {
+            continue;
+        }
+        let mut app = App::new(MeshRenderer::headless(width, height)?, Demo::Workshop)?;
         let w = app.engine.world_mut();
         app.studio.scene.roots.retain(|&id| {
             !matches!(
@@ -186,7 +199,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         });
         let mut keys = Input::default();
         keys.keys.press(KeyCode::F5);
-        app.update_view(W, H, &keys, 0.)?;
+        app.update_view(width, height, &keys, 0.)?;
         let w = app.engine.world_mut();
         let run = app.session.as_mut().unwrap();
         run.photo = true;
@@ -205,7 +218,11 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         } else {
             None
         };
-        let view = if let Some(strike) = &hit {
+        let view = if close {
+            let pool = run.climate.pool.as_ref().ok_or("missing pool")?;
+            let focus = pool.center - Vec3::Z * (pool.size.z * 0.32);
+            look(focus + Vec3::new(0.054, 0.274, 0.282), focus)
+        } else if let Some(strike) = &hit {
             look(
                 strike.hit + Vec3::new(-1.03, 0.075, 0.76),
                 strike.hit - Vec3::X * 0.215,
@@ -219,9 +236,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             ][scene as usize];
             look(center + offset, center)
         };
-        for frame in 0..100 {
+        for frame in 0..if close { 200 } else { 100 } {
             let time = frame as f32 / 20.;
-            let (wind, phase) = settings(scene, time);
+            let (wind, phase) = if close {
+                (0, macro_phase(frame))
+            } else {
+                settings(scene, time)
+            };
             let run = app.session.as_mut().unwrap();
             run.climate.wind = wind;
             for k in 0..6 {
@@ -237,10 +258,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 }
                 run.update(app.engine.world_mut(), &Input::default(), STEP, false);
             }
-            if sample && ![0, 32, 41, 74, 99].contains(&frame) {
+            let keyframes = if close {
+                [0, 55, 96, 132, 199]
+            } else {
+                [0, 32, 41, 74, 99]
+            };
+            if sample && !keyframes.contains(&frame) {
                 continue;
             }
-            app.update_view(W, H, &Input::default(), 0.)?;
+            app.update_view(width, height, &Input::default(), 0.)?;
             let run = app.session.as_mut().unwrap();
             let w = app.engine.world_mut();
             *w.get_mut::<Transform>(run.camera).unwrap() = view;
@@ -270,6 +296,13 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn macro_progress_is_bounded_and_one_way() {
+        for f in 1..200 {
+            let s = macro_phase(f);
+            assert!((-1.0..0.).contains(&s) && s < macro_phase(f - 1));
+        }
+    }
     #[test]
     fn cooling_and_heating_are_exclusive() {
         for n in 0..100 {
