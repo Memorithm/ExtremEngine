@@ -14,6 +14,96 @@ impl Ui {
             self.rect([x, y, 180. * amount.min(1.), 3.], color)
         }
     }
+    fn atmosphere(&mut self, s: &Session, left: f32) {
+        use extrem_physics::climate::{Regime::*, Season::*};
+        use play::sky::Control as C;
+        self.glass([left, 83., 224., 590.]);
+        self.rect([left, 83., 224., 2.], SKY);
+        let x = left + 15.;
+        let a = &s.climate.sky;
+        let f = s.climate.front();
+        let m = a.clock.minutes();
+        self.button(
+            [x, 97., 194., 30.],
+            if a.enabled {
+                "Climat actif"
+            } else {
+                "Activer le climat"
+            },
+            Action::Sky(C::Enable),
+            a.enabled,
+        );
+        for (i, (label, control, on)) in [
+            ("Aube", C::SetHour(7), false),
+            ("Midi", C::SetHour(12), false),
+            ("Soir", C::SetHour(17), false),
+            ("Nuit", C::SetHour(0), false),
+            ("Horloge", C::Clock, a.clock.running),
+            ("Cycle", C::Year, a.clock.seasons),
+            ("Printemps", C::Season(Spring), a.clock.season == Spring),
+            ("Été", C::Season(Summer), a.clock.season == Summer),
+            ("Automne", C::Season(Autumn), a.clock.season == Autumn),
+            ("Hiver", C::Season(Winter), a.clock.season == Winter),
+            ("Local", C::Regime(Local), f.regime == Local),
+            ("Tempête", C::Regime(Storm), f.regime == Storm),
+            ("Cyclone", C::Regime(Cyclone), f.regime == Cyclone),
+            ("Sécheresse", C::Regime(Drought), f.regime == Drought),
+            ("Rayons", C::Shafts, a.shafts),
+            ("Éclairs", C::Lightning, a.lightning),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = [172., 206., 240., 299., 333., 393., 427., 545.][i / 2];
+            self.button(
+                [x + 100. * (i % 2) as f32, y, 94., 29.],
+                label,
+                Action::Sky(control),
+                on && a.enabled,
+            );
+        }
+        self.text(x, 275., "SAISONS", SKY);
+        self.text(x, 369., "MÉTÉO", SKY);
+        let kind = if a.freezing() { "Neige" } else { "Pluie" };
+        for (y, label, minus, plus) in [
+            (
+                134.,
+                format!("Heure  {:02}:{:02}", m / 60, m % 60),
+                Action::Sky(C::Time(-15)),
+                Action::Sky(C::Time(15)),
+            ),
+            (
+                466.,
+                format!("{}   {} / 3", kind, f.precipitation),
+                Action::Weather(1, -1),
+                Action::Weather(1, 1),
+            ),
+            (
+                505.,
+                format!("Brume   {} %", a.fog * 20),
+                Action::Sky(C::Fog(-1)),
+                Action::Sky(C::Fog(1)),
+            ),
+        ] {
+            self.text(x, y + 5., &label, INK);
+            self.button([x + 123., y, 32., 30.], "-", minus, false);
+            self.button([x + 162., y, 32., 30.], "+", plus, false);
+        }
+        self.text(
+            x,
+            588.,
+            &format!("Humidité du sol   {:.0} %", a.ground.moisture * 100.),
+            DIM,
+        );
+        self.meter(x, 611., a.ground.moisture, MINT);
+        self.text(
+            x,
+            621.,
+            &format!("Enneigement   {:.0} %", a.ground.snow * 100.),
+            DIM,
+        );
+        self.meter(x, 646., a.ground.snow, SKY);
+    }
     pub fn simulation(&mut self, s: &Session, size: Vec3, mouse: Vec3) {
         self.rects.clear();
         self.hits.clear();
@@ -33,7 +123,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO  9", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO 10", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -75,6 +165,12 @@ impl Ui {
         } else {
             self.text(mid + 36., 20., "Pas   1/120 s", DIM);
         }
+        self.button(
+            [w - 367., 13., 87., 34.],
+            "Climat",
+            Action::Sky(play::sky::Control::Panel),
+            s.panel && s.climate.sky.open,
+        );
         self.button(
             [w - 270., 13., 115., 34.],
             "Paramètres",
@@ -193,97 +289,114 @@ impl Ui {
                 format!("Au sol    {:.2} mm", climate.underfoot)
             };
             self.text(37., y + 56., &surface, INK);
-            let x = w - 244.;
-            self.glass([x, 83., 224., 590.]);
-            self.rect([x, 83., 224., 2.], SKY);
-            let x = x + 17.;
-            self.text(x, 100., "ENVIRONNEMENT", SKY);
-            for (i, (label, value)) in [
-                ("Gravité", format!("{:.2} m/s²", GRAVITIES[s.gravity])),
-                (
-                    "Pluie",
-                    ["Ciel dégagé", "Pluie fine", "Averse", "Orage"][climate.rain as usize].into(),
-                ),
-                ("Vent", format!("{:+.1} m/s", climate.wind as f32 * 0.5)),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = 135. + i as f32 * 58.;
-                self.text(x, y, label, DIM);
-                self.text(x, y + 21., &value, INK);
-                self.button(
-                    [x + 118., y + 6., 32., 32.],
-                    "-",
-                    Action::Weather(i, -1),
-                    false,
+            if climate.sky.open {
+                self.atmosphere(s, w - 244.);
+            } else {
+                let x = w - 244.;
+                self.glass([x, 83., 224., 590.]);
+                self.rect([x, 83., 224., 2.], SKY);
+                let x = x + 17.;
+                self.text(x, 100., "ENVIRONNEMENT", SKY);
+                for (i, (label, value)) in [
+                    ("Gravité", format!("{:.2} m/s²", GRAVITIES[s.gravity])),
+                    (
+                        if climate.sky.freezing() {
+                            "Neige"
+                        } else {
+                            "Pluie"
+                        },
+                        format!("Niveau {} / 3", climate.front().precipitation),
+                    ),
+                    (
+                        "Vent",
+                        if climate.sky.enabled
+                            && climate.sky.regime != extrem_physics::climate::Regime::Local
+                        {
+                            "Auto".into()
+                        } else {
+                            format!("{:+.1} m/s", climate.wind as f32 * 0.5)
+                        },
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = 135. + i as f32 * 58.;
+                    self.text(x, y, label, DIM);
+                    self.text(x, y + 21., &value, INK);
+                    self.button(
+                        [x + 118., y + 6., 32., 32.],
+                        "-",
+                        Action::Weather(i, -1),
+                        false,
+                    );
+                    self.button(
+                        [x + 157., y + 6., 32., 32.],
+                        "+",
+                        Action::Weather(i, 1),
+                        false,
+                    );
+                }
+                self.rect([x, 310., 189., 1.], 0x374155);
+                self.text(x, 326., "EAU", SKY);
+                self.text(
+                    x,
+                    349.,
+                    &if climate.pool.is_some() {
+                        format!("{} impacts de pluie", climate.hits)
+                    } else {
+                        "Aucun bassin".to_string()
+                    },
+                    INK,
                 );
                 self.button(
-                    [x + 157., y + 6., 32., 32.],
-                    "+",
-                    Action::Weather(i, 1),
-                    false,
+                    [x, 389., 87., 32.],
+                    "Feu",
+                    Action::Weather(3, 1),
+                    climate.fire,
                 );
+                self.button(
+                    [x + 94., 389., 95., 32.],
+                    "Gaz",
+                    Action::Weather(4, 1),
+                    climate.gas,
+                );
+                self.text(
+                    x,
+                    439.,
+                    &format!("Flamme     {:.0} %", climate.heat * 100.),
+                    AMBER,
+                );
+                self.meter(x, 464., climate.heat, AMBER);
+                self.text(
+                    x,
+                    481.,
+                    &format!("Gaz     {} particules", climate.gas_count),
+                    DIM,
+                );
+                self.meter(x, 509., climate.gas_count as f32 / 116., SKY);
+                self.rect([x, 528., 189., 1.], 0x374155);
+                self.text(x, 540., "RENDU", SKY);
+                self.button(
+                    [x, 571., 87., 32.],
+                    "Reflets",
+                    Action::Weather(6, 1),
+                    climate.reflections,
+                );
+                self.button(
+                    [x + 94., 571., 95., 32.],
+                    "Volume",
+                    Action::Weather(7, 1),
+                    climate.volumetric,
+                );
+                self.text(
+                    x,
+                    619.,
+                    &format!("Humidité ext.   {:.0} %", climate.wetness * 100.),
+                    DIM,
+                );
+                self.meter(x, 645., climate.wetness, SKY);
             }
-            self.rect([x, 310., 189., 1.], 0x374155);
-            self.text(x, 326., "EAU", SKY);
-            self.text(
-                x,
-                349.,
-                &if climate.pool.is_some() {
-                    format!("{} impacts de pluie", climate.hits)
-                } else {
-                    "Aucun bassin".to_string()
-                },
-                INK,
-            );
-            self.button(
-                [x, 389., 87., 32.],
-                "Feu",
-                Action::Weather(3, 1),
-                climate.fire,
-            );
-            self.button(
-                [x + 94., 389., 95., 32.],
-                "Gaz",
-                Action::Weather(4, 1),
-                climate.gas,
-            );
-            self.text(
-                x,
-                439.,
-                &format!("Flamme     {:.0} %", climate.heat * 100.),
-                AMBER,
-            );
-            self.meter(x, 464., climate.heat, AMBER);
-            self.text(
-                x,
-                481.,
-                &format!("Gaz     {} particules", climate.gas_count),
-                DIM,
-            );
-            self.meter(x, 509., climate.gas_count as f32 / 116., SKY);
-            self.rect([x, 528., 189., 1.], 0x374155);
-            self.text(x, 540., "RENDU", SKY);
-            self.button(
-                [x, 571., 87., 32.],
-                "Reflets",
-                Action::Weather(6, 1),
-                climate.reflections,
-            );
-            self.button(
-                [x + 94., 571., 95., 32.],
-                "Volume",
-                Action::Weather(7, 1),
-                climate.volumetric,
-            );
-            self.text(
-                x,
-                619.,
-                &format!("Humidité ext.   {:.0} %", climate.wetness * 100.),
-                DIM,
-            );
-            self.meter(x, 645., climate.wetness, SKY);
         }
         self.rect([0., h - 45., w, 45.], BG);
         let hint = if s.swimming {
@@ -295,7 +408,15 @@ impl Ui {
         let note = if s.missed > 0 {
             format!("{} trames limitées", s.missed)
         } else {
-            format!("{} gouttes", s.climate.drops)
+            format!(
+                "{} {}",
+                s.climate.drops,
+                if s.climate.sky.freezing() {
+                    "flocons"
+                } else {
+                    "gouttes"
+                }
+            )
         };
         self.text(
             w - 187.,

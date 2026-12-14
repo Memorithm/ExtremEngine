@@ -1,4 +1,6 @@
 //! GPU context/surface authority and native indexed world-mesh rendering.
+mod atmosphere;
+pub use atmosphere::Atmosphere;
 mod context;
 pub use context::*;
 mod frustum;

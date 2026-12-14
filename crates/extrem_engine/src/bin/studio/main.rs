@@ -1,6 +1,7 @@
 //! Native volume editor. Scene roots are the only authored objects.
 mod assets;
 mod camera;
+mod forecast;
 mod lighting;
 mod play;
 use extrem_scene::{Appearance, BodyRole, Finish, Sun};
@@ -34,6 +35,7 @@ enum Action {
     Stop,
     NextFrame,
     Weather(usize, i32),
+    Sky(play::sky::Control),
     Tune(usize, i32),
     Shelf,
     Refresh,
@@ -529,6 +531,7 @@ enum Demo {
     Pavilion,
     Lagoon,
     Courtyard,
+    Twilight,
 }
 
 struct App {
@@ -549,7 +552,7 @@ impl App {
         let w = engine.world_mut();
         let scene = match demo {
             Demo::Lagoon => model::lagoon(w)?,
-            Demo::Courtyard => model::courtyard(w)?,
+            Demo::Twilight | Demo::Courtyard => model::courtyard(w)?,
             Demo::Pavilion => model::pavilion(w)?,
         };
         let dir = std::env::current_exe()?
@@ -561,10 +564,13 @@ impl App {
             studio.orbit.center.y += 2.4;
             studio.status = "Lagon   /   F5 puis avancez dans le bassin et maintenez Ctrl".into();
         }
-        if demo == Demo::Courtyard {
+        if matches!(demo, Demo::Courtyard | Demo::Twilight) {
             studio.orbit.center.z = 3.35;
             studio.orbit.zoom = 0.68;
             studio.status = "Averse   /   F5 puis flèche gauche pour rejoindre l'abri".into();
+        }
+        if demo == Demo::Twilight {
+            studio.status = "Climat   /   F5 pour explorer le ciel et les saisons".into();
         }
         Ok(Self {
             demo,
@@ -660,6 +666,9 @@ impl App {
                     if self.demo == Demo::Courtyard {
                         run.courtyard();
                     }
+                    if self.demo == Demo::Twilight {
+                        run.twilight();
+                    }
                     self.studio.pending = None;
                     self.studio.confirm = None;
                     self.session = Some(run);
@@ -697,6 +706,7 @@ impl App {
             let gpu = self.engine.renderer_mut().gpu_mut();
             gpu.resize(width, height)?;
             gpu.set_landscape(run.bounce, run.sway);
+            gpu.set_atmosphere(run.climate.sky.atmosphere(run.climate.front()))?;
             gpu.set_material_maps(
                 self.studio
                     .image
@@ -1172,6 +1182,7 @@ fn verify_courtyard(path: &str) -> Result<()> {
 }
 
 fn capture(path: String) -> Result<()> {
+    forecast::verify(&path)?;
     verify_courtyard(&path)?;
     verify_lagoon(&path)?;
     let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Pavilion)?;
@@ -1370,15 +1381,17 @@ fn main() -> Result<()> {
     let demo = match mode.as_deref() {
         Some("--lagon") => Demo::Lagoon,
         Some("--averse") => Demo::Courtyard,
+        Some("--climat") => Demo::Twilight,
         Some("--headless") => return capture(args.next().ok_or("missing path")?),
-        Some("--reel-rgba") => return courtyard_reel(),
+        Some("--reel-rgba") => return forecast::reel(),
+        Some("--reel-averse-rgba") => return courtyard_reel(),
         Some("--reel-lagon-rgba") => return lagoon_reel(),
         _ => Demo::Pavilion,
     };
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 9   /   Éditeur 3D".into(),
+            title: "Extrem Studio 10   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },

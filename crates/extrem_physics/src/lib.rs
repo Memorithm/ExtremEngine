@@ -1,3 +1,4 @@
+pub mod climate;
 pub mod environment;
 pub mod rain;
 use extrem_app::{App, Plugin, Stage, Time};
