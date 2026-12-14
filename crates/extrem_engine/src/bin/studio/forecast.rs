@@ -316,6 +316,17 @@ pub(super) fn yard_checks(path: &str) -> Result<()> {
     simulate(&mut app, 104);
     let impact = pixels(&mut app)?;
     save(path, "impact", &impact)?;
+    let map = depth::encode(&app)?;
+    let header = format!("P5\n{WIDTH} {HEIGHT}\n65535\n");
+    assert!(map.starts_with(header.as_bytes()));
+    let data = &map[header.len()..];
+    assert_eq!(data.len(), (WIDTH * HEIGHT * 2) as usize);
+    assert!(data.chunks_exact(2).any(|p| p != [0, 0] && p != [255, 255]));
+    assert_eq!(app.engine.renderer().gpu().read_rgba()?, impact);
+    assert_eq!(app.session.as_ref().unwrap().tick, 104);
+    let output = std::path::Path::new(path).with_extension("impact-depth.pgm");
+    std::fs::write(output, map)?;
+    println!("PASS workshop depth map and unchanged color at step 104");
     let run = app.session.as_ref().unwrap();
     println!(
         "Studio 14 at tick {}: {} landings, {} entries, {} marks, {} airborne",
@@ -426,6 +437,17 @@ pub(super) fn yard_reel() -> Result<()> {
         app.advance(WIDTH, HEIGHT, &input, dt)?;
         pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
     }
+    Ok(())
+}
+
+pub(super) fn export_depth(path: String) -> Result<()> {
+    use std::io::Write;
+    let mut app = yard()?;
+    photo(&mut app)?;
+    simulate(&mut app, 104);
+    app.advance(WIDTH, HEIGHT, &Input::default(), 0.)?;
+    let image = depth::encode(&app)?;
+    std::fs::File::create_new(path)?.write_all(&image)?;
     Ok(())
 }
 

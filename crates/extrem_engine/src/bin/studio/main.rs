@@ -1,6 +1,7 @@
 //! Native volume editor. Scene roots are the only authored objects.
 mod assets;
 mod camera;
+mod depth;
 mod forecast;
 mod lens;
 mod lighting;
@@ -1426,6 +1427,7 @@ fn main() -> Result<()> {
         Some("--climat") => Demo::Twilight,
         Some("--studies") => return play::studies::record(args.next()),
         Some("--negative") => return negative::export(args.next(), args.next()),
+        Some("--depth") => return forecast::export_depth(args.next().ok_or("missing path")?),
         Some("--exposure") => return forecast::exposure(args.next(), args.next()),
         Some("--inspect-yard") => return forecast::inspect(&args.next().ok_or("missing path")?),
         Some("--headless") => return capture(args.next().ok_or("missing path")?),

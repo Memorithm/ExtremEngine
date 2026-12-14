@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     assert!(geometry.normals().iter().all(|normal| normal[2] > 0.99));
     let gpu = MeshRenderer::headless(65, 49)?;
+    assert_eq!(gpu.read_depth(), Err(MeshError::ReadbackUnavailable));
     println!("adapter={}", gpu.adapter_description());
     let mut engine = Engine::with_mesh_renderer(
         WgpuMeshRenderer::new(gpu),
@@ -155,6 +156,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_pixel_near(pixel(&image, 65, 32, 24), front_red);
     assert_pixel_near(pixel(&image, 65, 48, 24), front_blue);
     assert_eq!(pixel(&image, 65, 0, 0), [255; 4]);
+    // The camera is at z=1 looking down -Z with orthographic clip limits 0 and 1.
+    let depth = engine.renderer().gpu().read_depth()?;
+    assert_eq!(depth.len(), 65 * 49);
+    assert!(depth.iter().all(|z| (0.0..=1.0).contains(z)));
+    assert!((depth[24 * 65 + 32] - 0.3).abs() < 1e-5);
+    assert!((depth[24 * 65 + 48] - 0.8).abs() < 1e-5);
+    assert_eq!(depth[0], 1.0);
+    assert_eq!(engine.renderer().gpu().read_rgba()?, image);
     ppm(&output, 65, 49, &image)?;
 
     // Rotate only the near normal away from the light: the same model must fall to ambient.
@@ -221,7 +230,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .submitted
     );
     assert!(engine.renderer().gpu().read_rgba().is_err());
+    assert!(engine.renderer().gpu().read_depth().is_err());
     engine.renderer_mut().gpu_mut().resize(67, 51)?;
+    assert!(engine.renderer().gpu().read_depth().is_err());
     engine.tick(0.0)?;
     assert_pixel_near(
         pixel(&engine.renderer().gpu().read_rgba()?, 67, 33, 25),
@@ -246,11 +257,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gpu = engine.renderer_mut().gpu_mut();
     gpu.render(Some(Mat4::IDENTITY.data), &draws)?;
     let forward = gpu.read_rgba()?;
+    let z = gpu.read_depth()?;
+    assert_eq!(z.len(), 67 * 51);
+    assert!((z[25 * 67 + 33] - 0.2).abs() < 1e-5);
+    assert!((z[25 * 67 + 50] - 0.7).abs() < 1e-5);
     gpu.render(
         Some(Mat4::IDENTITY.data),
         &[draws[1].clone(), draws[0].clone()],
     )?;
     assert_eq!(gpu.read_rgba()?, forward);
+    assert_eq!(gpu.read_depth()?, z);
     let mut invalid = draws[0].clone();
     invalid.color[3] = 0.5;
     assert_eq!(
@@ -258,6 +274,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(MeshError::InvalidColor)
     );
     assert_eq!(gpu.read_rgba()?, forward);
+    assert_eq!(gpu.read_depth()?, z);
+    gpu.render(None, &[])?;
+    assert_eq!(gpu.read_depth()?, vec![1.0; 67 * 51]);
+    println!("PASS depth readback, overlap, padded rows, resize, rejection and clear");
     engine.set_backend_extractor(|_, _| {});
     engine.tick(0.0)?;
     assert_eq!(

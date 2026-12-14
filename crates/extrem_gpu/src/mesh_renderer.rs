@@ -315,7 +315,7 @@ impl MeshRenderer {
         let color = surface
             .is_none()
             .then(|| target(device, width, height, format, true));
-        let depth = target(device, width, height, DEPTH_FORMAT, false);
+        let depth = target(device, width, height, DEPTH_FORMAT, color.is_some());
         scope.check()?;
         Ok(Self {
             sensor_offset: [0.; 2],
@@ -737,7 +737,7 @@ impl MeshRenderer {
             .surface
             .is_none()
             .then(|| target(device, width, height, self.format, true));
-        let depth = target(device, width, height, DEPTH_FORMAT, false);
+        let depth = target(device, width, height, DEPTH_FORMAT, color.is_some());
         scope.check()?;
         if let Some(surface) = &mut self.surface {
             let scope = GpuScopes::new(device);
@@ -1258,10 +1258,43 @@ impl MeshRenderer {
 
     /// Reads the last submitted offscreen RGBA8 image with padded GPU rows removed.
     pub fn read_rgba(&self) -> Result<Vec<u8>, MeshError> {
+        let texture = self.offscreen_frame()?;
+        let mut pixels = Vec::with_capacity((self.width * self.height) as usize * 4);
+        self.read_rows(texture, wgpu::TextureAspect::All, |row| {
+            pixels.extend_from_slice(row);
+        })?;
+        Ok(pixels)
+    }
+
+    /// Reads the last submitted offscreen main view in top-to-bottom row order.
+    /// Each value is projected depth in [0, 1], with 1 for untouched pixels.
+    /// This is the depth attachment before lens processing, not a metric distance.
+    /// Reading does not draw, present or advance the simulation.
+    pub fn read_depth(&self) -> Result<Vec<f32>, MeshError> {
+        self.offscreen_frame()?;
+        let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
+        self.read_rows(&self.depth, wgpu::TextureAspect::DepthOnly, |row| {
+            for p in row.chunks_exact(4) {
+                pixels.push(f32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+            }
+        })?;
+        Ok(pixels)
+    }
+
+    fn offscreen_frame(&self) -> Result<&wgpu::Texture, MeshError> {
         if !self.has_frame || self.width == 0 || self.height == 0 {
             return Err(MeshError::ReadbackUnavailable);
         }
-        let texture = self.color.as_ref().ok_or(MeshError::ReadbackUnavailable)?;
+        self.color.as_ref().ok_or(MeshError::ReadbackUnavailable)
+    }
+
+    // Both supported planes have exactly four bytes per texel.
+    fn read_rows(
+        &self,
+        texture: &wgpu::Texture,
+        aspect: wgpu::TextureAspect,
+        mut consume: impl FnMut(&[u8]),
+    ) -> Result<(), MeshError> {
         let row = self.width.checked_mul(4).ok_or(MeshError::Capacity)?;
         let padded = row.div_ceil(256) * 256;
         let device = self.context.device();
@@ -1276,7 +1309,10 @@ impl MeshRenderer {
             label: Some("ExtremEngine mesh readback copy"),
         });
         encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                aspect,
+                ..texture.as_image_copy()
+            },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
@@ -1313,13 +1349,12 @@ impl MeshRenderer {
             .slice(..)
             .get_mapped_range()
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
-        let mut output = Vec::with_capacity(row as usize * self.height as usize);
         for bytes in mapped.chunks_exact(padded as usize) {
-            output.extend_from_slice(&bytes[..row as usize]);
+            consume(&bytes[..row as usize]);
         }
         drop(mapped);
         buffer.unmap();
-        Ok(output)
+        Ok(())
     }
 }
 
@@ -1350,6 +1385,13 @@ fn target(
     format: wgpu::TextureFormat,
     readable: bool,
 ) -> wgpu::Texture {
+    let mut usage = wgpu::TextureUsages::RENDER_ATTACHMENT;
+    if readable {
+        usage |= wgpu::TextureUsages::COPY_SRC;
+    }
+    if format == DEPTH_FORMAT {
+        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
+    }
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ExtremEngine bounded mesh target"),
         size: wgpu::Extent3d {
@@ -1361,12 +1403,7 @@ fn target(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | if readable {
-                wgpu::TextureUsages::COPY_SRC
-            } else {
-                wgpu::TextureUsages::TEXTURE_BINDING
-            },
+        usage,
         view_formats: &[],
     })
 }
