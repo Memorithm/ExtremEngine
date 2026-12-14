@@ -227,7 +227,7 @@ La coloration du sol est une aide de lecture. La diffusion avec pertes représen
 
 ### Lecture des phénomènes
 
-Le premier arc se ramifie, les deux retours empruntent le canal principal. Les segments sont tracés sur un plan incliné fixe dans le monde, avec occultation par la scène. Les trois expositions sont espacées pour rester visibles à 20 images/s. Le rythme, la géométrie et l’allumage de l’olivier sont des choix de démonstration. La simulation ne calcule pas les champs de rupture de l’air.
+Le premier arc se ramifie, les deux retours empruntent le canal principal. Le canal et les branches sont des polylignes en trois dimensions. Le tampon de profondeur détermine quelles parties sont occultées par la scène. Les trois expositions sont espacées pour rester visibles à 20 images/s. Le rythme, la géométrie et l’allumage de l’olivier sont des choix de démonstration. La simulation ne calcule pas les champs de rupture de l’air.
 
 La pluie commence à 3 s, augmente à 4,4 s et atteint son maximum à 4,9 s. Le film de surface fournit de l’eau à l’évaporation et à l’absorption par le bois. Les gouttelettes de condensation et les suies partagent la grille du panache. Le canal vert combine leurs contributions optiques par pondération de densité. Le brouillard clair peut persister après extinction. Le refroidissement et les délais sont illustratifs.
 
@@ -235,3 +235,22 @@ Références de conception
 
 - National Weather Service, sans date, [Return Stroke](https://www.weather.gov/safety/lightning-science-return-stroke) et [Subsequent Dart Leaders and Return Strokes](https://www.weather.gov/safety/lightning-science-dart-leaders).
 - D. Madrzykowski et D. W. Stroup, NIST, 1998, [Class A Fire Suppression Experiments](https://doi.org/10.6028/NIST.IR.6191). Les essais sur foyers de bois motivent le refroidissement du combustible. Ils ne calibrent pas cette averse.
+
+## Prise de vues cinéma
+
+La commande suivante enregistre les trois scènes sans carte électrique ni coupe thermique. Deux séries de flashs commencent à 11,6 s et à 24 s.
+
+```bash
+set -o pipefail
+cargo run --locked -p extrem_engine --bin studio -- --studies cinema | \
+  ffmpeg -f rawvideo -pix_fmt rgba -s 1280x720 -r 20 -i - \
+  -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart cinema.mp4
+```
+
+- **Brasero, 0 à 10 s.** Le travelling suit le foyer pendant la rafale et le refroidissement. Le motif d'oxydation de la bordure, la lumière des braises et la densité de la flamme sont évalués dans les shaders du moteur.
+- **Olivier, 10 à 22 s.** Le canal principal compte 512 segments. Lors de la première impulsion, 16 ramifications de 64 segments portent chacune une bifurcation de 32 segments. Le tracé par subdivision est déterministe pour un même point d'impact. Les rubans lumineux sont projetés avec la caméra de la vue principale et, si elle est active, celle du miroir d'eau. Le feuillage et les matériaux opaques peuvent masquer des portions du canal. Le trajet est procédural et ne résout pas la rupture diélectrique de l'air.
+- **Terrasse, 22 à 29 s.** La géométrie des arcs est visible en contre-plongée. Sur les surfaces mouillées, la traînée lumineuse est approchée par une réponse spéculaire orientée vers la caméra. Le film d'eau conditionne les projections. La carte de potentiel reste calculée et le mode `storm` permet de la voir.
+
+La passe GPU optionnelle de capture utilise une profondeur perspective (plans à 0,045 et 900), une ouverture simulée par un disque de 20 échantillons, de la diffusion, un vignettage et un grain discret. Le traitement utilise la couleur RGBA8 déjà rendue. La profondeur provient des surfaces opaques. La netteté des volumes lumineux et des gouttes est donc approximative. La cadence de sortie ne constitue pas une mesure de rendu en temps réel.
+
+Pour contrôler le rendu, `--studies cinema-check` restitue les images 23, 68, 98, 115, 146, 232, 234, 265, 323, 425, 464, 480, 482, 485 et 517 (indices à partir de zéro). Utiliser le même adaptateur et les mêmes versions pour une comparaison octet par octet.

@@ -59,7 +59,8 @@ fn vs(@builtin(vertex_index) i:u32,@location(0) origin:vec4f,@location(1) attr:v
     var offset=right*q.x+up*q.y;
     if attr.x<0.5 {
         let drift=flow(origin.xyz)*-0.075;
-        offset=right*q.x*0.042+vec3f(drift.x,1,drift.y)*q.y;
+        let exposure=.38+.39*fract(origin.w*137.);
+        offset=right*q.x*.034+vec3f(drift.x,1,drift.y)*q.y*exposure;
     } else if attr.x<1.5 {
         offset=right*q.x+up*q.y*1.65;
     } else if attr.x>=2.5 && attr.x<3.5 {
@@ -201,6 +202,11 @@ fn fs(p:Sprite)->@location(0) vec4f {
     } else {
         if a.x>4.5 && a.x<5.5 {c=vec3f(0.94,0.98,1);}
         c*=daylight;
+    }
+    if a.x<.5 {
+        let sparkle=fract(sin(dot(p.attr.yz,vec2f(34.1,15.3)))*153.);
+        k*=.34+.42*sparkle;
+        c=mix(c,vec3f(1.,.83,.57),.22*sparkle);
     }
     let alpha=(1.0-smoothstep(0.04,1.0,dot(q,q)))*k*a.w;
     if frame.options.y>0.0 {c=pow(c,vec3f(2.2));}

@@ -16,6 +16,10 @@ const INSTANCE_STRIDE: usize = 96;
 const COLUMN_OFFSET: usize = 400 + crate::wear::WEAR_BYTES;
 const STORM_OFFSET: usize = COLUMN_OFFSET + 16 * 16;
 const FRAME_UNIFORM_BYTES: usize = STORM_OFFSET + 1056;
+#[path = "channel.rs"]
+mod channel;
+#[path = "objective.rs"]
+mod objective;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -80,6 +84,8 @@ pub struct MeshRenderer {
     bounce: bool,
     sway: bool,
     atmosphere: [f32; 24],
+    objective: Option<objective::Objective>,
+    arcs: Option<channel::Layer>,
     storm: [u8; 1056],
     column: [[f32; 4]; 16],
     wear: [u8; crate::wear::WEAR_BYTES],
@@ -94,6 +100,40 @@ pub struct MeshRenderer {
 }
 
 impl MeshRenderer {
+    /// Optional photographic capture on RGBA8 offscreen targets with a
+    /// perspective camera (clip distances 0.045 and 900). Reset on resize.
+    pub fn set_capture_lens(
+        &mut self,
+        focus: f32,
+        blur: f32,
+        exposure: f32,
+        phase: f32,
+    ) -> Result<(), MeshError> {
+        if self.surface.is_some()
+            || !(0.1..=900.).contains(&focus)
+            || !(0.0..=96.).contains(&blur)
+            || !(0.0..=4.).contains(&exposure)
+            || !phase.is_finite()
+        {
+            return Err(MeshError::InvalidMatrix);
+        }
+        if self.objective.is_none() {
+            self.objective = Some(objective::Objective::new(
+                self.context.device(),
+                self.width,
+                self.height,
+                &self.depth,
+                self.format,
+            )?);
+        }
+        if let Some(lens) = &self.objective {
+            lens.adjust(self.context.queue(), [focus, blur, exposure, phase.fract()]);
+        }
+        Ok(())
+    }
+    pub fn clear_capture_lens(&mut self) {
+        self.objective = None;
+    }
     /// Persistent projection shift in normalized device coordinates. Positive
     /// offsets move the image right and up. [0, 0] restores the optical axis.
     pub fn set_sensor_offset(&mut self, offset: [f32; 2]) -> Result<(), MeshError> {
@@ -292,6 +332,8 @@ impl MeshRenderer {
             bounce: false,
             sway: true,
             atmosphere: [0.; 24],
+            objective: None,
+            arcs: None,
             storm: [0; 1056],
             column: [[0.; 4]; 16],
             wear: [0; crate::wear::WEAR_BYTES],
@@ -397,6 +439,17 @@ impl MeshRenderer {
                 },
                 reflection::REACTOR,
             );
+        }
+        if strike[3] > 0. && self.arcs.is_none() {
+            self.arcs = Some(channel::Layer::new(
+                self.context.device(),
+                self.format,
+                [&self.frame_uniforms, &self.mirror.camera],
+            )?);
+        }
+        if let Some(arcs) = &mut self.arcs {
+            let seed = strike[0].to_bits().rotate_left(7) ^ strike[2].to_bits() ^ 0x87132da5;
+            arcs.upload(self.context.queue(), strike, age, seed);
         }
         let params = [
             strike[0],
@@ -517,6 +570,7 @@ impl MeshRenderer {
             self.atmosphere = [0.; 24];
             self.wear.fill(0);
             self.storm.fill(0);
+            self.arcs = None;
             self.column.fill([0.; 4]);
             self.mirror.current = None;
             self.optics.current = None;
@@ -668,6 +722,7 @@ impl MeshRenderer {
             }
         }
         self.color = color;
+        self.objective = None;
         self.depth = depth;
         self.width = width;
         self.height = height;
@@ -1055,7 +1110,7 @@ impl MeshRenderer {
             bottom.map(|t| ("Submerged surfaces", &t.color, &t.depth, &self.optics.bind)),
             Some((
                 "ExtremEngine lit opaque meshes",
-                &view,
+                self.objective.as_ref().map_or(&view, |o| &o.eye),
                 &depth_view,
                 &self.frame_bind,
             )),
@@ -1114,6 +1169,13 @@ impl MeshRenderer {
                 pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
             });
+            if let Some(arcs) = self
+                .arcs
+                .as_ref()
+                .filter(|_| index != 1 && self.weather.is_some() && medium.is_none())
+            {
+                arcs.draw(&mut pass, !main);
+            }
             if !main {
                 continue;
             }
@@ -1128,6 +1190,9 @@ impl MeshRenderer {
             if let Some(layer) = &self.overlay {
                 layer.draw(&mut pass);
             }
+        }
+        if let Some(o) = &self.objective {
+            o.develop(&mut encoder, &view);
         }
         self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
@@ -1270,7 +1335,7 @@ fn target(
             | if readable {
                 wgpu::TextureUsages::COPY_SRC
             } else {
-                wgpu::TextureUsages::empty()
+                wgpu::TextureUsages::TEXTURE_BINDING
             },
         view_formats: &[],
     })
