@@ -1,10 +1,22 @@
-# Extrem Studio 9 · contrat de simulation
+# Extrem Studio 10 · contrat de simulation
 
 ## Cycle de vie
 
 **Jouer** construit un monde ECS temporaire à partir des racines visibles, de leurs transformations, des matériaux et de la lumière. Les géométries immuables sont partagées. L’éditeur conserve son monde, ses identifiants, ses commandes et sa caméra. Deux départs ou deux foyers visibles bloquent la création avant l'échange des mondes. Le jeu ne lit ni n’écrit de fichier de scène. L’arrêt rend le monde original à l’éditeur.
 
 Le personnage est un assemblage de maillages articulés. Sa boîte mesure 0,50 × 1,72 × 0,50 m. Le recul de la caméra est limité par les boîtes fixes. Un marqueur Départ ne produit pas de géométrie jouable. En son absence, le personnage démarre près du bassin du pavillon à X = −0,35 et Z = 4,18, au-dessus des obstacles fixes. Sans foyer, le mode jeu ajoute un brasero temporaire à droite du bassin ou aux coordonnées de démonstration en l’absence de bassin. Un flotteur temporaire est ajouté aux bassins de plus de 1,3 × 0,65 m sans objet flottant.
+
+## Ciel et saisons
+
+Avec `--climat`, F5 lance la terrasse à 17 h au printemps. Les autres scènes gardent leur éclairage initial jusqu’à activation dans **Climat**. Le bouton ouvre ou referme le panneau de droite. **Climat actif** coupe le modèle et restaure le vent, les précipitations et la lumière de base. Les réglages sont temporaires. Un clic sur un réglage céleste réactive le modèle.
+
+- **Horloge** avance de six secondes fictives à chaque pas de 1/120 s. Une journée dure deux minutes de simulation. **Cycle** change de saison à chaque minuit automatique, soit huit minutes pour une année. Les boutons horaires déplacent l’heure sans changer la saison. **P** suspend simultanément météo et physique.
+- **Brume** règle le brouillard par paliers de 20 %. **Rayons** module la diffusion de la lumière directe dans ce brouillard. Le rendu échantillonne la densité et les ombres sur 12 points par rayon, ou 24 en cyclone. Une seule lumière directionnelle représente alternativement soleil et lune.
+- **Local** réutilise les réglages de pluie et de vent. Les modifier rétablit ce mode. **Tempête** impose les précipitations maximales et des rafales. **Cyclone** déplace le centre du tourbillon sur un trajet de 32 secondes. La vitesse tangentielle atteint 16 m/s à quatre mètres du centre puis décroît. Des bandes de brume tournent autour du cœur. Le champ agit sur les précipitations, les arbres, la fumée et le bassin. Il ne détruit pas les constructions.
+- **Éclairs** active en tempête et cyclone une impulsion lumineuse de 0,6 seconde toutes les huit secondes. L’option est désactivée par défaut, y compris dans la vidéo.
+- **Sécheresse** coupe les précipitations, multiplie par six le séchage du film et réduit la réserve du sol. Le feuillage change de teinte. En hiver hors sécheresse, les précipitations deviennent de la neige. La fonte réutilise la capacité de pluie liquide disponible. Le sol et les toits reçoivent une couche visuelle selon leur exposition. Les indicateurs d’humidité et de neige sont des indices globaux normalisés. Le bassin reste liquide.
+
+Ces lois sont des approximations artistiques pour des scènes à échelle réduite. Les saisons modifient la course du soleil et la végétation. Le modèle ne calcule ni climat géographique, ni température locale, ni prévisions météorologiques.
 
 ## Pluie et ruissellement
 
@@ -51,7 +63,7 @@ La dernière commande requiert un adaptateur WGPU. Elle produit quatre captures 
 
 ## Vidéo de vérification
 
-Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionne Studio, la qualification enregistre huit secondes de la scène Averse à partir d’entrées prédéfinies et contrôle les 192 images décodées. Le flux RGBA est calculé hors écran à temps simulé. La cadence d’encodage ne constitue pas un relevé de performances. Remplacez `--reel-rgba` par `--reel-lagon-rgba` pour enregistrer la plongée.
+Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionne Studio, la qualification enregistre huit secondes de la scène Climat en six séquences accélérées à partir d’entrées prédéfinies et contrôle les 192 images décodées. Le flux RGBA est calculé hors écran à temps simulé. La cadence d’encodage ne constitue pas un relevé de performances. Remplacez `--reel-rgba` par `--reel-averse-rgba` pour retrouver Averse ou par `--reel-lagon-rgba` pour enregistrer la plongée.
 
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio -- --reel-rgba | ffmpeg -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - -c:v libx264 -crf 16 -pix_fmt yuv420p studio.mp4

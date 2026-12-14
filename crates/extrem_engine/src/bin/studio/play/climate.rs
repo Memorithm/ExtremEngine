@@ -1,6 +1,7 @@
 use super::*;
 use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
+use extrem_physics::climate::{Front, Regime};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
 
@@ -67,6 +68,7 @@ impl Noise {
     }
 }
 pub(crate) struct Climate {
+    pub sky: sky::Sky,
     pub pool: Option<Pool>,
     pub hearth: Vec3,
     pub rain: i32,
@@ -98,7 +100,12 @@ pub(crate) struct Climate {
     pub sprites: Vec<Particle>,
 }
 impl Climate {
-    pub(super) fn new(pool: Option<Pool>, hearth: Vec3, cover: &[Bounds]) -> Result<Self> {
+    pub(super) fn new(
+        pool: Option<Pool>,
+        hearth: Vec3,
+        cover: &[Bounds],
+        anchor: Vec3,
+    ) -> Result<Self> {
         // Keep the map anchored to the scene when the camera or player moves.
         let mut lo = [hearth.x, hearth.z];
         let mut hi = lo;
@@ -114,6 +121,7 @@ impl Climate {
         let origin = std::array::from_fn(|i| (lo[i] + hi[i] - span) * 0.5);
         let film = RainFilm::new(origin, span, &roofs).ok_or("surface de pluie invalide")?;
         Ok(Self {
+            sky: sky::Sky::new(anchor),
             film,
             surface_map: Vec::new(),
             show_film: true,
@@ -145,12 +153,25 @@ impl Climate {
             field: Vec::new(),
         })
     }
+    pub fn front(&self) -> Front {
+        self.sky.front(self.wind, self.rain)
+    }
     // Static rain cover, including roofs. Downwind precipitation uses the
     // column at the new position. No per-triangle precipitation tests.
     pub(super) fn step(&mut self, tick: u64, g: f32, cover: &[Bounds], player: Vec3) {
+        self.sky.step();
+        let front = self.front();
+        let snow = self.sky.freezing();
+        let drought = front.regime == Regime::Drought;
+        let drying = if drought { 6. } else { 1. };
+        let rain = if self.sky.enabled {
+            self.sky.ground.step(front, self.sky.clock.season)
+        } else {
+            self.rain as f32 / 3.
+        };
         let rng = &mut self.seed;
-        let wind = self.wind as f32 * 0.5;
-        let count = [0, 420, 970, 1800][self.rain as usize];
+        let wind = front.wind_at(player).length();
+        let count = [0, 420, 970, 1800][front.precipitation as usize];
         self.falling.truncate(count);
         while self.falling.len() < count {
             let mut at = player
@@ -172,12 +193,12 @@ impl Climate {
         }
         self.drops = self.falling.len();
         // Saturation is gradual. Clearing the sky leaves a wet terrace.
-        let rain = self.rain as f32 / 3.;
+
         let rate = rain * (1. - self.wetness) * 0.82
-            - (1. - rain) * (0.03 + wind.abs() * 0.012) * self.wetness;
+            - (1. - rain) * (0.03 + wind.abs() * 0.012) * self.wetness * drying;
         self.wetness = (self.wetness + STEP * rate).clamp(0., 1.);
         if tick.is_multiple_of(INTERVAL) {
-            self.film.advance(rain, wind);
+            self.film.advance_with_drying(rain, wind, drying);
         }
         let feet = player - Vec3::Y * HALF;
         self.underfoot = self.film.sample(xyz(feet)).unwrap_or(0.);
@@ -192,22 +213,31 @@ impl Climate {
         });
         for (p, speed) in &mut self.falling {
             let last = p.y;
-            *speed = (*speed - STEP * g).max(-12.);
+            *speed = if snow {
+                -1.35
+            } else {
+                (*speed - STEP * g).max(-12.)
+            };
+            let drift = front.wind_at(*p);
+            *p += drift * STEP * if snow { 0.32 } else { 1. };
             p.y += STEP * *speed;
-            p.x += wind * STEP;
             let mut level = rain_surface(cover, *p, last);
             if let Some(pool) = &mut self.pool {
                 if pool.center.y > level && pool.center.y <= last && p.y <= pool.center.y {
                     if let Some((u, v)) = pool.coords(*p) {
-                        pool.field.impact(u, v, 0.46 + rng.next() * 0.57);
+                        if !snow {
+                            pool.field.impact(u, v, 0.46 + rng.next() * 0.57);
+                        }
                         self.hits += 1;
                         level = pool.center.y;
                     }
                 }
             }
             if p.y <= level {
-                self.film.impact([p.x, level, p.z]);
-                if self.splashes.len() < 260 && rng.next() < 0.36 {
+                if !snow {
+                    self.film.impact([p.x, level, p.z]);
+                }
+                if !snow && self.splashes.len() < 260 && rng.next() < 0.36 {
                     self.splashes.push(Puff {
                         body: Parcel {
                             position: Vec3::new(p.x, level + 0.012, p.z),
@@ -223,9 +253,9 @@ impl Climate {
                 }
                 *p = player
                     + Vec3::new(
-                        rng.next() * 16. - 8. - wind * 0.6,
+                        rng.next() * 16. - 8. - front.prevailing.x * 0.6,
                         7. + rng.next() * 2.,
-                        rng.next() * 16. - 8.,
+                        rng.next() * 16. - 8. - front.prevailing.z * 0.6,
                     );
                 // Do not spawn a new drop inside a tall roof or below the pool.
                 let roof = rain_surface(cover, *p, f32::INFINITY);
@@ -239,6 +269,16 @@ impl Climate {
             }
         }
         if let Some(pool) = &mut self.pool {
+            if matches!(front.regime, Regime::Storm | Regime::Cyclone) && tick.is_multiple_of(4) {
+                let v = front.wind_at(pool.center);
+                let u = if v.x > 0. { 0.1 } else { 0.9 };
+                let z = if v.z > 0. { 0.12 } else { 0.88 };
+                let phase = (tick % 240) as f32 * std::f32::consts::TAU / 240.;
+                pool.field
+                    .impact(u, 0.5 + 0.39 * phase.sin(), v.x.abs() * 0.11);
+                pool.field
+                    .impact(0.5 + 0.39 * phase.cos(), z, v.z.abs() * 0.11);
+            }
             pool.field.advance(g)
         }
         let exposed = !cover
@@ -247,7 +287,7 @@ impl Climate {
         let target = if !self.fire {
             0.
         } else if exposed {
-            [1., 0.92, 0.56, 0.][self.rain as usize]
+            [1., 0.92, 0.56, 0.][front.precipitation as usize]
         } else {
             1.
         };
@@ -259,11 +299,13 @@ impl Climate {
                 _ => 0.31,
             };
             let air = Vec3::new(
-                wind * drift + 0.25 * (f.phase * 23. + f.age * 5.).sin(),
+                0.25 * (f.phase * 23. + f.age * 5.).sin(),
                 0.,
                 0.16 * (f.phase * 31. + f.age * 6.).cos(),
             );
-            f.age < f.life && f.body.advance(air, g)
+            f.age < f.life
+                && f.body
+                    .advance(air + front.wind_at(f.body.position) * drift, g)
         });
         let mut spawn = |kind, heat, life, radius, up, width| {
             let phase = rng.next();
@@ -321,7 +363,7 @@ impl Climate {
         if let Some(pool) = &self.pool {
             pool.field.encode_foam(&mut self.field)
         }
-        if self.show_film {
+        if self.show_film || self.sky.enabled {
             self.film.encode(&mut self.surface_map);
         } else {
             self.surface_map.clear();
@@ -342,14 +384,20 @@ impl Climate {
             }
             self.plume.encode(&mut self.gas_field);
         }
+        let front = self.front();
+        let snow = self.sky.freezing();
         for (p, speed) in &self.falling {
             self.sprites.push(Particle {
                 position: xyz(*p),
-                radius: -*speed * 0.010,
-                kind: ParticleKind::Drop,
+                radius: if snow { 0.021 } else { -*speed * 0.010 },
+                kind: if snow {
+                    ParticleKind::Snow
+                } else {
+                    ParticleKind::Drop
+                },
                 age: 0.,
                 phase: 0.,
-                opacity: 0.37,
+                opacity: if snow { 0.91 } else { 0.37 },
             });
         }
         for f in self.clouds.iter().chain(&self.splashes) {
@@ -380,8 +428,8 @@ impl Climate {
         });
         Weather {
             seconds: seconds % 65536.,
-            wind: self.wind as f32 * 0.5,
-            rain: self.rain as f32 / 3.,
+            wind: front.prevailing.x,
+            rain: front.precipitation as f32 / 3.,
             flame: xyz(self.hearth),
             intensity: self.heat
                 * (0.84 + 0.10 * (seconds * 19.).sin() + 0.055 * (seconds * 37.).sin()),

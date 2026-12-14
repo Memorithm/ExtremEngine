@@ -98,11 +98,18 @@ impl RainFilm {
     /// No cell can donate over half its depth in one iteration. Boundaries
     /// are closed. Excess beyond the 1 mm storage capacity leaves the domain.
     pub fn advance(&mut self, rain: f32, wind: f32) -> Option<Balance> {
-        if !(0.0..=1.0).contains(&rain) || !(-50.0..=50.0).contains(&wind) {
+        self.advance_with_drying(rain, wind, 1.)
+    }
+    /// Multiplier for accelerated drying during a drought.
+    pub fn advance_with_drying(&mut self, rain: f32, wind: f32, factor: f32) -> Option<Balance> {
+        if !(0.0..=10.).contains(&factor)
+            || !(0.0..=1.0).contains(&rain)
+            || !(-50.0..=50.0).contains(&wind)
+        {
             return None;
         }
         let incoming = 0.38 * rain * DT;
-        let drying = (0.022 + 0.008 * wind.abs()) * DT;
+        let drying = (0.022 + 0.008 * wind.abs()) * DT * factor;
         let mut b = Balance {
             rain: f64::from(incoming) * COUNT as f64,
             ..Balance::default()

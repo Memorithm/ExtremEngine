@@ -1,12 +1,25 @@
 struct Frame {
     vp:mat4x4f, light:vec4f, ambient:vec4f, eye:vec4f, options:vec4f, sun:mat4x4f,
     weather:vec4f, flame:vec4f,
+    viewport:vec4f, volume:vec4f, pool:vec4f, landscape:vec4f, film_grid:vec4f,
+    solar:vec4f, // unit solar direction, enabled
+    air:vec4f, // fog, shafts, storm, lightning pulse
+    vortex:vec4f, // centre XZ, enabled, prevailing Z
+    season:vec4f, // season, soil moisture, snow, drought
 }
 @group(0) @binding(0) var<uniform> frame:Frame;
 struct Sprite {
     @builtin(position) pos:vec4f,
     @location(0) uv:vec2f,
     @location(1) attr:vec4f,
+}
+
+
+// Same bounded tangential and inward field as Front::wind_at.
+fn flow(p:vec3f)->vec2f{
+    if frame.vortex.z==0.0 {return vec2f(frame.weather.z,frame.vortex.w);}
+    let d=p.xz-frame.vortex.xy;
+    return vec2f(-d.y-0.14*d.x,d.x-0.14*d.y)*(64.0/max(16.0,dot(d,d)));
 }
 
 @vertex
@@ -18,7 +31,8 @@ fn vs(@builtin(vertex_index) i:u32,@location(0) origin:vec4f,@location(1) attr:v
     let up=normalize(axes[1].xyz);
     var offset=right*q.x+up*q.y;
     if attr.x<0.5 {
-        offset=right*q.x*0.032+vec3f(-frame.weather.z*0.075,1,0)*q.y;
+        let drift=flow(origin.xyz)*-0.075;
+        offset=right*q.x*0.032+vec3f(drift.x,1,drift.y)*q.y;
     } else if attr.x<1.5 {
         offset=right*q.x+up*q.y*1.65;
     }
@@ -43,6 +57,8 @@ fn fs(p:Sprite)->@location(0) vec4f {
     } else if a.x>=2.5 && a.x<3.5 {
         c=vec3f(1.0,0.72,0.15);
     }
+    if a.x>4.5 {c=vec3f(0.94,0.98,1);}
+    if frame.solar.w>0.0 && (a.x<0.5 || a.x>=3.5) {c*=0.36+0.64*smoothstep(-0.2,0.3,frame.solar.y)+0.4*frame.air.w;}
     let alpha=(1.0-smoothstep(0.04,1.0,dot(q,q)))*k*a.w;
     if frame.options.y>0.0 {c=pow(c,vec3f(2.2));}
     return vec4f(c,alpha);

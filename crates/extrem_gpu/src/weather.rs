@@ -22,6 +22,7 @@ pub enum ParticleKind {
     Smoke,
     Ember,
     Splash,
+    Snow,
 }
 #[derive(Clone, Copy)]
 pub struct Particle {

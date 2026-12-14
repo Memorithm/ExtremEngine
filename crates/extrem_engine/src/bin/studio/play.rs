@@ -6,6 +6,7 @@ use extrem_gpu::{PbrMaterial, SurfacePattern};
 use extrem_physics::environment::{STEP, Water, buoyancy};
 mod avatar;
 mod climate;
+pub(crate) mod sky;
 use climate::{Climate, Pool};
 
 const HALF: f32 = 0.86;
@@ -349,7 +350,7 @@ impl Session {
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
-        let climate = Climate::new(pool, fire, &cover)?;
+        let climate = Climate::new(pool, fire, &cover, pos)?;
         let edit = std::mem::replace(original, scene);
         Ok(Self {
             edit,
@@ -392,29 +393,54 @@ impl Session {
         self.distance = 4.7;
     }
 
+    pub fn twilight(&mut self) {
+        self.courtyard();
+        self.climate.sky.open = true;
+        self.climate.sky.enabled = true;
+        self.climate.rain = 0;
+        self.yaw = -0.12;
+        self.pitch = 0.052;
+        self.distance = 5.1;
+    }
     pub fn control(&mut self, action: Action) {
         match action {
             Action::Pause => {
                 self.paused = !self.paused;
                 self.jump = false;
             }
-            Action::Weather(i, d) => match i {
-                0 => self.gravity = (self.gravity as i32 + d).clamp(0, 3) as usize,
-                1 => self.climate.rain = (self.climate.rain + d).clamp(0, 3),
-                2 => self.climate.wind = (self.climate.wind + d).clamp(-12, 12),
-                3 => self.climate.fire = !self.climate.fire,
-                4 => self.climate.gas = !self.climate.gas,
-                5 => self.panel = !self.panel,
-                6 => self.climate.reflections = !self.climate.reflections,
-                7 => self.climate.volumetric = !self.climate.volumetric,
-                8 => self.climate.refraction = !self.climate.refraction,
-                11 => self.bounce = !self.bounce,
-                12 => self.sway = !self.sway,
-                13 => self.climate.show_film = !self.climate.show_film,
-                9 => self.climate.foam = !self.climate.foam,
-                10 => self.climate.turbidity = (self.climate.turbidity + d * 10).clamp(0, 100),
-                _ => {}
-            },
+            Action::Sky(sky::Control::Panel) => {
+                if self.panel {
+                    self.climate.sky.control(sky::Control::Panel);
+                } else {
+                    self.climate.sky.open = true;
+                }
+                self.panel = true;
+            }
+            Action::Sky(c) => self.climate.sky.control(c),
+            Action::Weather(i, d) => {
+                if matches!(i, 1 | 2) && self.climate.sky.enabled {
+                    self.climate
+                        .sky
+                        .control(sky::Control::Regime(extrem_physics::climate::Regime::Local));
+                }
+                match i {
+                    0 => self.gravity = (self.gravity as i32 + d).clamp(0, 3) as usize,
+                    1 => self.climate.rain = (self.climate.rain + d).clamp(0, 3),
+                    2 => self.climate.wind = (self.climate.wind + d).clamp(-12, 12),
+                    3 => self.climate.fire = !self.climate.fire,
+                    4 => self.climate.gas = !self.climate.gas,
+                    5 => self.panel = !self.panel,
+                    6 => self.climate.reflections = !self.climate.reflections,
+                    7 => self.climate.volumetric = !self.climate.volumetric,
+                    8 => self.climate.refraction = !self.climate.refraction,
+                    11 => self.bounce = !self.bounce,
+                    12 => self.sway = !self.sway,
+                    13 => self.climate.show_film = !self.climate.show_film,
+                    9 => self.climate.foam = !self.climate.foam,
+                    10 => self.climate.turbidity = (self.climate.turbidity + d * 10).clamp(0, 100),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -588,7 +614,10 @@ impl Session {
             scale: Vec3::ONE,
         };
         let sun = w.get_mut::<DirectionalLight>(self.sun).unwrap();
-        sun.intensity = self.original_light.intensity * (1. - self.climate.rain as f32 * 0.205);
+        *sun = self
+            .climate
+            .sky
+            .light(self.original_light, self.climate.front());
     }
     pub fn weather(&mut self, w: &World) -> extrem_gpu::Weather {
         let eye = w.get::<Transform>(self.camera).unwrap().translation;
@@ -610,6 +639,43 @@ mod tests {
         studio.sync_lighting(&mut world)?;
         let run = Session::start(&studio, &mut world)?;
         Ok((run, world))
+    }
+    #[test]
+    fn seasonal_precipitation_pause_and_manual_override() -> Result<()> {
+        use extrem_physics::climate::{Regime, Season};
+        use sky::Control as C;
+        let (mut run, mut world) = sample()?;
+        run.twilight();
+        run.control(Action::Sky(C::Season(Season::Winter)));
+        run.control(Action::Sky(C::Regime(Regime::Storm)));
+        for _ in 0..156 {
+            run.update(&mut world, &Input::default(), STEP, false);
+        }
+        run.weather(&world);
+        assert_eq!(run.climate.front().flash, 0.);
+        assert!(run.climate.sky.ground.snow > 0.45);
+        assert_eq!(
+            run.climate
+                .sprites
+                .iter()
+                .filter(|p| matches!(p.kind, extrem_gpu::ParticleKind::Snow))
+                .count(),
+            1800
+        );
+        run.control(Action::Pause);
+        run.control(Action::Sky(C::Lightning));
+        let clock = run.climate.sky.clock;
+        run.update(&mut world, &Input::default(), 0.1, false);
+        assert_eq!(clock, run.climate.sky.clock);
+        assert!(run.climate.front().flash > 0.99);
+        run.control(Action::Sky(C::Regime(Regime::Drought)));
+        run.update(&mut world, &Input::default(), 0., true);
+        assert_eq!(run.climate.drops, 0);
+        assert_eq!(run.climate.front().flash, 0.);
+        run.control(Action::Weather(1, 1));
+        assert_eq!(run.climate.front().regime, Regime::Local);
+        assert_eq!(run.climate.front().precipitation, 1);
+        Ok(())
     }
     #[test]
     fn fixed_steps_match_across_frame_rates_and_pause() -> Result<()> {
