@@ -109,10 +109,16 @@ impl Pilot {
         })
     }
 
-    pub fn advance(&mut self, velocity: Vec3, grounded: bool) {
+    pub fn advance(&mut self, velocity: Vec3, grounded: bool, swimming: bool) {
         let speed = velocity.length();
-        self.walk += speed * STEP * 3.0;
-        self.stride += (if grounded {
+        self.walk += if swimming {
+            STEP * (3.4 + speed * 1.6)
+        } else {
+            speed * STEP * 3.0
+        };
+        self.stride += (if swimming {
+            0.64 * self.walk.sin()
+        } else if grounded {
             (speed * 0.35).min(1.) * 0.58 * self.walk.sin()
         } else {
             0.4
@@ -121,6 +127,12 @@ impl Pilot {
         if speed > 0.05 {
             let delta = (-velocity.x).atan2(-velocity.z) - self.facing;
             self.facing += delta.sin().atan2(delta.cos()) * 0.21;
+        }
+    }
+    pub fn show(&self, w: &mut World, visible: bool) {
+        for part in &self.parts {
+            w.insert(part.id, Visibility(visible))
+                .expect("live pilot part");
         }
     }
     pub fn pose(&self, w: &mut World, center: Vec3) {

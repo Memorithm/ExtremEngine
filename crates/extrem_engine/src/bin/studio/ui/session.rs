@@ -33,7 +33,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO  7", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO  8", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(
@@ -102,13 +102,31 @@ impl Ui {
             self.text(
                 x,
                 127.,
-                if s.grounded { "Au sol" } else { "En l'air" },
+                if s.diving {
+                    "Plongée"
+                } else if s.swimming {
+                    "Nage"
+                } else if s.grounded {
+                    "Au sol"
+                } else {
+                    "En l'air"
+                },
                 tone,
             );
             self.text(x + 107., 127., &format!("{:.1} m/s", s.speed), INK);
             self.meter(x, 154., s.speed / 5.6, tone);
-            self.text(x, 170., "Hauteur", DIM);
-            self.text(x + 100., 170., &format!("{:.2} m", s.height), INK);
+            self.text(
+                x,
+                170.,
+                if s.swimming { "Immersion" } else { "Hauteur" },
+                DIM,
+            );
+            self.text(
+                x + 100.,
+                170.,
+                &format!("{:.2} m", if s.swimming { s.depth } else { s.height }),
+                INK,
+            );
             self.text(x, 201., "Corps actifs", DIM);
             self.text(x + 144., 201., &s.contact.simulated_bodies.to_string(), INK);
             self.text(x, 230., "Contacts", DIM);
@@ -142,6 +160,22 @@ impl Ui {
                 self.button([188., 384., 32., 32.], "+", Action::Weather(10, 1), false);
                 self.meter(36., 428., climate.turbidity as f32 / 100., MINT);
             }
+            let y = if climate.pool.is_some() { 461. } else { 284. };
+            self.glass([20., y, 216., 92.]);
+            self.rect([20., y, 216., 2.], SKY);
+            self.text(36., y + 13., "LUMIÈRE ET VENT", SKY);
+            self.button(
+                [36., y + 43., 91., 32.],
+                "Rebond",
+                Action::Weather(11, 1),
+                s.bounce,
+            );
+            self.button(
+                [133., y + 43., 87., 32.],
+                "Brise",
+                Action::Weather(12, 1),
+                s.sway,
+            );
             let x = w - 244.;
             self.glass([x, 83., 224., 590.]);
             self.rect([x, 83., 224., 2.], SKY);
@@ -235,7 +269,12 @@ impl Ui {
             self.meter(x, 645., climate.wetness, SKY);
         }
         self.rect([0., h - 45., w, 45.], BG);
-        self.text(21.,h-32.,"ZQSD / Flèches    Marcher       Maj    Courir       Espace    Sauter       Clic droit    Orbite       Molette    Zoom",INK);
+        let hint = if s.swimming {
+            "ZQSD    Nager      Ctrl    Plonger      Espace    Remonter / sortir      Clic droit    Regarder"
+        } else {
+            "ZQSD / Flèches    Marcher       Maj    Courir       Espace    Sauter       Clic droit    Orbite       Molette    Zoom"
+        };
+        self.text(21., h - 32., hint, INK);
         let note = if s.missed > 0 {
             format!("{} trames limitées", s.missed)
         } else {

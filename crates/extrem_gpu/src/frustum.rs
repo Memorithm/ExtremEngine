@@ -134,11 +134,41 @@ pub fn retain_draws_in_frustum(
     camera: &[f32; 16],
     draws: &[MeshDraw],
 ) -> Result<Vec<usize>, MeshError> {
+    retain_materials(camera, draws, &[])
+}
+
+pub(crate) fn animated_bounds(
+    draw: &MeshDraw,
+    material: Option<crate::PbrMaterial>,
+) -> Result<Aabb, MeshError> {
+    let mut bounds = transform_aabb(&draw.model, draw.mesh.local_aabb())?;
+    // The full displacement envelope must agree with the colour and shadow shaders.
+    match material.map(|m| m.pattern) {
+        Some(crate::SurfacePattern::Foliage) => {
+            for axis in [0, 2] {
+                bounds.min[axis] -= 0.16;
+                bounds.max[axis] += 0.16;
+            }
+        }
+        Some(crate::SurfacePattern::Pool) => {
+            bounds.min[1] -= 0.11;
+            bounds.max[1] += 0.11;
+        }
+        _ => {}
+    }
+    Ok(bounds)
+}
+
+pub(crate) fn retain_materials(
+    camera: &[f32; 16],
+    draws: &[MeshDraw],
+    materials: &[Option<crate::PbrMaterial>],
+) -> Result<Vec<usize>, MeshError> {
     let frustum = Frustum::from_view_projection(camera)?;
     let mut kept = Vec::with_capacity(draws.len());
     for (index, draw) in draws.iter().enumerate() {
         validate_matrix(&draw.model)?;
-        let world = transform_aabb(&draw.model, draw.mesh.local_aabb())?;
+        let world = animated_bounds(draw, materials.get(index).copied().flatten())?;
         if frustum.intersects_aabb(world) {
             kept.push(index);
         }

@@ -1,5 +1,5 @@
 //! Opt-in GGX materials and orthographic shadow projection.
-use crate::{MeshDraw, MeshError, TextureColorSpace, TextureData, transform_aabb};
+use crate::{MeshDraw, MeshError, TextureColorSpace, TextureData};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,6 +13,7 @@ pub enum SurfacePattern {
     Image,
     Pool,
     Sky,
+    Foliage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -78,7 +79,7 @@ pub(crate) fn projection(
         if mat.is_none_or(|m| m.pattern == SurfacePattern::Sky) {
             continue;
         }
-        let b = transform_aabb(&draw.model, draw.mesh.local_aabb())?;
+        let b = crate::frustum::animated_bounds(draw, *mat)?;
         for (i, &axis) in axes.iter().enumerate() {
             let lower = std::array::from_fn(|j| if axis[j] < 0.0 { b.max[j] } else { b.min[j] });
             let upper = std::array::from_fn(|j| if axis[j] < 0.0 { b.min[j] } else { b.max[j] });
@@ -103,6 +104,8 @@ pub(crate) fn projection(
 pub(crate) struct Maps {
     pub group: wgpu::BindGroup,
     pub depth: wgpu::TextureView,
+    pub flux: wgpu::TextureView,
+    pub detail: Option<Arc<TextureData>>,
     pub water: wgpu::Texture,
     pub source: Option<Arc<TextureData>>,
     pub shadows: bool,
@@ -113,6 +116,7 @@ impl Maps {
         queue: &wgpu::Queue,
         pipeline: &wgpu::RenderPipeline,
         source: Option<Arc<TextureData>>,
+        detail: Option<Arc<TextureData>>,
         shadows: bool,
     ) -> Self {
         let side = if shadows { 1536 } else { 1 };
@@ -128,6 +132,23 @@ impl Maps {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let flux = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("Sun diffuse radiance and compressed normal"),
+                size: wgpu::Extent3d {
+                    width: side,
+                    height: side,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
@@ -166,6 +187,37 @@ impl Maps {
             },
             size,
         );
+        let (w, h, bytes) = detail
+            .as_ref()
+            .map_or((1, 1, &[128u8, 128, 255, 255][..]), |t| {
+                (t.width(), t.height(), t.rgba8())
+            });
+        let extent = wgpu::Extent3d {
+            width: w,
+            height: h,
+            depth_or_array_layers: 1,
+        };
+        let relief = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Linear normal XY and roughness"),
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            relief.as_image_copy(),
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * w),
+                rows_per_image: Some(h),
+            },
+            extent,
+        );
+        let relief_view = relief.create_view(&Default::default());
         let view = image.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -194,6 +246,14 @@ impl Maps {
             layout: &pipeline.get_bind_group_layout(1),
             entries: &[
                 wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&flux),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&relief_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&water_view),
                 },
@@ -213,6 +273,8 @@ impl Maps {
         });
         Self {
             depth,
+            flux,
+            detail,
             group,
             water,
             source,

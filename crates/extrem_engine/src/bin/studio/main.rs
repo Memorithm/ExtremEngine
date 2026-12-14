@@ -5,6 +5,7 @@ mod lighting;
 mod play;
 use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
+mod olive;
 mod ui;
 use camera::Orbit;
 use extrem_ecs::World;
@@ -79,6 +80,7 @@ struct Studio {
     camera: Entity,
     lines: Vec<Entity>,
     cube: Arc<MeshData>,
+    olive: Arc<MeshData>,
     grid: bool,
     snap: bool,
     scroll: usize,
@@ -90,6 +92,7 @@ struct Studio {
 impl Studio {
     fn install(w: &mut World, scene: Scene, dir: PathBuf) -> Result<Self> {
         let cube = MeshData::unit_cube()?;
+        let olive = olive::mesh()?;
         let path = dir.with_file_name("Assets");
         let (catalog, status) = match assets::Catalog::scan(&path) {
             Ok(models) => (
@@ -112,7 +115,8 @@ impl Studio {
                 model::mesh(w, id, &asset.geometry, 0xffffff)?;
             } else {
                 let m = material(key);
-                model::mesh(w, id, &cube, MATERIALS[m].1)?;
+                let shape = if m == olive::INDEX { &olive } else { &cube };
+                model::mesh(w, id, shape, MATERIALS[m].1)?;
             }
         }
         let mut editor = EditorState::default();
@@ -148,6 +152,7 @@ impl Studio {
             camera,
             lines,
             cube,
+            olive,
             dir,
             orbit: Orbit::default(),
             grid: true,
@@ -173,7 +178,12 @@ impl Studio {
             })
             .ok_or("nom")?;
         let id = self.scene.spawn_entity(w, name, t)?;
-        model::mesh(w, id, &self.cube, MATERIALS[m].1)?;
+        let shape = if m == olive::INDEX {
+            &self.olive
+        } else {
+            &self.cube
+        };
+        model::mesh(w, id, shape, MATERIALS[m].1)?;
         self.editor.clear_history();
         self.editor.selection = Some(id);
         self.scroll = self.scene.roots.len() - 1;
@@ -329,7 +339,14 @@ impl Studio {
                     },
                 )?;
             }
-            Add(m) => self.add(w, m, Transform::from_translation(self.orbit.center))?,
+            Add(m) => {
+                let mut t = Transform::from_translation(self.orbit.center);
+                if m == olive::INDEX {
+                    t.scale = olive::SIZE;
+                    t.translation.y = t.scale.y * 0.5;
+                }
+                self.add(w, m, t)?;
+            }
             _ => {
                 let Some(id) = self.editor.selection else {
                     return Ok(());
@@ -470,17 +487,18 @@ impl Studio {
                         .filter_map(|id| {
                             let t = *w.get::<Transform>(id)?;
                             let depth = self.orbit.pick(p, size, t)?;
-                            let depth = if w.get::<Name>(id)?.0.starts_with('@') {
-                                let (eye, ray) = self.orbit.ray(p, size);
-                                assets::triangle_hit(
-                                    &w.get::<MeshInstance>(id)?.geometry,
-                                    t,
-                                    eye,
-                                    ray,
-                                )?
-                            } else {
-                                depth
-                            };
+                            let depth =
+                                if !Arc::ptr_eq(&w.get::<MeshInstance>(id)?.geometry, &self.cube) {
+                                    let (eye, ray) = self.orbit.ray(p, size);
+                                    assets::triangle_hit(
+                                        &w.get::<MeshInstance>(id)?.geometry,
+                                        t,
+                                        eye,
+                                        ray,
+                                    )?
+                                } else {
+                                    depth
+                                };
                             Some((id, depth))
                         })
                         .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -516,17 +534,25 @@ struct App {
     last_frame: std::time::Instant,
 }
 impl App {
-    fn new(mut gpu: MeshRenderer) -> Result<Self> {
+    fn new(mut gpu: MeshRenderer, lagoon: bool) -> Result<Self> {
         gpu.set_background([0.11, 0.15, 0.21])?;
         let mut engine =
             Engine::with_mesh_renderer(WgpuMeshRenderer::new(gpu), EngineConfig::default());
         let w = engine.world_mut();
-        let scene = model::pavilion(w)?;
+        let scene = if lagoon {
+            model::lagoon(w)?
+        } else {
+            model::pavilion(w)?
+        };
         let dir = std::env::current_exe()?
             .parent()
             .ok_or("dossier")?
             .join("Scenes");
-        let studio = Studio::install(w, scene, dir)?;
+        let mut studio = Studio::install(w, scene, dir)?;
+        if lagoon {
+            studio.orbit.center.y += 2.4;
+            studio.status = "Lagon   /   F5 puis avancez dans le bassin et maintenez Ctrl".into();
+        }
         Ok(Self {
             engine,
             studio,
@@ -653,11 +679,13 @@ impl App {
             self.ui.simulation(run, size, p);
             let gpu = self.engine.renderer_mut().gpu_mut();
             gpu.resize(width, height)?;
-            gpu.set_surface_maps(
+            gpu.set_landscape(run.bounce, run.sway);
+            gpu.set_material_maps(
                 self.studio
                     .image
                     .as_ref()
                     .map(|img| Arc::clone(&img.texture)),
+                self.studio.image.as_ref().and_then(|i| i.detail.clone()),
                 self.studio.sun_settings(&run.edit).shadows,
             )?;
             gpu.set_pool_optics(
@@ -702,11 +730,13 @@ impl App {
         let shadows = self.studio.sun_settings(world).shadows;
         self.ui.paint(&self.studio, world, size, p);
         let gpu = self.engine.renderer_mut().gpu_mut();
-        gpu.set_surface_maps(
+        gpu.set_landscape(true, false);
+        gpu.set_material_maps(
             self.studio
                 .image
                 .as_ref()
                 .map(|img| Arc::clone(&img.texture)),
+            self.studio.image.as_ref().and_then(|i| i.detail.clone()),
             shadows,
         )?;
         gpu.set_weather(None, &[], &[])?;
@@ -759,6 +789,7 @@ fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
         let assets = dir.join("Assets");
         std::fs::create_dir_all(&assets)?;
         let bitmap = assets.join("Albedo.bmp");
+        let relief = assets.join("Relief.bmp");
         let mut bmp = [0u8; 58];
         bmp[..2].copy_from_slice(b"BM");
         bmp[2] = 58;
@@ -771,6 +802,9 @@ fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
         bmp[34] = 4;
         bmp[54] = 255;
         std::fs::write(&bitmap, bmp)?;
+        let mut detail = bmp;
+        detail[54..57].copy_from_slice(&[105, 165, 216]);
+        std::fs::write(&relief, detail)?;
         let world = app.engine.world_mut();
         app.studio.action(world, Action::Tune(5, -1))?;
         assert_eq!(lighting::surface(world, last).pattern, 5);
@@ -778,6 +812,29 @@ fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
         app.frame(WIDTH, HEIGHT, &Input::default())?;
         let textured = viewport(&app.engine.renderer().gpu().read_rgba()?);
         assert!(textured != restored, "BMP albedo has no effect");
+        let map = app
+            .studio
+            .image
+            .as_mut()
+            .unwrap()
+            .detail
+            .take()
+            .ok_or("detail not loaded")?;
+        app.extent = (0, 0);
+        app.frame(WIDTH, HEIGHT, &Input::default())?;
+        let flat = viewport(&app.engine.renderer().gpu().read_rgba()?);
+        assert!(
+            flat != restored,
+            "BMP without a detail map must still tint the model"
+        );
+        let changed = flat
+            .chunks_exact(4)
+            .zip(textured.chunks_exact(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        println!("Studio 8: normal and roughness map changes {changed} pixels on the same albedo");
+        assert!(changed > 20);
+        app.studio.image.as_mut().unwrap().detail = Some(map);
         let world = app.engine.world_mut();
         app.studio.action(world, Action::Save)?;
         app.studio.action(world, Action::Load)?;
@@ -792,6 +849,15 @@ fn verify_saved_frame(app: &mut App, pixels: &[u8]) -> Result<()> {
         app.extent = (0, 0);
         app.frame(WIDTH, HEIGHT, &Input::default())?;
         assert!(textured == viewport(&app.engine.renderer().gpu().read_rgba()?));
+        let world = app.engine.world_mut();
+        let mut changed_detail = detail;
+        changed_detail[55] = 0;
+        std::fs::write(&relief, changed_detail)?;
+        app.studio.action(world, Action::Load)?;
+        assert!(app.studio.action(world, Action::Load).is_err());
+        assert_eq!(app.studio.editor.selection, Some(last));
+        assert!(app.studio.action(world, Action::Save).is_err());
+        std::fs::write(&relief, detail)?;
         bmp[55] = 255;
         std::fs::write(&bitmap, bmp)?;
         let world = app.engine.world_mut();
@@ -853,6 +919,8 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
             .count()
     };
     for (x, y, index, label) in [
+        (80., 520., 11, "diffuse bounce"),
+        (175., 520., 12, "wind deformation"),
         (1252., 585., 6, "mirror"),
         (1355., 585., 7, "volume"),
         (80., 344., 8, "refraction"),
@@ -862,7 +930,7 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
         click(app, x, y, Action::Weather(index, 1))?;
         let alt = get(app)?;
         let changes = changed(&frozen, &alt);
-        println!("Studio 7: {label} changes {changes} scene pixels");
+        println!("Studio 8: {label} changes {changes} scene pixels");
         assert!(changes > 200, "{label} had no visible effect");
         if index == 10 {
             click(app, 162., 399., Action::Weather(10, -1))?;
@@ -931,8 +999,67 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
     );
     Ok(())
 }
+fn verify_lagoon(path: &str) -> Result<()> {
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, true)?;
+    let mut start = Input::default();
+    start.keys.press(KeyCode::F5);
+    app.advance(WIDTH, HEIGHT, &start, 0.)?;
+    let run = app.session.as_mut().ok_or("lagoon session absent")?;
+    let mut forward = Input::default();
+    forward.keys.press(KeyCode::W);
+    let mut dive = Input::default();
+    dive.keys.press(KeyCode::Control);
+    for i in 0..240 {
+        run.update(
+            app.engine.world_mut(),
+            if i < 52 { &forward } else { &dive },
+            extrem_physics::environment::STEP,
+            false,
+        );
+    }
+    assert!(run.diving && run.depth > 1.3);
+    let mut look = dive;
+    look.mouse_buttons.press(MouseButton::Right);
+    look.mouse.delta = (202., -68.);
+    app.advance(WIDTH, HEIGHT, &look, 0.)?;
+    let underwater = app.engine.renderer().gpu().read_rgba()?;
+    let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    for px in underwater.chunks_exact(4) {
+        ppm.extend_from_slice(&px[..3]);
+    }
+    std::fs::write(std::path::Path::new(path).with_extension("dive.ppm"), ppm)?;
+    let empty = Input::default();
+    let run = app.session.as_mut().unwrap();
+    let depth = run.depth;
+    run.control(Action::Weather(10, 6));
+    app.advance(WIDTH, HEIGHT, &empty, 0.)?;
+    let cloudy = app.engine.renderer().gpu().read_rgba()?;
+    let changed = viewport(&underwater)
+        .chunks_exact(4)
+        .zip(viewport(&cloudy).chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed > 10000);
+    let run = app.session.as_mut().unwrap();
+    run.control(Action::Weather(10, -6));
+    for _ in 0..240 {
+        run.update(
+            app.engine.world_mut(),
+            &empty,
+            extrem_physics::environment::STEP,
+            false,
+        );
+    }
+    assert!(run.swimming && !run.diving && (run.depth - 0.44).abs() < 0.1);
+    println!(
+        "Studio 8: dive {depth:.3} m, turbidity changes {changed} pixels, resurfaced at {:.3} m",
+        run.depth
+    );
+    Ok(())
+}
 fn capture(path: String) -> Result<()> {
-    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?)?;
+    verify_lagoon(&path)?;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, false)?;
     let mut input = Input::default();
     app.frame(WIDTH, HEIGHT, &input)?;
     let pixels = app.engine.renderer().gpu().read_rgba()?;
@@ -1043,7 +1170,7 @@ fn capture(path: String) -> Result<()> {
 // raw video file. This exercises the same input and rendering paths as F5.
 fn reel() -> Result<()> {
     use std::io::Write;
-    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?)?;
+    let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, true)?;
     let mut pipe = std::io::stdout().lock();
     for frame in 0..192 {
         let mut input = Input::default();
@@ -1052,24 +1179,28 @@ fn reel() -> Result<()> {
             input.mouse_buttons.press(MouseButton::Left);
         };
         match frame {
-            18 => input.keys.press(KeyCode::F5),
-            53 => click(&mut input, 1210., 30.),
-            58 => input.keys.press(KeyCode::Space),
-            129 => click(&mut input, 1210., 30.),
-            135 | 146 => click(&mut input, 1380., 210.),
-            169 => input.keys.press(KeyCode::P),
+            15 => input.keys.press(KeyCode::F5),
+            29 | 127 => click(&mut input, 1210., 30.),
+            133 | 144 => click(&mut input, 1380., 210.),
+            167 => input.keys.press(KeyCode::P),
             181 => input.keys.press(KeyCode::Escape),
             _ => {}
         }
-        if (57..69).contains(&frame) {
-            input.keys.press(KeyCode::W)
+        if (30..41).contains(&frame) {
+            input.keys.press(KeyCode::W);
         }
-        if (89..110).contains(&frame) {
-            input.keys.press(KeyCode::D)
+        if (48..96).contains(&frame) {
+            input.keys.press(KeyCode::Control);
         }
-        if (30..53).contains(&frame) || (110..129).contains(&frame) {
-            input.mouse_buttons.press(MouseButton::Right);
-            input.mouse.delta = if frame < 53 { (2.4, 2.6) } else { (-3.8, -1.6) };
+        for (start, end, dx, dy) in [
+            (55, 71, 12.0, -5.0),
+            (76, 95, 2.4, -3.3),
+            (97, 119, -10.8, 2.85),
+        ] {
+            if (start..end).contains(&frame) {
+                input.mouse_buttons.press(MouseButton::Right);
+                input.mouse.delta = (dx, dy);
+            }
         }
         app.advance(WIDTH, HEIGHT, &input, 1. / 24.)?;
         pipe.write_all(&app.engine.renderer().gpu().read_rgba()?)?;
@@ -1079,7 +1210,9 @@ fn reel() -> Result<()> {
 }
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    match args.next().as_deref() {
+    let mode = args.next();
+    let lagoon = mode.as_deref() == Some("--lagon");
+    match mode.as_deref() {
         Some("--headless") => return capture(args.next().ok_or("missing path")?),
         Some("--reel-rgba") => return reel(),
         _ => {}
@@ -1087,7 +1220,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 7   /   Éditeur 3D".into(),
+            title: "Extrem Studio 8   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
@@ -1105,11 +1238,10 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if app.is_none() {
-                app = Some(App::new(MeshRenderer::for_surface(
-                    Arc::clone(window),
-                    s.width,
-                    s.height,
-                )?)?)
+                app = Some(App::new(
+                    MeshRenderer::for_surface(Arc::clone(window), s.width, s.height)?,
+                    lagoon,
+                )?)
             }
             app.as_mut().unwrap().frame(s.width, s.height, input)
         },
@@ -1308,6 +1440,30 @@ mod tests {
         )?;
         assert!(s.pending.is_none());
         assert!(s.scene.roots.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn olives_share_geometry_and_keep_distinct_edits() -> Result<()> {
+        let mut w = World::new();
+        let mut s = Studio::install(&mut w, Scene::new("Studio 1"), PathBuf::new())?;
+        s.action(&mut w, Action::Add(olive::INDEX))?;
+        let first = s.editor.selection.unwrap();
+        s.action(&mut w, Action::Copy)?;
+        let second = s.editor.selection.unwrap();
+        assert_ne!(first, second);
+        s.sync_lighting(&mut w)?;
+        assert!(Arc::ptr_eq(
+            &w.get::<MeshInstance>(first).unwrap().geometry,
+            &w.get::<MeshInstance>(second).unwrap().geometry
+        ));
+        assert_eq!(
+            w.get::<extrem_gpu::PbrMaterial>(first).unwrap().pattern,
+            extrem_gpu::SurfacePattern::Foliage
+        );
+        s.action(&mut w, Action::Tune(1, -1))?;
+        assert_ne!(lighting::surface(&w, first), lighting::surface(&w, second));
+        s.action(&mut w, Action::Undo)?;
+        assert_eq!(lighting::surface(&w, first), lighting::surface(&w, second));
         Ok(())
     }
     #[test]
