@@ -1,7 +1,7 @@
 use super::*;
 use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
-use extrem_physics::bark::{Backend, Bark, CONTACT, Tissue};
+use extrem_physics::bark::{Backend, CONTACT, Olive, Tissue};
 use extrem_physics::climate::{Front, Regime};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
@@ -88,7 +88,9 @@ pub(crate) struct Climate {
     age: f32,
     last_flash: f32,
     fuel: Fuel,
-    bark: Option<Bark>,
+    bark: Option<Olive>,
+    pub(super) impulse: u8,
+    pub(super) hide_flash: bool,
     pub(crate) strike_tissue: Option<Tissue>,
     pub(crate) continuing: u8,
     column: super::column::Column,
@@ -194,18 +196,12 @@ impl Climate {
             self.strike = base + Vec3::Y * (h * CONTACT as f32 / 31.);
             self.floor = base.y;
             // Do not ignite the separate hearth or emit incandescent particles on contact.
-            // Moisture is a visual proxy. A measured tissue/cavity profile can override it.
+            // Soil moisture is not the initial water content of the wood.
             if self.bark.is_none() {
-                let moisture = (self.sky.ground.moisture.clamp(0., 1.) * 210.
-                    + self.wetness.clamp(0., 1.) * 45.) as u8;
-                let tissue = self.strike_tissue.unwrap_or(Tissue {
-                    moisture,
-                    cavity: None,
-                });
-                self.bark = Bark::new(tissue);
+                self.bark = Olive::new(self.strike_tissue.unwrap_or_default());
             }
             if let Some(bark) = &mut self.bark {
-                bark.strike(self.continuing);
+                bark.strike(self.impulse, self.continuing);
             }
         } else if self.film.sample(xyz(ground)).unwrap_or(0.) > 0.01 {
             // Short ballistic spray on wet contact, with an independent seed.
@@ -230,8 +226,16 @@ impl Climate {
             }
         }
     }
+    pub(super) fn opening(&self) -> [u8; 32] {
+        self.bark.as_ref().map_or([0; 32], |b| *b.opening())
+    }
+
     pub fn upload(&self, gpu: &mut extrem_gpu::MeshRenderer) -> Result<()> {
-        let f = stroke(self.age);
+        let f = if self.hide_flash {
+            0.
+        } else {
+            stroke(self.age)
+        };
         gpu.set_reactive_scene(
             self.volumetric.then(|| self.reactor.rgba()),
             [self.strike.x, self.strike.y, self.strike.z, f],
@@ -246,8 +250,8 @@ impl Climate {
         )?;
         gpu.set_bark_profile(self.bark.as_ref().and_then(|b| {
             self.tree.map(|_| {
-                let r = b.response();
-                (r.charred, r.source)
+                let y = b.source_position()[1].clamp(0, 3100);
+                (b.stem().response().charred, ((y + 50) / 100) as u8)
             })
         }))?;
         Ok(())
@@ -332,6 +336,8 @@ impl Climate {
             last_flash: 0.,
             fuel: Fuel::default(),
             bark: None,
+            impulse: 128,
+            hide_flash: false,
             strike_tissue: None,
             continuing: 0,
             column: Default::default(),
@@ -522,7 +528,7 @@ impl Climate {
                 );
             }
             let r = b.response();
-            lift = height * f32::from(r.source) / 31.;
+            lift = height * (b.source_position()[1].max(0) as f32 / 3100.);
             emission = f32::from(r.smoke) / 255.;
             self.heat = f32::from(r.flame) / 255. * 0.42;
             self.fuel.afterglow = emission * 0.52;
@@ -803,11 +809,16 @@ impl Climate {
                 opacity,
             });
         }
+        let mut origin = self.hearth;
+        if let (Some((_, height)), Some(b)) = (self.tree, &self.bark) {
+            let [x, _, z] = b.source_position();
+            origin += Vec3::new(x as f32, 0., z as f32) * (height / 3100.);
+        }
         Weather {
             seconds: seconds % 65536.,
             wind: front.prevailing.x,
             rain: front.precipitation as f32 / 3.,
-            flame: xyz(self.hearth),
+            flame: xyz(origin),
             intensity: self.heat
                 * (0.87 + 0.07 * (seconds * 8.3).sin() + 0.045 * (seconds * 17.8).sin()),
         }
@@ -856,6 +867,33 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn flash_visibility_and_capture_do_not_drive_fracture_or_fire() -> Result<()> {
+        let mut a = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
+        let mut b = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
+        b.hide_flash = true;
+        b.sky.ground.moisture = 1.;
+        a.sky.ground.moisture = 0.;
+        for c in [&mut a, &mut b] {
+            c.tree = Some((Vec3::ZERO, 4.8));
+            c.fire = false;
+            c.heat = 0.;
+            c.impulse = 255;
+            c.strike(Vec3::ZERO);
+        }
+        for tick in 1..=240 {
+            a.step(tick, 9.81, &[], Vec3::ZERO);
+            b.step(tick, 9.81, &[], Vec3::ZERO);
+            if tick % 6 == 0 {
+                a.render(tick);
+            }
+            assert_eq!(a.bark, b.bark);
+            assert_eq!((a.heat, b.heat), (0., 0.));
+        }
+        assert_eq!(a.opening()[6], 255);
+        Ok(())
+    }
+
     #[test]
     fn spray_needs_water_and_does_not_depend_on_diagnostic_colors() -> Result<()> {
         let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;

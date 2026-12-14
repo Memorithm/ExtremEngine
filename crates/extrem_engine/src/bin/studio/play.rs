@@ -180,6 +180,8 @@ pub(super) struct Session {
     pub tick: u64,
     pub gravity: usize,
     pub climate: Climate,
+    stem: Option<Entity>,
+    published_gap: [u8; 32],
     pub impacts: impacts::Impacts,
     pub airborne: airborne::Airborne,
     pub contact: PhysicsStats,
@@ -248,13 +250,14 @@ impl Session {
                 .get::<PbrMaterial>(source)
                 .ok_or("matériau absent")?;
             let mut b = bounds(t)?;
+            let mut olive_base = None;
             // Keep the path under an upright crown open, even when re-tinted.
             if role == BodyRole::Fixed
                 && Arc::ptr_eq(&mesh.geometry, &studio.olive)
                 && t.rotation.rotate_vec3(Vec3::Y).y > 0.9999
             {
                 if (0.5..=12.).contains(&t.scale.y) {
-                    trees.push((t.translation - Vec3::Y * t.scale.y * 0.5, t.scale.y));
+                    olive_base = Some(t.translation - Vec3::Y * t.scale.y * 0.5);
                 }
                 let radius = t.scale.x.max(t.scale.z) * 0.05;
                 b.half.x = radius;
@@ -284,6 +287,9 @@ impl Session {
                 mesh.geometry = bevel.clone();
             }
             let id = w.try_spawn(t)?;
+            if let Some(base) = olive_base {
+                trees.push((base, t.scale.y, id));
+            }
             w.insert(id, mesh)?;
             w.insert(id, mat)?;
             if mat.pattern == SurfacePattern::Pool {
@@ -419,10 +425,11 @@ impl Session {
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
         let mut climate = Climate::new(pool, fire, &cover, pos)?;
-        climate.tree = trees
+        let selected = trees
             .into_iter()
-            .filter(|(p, _)| (*p - fire).length() < 0.65)
+            .filter(|(p, _, _)| (*p - fire).length() < 0.65)
             .min_by(|a, b| (a.0 - fire).length().total_cmp(&(b.0 - fire).length()));
+        climate.tree = selected.map(|(base, h, _)| (base, h));
         let edit = std::mem::replace(original, scene);
         Ok(Self {
             edit,
@@ -430,6 +437,8 @@ impl Session {
             tick: 0,
             gravity: 2,
             climate,
+            stem: selected.map(|(_, _, id)| id),
+            published_gap: [0; 32],
             impacts: impacts::Impacts::default(),
             airborne: airborne::Airborne::new(&cover, &soils),
             contact: PhysicsStats::default(),
@@ -462,6 +471,18 @@ impl Session {
             accumulator: 0.,
             jump: false,
         })
+    }
+
+    pub fn extract_wood(&mut self, w: &mut World, rest: &MeshData) -> Result<()> {
+        if let Some(id) = self.stem {
+            let gap = self.climate.opening();
+            if gap != self.published_gap {
+                let mesh = w.get_mut::<MeshInstance>(id).ok_or("missing olive")?;
+                mesh.geometry = olive::cleave(rest, &gap)?;
+                self.published_gap = gap;
+            }
+        }
+        Ok(())
     }
 
     pub fn workshop(&mut self) {

@@ -177,11 +177,12 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         Some("scans" | "scans-check" | "scans-direct" | "scans-direct-check")
     );
     let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
-    let olive = matches!(
-        arg.as_deref(),
-        Some("olive-wet" | "olive-dry" | "olive-wet-check" | "olive-dry-check")
-    );
-    let cavity = matches!(arg.as_deref(), Some("olive-dry" | "olive-dry-check"));
+    let study = arg.as_deref().unwrap_or("");
+    let mode = study.strip_suffix("-check").unwrap_or(study);
+    let detail = mode == "olive-split-detail";
+    let split = detail || mode == "olive-split";
+    let cavity = mode == "olive-dry";
+    let olive = split || cavity || mode == "olive-wet";
     let cinema = scans || olive || matches!(arg.as_deref(), Some("cinema" | "cinema-check"));
     let storm = cinema || matches!(arg.as_deref(), Some("storm" | "storm-check"));
     let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
@@ -221,7 +222,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check]"
                 .into(),
         );
     }
@@ -284,6 +285,8 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 cavity: cavity.then_some(8),
             });
             run.climate.continuing = if cavity { 250 } else { 0 };
+            run.climate.impulse = if split { 255 } else { 80 };
+            run.climate.hide_flash = detail;
         }
         if tree || ground {
             run.climate.heat = 0.;
@@ -433,7 +436,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     run.climate.drains();
                 }
             }
-            let keyframes = if olive {
+            let keyframes = if split {
+                [30, 32, 33, 55, 149]
+            } else if olive {
                 [20, 32, 55, 89, 149]
             } else if scans {
                 [0, 15, 30, 45, 59]
@@ -465,7 +470,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let run = app.session.as_mut().unwrap();
             let w = app.engine.world_mut();
             let mut macro_focus = 1.;
-            let shot = if olive && frame >= 46 {
+            let close_olive = olive && (detail || frame >= 46);
+            let shot = if split && close_olive {
+                let (base, h) = run.climate.tree.ok_or("olive absent")?;
+                let u = frame as f32 / 159.;
+                let aim = base + Vec3::new(0.13, h * 0.194, 0.135);
+                let eye = aim + Vec3::new(0.48 - 0.71 * u, 0.11, 1.65 - 0.42 * u);
+                macro_focus = (eye - aim).length();
+                look(eye, aim)
+            } else if close_olive {
                 let (base, h) = run.climate.tree.ok_or("olive absent")?;
                 let aim = base + Vec3::new(0.07, h * 8. / 31. + 0.15, 0.12);
                 let u = (frame - 46) as f32 / 114.;
@@ -506,7 +519,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             let scar = hit.as_ref().and_then(|strike| strike.pose(w, time));
             let gpu = app.engine.renderer_mut().gpu_mut();
             if cinema {
-                let focus = if scans || (olive && frame >= 46) {
+                let focus = if scans || close_olive {
                     macro_focus
                 } else if tree {
                     let (base, h) = run.climate.tree.ok_or("olive absent")?;
@@ -518,7 +531,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 };
                 gpu.set_capture_lens(
                     focus,
-                    if scans || (olive && frame >= 46) {
+                    if scans || close_olive {
                         3.4
                     } else if tree {
                         13.
