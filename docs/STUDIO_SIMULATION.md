@@ -1,10 +1,22 @@
-# Extrem Studio 8 · contrat de simulation
+# Extrem Studio 9 · contrat de simulation
 
 ## Cycle de vie
 
 **Jouer** construit un monde ECS temporaire à partir des racines visibles, de leurs transformations, des matériaux et de la lumière. Les géométries immuables sont partagées. L’éditeur conserve son monde, ses identifiants, ses commandes et sa caméra. Deux départs ou deux foyers visibles bloquent la création avant l'échange des mondes. Le jeu ne lit ni n’écrit de fichier de scène. L’arrêt rend le monde original à l’éditeur.
 
 Le personnage est un assemblage de maillages articulés. Sa boîte mesure 0,50 × 1,72 × 0,50 m. Le recul de la caméra est limité par les boîtes fixes. Un marqueur Départ ne produit pas de géométrie jouable. En son absence, le personnage démarre près du bassin du pavillon à X = −0,35 et Z = 4,18, au-dessus des obstacles fixes. Sans foyer, le mode jeu ajoute un brasero temporaire à droite du bassin ou aux coordonnées de démonstration en l’absence de bassin. Un flotteur temporaire est ajouté aux bassins de plus de 1,3 × 0,65 m sans objet flottant.
+
+## Pluie et ruissellement
+
+La scène `--averse` ajoute une terrasse au niveau moyen du bassin. Une partie de la dalle est sous un auvent. Passez sous le toit avec la flèche gauche. La commande **Sol mouillé** permet de comparer les matériaux au même instant en pause. L’indication en mm sous ce bouton concerne la couche au sol, à la verticale du personnage. **Humidité ext.** est le coefficient visuel de référence pour les objets au-dessus de la grille ou en dehors de son emprise.
+
+La grille de `extrem_physics::rain::RainFilm` comporte 128 × 128 cellules. Sa largeur est la plus grande dimension horizontale des boîtes fixes et du foyer, augmentée d’un mètre, avec un minimum de 16 m. Elle reste fixée au monde pendant la session. Le centre de chaque cellule reçoit la plus haute face des boîtes de collision statiques ou le sol implicite à 0 m. Les surfaces inférieures sont abritées.
+
+Le calcul s’effectue tous les six pas de physique, à 20 Hz. À chaque mise à jour, les cellules voisines échangent un huitième de la différence de niveau, après limitation de cette différence à la réserve de la cellule donneuse. Les quatre échanges sont évalués sur le même état avant application. Le débit entrant vaut 0,38 mm/s multiplié par le niveau de pluie normalisé. L’évaporation retire au plus 0,022 + 0,008 × |vent| mm/s, le vent étant exprimé en m/s. La capacité est de 1 mm. Les frontières sont fermées. Le bilan renvoyé sépare pluie, évaporation et excédent évacué. Ces valeurs sont des réglages de démonstration accélérés.
+
+Une texture RGBA8 de 64 Kio transporte la hauteur quantifiée au 1/128 m, l’épaisseur et l’intensité résiduelle des impacts. Les gouttes visibles excitent les anneaux sans doubler la quantité de pluie. Les reflets de scène réutilisent la caméra du bassin sur les dalles à moins de 4 mm du plan moyen lorsque cette caméra est active. Les autres surfaces utilisent le ciel. Aucune passe miroir supplémentaire n’est créée.
+
+La grille représente une seule surface par colonne. Elle ne modélise ni l’infiltration sous un toit par vent latéral, ni les gouttières, ni les couches superposées. Les objets étroits et les surfaces inclinées restent approximatifs. Les objets mobiles et le feu ne modifient pas le champ. La pluie graphique et le bassin conservent leurs calculs indépendants. Les commandes de session ne sont pas enregistrées dans le document de scène.
 
 ## Paysage et nage
 
@@ -25,7 +37,6 @@ Sous l’eau, le rendu combine absorption par canal, diffusion colorée et motif
 - Pour chaque corps mobile dont le centre tombe dans l’emprise du bassin, la poussée verticale par unité de masse est égale à la gravité multipliée par la fraction de hauteur immergée divisée par la densité relative. Une traînée verticale est ajoutée. Les densités choisies sont 0,36 et 2,4. En eau peu profonde, le personnage garde ses appuis sur les solides.
 - Les gouttes accélèrent sous la gravité jusqu’à 12 m/s. La pluie considère les sommets des boîtes fixes comme des abris. Le panache est formé de particules chaudes qui refroidissent, s’élèvent et dérivent. Les flammes, la lumière locale et leur atténuation par la pluie suivent un modèle visuel. Le gaz ne résout ni pression, ni confinement, ni chimie, ni toxicité. Les volumes ne prennent pas feu.
 - Le mode Volume reconstruit la densité et la chaleur des particules du panache dans 48 × 40 × 32 cellules de 12,5 cm centrées horizontalement sur le foyer. La grille mesure 6 × 5 × 4 m. Les bords sont ouverts. Le rendu intègre l’extinction et l’éclairage jusqu’à la première surface visible, avec un maximum de 56 échantillons par rayon. En désactivant Volume, les mêmes particules redeviennent des quadrilatères orientés vers la caméra. Le modèle ne simule pas le confinement des gaz.
-- L’humidité est un coefficient global de 0 à 1. La pluie le fait croître, le vent accélère sa décroissance par temps sec. Les normales et un motif spatial modulent son effet sur la rugosité et les reflets. L’abri des surfaces et l’écoulement ne sont pas modélisés pour ce coefficient.
 - Les particules sont triées par distance et rendues avec test de profondeur dans le pipeline WGPU. La limite est de 4 096 particules par image, dont 1 800 gouttes au plus. Les réglages de météo sont réinitialisés à chaque session.
 
 ## Reproduire les contrôles
@@ -36,11 +47,11 @@ cargo test --locked -p extrem_engine --bin studio
 cargo run --release --locked -p extrem_engine --bin studio -- --headless studio.ppm
 ```
 
-La dernière commande requiert un adaptateur WGPU. Elle produit les trois captures à partir du programme. Elle compare les pixels pendant la pause, contrôle le compteur après un pas, teste la reprise et le saut puis vérifie la restitution de la scène et de l’image après l’arrêt. Le test Lagon vérifie la plongée, l’effet de la turbidité et le retour en surface. Les comparaisons couvrent aussi le vent des oliviers, le rebond de lumière et la carte de relief à albédo constant. La qualification compare les pixels de chaque mode avant et après sa désactivation en pause. Elle recolore uniquement la dalle immergée et vérifie que plus de 5 000 pixels changent avec transmission et que moins de 1 % de ce nombre changent en mode opaque. Elle contrôle aussi le retour à l’image d’origine après un redimensionnement à 1 213 × 753. Les tests CPU couvrent notamment l’amortissement, l’équilibre, la gravité, le transport du gaz, les collisions et la cadence. Ces essais ne qualifient pas les performances d’un GPU physique.
+La dernière commande requiert un adaptateur WGPU. Elle produit quatre captures à partir du programme. Sur la terrasse, elle compare deux zones de 25 × 25 pixels sur la même dalle. Plus de 550 pixels doivent changer à découvert et aucun sous le toit. Elle vérifie aussi la restitution de l’image et le passage du personnage à l’abri. Elle compare les pixels pendant la pause, contrôle le compteur après un pas, teste la reprise et le saut puis vérifie la restitution de la scène et de l’image après l’arrêt. Le test Lagon vérifie la plongée, l’effet de la turbidité et le retour en surface. Les comparaisons couvrent aussi le vent des oliviers, le rebond de lumière et la carte de relief à albédo constant. La qualification compare les pixels de chaque mode avant et après sa désactivation en pause. Elle recolore uniquement la dalle immergée et vérifie que plus de 5 000 pixels changent avec transmission et que moins de 1 % de ce nombre changent en mode opaque. Elle contrôle aussi le retour à l’image d’origine après un redimensionnement à 1 213 × 753. Les tests CPU couvrent notamment l’amortissement, l’équilibre, la gravité, le transport du gaz, les collisions et la cadence. Ces essais ne qualifient pas les performances d’un GPU physique.
 
 ## Vidéo de vérification
 
-Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionne Studio, la qualification enregistre huit secondes de rendu à partir d'entrées prédéfinies et contrôle les 192 images décodées. Le flux RGBA est calculé hors écran à temps simulé. La cadence d'encodage ne constitue pas un relevé de performances.
+Lors d'une exécution manuelle ou d'une demande de fusion dont le titre mentionne Studio, la qualification enregistre huit secondes de la scène Averse à partir d’entrées prédéfinies et contrôle les 192 images décodées. Le flux RGBA est calculé hors écran à temps simulé. La cadence d’encodage ne constitue pas un relevé de performances. Remplacez `--reel-rgba` par `--reel-lagon-rgba` pour enregistrer la plongée.
 
 ```sh
 cargo run --release --locked -p extrem_engine --bin studio -- --reel-rgba | ffmpeg -f rawvideo -pix_fmt rgba -s 1440x900 -r 24 -i - -c:v libx264 -crf 16 -pix_fmt yuv420p studio.mp4

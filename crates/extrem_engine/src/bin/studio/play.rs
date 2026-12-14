@@ -349,13 +349,14 @@ impl Session {
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
+        let climate = Climate::new(pool, fire, &cover)?;
         let edit = std::mem::replace(original, scene);
         Ok(Self {
             edit,
             paused: false,
             tick: 0,
             gravity: 2,
-            climate: Climate::new(pool, fire),
+            climate,
             contact: PhysicsStats::default(),
             grounded: false,
             swimming: false,
@@ -384,6 +385,13 @@ impl Session {
         })
     }
 
+    pub fn courtyard(&mut self) {
+        self.climate.rain = 2;
+        self.yaw = 0.035;
+        self.pitch = 0.248;
+        self.distance = 4.7;
+    }
+
     pub fn control(&mut self, action: Action) {
         match action {
             Action::Pause => {
@@ -402,6 +410,7 @@ impl Session {
                 8 => self.climate.refraction = !self.climate.refraction,
                 11 => self.bounce = !self.bounce,
                 12 => self.sway = !self.sway,
+                13 => self.climate.show_film = !self.climate.show_film,
                 9 => self.climate.foam = !self.climate.foam,
                 10 => self.climate.turbidity = (self.climate.turbidity + d * 10).clamp(0, 100),
                 _ => {}
@@ -617,6 +626,9 @@ mod tests {
         assert_eq!(a.tick, b.tick);
         assert_eq!(w.get::<Transform>(a.player), v.get::<Transform>(b.player));
         assert_eq!(a.climate.hits, b.climate.hits);
+        a.weather(&w);
+        b.weather(&v);
+        assert_eq!(a.climate.surface_map, b.climate.surface_map);
         assert!(a.grounded && a.contact.rejected_bodies == 0);
         a.control(Action::Pause);
         a.update(&mut w, &input, 5., false);
@@ -764,6 +776,17 @@ mod tests {
         let wet = run.climate.wetness;
         assert!(wet > 0.1);
         run.weather(&w);
+        let map = run.climate.surface_map.clone();
+        assert_eq!(map.len(), 128 * 128 * 4);
+        assert!(run.climate.underfoot > 0.);
+        assert_eq!(run.climate.film.sample([0., 0.52, 0.65]), Some(0.));
+        assert!(
+            run.climate
+                .film
+                .sample([0., 2.98 + 0.32 / 2., 0.65])
+                .unwrap()
+                > 0.
+        );
         let field = run.climate.gas_field.clone();
         assert_eq!(field.len(), 48 * 40 * 32 * 2);
         run.control(Action::Pause);
@@ -772,6 +795,13 @@ mod tests {
         run.weather(&w);
         assert_eq!(field, run.climate.gas_field);
         assert_eq!(wet, run.climate.wetness);
+        assert_eq!(map, run.climate.surface_map);
+        run.control(Action::Weather(13, 1));
+        run.weather(&w);
+        assert!(run.climate.surface_map.is_empty());
+        run.control(Action::Weather(13, 1));
+        run.weather(&w);
+        assert_eq!(map, run.climate.surface_map);
         run.control(Action::Weather(7, 1));
         run.weather(&w);
         assert!(run.climate.gas_field.is_empty());

@@ -2,6 +2,7 @@ use super::*;
 use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
+use extrem_physics::rain::{INTERVAL, RainFilm};
 
 pub(crate) struct Pool {
     pub center: Vec3,
@@ -79,6 +80,11 @@ pub(crate) struct Climate {
     pub reflections: bool,
     pub volumetric: bool,
     pub wetness: f32,
+    pub film: RainFilm,
+    pub surface_map: Vec<u8>,
+    pub show_film: bool,
+    pub underfoot: f32,
+    pub sheltered: bool,
     plume: extrem_physics::environment::Plume,
     pub gas_field: Vec<u8>,
     pub hits: u64,
@@ -92,8 +98,27 @@ pub(crate) struct Climate {
     pub sprites: Vec<Particle>,
 }
 impl Climate {
-    pub fn new(pool: Option<Pool>, hearth: Vec3) -> Self {
-        Self {
+    pub(super) fn new(pool: Option<Pool>, hearth: Vec3, cover: &[Bounds]) -> Result<Self> {
+        // Keep the map anchored to the scene when the camera or player moves.
+        let mut lo = [hearth.x, hearth.z];
+        let mut hi = lo;
+        let mut roofs = Vec::with_capacity(cover.len());
+        for b in cover {
+            let a = b.center - b.half;
+            let c = b.center + b.half;
+            lo = [lo[0].min(a.x), lo[1].min(a.z)];
+            hi = [hi[0].max(c.x), hi[1].max(c.z)];
+            roofs.push([a.x, a.z, c.x, c.z, b.top]);
+        }
+        let span = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(15.) + 1.;
+        let origin = std::array::from_fn(|i| (lo[i] + hi[i] - span) * 0.5);
+        let film = RainFilm::new(origin, span, &roofs).ok_or("surface de pluie invalide")?;
+        Ok(Self {
+            film,
+            surface_map: Vec::new(),
+            show_film: true,
+            underfoot: 0.,
+            sheltered: false,
             pool,
             hearth,
             rain: 1,
@@ -118,7 +143,7 @@ impl Climate {
             splashes: Vec::new(),
             sprites: Vec::new(),
             field: Vec::new(),
-        }
+        })
     }
     // Static rain cover, including roofs. Downwind precipitation uses the
     // column at the new position. No per-triangle precipitation tests.
@@ -128,15 +153,22 @@ impl Climate {
         let count = [0, 420, 970, 1800][self.rain as usize];
         self.falling.truncate(count);
         while self.falling.len() < count {
-            self.falling.push((
-                player
-                    + Vec3::new(
-                        rng.next() * 16. - 8.,
-                        rng.next() * 9.,
-                        rng.next() * 16. - 8.,
-                    ),
-                -5. - rng.next() * 4.,
-            ));
+            let mut at = player
+                + Vec3::new(
+                    rng.next() * 16. - 8.,
+                    rng.next() * 9.,
+                    rng.next() * 16. - 8.,
+                );
+            let level = rain_surface(cover, at, f32::INFINITY).max(
+                self.pool
+                    .as_ref()
+                    .filter(|p| p.coords(at).is_some())
+                    .map_or(0., |p| p.center.y),
+            );
+            if at.y <= level {
+                at.y = level + 0.1 + rng.next() * 7.;
+            }
+            self.falling.push((at, -5. - rng.next() * 4.));
         }
         self.drops = self.falling.len();
         // Saturation is gradual. Clearing the sky leaves a wet terrace.
@@ -144,6 +176,14 @@ impl Climate {
         let rate = rain * (1. - self.wetness) * 0.82
             - (1. - rain) * (0.03 + wind.abs() * 0.012) * self.wetness;
         self.wetness = (self.wetness + STEP * rate).clamp(0., 1.);
+        if tick.is_multiple_of(INTERVAL) {
+            self.film.advance(rain, wind);
+        }
+        let feet = player - Vec3::Y * HALF;
+        self.underfoot = self.film.sample(xyz(feet)).unwrap_or(0.);
+        self.sheltered = cover
+            .iter()
+            .any(|b| b.contains(player) && b.center.y - b.half.y >= player.y + HALF - 0.002);
         self.splashes.retain_mut(|f| {
             f.age += STEP;
             f.body.velocity.y -= STEP * g;
@@ -166,6 +206,7 @@ impl Climate {
                 }
             }
             if p.y <= level {
+                self.film.impact([p.x, level, p.z]);
                 if self.splashes.len() < 260 && rng.next() < 0.36 {
                     self.splashes.push(Puff {
                         body: Parcel {
@@ -186,6 +227,14 @@ impl Climate {
                         7. + rng.next() * 2.,
                         rng.next() * 16. - 8.,
                     );
+                // Do not spawn a new drop inside a tall roof or below the pool.
+                let roof = rain_surface(cover, *p, f32::INFINITY);
+                let water = self
+                    .pool
+                    .as_ref()
+                    .filter(|pool| pool.coords(*p).is_some())
+                    .map_or(0., |pool| pool.center.y);
+                p.y = p.y.max(roof.max(water) + 0.1);
                 *speed = -5. - rng.next() * 4.;
             }
         }
@@ -271,6 +320,11 @@ impl Climate {
         let seconds = tick as f32 * STEP;
         if let Some(pool) = &self.pool {
             pool.field.encode_foam(&mut self.field)
+        }
+        if self.show_film {
+            self.film.encode(&mut self.surface_map);
+        } else {
+            self.surface_map.clear();
         }
         self.sprites.clear();
         self.gas_field.clear();

@@ -1,4 +1,5 @@
 pub mod environment;
+pub mod rain;
 use extrem_app::{App, Plugin, Stage, Time};
 use extrem_ecs::{Entity, World};
 use extrem_math::{Transform, Vec3};
