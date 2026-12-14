@@ -126,7 +126,7 @@ impl Ui {
                 SKY,
             );
         }
-        self.text(59., 20., "EXTREM  /  STUDIO 13", INK);
+        self.text(59., 20., "EXTREM  /  STUDIO 14", INK);
         self.rect([241., 16., 1., 28.], BOX);
         self.rect([264., 25., 9., 9.], tone);
         self.text(

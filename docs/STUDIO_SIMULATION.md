@@ -1,4 +1,4 @@
-# Extrem Studio 13 · contrat de simulation
+# Extrem Studio 14 · contrat de simulation
 
 ## Cycle de vie
 
@@ -9,6 +9,31 @@ Le personnage est un assemblage de maillages articulés. Sa boîte mesure 0,50 �
 ## Atelier des matériaux
 
 Ouvrez `--atelier` et appuyez sur **F5**. Le ciel démarre à 16 h 38, horloge arrêtée et vent de 5 m/s. La pergola intercepte les gouttes et projette des ombres. Les planches présentent des joints décalés et des fixations, les blocs mobiles ont des arêtes biseautées et les métaux reflètent le ciel selon leur rugosité. Trois corps tombent sur du sol meuble, du bois et des dalles. Deux autres entrent dans le bassin. **Relâcher** remet les objets mobiles de la scène à leur position et orientation initiales avec une vitesse nulle. L’eau, les traces et le climat continuent d’évoluer. Des rebonds peuvent donner plusieurs contacts pour un seul objet. **Sol** et **Eau** comptent les événements. **Grains** compte ensemble sable et poussière emportés par le vent à cet instant. **Poussière** masque ces particules et **Usure** masque les traces, sans vider leur historique. Utilisez **P** pour comparer en pause. L’arrêt du jeu efface les effets de la session.
+
+## Prise de vue
+
+Trois modes permettent d’examiner l’entrée du bloc d’acier.
+
+1. **Temps réel.** Dans l’atelier de départ, appuyez sur **F5**, puis sur **E**. La caméra se place près du bassin, à 25 cm au-dessus de son niveau au repos. Les blocs sont relâchés, l’eau et le temps conservent leur état. **P** suspend puis reprend le mouvement. **E** rétablit la vue du personnage. Le cadre est fixe, il ne suit pas le bassin en cas de déplacement dans l’éditeur.
+2. **Photo WGPU.** Le mode `--exposure` relance l’atelier d’origine, fige le pas 125 et déplace l’œil sur un disque. Les axes restent parallèles. Un décalage de la projection avant élimination des objets hors champ maintient le plan net. Un décalage supplémentaire inférieur ou égal à un demi-pixel par axe lisse les contours. Une seule vue correspond à l’axe central. Le calcul à plusieurs vues restitue une profondeur de champ. Il prend entre 1 et 128 vues, 32 par défaut. La moyenne applique l’inverse du gamma 2,2 aux valeurs de sortie sur 8 bits, après compression des hautes lumières. Elle ne reconstitue pas le rayonnement HDR.
+3. **Photographie hors ligne.** `--negative` construit l’atelier initial sans périphérique GPU et avance de 0 à 1 200 pas de 1/120 s. L’option par défaut est 104. Choisissez 125 pour le gros plan. Le fichier texte EX14 transporte les poses des solides et des arbres, leur maillage d’olivier commun, le vent, les hauteurs d’eau, les gerbes et les gouttes d’impact. Chaque enregistrement commence par son type et utilise des nombres en base dix, en mètres, avec Y vertical. Il ne contient pas le personnage, les poussières, le feu ni les changements d’une session en cours. Les sorties de ces deux commandes requièrent des noms de fichiers libres.
+
+Depuis la racine du dépôt, avec Blender 4.3.2 pour la dernière commande seulement, exécutez les lignes suivantes. Le nom de sortie doit être neuf à chaque essai.
+
+```sh
+cargo build --release --locked -p extrem_engine --bin studio
+target/release/studio --exposure gros-plan.ppm 48
+target/release/studio --negative bassin.ex14 125
+blender -b --factory-startup --python-exit-code 1 -P tools/studio_photo.py -- bassin.ex14 bassin.png --width 1920 --samples 128 --lens spray --blend bassin.blend
+```
+
+Le script Blender reconstruit le bassin en Z vertical et développe le négatif dans Cycles sur CPU. La vue **spray** correspond à l’objectif de 38 mm ouvert à f/1,48 du calcul WGPU, sur une largeur de capteur de 36 mm au format 16:10. Les vues **shore** et **pool** changent de cadrage. Les 128 échantillons de Cycles par pixel représentent des chemins lumineux. Les vues WGPU sont des rendus de scène complets.
+
+Les déplacements et hauteurs proviennent du moteur. Le script ajoute des micro-ondes, des filaments, des gouttelettes et des bulles autour des impacts. L’aspect de la couronne est une reconstruction procédurale. L’éclairage photographique utilise un soleil, deux sources étendues et la carte **sunrise.exr** livrée avec Blender, par Greg Zaal, [Poly Haven](https://polyhaven.com/), sous CC0 selon le fichier `studiolights/world/license.txt`. La carte est incorporée au fichier Blender. La lumière transmise dans les ombres est approximée et les caustiques sont désactivées. Le compositeur applique un filtrage bilatéral et un léger halo, avec transformation colorimétrique AgX. Le calcul est distinct de la vue interactive. Il est destiné à la photographie du bassin, sans promesse de cadence en jeu.
+
+### Matières en temps réel
+
+Le moteur combine les contributions de lumière sur les maillages, la fumée, la brume et l’eau avant de comprimer les hautes lumières. Les particules transparentes sont composées ensuite. L’olivier partage une géométrie commune entre les arbres, dont les rotations et les dimensions varient. Le relief des montagnes, les strates de nuages et la dégradation des matériaux sont procéduraux. Le paysage lointain est un fond sans collision. Les satellites des gouttes améliorent le rendu tout en conservant un seul contact simulé par trajectoire. Les stries du bois, les pores du travertin et la patine modulent les normales ou la couleur. La géométrie de collision ne change pas.
 
 ### Contacts et usure
 

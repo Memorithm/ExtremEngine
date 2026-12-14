@@ -190,6 +190,7 @@ pub(super) struct Session {
     pub height: f32,
     pub missed: u64,
     pub photo: bool,
+    close: bool,
     pub panel: bool,
     pub bounce: bool,
     pub sway: bool,
@@ -431,6 +432,7 @@ impl Session {
             height: pos.y - HALF,
             missed: 0,
             photo: false,
+            close: false,
             panel: true,
             bounce: true,
             sway: true,
@@ -684,8 +686,18 @@ impl Session {
         self.airborne.step(w, &self.climate, p, self.tick);
     }
 
+    pub fn closeup(&mut self, w: &mut World) {
+        self.close = !self.close;
+        self.photo = self.close;
+        self.avatar.show(w, !self.photo && !self.diving);
+        if self.close {
+            self.drop_again(w);
+        }
+    }
+
     pub fn update(&mut self, w: &mut World, input: &Input, dt: f32, single: bool) {
         if input.keys.just_pressed(KeyCode::R) {
+            self.close = false;
             self.photo = !self.photo;
             self.avatar.show(w, !self.photo && !self.diving);
         }
@@ -742,6 +754,19 @@ impl Session {
             rotation: r,
             scale: Vec3::ONE,
         };
+        let camera = w.get_mut::<Camera>(self.camera).unwrap();
+        if let Projection::Perspective { fov_y_radians, .. } = &mut camera.projection {
+            *fov_y_radians = if self.close {
+                lens::angle()
+            } else {
+                54_f32.to_radians()
+            };
+        }
+        if self.close {
+            let view = lens::camera([0.; 2]);
+            *w.get_mut::<Transform>(self.camera).unwrap() = view;
+            w.get_mut::<Transform>(self.sky).unwrap().translation = view.translation;
+        }
         let sun = w.get_mut::<DirectionalLight>(self.sun).unwrap();
         *sun = self
             .climate
@@ -781,6 +806,29 @@ mod tests {
         let run = Session::start(&studio, &mut world)?;
         Ok((run, world))
     }
+    #[test]
+    fn lens_restores_camera_without_advancing_time() -> Result<()> {
+        let (mut run, mut w) = sample()?;
+        let input = Input::default();
+        run.update(&mut w, &input, 0., false);
+        let pose = *w.get::<Transform>(run.camera).unwrap();
+        let projection = w.get::<Camera>(run.camera).unwrap().projection;
+        run.closeup(&mut w);
+        run.update(&mut w, &input, 0., false);
+        assert!(run.photo);
+        assert_eq!(
+            *w.get::<Transform>(run.camera).unwrap(),
+            lens::camera([0.; 2])
+        );
+        run.closeup(&mut w);
+        run.update(&mut w, &input, 0., false);
+        assert!(!run.photo);
+        assert_eq!(w.get::<Camera>(run.camera).unwrap().projection, projection);
+        assert_eq!(*w.get::<Transform>(run.camera).unwrap(), pose);
+        assert_eq!(run.tick, 0);
+        Ok(())
+    }
+
     #[test]
     fn seasonal_precipitation_pause_and_manual_override() -> Result<()> {
         use extrem_physics::climate::{Regime, Season};

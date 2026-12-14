@@ -38,6 +38,18 @@ pub struct MeshFrameReport {
     pub resident_geometry_bytes: usize,
 }
 
+// Translate after perspective division. Apply before culling and reuse
+// the same off-axis frustum in the reflected pass and the particle layer.
+fn shifted(mut vp: [f32; 16], offset: [f32; 2]) -> [f32; 16] {
+    if offset != [0., 0.] {
+        for col in vp.chunks_exact_mut(4) {
+            col[0] += col[3] * offset[0];
+            col[1] += col[3] * offset[1];
+        }
+    }
+    vp
+}
+
 struct UploadedMesh {
     source: Arc<MeshData>,
     vertex: wgpu::Buffer,
@@ -55,6 +67,7 @@ pub struct MeshRenderer {
     color: Option<wgpu::Texture>,
     depth: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
+    sensor_offset: [f32; 2],
     frame_uniforms: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
     sun_pipeline: wgpu::RenderPipeline,
@@ -77,6 +90,16 @@ pub struct MeshRenderer {
 }
 
 impl MeshRenderer {
+    /// Persistent projection shift in normalized device coordinates. Positive
+    /// offsets move the image right and up. [0, 0] restores the optical axis.
+    pub fn set_sensor_offset(&mut self, offset: [f32; 2]) -> Result<(), MeshError> {
+        if offset.iter().any(|d| !(-0.25..=0.25).contains(d)) {
+            return Err(MeshError::InvalidMatrix);
+        }
+        self.sensor_offset = offset;
+        Ok(())
+    }
+
     /// Creates a readable RGBA8 offscreen target. A missing adapter returns an error.
     pub fn headless(width: u32, height: u32) -> Result<Self, MeshError> {
         validate_extent(width, height, 4096)?;
@@ -246,6 +269,7 @@ impl MeshRenderer {
         let depth = target(device, width, height, DEPTH_FORMAT, false);
         scope.check()?;
         Ok(Self {
+            sensor_offset: [0.; 2],
             context,
             surface,
             format,
@@ -611,6 +635,7 @@ impl MeshRenderer {
         if !camera_position.iter().all(|value| value.is_finite()) {
             return Err(MeshError::InvalidMatrix);
         }
+        let camera = shifted(camera, self.sensor_offset);
         validate_lit_frame(&camera, light, draws)?;
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
@@ -1193,6 +1218,20 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, source: Arc<MeshData>) -> 
 #[cfg(test)]
 mod tests {
     use super::visit_consecutive_batches;
+
+    #[test]
+    fn shift_is_in_ndc_for_every_depth() {
+        let vp = [
+            3., 1., 2., -1., 0., 1., 0., 0., 0., 0., 2., 0.5, 1., 0., 1., 4.,
+        ];
+        let shifted = super::shifted(vp, [0.125, -0.25]);
+        for (src, dst) in vp.chunks_exact(4).zip(shifted.chunks_exact(4)) {
+            assert_eq!(dst[0] - src[0], src[3] * 0.125);
+            assert_eq!(dst[1] - src[1], -src[3] * 0.25);
+            assert_eq!(dst[2..], src[2..]);
+        }
+        assert_eq!(super::shifted(vp, [0., 0.]), vp);
+    }
 
     fn collect(slots: &[usize]) -> (usize, Vec<(usize, std::ops::Range<u32>)>) {
         let mut batches = Vec::new();

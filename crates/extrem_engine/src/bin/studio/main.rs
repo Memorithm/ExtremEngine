@@ -2,7 +2,9 @@
 mod assets;
 mod camera;
 mod forecast;
+mod lens;
 mod lighting;
+mod negative;
 mod play;
 use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
@@ -570,8 +572,7 @@ impl App {
         if demo == Demo::Workshop {
             studio.orbit.center = Vec3::new(0., 1.4, 1.5);
             studio.orbit.zoom = 0.56;
-            studio.status =
-                "Atelier   /   F5 pour lancer les chutes   /   R pour la vue photo".into();
+            studio.status = "Atelier   /   F5 jouer   /   E gros plan   /   R vue photo".into();
         }
         if demo == Demo::Moon {
             studio.orbit.center.z = -3.;
@@ -719,6 +720,9 @@ impl App {
                     Action::Again => run.drop_again(world),
                     _ => run.control(action),
                 }
+            }
+            if self.demo == Demo::Workshop && input.keys.just_pressed(KeyCode::E) {
+                run.closeup(world);
             }
             run.update(
                 world,
@@ -1417,6 +1421,9 @@ fn main() -> Result<()> {
         Some("--lagon") => Demo::Lagoon,
         Some("--averse") => Demo::Courtyard,
         Some("--climat") => Demo::Twilight,
+        Some("--negative") => return negative::export(args.next(), args.next()),
+        Some("--exposure") => return forecast::exposure(args.next(), args.next()),
+        Some("--inspect-yard") => return forecast::inspect(&args.next().ok_or("missing path")?),
         Some("--headless") => return capture(args.next().ok_or("missing path")?),
         Some("--reel-rgba") => return forecast::yard_reel(),
         Some("--reel-lune-rgba") => return forecast::moon_reel(),
@@ -1428,7 +1435,7 @@ fn main() -> Result<()> {
     let mut app = None;
     WindowHost::try_run_with_input(
         WindowConfig {
-            title: "Extrem Studio 13   /   Éditeur 3D".into(),
+            title: "Extrem Studio 14   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
