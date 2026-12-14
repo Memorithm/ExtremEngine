@@ -172,19 +172,39 @@ fn macro_phase(frame: usize) -> f32 {
     -(0.19 + 0.36 * t)
 }
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
-    let fire = matches!(arg.as_deref(), Some("fire" | "fire-check"));
+    let storm = matches!(arg.as_deref(), Some("storm" | "storm-check"));
+    let fire = storm || matches!(arg.as_deref(), Some("fire" | "fire-check"));
     let close = matches!(arg.as_deref(), Some("ice" | "ice-check"));
-    let sample = matches!(arg.as_deref(), Some("check" | "ice-check" | "fire-check"));
+    let sample = matches!(
+        arg.as_deref(),
+        Some("storm-check" | "check" | "ice-check" | "fire-check")
+    );
     let (width, height) = if close { (1280, 720) } else { (W, H) };
     if !matches!(
         arg.as_deref(),
-        None | Some("fire" | "fire-check" | "ice" | "ice-check" | "check" | "0" | "1" | "2" | "3")
+        None | Some(
+            "storm"
+                | "storm-check"
+                | "fire"
+                | "fire-check"
+                | "ice"
+                | "ice-check"
+                | "check"
+                | "0"
+                | "1"
+                | "2"
+                | "3"
+        )
     ) {
-        return Err("expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check]".into());
+        return Err(
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check]"
+                .into(),
+        );
     }
     let mut out = std::io::stdout().lock();
     for scene in 0..4 {
-        if fire && scene > 1 {
+        let ground = storm && scene == 2;
+        if fire && scene > 1 && !ground {
             continue;
         }
         let tree = fire && scene == 1;
@@ -230,7 +250,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             .sky
             .clock
             .set_minutes(if fire { 17 * 60 + 38 } else { 15 * 60 });
-        if tree {
+        if tree || ground {
             run.climate.heat = 0.;
         }
         let hit = if scene == 3 {
@@ -238,7 +258,16 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         } else {
             None
         };
-        let view = if tree {
+        let site = Vec3::new(0., 0.96, 7.);
+        if storm && (ground || tree) {
+            run.climate.sky.clock.set_minutes(18 * 60 + 17);
+        }
+        let view = if ground {
+            look(site + Vec3::new(0.62, 3.55, 3.96), site + Vec3::Y * 0.46)
+        } else if storm && tree {
+            let (base, h) = run.climate.tree.ok_or("olive absent")?;
+            look(base + Vec3::new(2.6, 1.57, 6.1), base + Vec3::Y * h * 0.65)
+        } else if tree {
             let (base, h) = run.climate.tree.ok_or("olive absent")?;
             look(base + Vec3::new(2.35, 1.48, 5.25), base + Vec3::Y * h * 0.5)
         } else if fire {
@@ -265,7 +294,9 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             ][scene as usize];
             look(center + offset, center)
         };
-        for frame in 0..if tree {
+        for frame in 0..if ground {
+            140
+        } else if tree {
             240
         } else if fire || close {
             200
@@ -289,7 +320,23 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             };
             let run = app.session.as_mut().unwrap();
             run.climate.wind = wind;
-            if fire {
+            if storm && (tree || ground) {
+                run.climate.wind = if tree { 2 } else { 4 };
+                run.climate.rain = if ground {
+                    3
+                } else if frame < 34 {
+                    1
+                } else {
+                    0
+                };
+                if frame == 0 {
+                    run.climate.fire = false;
+                }
+                if (tree && frame == 32) || (ground && frame == 40) {
+                    run.climate.strike(site);
+                }
+            } else if fire {
+                run.climate.thermal = storm && (47..105).contains(&frame);
                 run.climate.rain = if tree || frame < 95 {
                     0
                 } else if frame < 107 {
@@ -313,8 +360,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                     }
                 }
                 run.update(app.engine.world_mut(), &Input::default(), STEP, false);
+                if ground && k == 5 {
+                    run.climate.drains();
+                }
             }
-            let keyframes = if fire {
+            let keyframes = if ground {
+                [24, 41, 53, 78, 120]
+            } else if storm && tree {
+                [12, 33, 65, 123, 238]
+            } else if fire {
                 [12, 53, 95, 129, if tree { 239 } else { 195 }]
             } else if close {
                 [0, 55, 96, 132, 199]
@@ -333,7 +387,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 let u = x * x * (3. - 2. * x);
                 look(
                     view.translation.lerp(base + Vec3::new(0.69, 1.14, 1.18), u),
-                    base + Vec3::Y * (0.5 * h * (1. - u) + 1.16 * u),
+                    base + Vec3::Y * ((if storm { 0.65 } else { 0.5 }) * h * (1. - u) + 1.16 * u),
                 )
             } else {
                 view

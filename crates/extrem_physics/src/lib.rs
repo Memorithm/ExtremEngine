@@ -2,6 +2,7 @@ pub mod climate;
 pub mod environment;
 pub mod impact;
 pub mod rain;
+pub mod reactive;
 use extrem_app::{App, Plugin, Stage, Time};
 use extrem_ecs::{Entity, World};
 use extrem_math::{Transform, Vec3};

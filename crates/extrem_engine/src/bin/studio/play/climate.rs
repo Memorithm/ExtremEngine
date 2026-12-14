@@ -4,6 +4,7 @@ use extrem_gpu::{Particle, ParticleKind, Weather};
 use extrem_physics::climate::{Front, Regime};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
+use extrem_physics::reactive::{Gas, GroundPulse};
 
 pub(crate) struct Pool {
     pub center: Vec3,
@@ -76,6 +77,13 @@ pub(crate) struct Climate {
     pub fire: bool,
     pub gas: bool,
     pub heat: f32,
+    pub thermal: bool,
+    reactor: Gas,
+    discharge: GroundPulse,
+    strike: Vec3,
+    floor: f32,
+    age: f32,
+    last_flash: f32,
     fuel: Fuel,
     column: super::column::Column,
     open_hearth: bool,
@@ -134,6 +142,70 @@ impl Fuel {
     }
 }
 impl Climate {
+    pub fn strike(&mut self, ground: Vec3) {
+        self.strike = ground;
+        self.floor = ground.y;
+        self.discharge = GroundPulse::default();
+        self.age = 0.;
+        if let Some((base, h)) = self.tree {
+            self.strike = base + Vec3::Y * h * 0.68;
+            self.floor = base.y;
+            for _ in 0..52 {
+                let r = &mut self.flame_seed;
+                let t = r.next() * std::f32::consts::TAU;
+                let speed = 0.8 + r.next() * 3.4;
+                self.clouds.push(Puff {
+                    body: Parcel {
+                        position: self.strike,
+                        velocity: Vec3::new(t.cos() * speed, 4. * r.next() - 2., t.sin() * speed),
+                        heat: 0.72,
+                    },
+                    age: 0.,
+                    life: 0.34 + 0.84 * r.next(),
+                    radius: 0.009 + 0.012 * r.next(),
+                    phase: r.next(),
+                    kind: ParticleKind::Ember,
+                });
+            }
+            self.heat = 0.76;
+            self.fire = true;
+            self.fuel.damage = self.fuel.damage.max(0.08);
+        }
+    }
+    pub fn upload(&self, gpu: &mut extrem_gpu::MeshRenderer) -> Result<()> {
+        let f = (1. - self.age / 0.74).max(0.);
+        gpu.set_reactive_scene(
+            self.volumetric.then(|| self.reactor.rgba()),
+            [self.strike.x, self.strike.y, self.strike.z, f * f],
+            self.floor,
+            self.age,
+            self.thermal,
+            self.discharge.bytes(),
+        )?;
+        Ok(())
+    }
+    fn surface_step(&mut self) {
+        if self.age >= 8. {
+            return;
+        }
+        let mut wet = [0.; 1024];
+        for (i, w) in wet.iter_mut().enumerate() {
+            let x = self.strike.x + (i % 32) as f32 * 0.16 - 2.56;
+            let z = self.strike.z + (i / 32) as f32 * 0.16 - 2.56;
+            *w = (self.film.sample([x, self.floor, z]).unwrap_or(0.) * 2.).min(1.);
+        }
+        self.discharge.step(&wet, self.age < 0.44);
+    }
+
+    pub fn drains(&mut self) {
+        for (p, r) in [
+            ([-1.12, 6.26], [0.83, 1.04]),
+            ([1.51, 7.36], [1.23, 0.64]),
+            ([-0.38, 8.35], [0.51, 1.09]),
+        ] {
+            self.film.drain_patch(p, r, 0.14);
+        }
+    }
     pub fn afterglow(&self) -> f32 {
         self.fuel.afterglow
     }
@@ -182,6 +254,13 @@ impl Climate {
             fire: true,
             gas: true,
             heat: 1.,
+            thermal: false,
+            reactor: Gas::default(),
+            discharge: GroundPulse::default(),
+            strike: Vec3::ZERO,
+            floor: 0.,
+            age: 100.,
+            last_flash: 0.,
             fuel: Fuel::default(),
             column: Default::default(),
             open_hearth: false,
@@ -214,6 +293,15 @@ impl Climate {
     pub(super) fn step(&mut self, tick: u64, g: f32, cover: &[Bounds], player: Vec3) {
         self.sky.step();
         let front = self.front();
+        self.age = (self.age + STEP).min(100.);
+        if front.flash > 0.5 && self.last_flash <= 0.5 {
+            let mut spot = self.hearth + Vec3::X * 1.6;
+            spot.y = 0.;
+            spot.y = rain_surface(cover, spot, f32::INFINITY);
+            self.strike(spot);
+        }
+        self.last_flash = front.flash;
+        self.surface_step();
         let snow = self.sky.freezing();
         let drought = front.regime == Regime::Drought;
         let drying = if drought { 6. } else { 1. };
@@ -353,6 +441,17 @@ impl Climate {
         self.heat = self
             .fuel
             .advance(self.heat, self.fire, shower, submerged, self.tree.is_some());
+        if submerged || !self.volumetric {
+            self.reactor.clear();
+        } else if tick.is_multiple_of(4) {
+            let elevation = if self.tree.is_some() {
+                self.fuel.damage * 0.72
+            } else {
+                0.
+            };
+            self.reactor
+                .step(front.wind_at(self.hearth), self.heat, shower, elevation);
+        }
         let lift = self
             .tree
             .map_or(0., |(_, height)| height * self.fuel.damage * 0.68);

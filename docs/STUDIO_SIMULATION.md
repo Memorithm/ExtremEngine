@@ -205,3 +205,22 @@ Les paramètres de couleur, de mouvement et d’extinction sont artistiques. Cet
 
 - Duc Nguyen, Ronald Fedkiw et Henrik Wann Jensen, [Physically Based Modeling and Animation of Fire](https://graphics.stanford.edu/papers/fire-sg02/), SIGGRAPH 2002.
 - Kunhyuk Sung et coll., [The Global and Local Structure of Medium-Scale Pool Fires](https://doi.org/10.6028/NIST.TN.2162r1), NIST, 24 octobre 2024. Les essais portent sur des combustibles liquides et gazeux. Ils ne constituent pas une validation du comportement du bois.
+
+## Orage, combustion et potentiel de surface
+
+Depuis la racine du dépôt avec un adaptateur graphique compatible et FFmpeg doté de libx264, sous Bash
+
+```bash
+set -o pipefail
+cargo run --locked -p extrem_engine --bin studio -- --studies storm | \
+  ffmpeg -f rawvideo -pix_fmt rgba -s 960x540 -r 20 -i - \
+  -c:v libx264 -preset fast -crf 13 -pix_fmt yuv420p -movflags +faststart orage.mp4
+```
+
+Le flux contient 580 images RGBA non compressées. Pour le contrôle visuel, remplacer `storm` par `storm-check` afin de conserver uniquement les images 12, 53, 95, 129, 195, 212, 233, 265, 323, 438, 464, 481, 493, 518 et 560 (indices à partir de zéro). Deux éclairs lumineux apparaissent à 11,6 s et 24 s.
+
+- **0 à 10 s** — Brasero, vent puis averse. De 2,35 s à 5,25 s, la coupe en fausses couleurs montre la chaleur relative du violet au blanc. Le mode volumétrique transporte chaleur, vapeur combustible et oxygène dans une grille de 18 × 26 × 18 cellules avec bord à l'ambiante. À 30 Hz, le transport suit le vent et la poussée thermique, avec diffusion entre six voisins et réaction locale. Le bois échange de la chaleur avec le gaz avec un rapport de capacités de 4 pour 1. Le rendu échantillonne la texture 3D quantifiée sur 8 bits par canal.
+- **10 à 22 s** — Impact programmé sur un olivier, départ de feu, propagation visuelle vers la cime et gros plan sur le bois noirci. Les dégâts et la quantité de bois restante suivent le modèle global du foyer. La grille ne résout ni la pression ni la chimie détaillée. Les temps de combustion sont illustratifs.
+- **22 à 29 s** — Impact programmé sur le dallage sous la pluie. La carte représente un potentiel relatif, avec contours et intensité accrue près de la source. Une impulsion de 0,44 s alimente un réseau de 32 × 32 cellules espacées de 16 cm. Les échanges entre quatre voisins dépendent du film d'eau. Trois zones drainées sont imposées dans cette étude pour rendre les discontinuités visibles.
+
+La coloration du sol est une aide de lecture. La diffusion avec pertes représente uniquement le film de surface. Aucun courant souterrain, tension réelle, rayon de sécurité ou risque corporel ne peut en être déduit.

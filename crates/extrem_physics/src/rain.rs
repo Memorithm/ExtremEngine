@@ -140,6 +140,27 @@ impl RainFilm {
         Some(b)
     }
 
+    /// Local surface absorption after the global rain step. Returns water removed
+    /// in cell-mm so callers can account for this additional sink separately.
+    pub fn drain_patch(&mut self, center: [f32; 2], half: [f32; 2], amount: f32) -> Option<f32> {
+        if !center.iter().all(|v| v.is_finite())
+            || !half.iter().all(|v| (0.01..=10.).contains(v))
+            || !(0.0..=1.).contains(&amount)
+        {
+            return None;
+        }
+        let mut removed = 0.;
+        for (i, h) in self.depth.iter_mut().enumerate() {
+            let x = (self.origin[0] + (i % SIDE) as f32 * self.cell + self.cell * 0.5 - center[0])
+                / half[0];
+            let z = (self.origin[1] + (i / SIDE) as f32 * self.cell + self.cell * 0.5 - center[1])
+                / half[1];
+            let loss = h.min(amount * (1. - x * x - z * z).max(0.));
+            *h -= loss;
+            removed += loss;
+        }
+        Some(removed)
+    }
     /// RG = unsigned big-endian height in 1/128 m increments, B = film
     /// depth (0..1 mm), A = remaining impact amplitude (0..1).
     pub fn encode(&self, dst: &mut Vec<u8>) {
@@ -160,6 +181,15 @@ impl RainFilm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drainage_only_removes_local_water() {
+        let mut film = RainFilm::new([-4., -4.], 8., &[]).unwrap();
+        film.advance(1., 0.).unwrap();
+        let outside = film.sample([2., 0., 0.]);
+        assert!(film.drain_patch([0., 0.], [1., 0.6], 1.).unwrap() > 0.);
+        assert_eq!(film.sample([0., 0., 0.]), Some(0.));
+        assert_eq!(film.sample([2., 0., 0.]), outside);
+    }
     fn terrace() -> RainFilm {
         RainFilm::new(
             [-8., -8.],
