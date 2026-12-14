@@ -91,6 +91,7 @@ pub(crate) struct Climate {
     bark: Option<Olive>,
     pub(super) impulse: u8,
     pub(super) hide_flash: bool,
+    flood_pending: bool,
     pub(crate) strike_tissue: Option<Tissue>,
     pub(crate) continuing: u8,
     column: super::column::Column,
@@ -338,6 +339,7 @@ impl Climate {
             bark: None,
             impulse: 128,
             hide_flash: false,
+            flood_pending: false,
             strike_tissue: None,
             continuing: 0,
             column: Default::default(),
@@ -518,19 +520,24 @@ impl Climate {
         let mut lift = 0.;
         let mut emission = 0.;
         if let (Some((_, height)), Some(b)) = (self.tree, &mut self.bark) {
-            if tick.is_multiple_of(4) || submerged {
+            // Latch even a short immersion, without speeding up the crack clock.
+            self.flood_pending |= submerged;
+            if tick.is_multiple_of(4) {
                 let wind = front.wind_at(self.hearth).length();
                 b.tick(
                     (shower * 255.) as u8,
                     (wind * 20.) as u8,
-                    submerged,
+                    std::mem::take(&mut self.flood_pending),
                     Backend::Native,
                 );
             }
             let r = b.response();
             lift = height * (b.source_position()[1].max(0) as f32 / 3100.);
-            emission = f32::from(r.smoke) / 255.;
-            self.heat = f32::from(r.flame) / 255. * 0.42;
+            self.heat = 0.;
+            if !self.flood_pending {
+                emission = f32::from(r.smoke) / 255.;
+                self.heat = f32::from(r.flame) / 255. * 0.42;
+            }
             self.fuel.afterglow = emission * 0.52;
             self.fuel.evaporation = f32::from(r.vapour) / 255.;
         } else {
@@ -867,6 +874,29 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn short_immersion_cools_without_advancing_the_crack_clock() -> Result<()> {
+        let water = Pool {
+            center: Vec3::Y,
+            size: Vec3::new(4., 1., 4.),
+            field: Water::new(4., 4.).unwrap(),
+        };
+        let mut c = Climate::new(Some(water), Vec3::ZERO, &[], Vec3::ZERO)?;
+        c.tree = Some((Vec3::ZERO, 4.8));
+        c.impulse = 255;
+        c.strike(Vec3::ZERO);
+        c.step(1, 9.81, &[], Vec3::ZERO);
+        c.pool = None;
+        for tick in 2..=3 {
+            c.step(tick, 9.81, &[], Vec3::ZERO);
+            assert_eq!(c.opening(), [0; 32]);
+        }
+        c.step(4, 9.81, &[], Vec3::ZERO);
+        assert_eq!(c.opening()[6], 100);
+        assert_eq!(c.bark.as_ref().unwrap().heat(), 0);
+        Ok(())
+    }
+
     #[test]
     fn flash_visibility_and_capture_do_not_drive_fracture_or_fire() -> Result<()> {
         let mut a = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;

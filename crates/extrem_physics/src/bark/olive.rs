@@ -337,6 +337,32 @@ mod tests {
     }
 
     #[test]
+    fn heat_can_start_smouldering_across_a_branch_junction() {
+        let mut t = Olive::new(Tissue {
+            moisture: 0,
+            cavity: None,
+        })
+        .unwrap();
+        // Artificial boundary source at site 12, no direct deposit on a branch.
+        t.strips[0].struck = true;
+        t.set_oxygen(Stem, 0);
+        let mut detached = t.clone();
+        let mut reacted = false;
+        for _ in 0..180 {
+            t.strips[0].heat.0[12] = u16::MAX;
+            let h = t.heat();
+            let b = t.tick(0, 0, false, Backend::Native);
+            assert!(b.closes(h, t.heat()));
+            reacted |= t.strips[East as usize].response().smoke != 0;
+            // Keep the isolated control on its own strip, with identical weather.
+            detached.strips[East as usize].advance(0, 0, false, 255, Backend::Portable);
+        }
+        assert!(reacted);
+        assert_eq!(detached.strips[East as usize].fuel.0, [u16::MAX; N]);
+        assert_eq!(t.strips[Litter as usize].heat.0, [0; N]);
+    }
+
+    #[test]
     fn exhausted_cells_and_repeated_overloads_balance_on_both_paths() {
         let mut a = tree(Some(10));
         a.strips[0].fuel.0.fill(0);
