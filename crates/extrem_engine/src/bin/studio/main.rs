@@ -335,6 +335,7 @@ struct App {
     studio: Studio,
     ui: ui::Ui,
     extent: (u32, u32),
+    cursor: (f32, f32),
 }
 impl App {
     fn new(mut gpu: MeshRenderer) -> Result<Self> {
@@ -353,9 +354,30 @@ impl App {
             studio,
             ui: ui::Ui::new(),
             extent: (0, 0),
+            cursor: (0.0, 0.0),
         })
     }
     fn frame(&mut self, width: u32, height: u32, input: &Input) -> Result<()> {
+        // The GPU retains the last UI batch. Only rebuild it for input or layout changes.
+        if self.extent != (width, height)
+            || self.cursor != input.mouse.position
+            || self.studio.drag.is_some()
+            || input.mouse.wheel != 0.0
+            || input.mouse_buttons.just_pressed(MouseButton::Left)
+            || input.mouse.delta != (0.0, 0.0)
+        {
+            self.cursor = input.mouse.position;
+            self.update_view(width, height, input)?;
+        }
+        self.engine.tick(0.0)?;
+        self.engine
+            .renderer()
+            .last_mesh_result()
+            .ok_or("missing frame")?
+            .clone()?;
+        Ok(())
+    }
+    fn update_view(&mut self, width: u32, height: u32, input: &Input) -> Result<()> {
         let (w, h) = (width as f32, height as f32);
         let scale = (w / 1180.0)
             .min(h / 730.0)
@@ -383,7 +405,9 @@ impl App {
             self.ui.paint(&self.studio, world, size, p);
         }
         let hit = self.ui.hit(p);
-        if let Err(err) = self.studio.input(world, input, p, size, hit) {
+        let mut logical = input.clone();
+        logical.mouse.delta = (input.mouse.delta.0 / scale, input.mouse.delta.1 / scale);
+        if let Err(err) = self.studio.input(world, &logical, p, size, hit) {
             eprintln!("Studio: {err}");
             self.studio.status =
                 "Action impossible   /   Vérifiez les limites ou le dossier Scenes".into();
@@ -417,12 +441,6 @@ impl App {
         let gpu = self.engine.renderer_mut().gpu_mut();
         gpu.resize(width, height)?;
         gpu.set_overlay(&self.ui.rects)?;
-        self.engine.tick(0.0)?;
-        self.engine
-            .renderer()
-            .last_mesh_result()
-            .ok_or("missing frame")?
-            .clone()?;
         Ok(())
     }
 }
@@ -538,6 +556,25 @@ mod tests {
         assert!(s.action(&mut w, Action::Load).is_err());
         assert_eq!(w.get::<Transform>(id), Some(&after));
         std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+    #[test]
+    fn deletion_requires_confirmation_and_clears_history() -> Result<()> {
+        let mut world = World::new();
+        let scene = model::pavilion(&mut world)?;
+        let mut s = Studio::install(&mut world, scene, PathBuf::new())?;
+        let id = s.editor.selection.unwrap();
+        s.action(&mut world, Action::Delete)?;
+        assert!(world.contains(id));
+        s.action(&mut world, Action::Turn(1))?;
+        s.action(&mut world, Action::Delete)?;
+        assert!(world.contains(id));
+        s.action(&mut world, Action::Delete)?;
+        assert!(!world.contains(id));
+        assert_eq!(s.editor.selection, None);
+        assert_eq!(s.editor.undo_len(), 0);
+        assert_eq!(s.scene.roots.len(), 34);
+        s.scene.to_ron(&world)?;
         Ok(())
     }
     #[test]

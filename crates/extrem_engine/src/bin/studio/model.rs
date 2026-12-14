@@ -109,14 +109,18 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
     let path = std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
         .map(|e| e.path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.strip_prefix("studio-")
-                    .and_then(|s| s.strip_suffix(".ron"))
-                    .is_some_and(|s| s.parse::<u128>().is_ok())
-            })
+        .filter_map(|path| {
+            let time = path
+                .file_name()?
+                .to_str()?
+                .strip_prefix("studio-")?
+                .strip_suffix(".ron")?
+                .parse::<u128>()
+                .ok()?;
+            Some((time, path))
         })
         .max()
+        .map(|(_, path)| path)
         .ok_or("aucune version")?;
     let mut data = String::new();
     std::fs::File::open(path)?
@@ -126,15 +130,16 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
         return Err("fichier trop grand".into());
     }
     let mut world = World::new();
-    let scene = Scene::from_ron(&data, &mut world)?;
+    let limits = extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?;
+    let scene = Scene::from_ron_with_limits(&data, &mut world, limits)?;
     if scene.name != "Studio 1"
         || scene.roots.len() > MAX
         || world.entity_count() != scene.roots.len()
         || scene.roots.iter().any(|id| {
             !world.get::<Transform>(*id).is_some_and(|t| valid(*t))
-                || !world
+                || world
                     .get::<Name>(*id)
-                    .is_some_and(|n| n.0.chars().count() <= 22)
+                    .is_none_or(|n| n.0.chars().count() > 22)
         })
     {
         return Err("scène incompatible".into());

@@ -204,13 +204,13 @@ impl Ui {
             false,
         );
         self.button(
-            [right + 10.0, 15.0, 85.0, 34.0],
+            [right + 4.0, 15.0, 96.0, 34.0],
             "Recharger",
             Action::Load,
             false,
         );
         self.button(
-            [right + 101.0, 15.0, 122.0, 34.0],
+            [right + 106.0, 15.0, 117.0, 34.0],
             "Enregistrer",
             Action::Save,
             true,
@@ -244,12 +244,21 @@ impl Ui {
                 &name.chars().take(15).collect::<String>(),
                 if on { INK } else { DIM },
             );
-            self.text(
-                199.0,
-                y + 5.0,
-                if on { "o" } else { "-" },
-                if on { INK } else { DIM },
-            );
+            let cy = y + 14.0;
+            let tint = if on { DIM } else { 0x636e83 };
+            for dy in -4i32..=4 {
+                let half = (8 - dy.abs() * dy.abs() / 3) as f32;
+                self.rect([207.0 - half, cy + dy as f32, half * 2.0, 1.0], tint);
+            }
+            self.rect([204.0, cy - 2.0, 6.0, 5.0], PANEL);
+            if !on {
+                self.line(
+                    Vec3::new(199.0, cy - 6.0, 0.0),
+                    Vec3::new(215.0, cy + 6.0, 0.0),
+                    INK,
+                    2.0,
+                )
+            }
             self.hits.push(([188.0, y, 40.0, 29.0], Action::Show(id)));
         }
         if app.scene.roots.len() > rows {
@@ -313,6 +322,9 @@ impl Ui {
                 }
             }
             self.text(x, 512.0, "ROTATION  Y", DIM);
+            let forward = t.rotation.rotate_vec3(Vec3::Z);
+            let angle = forward.x.atan2(forward.z).to_degrees().round() as i32;
+            self.text(x + 145.0, 512.0, &format!("{angle}°"), INK);
             self.button([x, 539.0, 99.0, 30.0], "- 15°", Action::Turn(-1), false);
             self.button(
                 [x + 105.0, 539.0, 99.0, 30.0],
@@ -340,7 +352,7 @@ impl Ui {
         } else {
             self.text(x, 119.0, "Aucune sélection", DIM)
         }
-        self.rect([251.0, 78.0, 158.0, 29.0], BG);
+        self.rect([251.0, 78.0, 178.0, 29.0], BG);
         self.text(261.0, 83.0, "3D  /  Orthographique", INK);
         self.rect([0.0, h - 40.0, w, 40.0], BG);
         self.text(15.0, h - 30.0, &app.status, 0x89d7cc);
