@@ -13,7 +13,8 @@ use std::time::Duration;
 
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const INSTANCE_STRIDE: usize = 96;
-const FRAME_UNIFORM_BYTES: usize = 400 + crate::wear::WEAR_BYTES;
+const COLUMN_OFFSET: usize = 400 + crate::wear::WEAR_BYTES;
+const FRAME_UNIFORM_BYTES: usize = COLUMN_OFFSET + 16 * 16;
 #[path = "pool.rs"]
 mod pool;
 #[path = "reflection.rs"]
@@ -78,6 +79,7 @@ pub struct MeshRenderer {
     bounce: bool,
     sway: bool,
     atmosphere: [f32; 24],
+    column: [[f32; 4]; 16],
     wear: [u8; crate::wear::WEAR_BYTES],
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
@@ -288,6 +290,7 @@ impl MeshRenderer {
             bounce: false,
             sway: true,
             atmosphere: [0.; 24],
+            column: [[0.; 4]; 16],
             wear: [0; crate::wear::WEAR_BYTES],
             instances,
             instance_bytes: Vec::new(),
@@ -338,6 +341,24 @@ impl MeshRenderer {
             return Err(MeshError::InvalidColor);
         }
         self.atmosphere[22] = phase;
+        Ok(())
+    }
+
+    /// Bounded lateral displacement, heat and fluctuation, from base to tip.
+    pub fn set_flame_column(
+        &mut self,
+        rows: &[[f32; 4]; 16],
+        residual: f32,
+    ) -> Result<(), MeshError> {
+        if !(0.0..=1.).contains(&residual)
+            || rows
+                .iter()
+                .any(|r| r[2] < 0. || !r.iter().all(|v| v.abs() <= 1.))
+        {
+            return Err(MeshError::InvalidColor);
+        }
+        self.column = *rows;
+        self.atmosphere[23] = residual;
         Ok(())
     }
 
@@ -442,6 +463,7 @@ impl MeshRenderer {
             self.mirror.mapping = None;
             self.atmosphere = [0.; 24];
             self.wear.fill(0);
+            self.column.fill([0.; 4]);
             self.mirror.current = None;
             self.optics.current = None;
         }
@@ -809,7 +831,13 @@ impl MeshRenderer {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
         if let Some(w) = self.weather {
-            frame_bytes[400..].copy_from_slice(&self.wear);
+            frame_bytes[400..COLUMN_OFFSET].copy_from_slice(&self.wear);
+            for (dst, v) in frame_bytes[COLUMN_OFFSET..]
+                .chunks_exact_mut(4)
+                .zip(self.column.iter().flatten())
+            {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
             for (dst, n) in frame_bytes[304..].chunks_exact_mut(4).zip(self.atmosphere) {
                 dst.copy_from_slice(&n.to_le_bytes());
             }

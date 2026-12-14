@@ -192,3 +192,16 @@ cargo run --locked -p extrem_engine --bin studio -- --studies fire | ffmpeg -f r
 En mode jeu, le foyer sélectionne au démarrage l’olivier fixe vertical le plus proche dont la racine se situe à moins de 65 cm du point de chauffe et dont la hauteur est comprise entre 0,5 et 12 m. La première marque de surface est alors réservée à cet arbre. Les feuilles consumées sont masquées dans les passes de couleur et d’ombre. Les dégâts persistent jusqu’à l’arrêt du jeu. Le retour à l’éditeur restaure la scène initiale.
 
 Ce modèle visuel accéléré ne prédit ni une durée réelle de combustion, ni la résistance mécanique du tronc. La propagation entre arbres et la chute des branches ne sont pas simulées.
+
+#### Flammes, fumée et braises · deuxième version
+
+Les deux plans conservent leurs cadrages, leurs durées et leurs commandes météo pour la comparaison avec la révision `c8a10d6`. La capture `fire` active la fumée volumétrique. Sur les 440 images, les indices de comparaison avec `fire-check` sont 12, 53, 95, 129, 195, 212, 253, 295, 329 et 439. Comparer les pixels RGBA avant compression vidéo, sur le même moteur de rendu.
+
+À 120 Hz, une colonne de 16 niveaux transporte la dérive horizontale, une chaleur relative et une oscillation. Chaque niveau lit l’état précédent de son voisin inférieur. Le vent exerce aussi un cisaillement instantané sur le volume. Une immersion efface la colonne. L’humidité accélère la perte de luminosité résiduelle du bois.
+
+Le shader intègre l’émission et l’absorption le long de chaque rayon jusqu’à la surface opaque. Les zones de forte émission sont concentrées sur des fronts irréguliers. Le cœur laisse entrevoir les bûches et les branches. La grille de fumée conserve ses 48 × 40 × 32 cellules. Sa hauteur passe de 5 à 9 m pour l’arbre. La densité et la chaleur des particules sont interpolées dans cette grille. Les fissures lumineuses sont ancrées au bois.
+
+Les paramètres de couleur, de mouvement et d’extinction sont artistiques. Cette approximation ne résout pas la chimie de la flamme, le rayonnement spectral ou les équations complètes de la dynamique des fluides. Les références suivantes motivent la séparation des zones lumineuses, du mouvement et des fumées.
+
+- Duc Nguyen, Ronald Fedkiw et Henrik Wann Jensen, [Physically Based Modeling and Animation of Fire](https://graphics.stanford.edu/papers/fire-sg02/), SIGGRAPH 2002.
+- Kunhyuk Sung et coll., [The Global and Local Structure of Medium-Scale Pool Fires](https://doi.org/10.6028/NIST.TN.2162r1), NIST, 24 octobre 2024. Les essais portent sur des combustibles liquides et gazeux. Ils ne constituent pas une validation du comportement du bois.

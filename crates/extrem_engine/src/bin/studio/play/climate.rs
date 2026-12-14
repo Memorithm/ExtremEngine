@@ -77,6 +77,7 @@ pub(crate) struct Climate {
     pub gas: bool,
     pub heat: f32,
     fuel: Fuel,
+    column: super::column::Column,
     open_hearth: bool,
     pub tree: Option<(Vec3, f32)>,
     pub refraction: bool,
@@ -128,11 +129,17 @@ impl Fuel {
         if tree {
             self.damage = (self.damage + q * STEP * 0.164).min(1.);
         }
-        self.afterglow = q.max(self.afterglow * 0.993);
+        self.afterglow = q.max(self.afterglow * (0.996 - 0.007 * rain));
         q
     }
 }
 impl Climate {
+    pub fn afterglow(&self) -> f32 {
+        self.fuel.afterglow
+    }
+    pub fn flame_column(&self) -> &[[f32; 4]; 16] {
+        &self.column.0
+    }
     pub fn tree_mark(&self) -> Option<extrem_gpu::SurfaceMark> {
         self.tree.map(|(base, height)| extrem_gpu::SurfaceMark {
             center: xyz(base),
@@ -176,6 +183,7 @@ impl Climate {
             gas: true,
             heat: 1.,
             fuel: Fuel::default(),
+            column: Default::default(),
             open_hearth: false,
             tree: None,
             refraction: true,
@@ -349,6 +357,8 @@ impl Climate {
             .tree
             .map_or(0., |(_, height)| height * self.fuel.damage * 0.68);
         let seconds = (tick as f32 * STEP) % 65536.;
+        self.column
+            .step(front.wind_at(self.hearth), self.heat, submerged, seconds);
         let eddy = Vec3::new(
             0.38 * (seconds * 4.9).sin(),
             0.,
@@ -360,7 +370,7 @@ impl Climate {
             if f.age >= f.life || (submerged && !smoke) {
                 return false;
             }
-            let drift = if smoke { 0.72 } else { 0.37 };
+            let drift = if smoke { 0.84 } else { 0.55 };
             let air = Vec3::new(
                 0.29 * (f.phase * 23. + f.age * 5.).sin(),
                 0.,
@@ -373,12 +383,20 @@ impl Climate {
         // Its independent parcel stream must never disturb rain trajectories.
         let rng = &mut self.flame_seed;
         let q = self.heat;
+        let canopy = self
+            .tree
+            .map_or(0., |(_, h)| h * 0.18 * (self.fuel.damage * 2.).min(1.));
+        let source = Vec3::new(self.column.0[6][0], 0., self.column.0[6][1]);
         if q > 0.045 && tick.is_multiple_of(3) && rng.next() < q * 0.68 {
             let phase = rng.next();
             let start = Vec3::new((rng.next() - 0.5) * 0.46, 0.06, (rng.next() - 0.5) * 0.46);
             self.clouds.push(Puff {
                 body: Parcel {
-                    position: self.hearth + start + Vec3::Y * lift,
+                    position: self.hearth
+                        + start
+                        + Vec3::Y * lift
+                        + Vec3::new((phase * 47.).cos(), 0., (phase * 47.).sin()) * canopy * phase
+                        + source * 0.4,
                     velocity: Vec3::new(
                         (rng.next() - 0.5) * 1.2,
                         1.3 + 1.6 * phase,
@@ -388,7 +406,7 @@ impl Climate {
                 },
                 age: 0.,
                 life: 0.43 + 0.69 * rng.next(),
-                radius: 0.007 + 0.008 * rng.next(),
+                radius: 0.003 + 0.006 * rng.next(),
                 phase,
                 kind: ParticleKind::Ember,
             });
@@ -401,22 +419,26 @@ impl Climate {
             let phase = rng.next();
             let start = Vec3::new(
                 (rng.next() - 0.5) * 0.27,
-                0.31 * q,
+                0.48 * q,
                 (rng.next() - 0.5) * 0.27,
             );
             self.clouds.push(Puff {
                 body: Parcel {
-                    position: self.hearth + start + Vec3::Y * lift,
+                    position: self.hearth
+                        + start
+                        + Vec3::Y * lift
+                        + Vec3::new((phase * 47.).cos(), 0., (phase * 47.).sin()) * canopy * phase
+                        + source * 0.4,
                     velocity: Vec3::new(
                         (rng.next() - 0.5) * 0.63,
-                        0.34 + 0.65 * q + 0.25 * phase,
+                        0.60 + 0.91 * q + 0.43 * phase + canopy * 1.68,
                         (rng.next() - 0.5) * 0.63,
                     ),
                     heat: 0.35 + 0.65 * q,
                 },
                 age: 0.,
                 life: 2.9,
-                radius: 0.18 + 0.076 * phase,
+                radius: 0.21 + 0.09 * phase + 0.41 * canopy,
                 phase,
                 kind: ParticleKind::Smoke,
             });
@@ -447,8 +469,15 @@ impl Climate {
                     continue;
                 }
                 let t = f.age / f.life;
-                let local = f.body.position - self.hearth;
-                let density = (1. - t).powi(2) * (t * 12.).min(1.) * (0.19 + 0.25 * f.phase);
+                let mut local = f.body.position - self.hearth;
+                // The canopy pass spans nine vertical metres instead of five.
+                if self.tree.is_some() {
+                    local.y *= 5. / 9.;
+                }
+                let density = (1. - t).powi(2)
+                    * (t * 12.).min(1.)
+                    * (0.13 + 0.28 * f.phase)
+                    * (0.35 + 0.65 * self.fuel.afterglow);
                 self.plume
                     .deposit(local, f.radius * (0.83 + 2.35 * t), density, f.body.heat);
             }
