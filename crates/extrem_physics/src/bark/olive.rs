@@ -2,6 +2,11 @@
 //! integer coordinates (height = 3100). Proximity never introduces a contact.
 use super::{Backend, Bark, N, Response, Tissue};
 
+mod contacts;
+mod trial;
+pub use contacts::Contacts;
+pub use trial::{Case, Trial};
+
 const COUNT: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +31,11 @@ pub struct Balance {
     pub cooling: u32,
     pub boundary: u32,
     pub clipped: u32,
+    pub water_in: u32,
+    pub evaporated: u32,
+    pub consumed: u32,
+    /// Signed net transfer into the east strip on the explicit contact path.
+    pub east_flux: i32,
 }
 
 impl Balance {
@@ -126,6 +136,14 @@ impl Olive {
             .sum()
     }
 
+    pub fn water(&self) -> u32 {
+        self.strips
+            .iter()
+            .flat_map(|b| b.water.0)
+            .map(u32::from)
+            .sum()
+    }
+
     pub fn fuel(&self) -> u32 {
         self.strips
             .iter()
@@ -178,6 +196,17 @@ impl Olive {
     }
 
     pub fn tick(&mut self, rain: u8, wind: u8, submerged: bool, backend: Backend) -> Balance {
+        self.advance(rain, wind, submerged, backend, None)
+    }
+
+    fn advance(
+        &mut self,
+        rain: u8,
+        wind: u8,
+        submerged: bool,
+        backend: Backend,
+        contacts: Option<&Contacts>,
+    ) -> Balance {
         let mut total = Balance::default();
         if !self.struck() {
             return total;
@@ -185,7 +214,11 @@ impl Olive {
         for (width, limit) in self.opening.iter_mut().zip(self.target) {
             *width = width.saturating_add(100).min(limit);
         }
-        self.exchange();
+        if let Some(network) = contacts {
+            total.east_flux = network.exchange(self);
+        } else {
+            self.exchange();
+        }
         self.source = Stem;
         let mut peak = (0, 0, 0);
         for axis in AXES {
@@ -200,6 +233,9 @@ impl Olive {
             total.cooling += t.cooling;
             total.boundary += t.boundary;
             total.clipped += t.clipped;
+            total.water_in += t.water_in;
+            total.evaporated += t.evaporated;
+            total.consumed += t.consumed;
             let r = b.response();
             let score = (r.flame, r.smoke, r.vapour);
             if score > peak {
