@@ -2,10 +2,11 @@
 use super::*;
 use serde::Deserialize;
 
-pub(super) const PRESETS: [(&str, &str, usize); 3] = [
+pub(super) const PRESETS: [(&str, &str, usize); 4] = [
     ("prairie", "Prairie", 4),
     ("cour", "Cour", 5),
     ("ile", "Île", 6),
+    ("vallons", "Vallons", terrain::TEMPLATE),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -33,6 +34,7 @@ pub(super) struct Plan {
     template: String,
     #[serde(default)]
     pub objects: Vec<Object>,
+    pub terrain: Option<terrain::Settings>,
 }
 
 impl Plan {
@@ -40,7 +42,7 @@ impl Plan {
         Ok(PRESETS
             .iter()
             .find(|(key, _, _)| *key == self.template)
-            .ok_or("Choisissez prairie, cour ou ile")?
+            .ok_or("Modèle de monde absent")?
             .2)
     }
 }
@@ -66,20 +68,33 @@ fn object(
     Ok(())
 }
 
-pub(super) fn build(world: &mut World, template: usize, objects: &[Object]) -> Result<Scene> {
+pub(super) fn build(
+    world: &mut World,
+    template: usize,
+    objects: &[Object],
+    settings: Option<terrain::Settings>,
+) -> Result<Scene> {
+    let terrain = (template == terrain::TEMPLATE).then(|| settings.unwrap_or_default());
+    if settings.is_some() && (terrain.is_none() || !settings.is_some_and(terrain::Settings::valid))
+    {
+        return Err("Relief ou graine réservé aux Vallons (0 à 9999)".into());
+    }
     if !PRESETS.iter().any(|(_, _, i)| *i == template)
         || objects.len() > 32
         || objects.iter().filter(|o| o.kind == Kind::Start).count() > 1
-        || objects
-            .iter()
-            .any(|o| !(-30. ..=30.).contains(&o.x) || !(-30. ..=30.).contains(&o.z))
+        || objects.iter().any(|o| {
+            !(-30. ..=30.).contains(&o.x)
+                || !(-30. ..=30.).contains(&o.z)
+                || terrain.is_some_and(|t| t.surface(o.x, o.z).is_none())
+        })
     {
         return Err("Modèle, objets ou coordonnées invalides".into());
     }
     let mut scene = Scene::new("Studio 1");
     let mut add =
-        |name, position, scale, role| object(world, &mut scene, name, position, scale, role);
+        |name: &str, position, scale, role| object(world, &mut scene, name, position, scale, role);
     use BodyRole::{Fixed, Goal, Start};
+    let ground = |x, z| terrain.and_then(|t| t.surface(x, z)).unwrap_or(0.);
     match template {
         4 => {
             add("Terre Prairie", [0., -0.5, 0.], [64., 1., 64.], Fixed)?;
@@ -105,13 +120,38 @@ pub(super) fn build(world: &mut World, template: usize, objects: &[Object]) -> R
             }
             add("Bois Passerelle", [0., -0.08, 0.], [2.8, 0.16, 6.], Fixed)?;
         }
+        terrain::TEMPLATE => {
+            let config = terrain.expect("configuration normalisée");
+            for row in 0..terrain::SIDE {
+                for col in 0..terrain::SIDE {
+                    let top = config.height(col, row);
+                    let material = if col == terrain::SIDE / 2 {
+                        "Terre"
+                    } else {
+                        "Végétation"
+                    };
+                    let label = format!("{material} Tuile {:02}-{:02}", row + 1, col + 1);
+                    add(
+                        &label,
+                        [terrain::center(col), (top - 1.) * 0.5, terrain::center(row)],
+                        [terrain::SIZE, top + 1., terrain::SIZE],
+                        Fixed,
+                    )?;
+                }
+            }
+        }
         _ => return Err("Modèle absent".into()),
     }
     let (x, z) = objects
         .iter()
         .find(|o| o.kind == Kind::Start)
         .map_or((0., 7.), |o| (o.x, o.z));
-    add("Acier Départ", [x, 0.08, z], [0.65, 0.12, 0.65], Start)?;
+    add(
+        "Acier Départ",
+        [x, ground(x, z) + 0.08, z],
+        [0.65, 0.12, 0.65],
+        Start,
+    )?;
     add(
         "Végétation Arrivée",
         [0., 0.54, -7.],
@@ -126,7 +166,12 @@ pub(super) fn build(world: &mut World, template: usize, objects: &[Object]) -> R
             Kind::Tree => ("Olivier", [2.4, 3., 2.4]),
             Kind::Start => continue,
         };
-        add(name, [o.x, scale[1] * 0.5, o.z], scale, Fixed)?;
+        add(
+            name,
+            [o.x, ground(o.x, o.z) + scale[1] * 0.5, o.z],
+            scale,
+            Fixed,
+        )?;
     }
     Ok(scene)
 }
@@ -139,7 +184,7 @@ mod tests {
     fn all_starters_have_one_start_one_goal_and_editable_roots() -> Result<()> {
         for (_, _, index) in PRESETS {
             let mut world = World::new();
-            let scene = build(&mut world, index, &[])?;
+            let scene = build(&mut world, index, &[], None)?;
             for role in [BodyRole::Start, BodyRole::Goal] {
                 assert_eq!(
                     scene
@@ -163,7 +208,7 @@ mod tests {
         ] {
             let p: Plan = serde_json::from_str(invalid)?;
             let mut w = World::new();
-            assert!(build(&mut w, p.template()?, &p.objects).is_err());
+            assert!(build(&mut w, p.template()?, &p.objects, p.terrain).is_err());
             assert_eq!(w.entity_count(), 0);
         }
         Ok(())

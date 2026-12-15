@@ -15,6 +15,8 @@ pub(super) enum Command {
     Back,
     Page(i32),
     Pick(usize),
+    TerrainSeed(i32),
+    TerrainRelief,
     Create,
     Open(usize),
     Versions(usize),
@@ -29,7 +31,7 @@ pub(super) struct History {
 }
 
 pub(super) enum Source {
-    Template,
+    Template(Option<terrain::Settings>),
     Latest,
     Recovery {
         revision: Revision,
@@ -49,6 +51,7 @@ pub(super) struct Browser {
     pub page: usize,
     pub name: String,
     pub template: usize,
+    pub terrain: terrain::Settings,
     pub request: Option<Request>,
     pub history: Option<History>,
     pub error: String,
@@ -169,8 +172,10 @@ impl Browser {
             if save {
                 studio.write_version(world)?;
             }
-            if matches!(request.source, Source::Template) {
-                entry.create(root, |dir| create_scene(dir, entry.template))?;
+            if let Source::Template(settings) = request.source {
+                entry.create(root, |dir| {
+                    create_scene_with(dir, entry.template, &[], settings)
+                })?;
             }
             return Ok(Some(load(root, entry)?));
         }
@@ -218,6 +223,8 @@ impl Browser {
                     .min(self.entries.len().saturating_sub(1) / ROWS);
             }
             Pick(i) if i < TEMPLATES.len() => self.template = i,
+            TerrainSeed(step) if self.template == terrain::TEMPLATE => self.terrain.step(step),
+            TerrainRelief if self.template == terrain::TEMPLATE => self.terrain.toggle_relief(),
             Create => {
                 let entry = Entry::new(&self.name, self.template)?;
                 if root.join(&entry.name).try_exists()? {
@@ -225,7 +232,9 @@ impl Browser {
                 }
                 self.request = Some(Request {
                     entry,
-                    source: Source::Template,
+                    source: Source::Template(
+                        (self.template == terrain::TEMPLATE).then_some(self.terrain),
+                    ),
                 });
             }
             Versions(i) => {
@@ -253,18 +262,24 @@ impl Browser {
     }
 }
 
+#[cfg(test)]
 fn create_scene(dir: &Path, template: usize) -> Result<String> {
-    create_scene_with(dir, template, &[])
+    create_scene_with(dir, template, &[], None)
 }
 
-fn create_scene_with(dir: &Path, template: usize, objects: &[starter::Object]) -> Result<String> {
+fn create_scene_with(
+    dir: &Path,
+    template: usize,
+    objects: &[starter::Object],
+    settings: Option<terrain::Settings>,
+) -> Result<String> {
     let mut world = World::new();
     let scene = match template {
         0 => model::pavilion(&mut world)?,
         1 => Scene::new("Studio 1"),
         2 => model::workshop(&mut world)?,
         3 => model::lagoon(&mut world)?,
-        _ => starter::build(&mut world, template, objects)?,
+        _ => starter::build(&mut world, template, objects, settings)?,
     };
     let studio = Studio::install(&mut world, scene, dir.to_owned())?;
     studio.write_version(&world)
@@ -480,7 +495,7 @@ pub(super) fn serve_worlds() -> std::io::Result<()> {
 fn publish_starter(root: &Path, plan: &starter::Plan) -> Result<Entry> {
     let entry = Entry::new(&plan.name, plan.template()?)?;
     entry.create(root, |dir| {
-        create_scene_with(dir, entry.template, &plan.objects)
+        create_scene_with(dir, entry.template, &plan.objects, plan.terrain)
     })?;
     Ok(entry)
 }
@@ -643,6 +658,7 @@ mod tests {
 #[cfg(test)]
 mod starter_roundtrip {
     use super::*;
+    use crate::ui::Ui;
 
     #[test]
     fn published_worlds_reopen_and_win_in_a_separate_session() -> Result<()> {
@@ -666,6 +682,29 @@ mod starter_roundtrip {
                     >= 1
             );
             let (mut run, mut simulation) = play::Session::start(&studio, &authored)?;
+            if entry.template == terrain::TEMPLATE {
+                let mut count = 0;
+                for &id in &studio.scene.roots {
+                    if !authored
+                        .get::<Name>(id)
+                        .is_some_and(|n| n.0.contains(" Tuile "))
+                    {
+                        continue;
+                    }
+                    let source = authored.get::<Transform>(id).ok_or("tuile sans position")?;
+                    let expected = source.scale * 0.5;
+                    assert!(simulation.iter::<extrem_engine::BoxCollider>().any(
+                        |(copy, collider)| {
+                            simulation
+                                .get::<Transform>(copy)
+                                .is_some_and(|t| t.translation == source.translation)
+                                && collider.half_extents == expected
+                        }
+                    ));
+                    count += 1;
+                }
+                assert_eq!(count, terrain::SIDE * terrain::SIDE);
+            }
             assert!(run.has_goal() && !run.goal_reached);
             let mut input = Input::default();
             input.keys.press(KeyCode::ArrowUp);
@@ -687,11 +726,76 @@ mod starter_roundtrip {
     }
 
     #[test]
+    fn studio_controls_publish_the_same_terraces_as_mcp() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let mut world = World::new();
+        let scene = Scene::new("Studio 1");
+        let mut studio = Studio::install(&mut world, scene, temp.0.clone())?;
+        let mut demo = Demo::Pavilion;
+        let mut manager = Manager {
+            root: Some(root.clone()),
+            browser: None,
+        };
+        let mut ui = Ui::new();
+        let size = Vec3::new(1180., 730., 1.);
+        let click = |command,
+                     manager: &mut Manager,
+                     studio: &mut Studio,
+                     world: &mut World,
+                     demo: &mut Demo,
+                     ui: &mut Ui|
+         -> Result<()> {
+            let browser = manager.browser.as_ref().ok_or("projets")?;
+            ui.projects(browser, None, size, Vec3::ZERO);
+            let action = Action::Projects(command);
+            let (x, y) = ui.target(action).ok_or("contrôle absent")?;
+            assert_eq!(ui.hit(Vec3::new(x, y, 0.)), Some(action));
+            manager.handle(command, studio, world, demo);
+            Ok(())
+        };
+        use Command::*;
+        manager.handle(Browse, &mut studio, &mut world, &mut demo);
+        manager.edit("Mon Vallon");
+        for command in [
+            Pick(terrain::TEMPLATE),
+            TerrainSeed(1),
+            TerrainRelief,
+            Create,
+            Commit(false),
+        ] {
+            click(
+                command,
+                &mut manager,
+                &mut studio,
+                &mut world,
+                &mut demo,
+                &mut ui,
+            )?;
+        }
+        assert!(manager.browser.is_none());
+        let plan = serde_json::from_value(serde_json::json!({
+            "name": "Vallon MCP", "template": "vallons", "terrain": {"seed": 43, "relief": "marque"}
+        }))?;
+        let other = publish_starter(&root, &plan)?;
+        let (other, other_world, _) = load(&root, &other)?;
+        assert_eq!(studio.scene.roots.len(), terrain::SIDE * terrain::SIDE + 2);
+        assert_eq!(
+            lighting::encode(&studio, &world)?,
+            lighting::encode(&other, &other_world)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn invalid_world_is_not_published() -> Result<()> {
         let temp = Scratch::new()?;
         let root = temp.root();
         for plan in [
             serde_json::json!({"name":"../Avant","template":"prairie"}),
+            serde_json::json!({"name":"Avant","template":"prairie","terrain":{"seed":20,"relief":"doux"}}),
+            serde_json::json!({"name":"Avant","template":"vallons","terrain":{"seed":10000,"relief":"doux"}}),
+            serde_json::json!({"name":"Avant","template":"vallons","objects":[{"kind":"tree","x":18,"z":0}]}),
             serde_json::json!({"name":"Avant","template":"prairie",
                 "objects":[{"kind":"tree","x":31,"z":0}]}),
         ] {

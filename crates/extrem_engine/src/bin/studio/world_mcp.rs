@@ -99,7 +99,16 @@ fn tool_list() -> Value {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "minLength": 1, "maxLength": 24},
-                    "template": {"type": "string", "enum": ["prairie", "cour", "ile"]},
+                    "template": {"type": "string", "enum": ["prairie", "cour", "ile", "vallons"]},
+                    "terrain": {
+                        "description": "Options du modèle vallons uniquement.",
+                        "type": "object",
+                        "properties": {
+                            "seed": {"type": "integer", "minimum": 0, "maximum": 9999},
+                            "relief": {"type": "string", "enum": ["doux", "marque"]}
+                        },
+                        "required": ["seed", "relief"], "additionalProperties": false
+                    },
                     "objects": {
                         "type": "array", "maxItems": 32, "items": {
                             "type": "object",
@@ -128,7 +137,7 @@ fn valid_args(name: &str, args: &Value) -> bool {
     }
     if !args
         .keys()
-        .all(|k| matches!(k.as_str(), "name" | "template" | "objects"))
+        .all(|k| matches!(k.as_str(), "name" | "template" | "objects" | "terrain"))
     {
         return false;
     }
@@ -136,9 +145,25 @@ fn valid_args(name: &str, args: &Value) -> bool {
         !s.trim().is_empty() && s.chars().count() <= 24 && !s.chars().any(char::is_control)
     }) || !matches!(
         args.get("template").and_then(Value::as_str),
-        Some("prairie" | "cour" | "ile")
+        Some("prairie" | "cour" | "ile" | "vallons")
     ) {
         return false;
+    }
+    if let Some(settings) = args.get("terrain") {
+        if args.get("template").and_then(Value::as_str) != Some("vallons")
+            || !settings.as_object().is_some_and(|v| {
+                v.len() == 2
+                    && v.get("seed")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|seed| seed <= u64::from(super::terrain::SEED_MAX))
+                    && matches!(
+                        v.get("relief").and_then(Value::as_str),
+                        Some("doux" | "marque")
+                    )
+            })
+        {
+            return false;
+        }
     }
     args.get("objects").is_none_or(|value| {
         value.as_array().is_some_and(|objects| {

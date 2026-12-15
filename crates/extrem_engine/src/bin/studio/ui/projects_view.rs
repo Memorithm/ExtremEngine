@@ -65,7 +65,7 @@ impl Ui {
                 x + 114.,
                 y + 157.,
                 &match &req.source {
-                    Source::Template => "CRÉER LE PROJET".into(),
+                    Source::Template(_) => "CRÉER LE PROJET".into(),
                     Source::Latest => "OUVRIR LE PROJET".into(),
                     Source::Recovery {
                         revision, number, ..
@@ -79,10 +79,18 @@ impl Ui {
             self.text(
                 x + 114.,
                 y + 193.,
-                &format!(
-                    "{}     /     {}",
-                    req.entry.name, TEMPLATES[req.entry.template]
-                ),
+                &match &req.source {
+                    Source::Template(Some(t)) => format!(
+                        "{}   /   Vallons   /   Graine {}   /   Relief {}",
+                        req.entry.name,
+                        t.seed,
+                        t.label()
+                    ),
+                    _ => format!(
+                        "{}     /     {}",
+                        req.entry.name, TEMPLATES[req.entry.template]
+                    ),
+                },
                 INK,
             );
             self.text(
@@ -192,7 +200,10 @@ impl Ui {
                 self.text(left + 12., y + 177., &format!("{}|", b.name), INK);
             }
             self.text(left, y + 235., "Choisissez votre monde", DIM);
-            for (order, i) in [4, 5, 6, 0, 1, 2, 3].into_iter().enumerate() {
+            for (order, i) in [4, 5, 6, terrain::TEMPLATE, 0, 1, 2, 3]
+                .into_iter()
+                .enumerate()
+            {
                 self.button(
                     [
                         left + (order % 3) as f32 * 124.,
@@ -205,13 +216,42 @@ impl Ui {
                     b.template == i,
                 );
             }
+            let vallons = b.template == terrain::TEMPLATE;
+            if vallons {
+                self.text(
+                    left,
+                    y + 391.,
+                    &format!("Graine {:04}", b.terrain.seed),
+                    INK,
+                );
+                self.button(
+                    [left + 122., y + 384., 32., 30.],
+                    "-",
+                    Act(TerrainSeed(-1)),
+                    false,
+                );
+                self.button(
+                    [left + 162., y + 384., 32., 30.],
+                    "+",
+                    Act(TerrainSeed(1)),
+                    false,
+                );
+                self.button(
+                    [left + 222., y + 384., 141., 30.],
+                    &format!("Relief : {}", b.terrain.label()),
+                    Act(TerrainRelief),
+                    false,
+                );
+            }
             self.button(
-                [left, y + 394., 197., 42.],
+                [left, y + if vallons { 430. } else { 394. }, 197., 42.],
                 "Créer le projet",
                 Act(Create),
                 true,
             );
-            self.text(left, y + 448., "Jouer : F5  /  Sauvegarder : Ctrl+S", DIM);
+            if !vallons {
+                self.text(left, y + 448., "Jouer : F5  /  Sauvegarder : Ctrl+S", DIM);
+            }
             self.rect([x + 419., y + 88., 1., 369.], BOX);
             let col = x + 433.;
             self.text(

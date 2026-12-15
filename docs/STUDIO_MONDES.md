@@ -1,7 +1,7 @@
 # Créer et tester un petit jeu dans Extrem Studio
 
 1. Ouvrez **Fichier → Projets**, tapez un nom, et choisissez **Prairie**,
-   **Cour** ou **Île**. Le nouveau monde comprend un sol, des décors, un départ
+   **Cour**, **Île** ou **Vallons**. Le nouveau monde comprend un sol, des décors, un départ
    et une balise d’arrivée.
 2. Placez les objets de la palette et déplacez-les avec les outils de la
    scène. La ligne de rôle dans l’inspecteur permet d’affecter un objet au départ
@@ -10,6 +10,13 @@
    le fait sauter. Approchez de la balise : **Arrivée atteinte** apparaît.
    **Arrêter** revient à l’édition sans modifier le monde. **Ctrl+S** enregistre
    une version que vous pouvez rouvrir dans **Projets**.
+
+**Vallons** génère 81 terrasses solides sur 36 × 36 mètres. Choisissez la
+graine avec **− / +** et basculez le relief **Doux / Marqué**. Le couloir
+central reste au niveau du départ et conduit à l’arrivée. Toutes les tuiles
+sont des volumes éditables qui restent en place à la réouverture ; les réglages
+du générateur ne remplacent pas les retouches faites dans un monde existant.
+Le relief est en terrasses, pas une surface sculptable continue.
 
 Cette version est un parcours jouable dans Studio, pas un export autonome
 ni un éditeur de règles générales.
@@ -34,7 +41,7 @@ locale générique :
 
 Sous Windows, spécifiez le chemin absolu de `studio.exe` et échappez les
 barres obliques inversées dans le JSON. La même installation sert à l’éditeur
-et au serveur. L'outil `world_templates` liste les trois modèles.
+et au serveur. L'outil `world_templates` liste les quatre modèles.
 `world_create` crée un **nouveau** projet ; il n’écrase jamais un projet
 existant et ne change pas la scène ouverte. Après un appel réussi, utilisez
 **Projets → Actualiser** dans Studio pour ouvrir la création et la tester.
@@ -61,3 +68,10 @@ réussies par processus. Le serveur ne fournit ni commande système, ni réseau,
 ni accès aux chemins ou fichiers choisis par le client. Les projets sont
 écrits dans le répertoire personnel habituel de Studio. Il ne pilote pas une
 fenêtre déjà ouverte.
+
+Pour les **Vallons**, envoyez par exemple
+`{"name":"Haut Vallon","template":"vallons","terrain":{"seed":73,"relief":"marque"}}`.
+La graine va de 0 à 9999 ; le relief est `doux` ou `marque`. Sans réglage,
+Studio et MCP utilisent la graine 42 et le relief doux. Les objets des Vallons
+se posent à la hauteur de leur tuile, dans l’intervalle de coordonnées
+[−18, 18[. Les réglages de terrain ne sont acceptés que pour ce modèle.
