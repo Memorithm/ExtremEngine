@@ -9,6 +9,17 @@
 
 Le panneau affiche six projets par page, triés par nom. **Actualiser** relit le dossier. Un projet ouvert est indiqué dans la liste et dans la vue. Pour revenir à sa dernière version, fermez le panneau et utilisez **Recharger**. Les commandes de jeu restent hors du panneau.
 
+## Récupérer une version précédente
+
+1. Cliquez sur **Projets**, puis sur **Versions** à côté du nom choisi. Cette commande reste disponible pour le projet actif et pour un projet dont la dernière version ne s'ouvre plus.
+2. Repérez la version par sa date en temps universel et son numéro dans la liste. La plus récente figure en tête. **Actualiser** relit le dossier et revient à la première page.
+3. Cliquez sur **Restaurer une copie**. Si la scène est illisible ou si ses ressources sont incompatibles, choisissez une autre version. Le moteur ne remplace jamais silencieusement une version défectueuse par une ancienne.
+4. Confirmez le choix. **Enregistrer et continuer** conserve d'abord la scène en cours. **Continuer sans enregistrer** abandonne ses modifications après une restauration réussie. Dans les deux cas, la version choisie est enregistrée dans un nouveau fichier du projet cible. **Annuler** revient à l'historique.
+
+La restauration relit le fichier sélectionné et compare son contenu à celui lu avant la confirmation. Si le fichier change, il faut actualiser la liste et recommencer. Une nouvelle sauvegarde extérieure ne décale pas la sélection vers un autre fichier. Les anciens fichiers restent en place, y compris les versions illisibles.
+
+Les numéros V1, V2 et suivants indiquent le rang dans le dossier, du plus ancien au plus récent. La date affichée correspond à l'identifiant temporel du fichier. Si l'horloge recule, le prochain identifiant est augmenté pour que la copie reste en tête. Le panneau accepte jusqu'à 16 384 versions par projet. Les ressources externes ne sont pas dupliquées et doivent rester disponibles dans leur état d'origine.
+
 ## Organisation
 
 Chaque projet utilise un dossier dans `ExtremStudio/Projets` sous le dossier personnel. Par exemple, `ExtremStudio/Projets/Allée du lac` contient ces éléments.
@@ -32,8 +43,9 @@ Pour déplacer le projet, fermez l'éditeur et copiez le dossier complet. Conser
 
 ```sh
 cargo test --locked -p extrem_engine --bin studio projects::
+cargo test --locked -p extrem_engine --bin studio model::versions::
 cargo test --locked -p extrem_window
 cargo run --locked -p extrem_engine --bin studio -- --headless controle.ppm
 ```
 
-Le parcours graphique crée deux projets dans un dossier temporaire, préserve une modification lors du changement de projet et compare la vue après réouverture. La capture du panneau est enregistrée dans `controle.projects.ppm`.
+Le parcours graphique crée deux projets dans un dossier temporaire, préserve une modification lors du changement de projet et compare la vue après réouverture. Il simule ensuite une dernière version illisible et vérifie que la première version réapparaît à l'identique après restauration et rechargement. Les captures des deux panneaux sont enregistrées dans `controle.projects.ppm` et `controle.versions.ppm`.

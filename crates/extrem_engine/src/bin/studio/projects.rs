@@ -1,5 +1,6 @@
 //! Named editing sessions. Nothing here owns the play world.
 use super::*;
+use model::versions::{self, Revision};
 use std::path::Path;
 mod catalog;
 pub(super) use catalog::TEMPLATES;
@@ -16,12 +17,30 @@ pub(super) enum Command {
     Pick(usize),
     Create,
     Open(usize),
+    Versions(usize),
+    Restore(usize),
     Commit(bool),
+}
+
+pub(super) struct History {
+    pub entry: Entry,
+    pub items: Vec<Revision>,
+    pub page: usize,
+}
+
+pub(super) enum Source {
+    Template,
+    Latest,
+    Recovery {
+        revision: Revision,
+        bytes: String,
+        number: usize,
+    },
 }
 
 pub(super) struct Request {
     pub entry: Entry,
-    pub create: bool,
+    pub source: Source,
 }
 
 #[derive(Default)]
@@ -31,6 +50,7 @@ pub(super) struct Browser {
     pub name: String,
     pub template: usize,
     pub request: Option<Request>,
+    pub history: Option<History>,
     pub error: String,
 }
 
@@ -57,7 +77,7 @@ impl Manager {
         let Some(b) = self.browser.as_mut() else {
             return;
         };
-        if b.request.is_some() || text.is_empty() {
+        if b.request.is_some() || b.history.is_some() || text.is_empty() {
             return;
         }
         b.error.clear();
@@ -88,7 +108,7 @@ impl Manager {
         };
         b.error.clear();
         if cmd == Back {
-            if b.request.take().is_none() {
+            if b.request.take().is_none() && b.history.take().is_none() {
                 self.browser = None;
             }
             return;
@@ -120,15 +140,68 @@ impl Browser {
             let Commit(save) = cmd else {
                 return Ok(None);
             };
+            let entry = &request.entry;
+            if let Source::Recovery {
+                revision,
+                bytes,
+                number,
+            } = &request.source
+            {
+                let dir = entry.checked_dir(root)?;
+                let verified = model::read_revision(&dir, revision)?;
+                if verified != *bytes {
+                    return Err(
+                        "La version choisie a changé, revenez à la liste et actualisez".into(),
+                    );
+                }
+                let (staged, scene) = model::decode_revision(&dir, &verified)?;
+                let (mut next, staged, mode) = prepare(entry, dir, staged, scene)?;
+                if save {
+                    studio.write_version(world)?;
+                }
+                next.write_version(&staged)?;
+                next.status = format!("Version {number} restaurée dans une nouvelle copie");
+                return Ok(Some((next, staged, mode)));
+            }
             if save {
                 studio.write_version(world)?;
             }
-            let entry = &request.entry;
-            if request.create {
+            if matches!(request.source, Source::Template) {
                 entry.create(root, |dir| create_scene(dir, entry.template))?;
             }
-            let staged = load(root, entry)?;
-            return Ok(Some(staged));
+            return Ok(Some(load(root, entry)?));
+        }
+        if let Some(history) = &mut self.history {
+            let dir = history.entry.checked_dir(root)?;
+            match cmd {
+                Refresh => {
+                    history.items = versions::list(&dir)?;
+                    history.page = 0;
+                }
+                Page(d) => {
+                    history.page = history
+                        .page
+                        .saturating_add_signed(d as isize)
+                        .min(history.items.len().saturating_sub(1) / ROWS);
+                }
+                Restore(i) => {
+                    let revision = history.items.get(i).ok_or("Version introuvable")?.clone();
+                    let bytes = model::read_revision(&dir, &revision)?;
+                    model::decode_revision(&dir,&bytes)
+                        .map_err(|_|"Version illisible ou ressources incompatibles, essayez une autre version")?;
+                    let number = history.items.len() - i;
+                    self.request = Some(Request {
+                        entry: history.entry.clone(),
+                        source: Source::Recovery {
+                            revision,
+                            bytes,
+                            number,
+                        },
+                    });
+                }
+                _ => (),
+            }
+            return Ok(None);
         }
         match cmd {
             Browse | Refresh => {
@@ -149,7 +222,16 @@ impl Browser {
                 }
                 self.request = Some(Request {
                     entry,
-                    create: true,
+                    source: Source::Template,
+                });
+            }
+            Versions(i) => {
+                let entry = self.entries.get(i).ok_or("Actualisez les projets")?.clone();
+                let items = versions::list(&entry.checked_dir(root)?)?;
+                self.history = Some(History {
+                    entry,
+                    items,
+                    page: 0,
                 });
             }
             Open(i) => {
@@ -159,7 +241,7 @@ impl Browser {
                 }
                 self.request = Some(Request {
                     entry,
-                    create: false,
+                    source: Source::Latest,
                 });
             }
             _ => (),
@@ -183,7 +265,16 @@ fn create_scene(dir: &Path, template: usize) -> Result<String> {
 
 fn load(root: &Path, entry: &Entry) -> Result<(Studio, World, Demo)> {
     let dir = entry.checked_dir(root)?;
-    let (mut world, scene) = model::latest(&dir)?;
+    let (world, scene) = model::latest(&dir)?;
+    prepare(entry, dir, world, scene)
+}
+
+fn prepare(
+    entry: &Entry,
+    dir: PathBuf,
+    mut world: World,
+    scene: Scene,
+) -> Result<(Studio, World, Demo)> {
     let mut studio = Studio::install(&mut world, scene, dir)?;
     let demo = match entry.template {
         2 => Demo::Workshop,
@@ -298,18 +389,43 @@ pub(super) fn verify(app: &mut App, path: &str) -> Result<()> {
         browser: None,
     };
     pick(app, Browse)?;
-    let pixels = app.engine.renderer().gpu().read_rgba()?;
-    let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
-    for pixel in pixels.chunks_exact(4) {
-        ppm.extend_from_slice(&pixel[..3]);
-    }
-    std::fs::write(Path::new(path).with_extension("projects.ppm"), ppm)?;
+    let capture = |app: &App, extension: &str| -> Result<()> {
+        let pixels = app.engine.renderer().gpu().read_rgba()?;
+        let mut ppm = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+        for pixel in pixels.chunks_exact(4) {
+            ppm.extend_from_slice(&pixel[..3]);
+        }
+        std::fs::write(Path::new(path).with_extension(extension), ppm)?;
+        Ok(())
+    };
+    capture(app, "projects.ppm")?;
     pick(app, Open(0))?;
     pick(app, Commit(false))?;
     assert_eq!(app.studio.dir, temp.root().join("Allée/Scenes"));
     assert!(view(app)? == edited);
     println!(
         "Projects: cancel, two creations, save on switch, reload and identical viewport verified"
+    );
+    let dir = app.studio.dir.clone();
+    let corrupt = dir.join(versions::next_name(&dir, 0)?);
+    std::fs::write(&corrupt, b"incomplete")?;
+    pick(app, Browse)?;
+    pick(app, Versions(0))?;
+    capture(app, "versions.ppm")?;
+    pick(app, Restore(0))?;
+    assert!(!app.projects.browser.as_ref().unwrap().error.is_empty());
+    assert_eq!(versions::list(&dir)?.len(), 3);
+    pick(app, Restore(2))?;
+    pick(app, Commit(true))?;
+    assert!(app.projects.browser.is_none());
+    assert_eq!(versions::list(&dir)?.len(), 5);
+    assert_eq!(std::fs::read(corrupt)?, b"incomplete");
+    assert!(view(app)? == original);
+    click(app, Action::Load)?;
+    click(app, Action::Load)?;
+    assert!(view(app)? == original);
+    println!(
+        "Versions: corrupt V3 refused, live scene saved as V4, V1 restored as V5 with identical pixels after reload"
     );
     Ok(())
 }
@@ -318,6 +434,85 @@ pub(super) fn verify(app: &mut App, path: &str) -> Result<()> {
 mod tests {
     use super::*;
     use Command::*;
+
+    #[test]
+    fn pinned_revision_rejects_replacement_and_preserves_active_edits() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let entry = Entry::new("Cour", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (mut s, mut w, mut demo) = load(&root, &entry)?;
+        let first = versions::latest(&s.dir)?;
+        let original = model::read_revision(&s.dir, &first)?;
+        s.action(&mut w, Action::Step(0, 0, 1))?;
+        let edited = lighting::encode(&s, &w)?;
+        assert_ne!(original, edited);
+        let mut m = Manager {
+            root: Some(root),
+            browser: None,
+        };
+        for cmd in [Browse, Versions(0), Restore(0)] {
+            m.handle(cmd, &mut s, &mut w, &mut demo);
+        }
+        let source = std::fs::read_dir(&s.dir)?.next().unwrap()?.path();
+        std::fs::write(&source, &edited)?;
+        m.handle(Commit(true), &mut s, &mut w, &mut demo);
+        assert!(m.browser.as_ref().unwrap().error.contains("changé"));
+        assert_eq!(versions::list(&s.dir)?.len(), 1);
+        assert_eq!(lighting::encode(&s, &w)?, edited);
+        std::fs::write(source, original)?;
+        for cmd in [Back, Back, Back] {
+            m.handle(cmd, &mut s, &mut w, &mut demo);
+        }
+        assert!(m.browser.is_none());
+        s.action(&mut w, Action::Undo)?;
+        assert_ne!(lighting::encode(&s, &w)?, edited);
+        Ok(())
+    }
+
+    #[test]
+    fn history_paging_restores_the_selected_file_after_a_newer_save() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let entry = Entry::new("Test", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (mut s, mut w, mut demo) = load(&root, &entry)?;
+        let id = s.editor.selection.unwrap();
+        let first = *w.get::<Transform>(id).unwrap();
+        for _ in 0..ROWS {
+            s.action(&mut w, Action::Step(0, 0, 1))?;
+            s.write_version(&w)?;
+        }
+        let mut m = Manager {
+            root: Some(root),
+            browser: None,
+        };
+        for cmd in [Browse, Versions(0), Page(1), Page(1), Restore(ROWS)] {
+            m.handle(cmd, &mut s, &mut w, &mut demo);
+        }
+        assert_eq!(
+            m.browser.as_ref().unwrap().history.as_ref().unwrap().page,
+            1
+        );
+        s.write_version(&w)?;
+        let originals = versions::list(&s.dir)?
+            .iter()
+            .map(|v| Ok((v.clone(), model::read_revision(&s.dir, v)?)))
+            .collect::<Result<Vec<_>>>()?;
+        m.handle(Commit(false), &mut s, &mut w, &mut demo);
+        assert!(m.browser.is_none());
+        assert_eq!(versions::list(&s.dir)?.len(), ROWS + 3);
+        assert_eq!(
+            w.get::<Transform>(s.editor.selection.unwrap()),
+            Some(&first)
+        );
+        for (v, bytes) in originals {
+            assert_eq!(model::read_revision(&s.dir, &v)?, bytes);
+        }
+        let (fresh, scene) = model::latest(&s.dir)?;
+        assert_eq!(fresh.get::<Transform>(scene.roots[5]), Some(&first));
+        Ok(())
+    }
 
     #[test]
     fn all_templates_survive_a_fresh_catalog_and_reload() -> Result<()> {
