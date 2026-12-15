@@ -83,13 +83,14 @@ fn main() {
             .count();
         println!(
             "{partition:?}: grid {}×{}, {} walkable spans, {} regions, {} holes bridged, \
-             {} polygons ({terrace} on the terrace), {:.1} m² walkable",
+             {} polygons ({terrace} on the terrace), {} detail triangles, {:.1} m² walkable",
             report.grid_width,
             report.grid_depth,
             report.walkable_spans,
             report.regions,
             report.merged_holes,
             report.polygons,
+            report.detail_triangles,
             nav.total_area_xz()
         );
     }
