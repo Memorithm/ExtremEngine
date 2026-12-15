@@ -122,11 +122,13 @@ struct Maze {
 }
 
 fn neighbors(id: usize) -> [Option<usize>; 4] {
+    let col = id % SIDE;
+    let row = id / SIDE;
     [
-        (id % SIDE > 0).then(|| id - 1),
-        (id % SIDE < SIDE - 1).then(|| id + 1),
-        (id >= SIDE).then(|| id - SIDE),
-        (id < CELLS - SIDE).then(|| id + SIDE),
+        (col > 0).then(|| id - 1),
+        (col < SIDE - 1).then(|| id + 1),
+        (row > 0).then(|| id - SIDE),
+        (row < SIDE - 1).then(|| id + SIDE),
     ]
 }
 
