@@ -70,6 +70,14 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
                 "terrain":{"seed":10000,"relief":"marque"}
             }),
         ),
+        call(
+            9,
+            "world_create",
+            json!({
+                "name":"Ancien Tunnel","template":"conduites",
+                "souterrain":{"seed":73,"largeur":"etroit"}, "scenario":"exploration"
+            }),
+        ),
     ];
     let mut input = child.stdin.take().unwrap();
     for request in requests {
@@ -87,7 +95,7 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert_eq!(replies.len(), 8);
+    assert_eq!(replies.len(), 9);
     for (i, reply) in replies.iter().enumerate() {
         assert_eq!(reply["id"], (i + 1) as u64);
     }
@@ -97,7 +105,7 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
             .as_array()
             .unwrap()
             .len(),
-        4
+        9
     );
     assert_eq!(
         replies[3]["result"]["structuredContent"]["name"],
@@ -110,8 +118,12 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
         "Haut Vallon"
     );
     assert_eq!(replies[7]["error"]["code"], -32602);
+    assert_eq!(
+        replies[8]["result"]["structuredContent"]["name"],
+        "Ancien Tunnel"
+    );
     let projects = scratch.0.join("ExtremStudio").join("Projets");
-    assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 3);
     let project = projects.join("La Passe");
     assert!(
         std::fs::read_to_string(project.join("project.extrem"))

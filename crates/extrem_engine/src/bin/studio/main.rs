@@ -3,6 +3,7 @@ mod assets;
 mod camera;
 mod depth;
 mod forecast;
+mod landforms;
 mod lens;
 mod lighting;
 mod negative;
@@ -14,6 +15,8 @@ mod olive;
 mod starter;
 mod terrain;
 mod ui;
+mod underground;
+mod vegetation;
 mod workbench;
 mod world_mcp;
 use camera::Orbit;
@@ -347,7 +350,8 @@ impl Studio {
                     BodyRole::Floating => BodyRole::Hearth,
                     BodyRole::Hearth => BodyRole::Start,
                     BodyRole::Start => BodyRole::Goal,
-                    BodyRole::Goal => BodyRole::Fixed,
+                    BodyRole::Goal => BodyRole::Decoration,
+                    BodyRole::Decoration => BodyRole::Fixed,
                 };
                 self.editor
                     .apply(w, EditorCommand::SetBodyRole { entity, value })?;
