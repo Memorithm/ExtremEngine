@@ -270,7 +270,7 @@ impl Ui {
             let r = [x, y + 40.0, width - 8.0, 63.0];
             self.rect(
                 r,
-                if app.pending == Some(i) {
+                if app.pending == Some(pointer::Mode::Asset(i)) {
                     ACTIVE
                 } else if contains(r, self.mouse) {
                     0x374662
@@ -409,7 +409,7 @@ impl Ui {
         let (w, h) = (size.x, size.y);
         let right = w - 238.0;
         if app.pending.is_some() {
-            if let Some(t) = app.placement(mouse, size) {
+            if let Some(t) = app.placement(world, mouse, size) {
                 self.gizmo(&app.orbit, t, size);
                 self.hits.clear();
             }
@@ -714,6 +714,25 @@ impl Ui {
             Action::Flight,
             app.orbit.fly,
         );
+        self.button(
+            [251.0, 115.0, 126.0, 29.0],
+            "Déplacer au sol",
+            Action::MovePointer,
+            app.pending == Some(pointer::Mode::Move),
+        );
+        let brush_on = matches!(app.pending, Some(pointer::Mode::Paint(_)));
+        if app.editor.selection.is_some() || brush_on {
+            self.button(
+                [384.0, 115.0, 151.0, 29.0],
+                if brush_on {
+                    "Peinture active"
+                } else {
+                    "Peindre l'aspect"
+                },
+                Action::PaintPointer,
+                brush_on,
+            );
+        }
         let mode = if app.orbit.fly { "Vol libre" } else { "Orbite" };
         self.text(
             w - 427.0,
@@ -743,6 +762,7 @@ fn w_role(world: &World, id: Entity) -> &'static str {
         BodyRole::Hearth => "Foyer   >",
         BodyRole::Start => "Départ   >",
         BodyRole::Goal => "Arrivée   >",
+        BodyRole::Decoration => "Décor   >",
     }
 }
 

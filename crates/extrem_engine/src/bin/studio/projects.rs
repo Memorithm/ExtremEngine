@@ -17,6 +17,8 @@ pub(super) enum Command {
     Pick(usize),
     TerrainSeed(i32),
     TerrainRelief,
+    UndergroundWidth,
+    Scenario,
     Create,
     Open(usize),
     Versions(usize),
@@ -31,7 +33,7 @@ pub(super) struct History {
 }
 
 pub(super) enum Source {
-    Template(Option<terrain::Settings>),
+    Template(starter::Options),
     Latest,
     Recovery {
         revision: Revision,
@@ -52,6 +54,8 @@ pub(super) struct Browser {
     pub name: String,
     pub template: usize,
     pub terrain: terrain::Settings,
+    pub underground: underground::Width,
+    pub scenario: starter::Scenario,
     pub request: Option<Request>,
     pub history: Option<History>,
     pub error: String,
@@ -223,8 +227,16 @@ impl Browser {
                     .min(self.entries.len().saturating_sub(1) / ROWS);
             }
             Pick(i) if i < TEMPLATES.len() => self.template = i,
-            TerrainSeed(step) if self.template == terrain::TEMPLATE => self.terrain.step(step),
-            TerrainRelief if self.template == terrain::TEMPLATE => self.terrain.toggle_relief(),
+            TerrainSeed(step)
+                if starter::landscape(self.template) || underground::preset(self.template) =>
+            {
+                self.terrain.step(step)
+            }
+            TerrainRelief if starter::landscape(self.template) => self.terrain.toggle_relief(),
+            UndergroundWidth if underground::preset(self.template) => {
+                self.underground = self.underground.next()
+            }
+            Scenario if self.template >= 4 => self.scenario = self.scenario.next(),
             Create => {
                 let entry = Entry::new(&self.name, self.template)?;
                 if root.join(&entry.name).try_exists()? {
@@ -232,9 +244,16 @@ impl Browser {
                 }
                 self.request = Some(Request {
                     entry,
-                    source: Source::Template(
-                        (self.template == terrain::TEMPLATE).then_some(self.terrain),
-                    ),
+                    source: Source::Template(starter::Options {
+                        terrain: starter::landscape(self.template).then_some(self.terrain),
+                        souterrain: underground::preset(self.template).then_some(
+                            underground::Settings {
+                                seed: self.terrain.seed,
+                                largeur: self.underground,
+                            },
+                        ),
+                        scenario: self.scenario,
+                    }),
                 });
             }
             Versions(i) => {
@@ -264,14 +283,14 @@ impl Browser {
 
 #[cfg(test)]
 fn create_scene(dir: &Path, template: usize) -> Result<String> {
-    create_scene_with(dir, template, &[], None)
+    create_scene_with(dir, template, &[], starter::Options::default())
 }
 
 fn create_scene_with(
     dir: &Path,
     template: usize,
     objects: &[starter::Object],
-    settings: Option<terrain::Settings>,
+    settings: starter::Options,
 ) -> Result<String> {
     let mut world = World::new();
     let scene = match template {
@@ -308,10 +327,7 @@ fn prepare(
     studio.status = if entry.template >= 4 {
         studio.orbit.center = Vec3::new(0., 0.7, 0.);
         studio.orbit.zoom = 0.52;
-        format!(
-            "{}   /   F5 tester le parcours   /   Ctrl+S enregistrer",
-            entry.name
-        )
+        format!("{}   /   F5 jouer   /   Ctrl+S enregistrer", entry.name)
     } else {
         format!("Projet ouvert   /   {}", entry.name)
     };
@@ -495,7 +511,7 @@ pub(super) fn serve_worlds() -> std::io::Result<()> {
 fn publish_starter(root: &Path, plan: &starter::Plan) -> Result<Entry> {
     let entry = Entry::new(&plan.name, plan.template()?)?;
     entry.create(root, |dir| {
-        create_scene_with(dir, entry.template, &plan.objects, plan.terrain)
+        create_scene_with(dir, entry.template, &plan.objects, plan.options())
     })?;
     Ok(entry)
 }
@@ -664,7 +680,10 @@ mod starter_roundtrip {
     fn published_worlds_reopen_and_win_in_a_separate_session() -> Result<()> {
         let temp = Scratch::new()?;
         let root = temp.root();
-        for (template, title, _) in starter::PRESETS {
+        for (template, title, _) in starter::PRESETS
+            .into_iter()
+            .filter(|(_, _, i)| !underground::preset(*i))
+        {
             let plan = serde_json::from_value(serde_json::json!({
                 "name": title,
                 "template": template,
@@ -784,6 +803,100 @@ mod starter_roundtrip {
             lighting::encode(&studio, &world)?,
             lighting::encode(&other, &other_world)?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn traversable_underground_routes_and_open_scenario() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        for (template, index, width, largeur) in [
+            (
+                "labyrinthe",
+                underground::MAZE,
+                underground::Width::Moyen,
+                "moyen",
+            ),
+            (
+                "grotte",
+                underground::CAVE,
+                underground::Width::Large,
+                "large",
+            ),
+            (
+                "conduites",
+                underground::PIPE,
+                underground::Width::Etroit,
+                "etroit",
+            ),
+        ] {
+            let plan = serde_json::from_value(serde_json::json!({
+                "name": template, "template": template, "souterrain": {"seed":42, "largeur":largeur}
+            }))?;
+            let entry = publish_starter(&root, &plan)?;
+            let (studio, original, _) = load(&root, &entry)?;
+            let (mut run, mut world) = play::Session::start(&studio, &original)?;
+            assert!(run.has_goal() && !run.goal_reached);
+            let path = underground::waypoints(index, 42, width);
+            for edge in path.windows(2) {
+                let [ax, az] = edge[0];
+                let [bx, bz] = edge[1];
+                let axis = Vec3::new(bx - ax, 0., bz - az).normalized();
+                let key = if bx > ax {
+                    KeyCode::ArrowRight
+                } else if bx < ax {
+                    KeyCode::ArrowLeft
+                } else if bz > az {
+                    KeyCode::ArrowDown
+                } else {
+                    KeyCode::ArrowUp
+                };
+                let target = Vec3::new(bx, 0., bz);
+                let mut input = Input::default();
+                input.keys.press(key);
+                for _ in 0..340 {
+                    let p = run.test_position(&world);
+                    if (target - p).dot(axis) < 0.14 {
+                        break;
+                    }
+                    run.update(&mut world, &input, 1. / 30., false);
+                }
+                let p = run.test_position(&world);
+                assert!(
+                    (target - p).dot(axis) < 0.14,
+                    "{template} blocked at {p:?} toward {target:?}"
+                );
+                assert!(
+                    run.height < 0.01,
+                    "{template} spawned or rose onto its roof"
+                );
+            }
+            assert!(run.goal_reached, "{template} goal must be reachable");
+        }
+        let plan = serde_json::from_value(serde_json::json!({
+            "name":"Promenade","template":"riviere","scenario":"exploration",
+            "objects":[{"kind":"feuillu","x":10,"z":2}]
+        }))?;
+        let entry = publish_starter(&root, &plan)?;
+        let (studio, original, _) = load(&root, &entry)?;
+        assert!(
+            original
+                .iter::<BodyRole>()
+                .any(|(_, role)| *role == BodyRole::Decoration)
+        );
+        let (run, world) = play::Session::start(&studio, &original)?;
+        assert!(!run.has_goal() && !run.goal_reached);
+        for (id, name) in original
+            .iter::<Name>()
+            .filter(|(_, name)| name.0 == "Eau Courant")
+        {
+            let source = original.get::<Transform>(id).ok_or("eau sans position")?;
+            assert!(
+                world.iter::<Transform>().any(|(copy, t)| t == source
+                    && world.get::<extrem_engine::BoxCollider>(copy).is_none()),
+                "{name:?}"
+            );
+        }
         Ok(())
     }
 

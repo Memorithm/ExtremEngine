@@ -108,6 +108,7 @@ fn map_winit_key(key: WinitKeyCode) -> KeyCode {
         WinitKeyCode::KeyS => KeyCode::S,
         WinitKeyCode::ShiftLeft | WinitKeyCode::ShiftRight => KeyCode::Shift,
         WinitKeyCode::Space => KeyCode::Space,
+        WinitKeyCode::KeyV => KeyCode::V,
         WinitKeyCode::KeyW => KeyCode::W,
         _ => KeyCode::Unknown(key as u32),
     }
