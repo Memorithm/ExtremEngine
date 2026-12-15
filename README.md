@@ -14,6 +14,10 @@ Le bouton **Projets** ouvre le [gestionnaire de projets](docs/projets.md). Nomme
 
 Dans **Atelier**, appuyez sur **F5** puis **E** pour rejouer la chute vue au ras de l’eau. Appuyez de nouveau sur **E** pour revenir. Pour la [photographie à ouverture finie et le développement hors ligne](docs/STUDIO_SIMULATION.md#prise-de-vue), Studio peut aussi figer le pas 125 et produire un négatif numérique de la scène.
 
+### Examiner le mouvement du pilote
+
+Lancez une partie avec **F5**. Dans le panneau **Pilote**, cliquez sur **Squelette** pour superposer les 16 articulations à la combinaison. Avancez avec les flèches, maintenez **Maj** pour courir et sautez avec **Espace**. **P** puis **Pas suivant** permettent de décomposer la réception. Dans **Lagon**, rejoignez le bassin pour observer la nage. [Animation, appuis et limites](docs/ANIMATION.md).
+
 ### Essayer les matériaux dans l’atelier
 
 ```sh
@@ -131,7 +135,7 @@ Pour Windows x64, télécharger l’archive `relay-windows-x64-debug` dans les a
 - `extrem_gpu` : contexte et surface `wgpu`, rendu natif de maillages indexés opaques avec profondeur, normales, éclairage directionnel Lambert, Blinn-Phong ou PBR avec ombres optionnelles, géométrie partagée et lecture hors écran. Le presenter de triangle reste un outil de validation distinct.
 - `extrem_render` : contrat de backend, renderer nul/CPU, render graph itératif avec plans immuables partagés, réemploi des noms de passes et suppression de dépendances pour réparation.
 - `extrem_web` : détection des capacités, acquisition asynchrone du canvas WebGPU et gestion du cycle de vie dans le navigateur.
-- `extrem_animation` : squelette, clips validés, sampling, nlerp/slerp, blending de poses, palette LBS et contrats transactionnels EEFP/VPAE expérimentaux.
+- `extrem_animation` : squelette, clips, couches par articulation, cinématique inverse, locomotion bipède, déformation pondérée sur CPU et contrats transactionnels EEFP/VPAE expérimentaux.
 - `extrem_physics` : **solveur de référence minimal** (gravité, sol, amortissement et contacts AABB sans parent), avec validation des données. Ce n'est pas encore un solveur rigid-body général.
 - `extrem_science` : Euler/RK4 avec validation numérique et workspace RK4 réutilisable.
 - `extrem_audio` : contrat de commandes/backend audio et backend nul; sortie audio de production encore à implémenter.

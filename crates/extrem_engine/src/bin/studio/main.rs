@@ -39,6 +39,7 @@ enum Action {
     Pause,
     Stop,
     NextFrame,
+    Skeleton,
     SavePoint,
     RestorePoint,
     Again,
@@ -685,7 +686,7 @@ impl App {
                 *world.get_mut::<Transform>(d.id).unwrap() = d.start;
             }
             if let Some(session) = &self.session {
-                self.ui.simulation(session, size, p, &self.point)
+                self.ui.simulation(session, world, size, p, &self.point)
             } else {
                 self.ui.edit(&self.studio, world, size, p, &self.projects);
             }
@@ -784,7 +785,7 @@ impl App {
             }
             let weather = run.weather(world);
             let contacts = run.contacts(world);
-            self.ui.simulation(run, size, p, &self.point);
+            self.ui.simulation(run, world, size, p, &self.point);
             let gpu = self.engine.renderer_mut().gpu_mut();
             gpu.resize(width, height)?;
             gpu.set_landscape(run.bounce, run.sway);
@@ -1038,6 +1039,21 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
             })
             .count()
     };
+    // Rig inspection is a display-only operation, even at a paused checkpoint.
+    click(app, 170., 108., Action::Skeleton)?;
+    let bones = get(app)?;
+    assert!(changed(&frozen, &bones) > 200);
+    assert_eq!(app.session.as_ref().unwrap().tick, 240);
+    let mut rig_frame = format!("P6\n{WIDTH} {HEIGHT}\n255\n").into_bytes();
+    for pixel in bones.chunks_exact(4) {
+        rig_frame.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::write(
+        std::path::Path::new(path).with_extension("skeleton.ppm"),
+        rig_frame,
+    )?;
+    click(app, 170., 108., Action::Skeleton)?;
+    assert_eq!(changed(&frozen, &get(app)?), 0);
     for (x, y, index, label) in [
         (104., 609., 13, "rain film"),
         (80., 520., 11, "diffuse bounce"),

@@ -3,6 +3,11 @@ use extrem_math::{Mat4, Quat, Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+pub mod biped;
+pub mod ik;
+pub mod layers;
+pub mod skin;
+
 const QUATERNION_NORM_TOLERANCE: f32 = 1.0e-3;
 
 /// Stable identifier for a joint within a skeleton hierarchy.
@@ -227,11 +232,28 @@ impl AnimationClip {
         rotation_tracks: Vec<Track<Quat>>,
         scale_tracks: Vec<Track<Vec3>>,
     ) -> Result<Self, AnimationError> {
+        let clip = Self {
+            name: name.into(),
+            duration,
+            translation_tracks,
+            rotation_tracks,
+            scale_tracks,
+        };
+        clip.validate_data()?;
+        Ok(clip)
+    }
+
+    fn validate_data(&self) -> Result<(), AnimationError> {
+        let duration = self.duration;
         if !duration.is_finite() || duration < 0.0 {
             return Err(AnimationError::InvalidDuration);
         }
 
-        for track in translation_tracks.iter().chain(scale_tracks.iter()) {
+        for track in self
+            .translation_tracks
+            .iter()
+            .chain(self.scale_tracks.iter())
+        {
             track.validate_times(duration)?;
             if track
                 .keyframes
@@ -241,7 +263,7 @@ impl AnimationClip {
                 return Err(AnimationError::NonFiniteValue);
             }
         }
-        for track in &rotation_tracks {
+        for track in &self.rotation_tracks {
             track.validate_times(duration)?;
             if track
                 .keyframes
@@ -252,17 +274,14 @@ impl AnimationClip {
             }
         }
 
-        Ok(Self {
-            name: name.into(),
-            duration,
-            translation_tracks,
-            rotation_tracks,
-            scale_tracks,
-        })
+        Ok(())
     }
 
     /// Validates all track targets against a concrete skeleton before sampling.
     pub fn validate_for_skeleton(&self, skeleton: &Skeleton) -> Result<(), AnimationError> {
+        // Tracks are public and clips can also be deserialized.
+        self.validate_data()?;
+        skeleton.validate()?;
         for joint in self
             .translation_tracks
             .iter()
@@ -326,6 +345,7 @@ impl ModelPose {
         skeleton: &Skeleton,
     ) -> Result<Self, AnimationError> {
         local_pose.validate_for_skeleton(skeleton)?;
+        skeleton.validate()?;
         let mut model_transforms = Vec::with_capacity(skeleton.len());
         for (index, joint) in skeleton.joints().iter().enumerate() {
             let local = local_pose.transforms[index];
@@ -333,6 +353,9 @@ impl ModelPose {
                 Some(parent) => Transform::combine(model_transforms[parent.0], local),
                 None => local,
             };
+            if !model.is_valid() {
+                return Err(AnimationError::InvalidTransform);
+            }
             model_transforms.push(model);
         }
         Ok(Self {
@@ -347,16 +370,21 @@ impl ModelPose {
                 skeleton_len: skeleton.len(),
             });
         }
-        Ok(self
-            .transforms
+        skeleton.validate()?;
+        self.transforms
             .iter()
             .zip(skeleton.joints())
-            .map(|(model_transform, joint)| {
-                model_transform
-                    .to_mat4()
-                    .multiply(joint.inverse_bind_matrix)
+            .map(|(model, joint)| {
+                if !model.is_valid() {
+                    return Err(AnimationError::InvalidTransform);
+                }
+                let matrix = model.to_mat4().multiply(joint.inverse_bind_matrix);
+                if matrix.data.iter().any(|v| !v.is_finite()) {
+                    return Err(AnimationError::NonFiniteValue);
+                }
+                Ok(matrix)
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -377,59 +405,27 @@ pub fn clamp_or_loop_time(time: f32, duration: f32, looping: bool) -> Result<f32
     }
 }
 
-fn sample_vec3_track(track: &Track<Vec3>, time: f32, default: Vec3) -> Vec3 {
-    let Some(first) = track.keyframes.first() else {
+// Use the last key at or before time, including on an interior Step key.
+fn sample_track<T: Copy>(
+    track: &Track<T>,
+    time: f32,
+    default: T,
+    interpolate: impl FnOnce(T, T, f32) -> T,
+) -> T {
+    let keys = &track.keyframes;
+    let Some(first) = keys.first() else {
         return default;
     };
-    if track.keyframes.len() == 1 || time <= first.time {
+    let i = keys.partition_point(|k| k.time <= time);
+    if i == 0 {
         return first.value;
     }
-    let last = track
-        .keyframes
-        .last()
-        .expect("non-empty track established above");
-    if time >= last.time {
-        return last.value;
+    let a = &keys[i - 1];
+    if i == keys.len() || a.time == time || track.interpolation == InterpolationMode::Step {
+        return a.value;
     }
-    for window in track.keyframes.windows(2) {
-        if time >= window[0].time && time <= window[1].time {
-            let factor = (time - window[0].time) / (window[1].time - window[0].time);
-            return match track.interpolation {
-                InterpolationMode::Step => window[0].value,
-                InterpolationMode::Linear | InterpolationMode::Slerp => {
-                    window[0].value.lerp(window[1].value, factor)
-                }
-            };
-        }
-    }
-    last.value
-}
-
-fn sample_quat_track(track: &Track<Quat>, time: f32, default: Quat) -> Quat {
-    let Some(first) = track.keyframes.first() else {
-        return default;
-    };
-    if track.keyframes.len() == 1 || time <= first.time {
-        return first.value;
-    }
-    let last = track
-        .keyframes
-        .last()
-        .expect("non-empty track established above");
-    if time >= last.time {
-        return last.value;
-    }
-    for window in track.keyframes.windows(2) {
-        if time >= window[0].time && time <= window[1].time {
-            let factor = (time - window[0].time) / (window[1].time - window[0].time);
-            return match track.interpolation {
-                InterpolationMode::Step => window[0].value,
-                InterpolationMode::Linear => window[0].value.nlerp(window[1].value, factor),
-                InterpolationMode::Slerp => window[0].value.slerp(window[1].value, factor),
-            };
-        }
-    }
-    last.value
+    let b = &keys[i];
+    interpolate(a.value, b.value, (time - a.time) / (b.time - a.time))
 }
 
 /// Samples a validated clip. Invalid time or joint references fail rather than being ignored.
@@ -446,18 +442,29 @@ pub fn sample_clip(
     for track in &clip.translation_tracks {
         let index = track.joint.0;
         let default_value = pose.transforms[index].translation;
-        pose.transforms[index].translation = sample_vec3_track(track, sample_time, default_value);
+        pose.transforms[index].translation =
+            sample_track(track, sample_time, default_value, Vec3::lerp);
     }
     for track in &clip.rotation_tracks {
         let index = track.joint.0;
         let default_value = pose.transforms[index].rotation;
-        pose.transforms[index].rotation = sample_quat_track(track, sample_time, default_value);
+        pose.transforms[index].rotation = sample_track(
+            track,
+            sample_time,
+            default_value,
+            if track.interpolation == InterpolationMode::Slerp {
+                Quat::slerp
+            } else {
+                Quat::nlerp
+            },
+        );
     }
     for track in &clip.scale_tracks {
         let index = track.joint.0;
         let default_value = pose.transforms[index].scale;
-        pose.transforms[index].scale = sample_vec3_track(track, sample_time, default_value);
+        pose.transforms[index].scale = sample_track(track, sample_time, default_value, Vec3::lerp);
     }
+    pose.validate_for_skeleton(skeleton)?;
     Ok(pose)
 }
 

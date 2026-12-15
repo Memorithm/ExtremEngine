@@ -518,6 +518,7 @@ name = "extrem_engine"
 version = "0.1.0"
 dependencies = [
  "elastic",
+ "extrem_animation",
  "extrem_app",
  "extrem_assets",
  "extrem_audio",
