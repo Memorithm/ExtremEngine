@@ -5,6 +5,9 @@ mod depth;
 mod forecast;
 mod lens;
 mod lighting;
+mod material_bake;
+mod material_editor;
+mod material_lab;
 mod negative;
 mod play;
 mod projects;
@@ -37,6 +40,7 @@ fn visible(w: &World, id: Entity) -> bool {
 enum Action {
     Idle,
     Workbench(workbench::Command),
+    Material(material_editor::Command),
     Projects(projects::Command),
     Inspector(bool),
     CycleRole,
@@ -639,6 +643,7 @@ struct App {
     studio: Studio,
     ui: ui::Ui,
     workbench: workbench::Workbench,
+    materials: Option<material_editor::Editor>,
     extent: (u32, u32),
     cursor: (f32, f32),
     last_frame: std::time::Instant,
@@ -672,6 +677,7 @@ impl App {
             projects: projects::Manager::default(),
             ui: ui::Ui::new(),
             workbench: workbench::Workbench::default(),
+            materials: None,
             extent: (0, 0),
             cursor: (0.0, 0.0),
             last_frame: std::time::Instant::now(),
@@ -698,6 +704,7 @@ impl App {
     fn advance(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
         let moving = self.projects.browser.is_none()
             && self.workbench.panel == workbench::Panel::Closed
+            && self.materials.is_none()
             && self.session.is_none()
             && self.studio.orbit.fly
             && self.studio.drag.is_none()
@@ -765,6 +772,9 @@ impl App {
                 if self.projects.browser.is_none() {
                     self.ui.workbench(&self.studio, size, self.workbench.panel);
                 }
+                if let Some(editor) = &self.materials {
+                    self.ui.material_editor(editor, size, p);
+                }
             }
         }
         let hit = self.ui.hit(p);
@@ -773,7 +783,29 @@ impl App {
         let mut click = hit.filter(|_| input.mouse_buttons.just_pressed(MouseButton::Left));
         let browsing = self.projects.browser.is_some();
         let mut overlay_input = false;
-        if !browsing && self.session.is_none() && self.studio.drag.is_none() {
+        if let Some(editor) = &mut self.materials {
+            use material_editor::Command;
+            overlay_input = true;
+            if input.keys.just_pressed(KeyCode::Escape)
+                || click == Some(Action::Material(Command::Close))
+            {
+                self.materials = None;
+            } else if let Some(Action::Material(command)) = click {
+                let allowed = if matches!(command, Command::Save | Command::Restore) {
+                    if self.studio.project.is_none() {
+                        Err("Ouvrez d’abord un projet nommé".into())
+                    } else {
+                        self.studio.check_access(Action::Save)
+                    }
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = allowed.and_then(|_| editor.handle(command, &self.studio.dir)) {
+                    editor.status = format!("Refus : {error}");
+                }
+            }
+            click = None;
+        } else if !browsing && self.session.is_none() && self.studio.drag.is_none() {
             let routed = self.workbench.route(
                 click,
                 input.keys.just_pressed(KeyCode::Escape),
@@ -788,6 +820,14 @@ impl App {
             if let Some(err) = routed.error {
                 self.studio.status = format!("Préférences indisponibles   /   {err}");
             }
+        }
+        if click == Some(Action::Material(material_editor::Command::Open))
+            && !browsing
+            && self.session.is_none()
+        {
+            self.materials = Some(material_editor::Editor::new()?);
+            click = None;
+            overlay_input = true;
         }
         let launch = self.session.is_none()
             && self.studio.drag.is_none()
@@ -958,6 +998,9 @@ impl App {
         self.ui.edit(&self.studio, world, size, p, &self.projects);
         if self.projects.browser.is_none() {
             self.ui.workbench(&self.studio, size, self.workbench.panel);
+        }
+        if let Some(editor) = &self.materials {
+            self.ui.material_editor(editor, size, p);
         }
         let gpu = self.engine.renderer_mut().gpu_mut();
         gpu.set_landscape(true, false);
@@ -1615,6 +1658,24 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let demo = match mode.as_deref() {
+        Some("--materiau") => {
+            let input = args
+                .next()
+                .ok_or("Usage : studio --materiau GRAPHE.json NOUVEAU_DOSSIER")?;
+            let output = args.next().ok_or("Dossier d’export manquant")?;
+            if args.next().is_some() {
+                return Err("Options d’export non reconnues".into());
+            }
+            material_bake::export(std::path::Path::new(&input), std::path::Path::new(&output))?;
+            return Ok(());
+        }
+        Some("--materiau-exemple") => {
+            if args.next().is_some() {
+                return Err("Options d’exemple non reconnues".into());
+            }
+            println!("{}", material_bake::example_json()?);
+            return Ok(());
+        }
         Some("--mcp") => {
             if args.next().is_some() {
                 return Err("Options MCP non reconnues".into());
