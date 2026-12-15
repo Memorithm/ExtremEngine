@@ -17,6 +17,7 @@ See [render output selection](RENDER_OUTPUTS.md) for depth readback and display 
 - `extrem_gpu`: WGPU context, presentable surface management and a validation-triangle presenter.
 - `extrem_render`: backend-neutral render commands, null/CPU backends and persistent render graph.
 - `extrem_animation`: validated skeleton/clip/pose primitives, CPU LBS palette generation and EEFP/VPAE research interfaces.
+- `extrem_voxel`: editable voxel terrain (chunked storage, deterministic generators, blocky and smooth meshers, editing, ray queries, fail-closed block persistence, viewer-driven streaming); see [VOXEL.md](VOXEL.md).
 - `extrem_physics`: deliberately minimal gravity/ground/box reference simulation with numeric validation; not a general rigid-body solver.
 - `extrem_science`: validated Euler/RK4 ODE helpers and reusable integration workspace.
 - `extrem_audio`: audio command/backend contract plus null backend; production output is deferred.

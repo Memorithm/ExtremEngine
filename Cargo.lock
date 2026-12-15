@@ -596,6 +596,13 @@ name = "extrem_science"
 version = "0.1.0"
 
 [[package]]
+name = "extrem_voxel"
+version = "0.1.0"
+dependencies = [
+ "extrem_math",
+]
+
+[[package]]
 name = "extrem_web"
 version = "0.1.0"
 dependencies = [
