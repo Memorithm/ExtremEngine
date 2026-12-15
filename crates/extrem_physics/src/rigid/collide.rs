@@ -590,9 +590,7 @@ fn manifold_between_faces(
     if face_a.len() >= face_b.len() {
         // Clip B's face by A's; measure along the normal from B to A's surface.
         for p in clip_against(face_b, face_a, normal) {
-            if let Some(t) = offset_to_face(p, face_a, normal)
-                && t >= -margin
-            {
+            if let Some(t) = offset_to_face(p, face_a, normal).filter(|&t| t >= -margin) {
                 points.push(ContactPoint {
                     position_a: p + normal * t,
                     position_b: p,
@@ -602,9 +600,7 @@ fn manifold_between_faces(
         }
     } else {
         for p in clip_against(face_a, face_b, normal) {
-            if let Some(s) = offset_to_face(p, face_b, normal)
-                && -s >= -margin
-            {
+            if let Some(s) = offset_to_face(p, face_b, normal).filter(|&s| -s >= -margin) {
                 points.push(ContactPoint {
                     position_a: p,
                     position_b: p + normal * s,

@@ -143,6 +143,7 @@ Pour Windows x64, télécharger l’archive `relay-windows-x64-debug` dans les a
 - `extrem_web` : détection des capacités, acquisition asynchrone du canvas WebGPU et gestion du cycle de vie dans le navigateur.
 - `extrem_animation` : squelette, clips, couches par articulation, cinématique inverse, locomotion bipède, déformation pondérée sur CPU et contrats transactionnels EEFP/VPAE expérimentaux.
 - `extrem_physics` : pas ECS de référence minimal (gravité, sol, contacts AABB) et module `rigid` de corps rigides déterministe : formes convexes, phases large et étroite, solveur de contacts avec frottement et restitution, sommeil par îlots, lancer de rayon (voir `docs/CORPS_RIGIDES.md`).
+- `extrem_nav` : maillage de navigation des personnages à partir des triangles du niveau (voxelisation, filtres de pente, marche et hauteur libre, rayon, régions, contours et polygones convexes adjacents). Voir [la navigation](docs/NAVIGATION.md).
 - `extrem_science` : Euler/RK4 avec validation numérique et workspace RK4 réutilisable.
 - `extrem_audio` : contrat de commandes/backend audio et backend nul; sortie audio de production encore à implémenter.
 - `extrem_engine` : façade haut niveau, propagation et extraction réutilisables, sélection de caméra avant calcul, préparation partagée du render graph et frame fallible avant tout effet de simulation/rendu en cas de graphe invalide. Le backend `WgpuMeshRenderer` rend les composants `MeshInstance` et sélectionne un `DirectionalLight` actif ; le backend historique `WgpuRenderer` reste limité au triangle de validation.

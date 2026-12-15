@@ -52,7 +52,7 @@ pub struct Image {
 }
 
 impl Image {
-    fn load(dir: &Path, use_detail: bool) -> Result<Self> {
+    pub(super) fn load(dir: &Path, use_detail: bool) -> Result<Self> {
         let mut img = Self::read(dir, "Albedo.bmp")?;
         if use_detail {
             let path = dir.with_file_name("Assets").join("Relief.bmp");

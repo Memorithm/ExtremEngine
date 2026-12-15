@@ -582,7 +582,7 @@ impl Shape {
                 }
                 for cap in [Vec3::new(0.0, hh, 0.0), Vec3::new(0.0, -hh, 0.0)] {
                     if let Some(t) = ray_sphere(origin, dir, cap, r)
-                        && best.is_none_or(|(bt, _)| t < bt)
+                        .filter(|&t| best.is_none_or(|(bt, _)| t < bt))
                     {
                         best = Some((t, (origin + dir * t - cap).normalized()));
                     }

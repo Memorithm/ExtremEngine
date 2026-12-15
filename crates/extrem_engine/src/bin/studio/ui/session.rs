@@ -225,6 +225,17 @@ impl Ui {
         self.rect([w - 135., 25., 10., 10.], 0xff8a91);
         self.text(w - 116., 20., "Stop   Échap", 0xffc3bc);
         self.hits.push((stop, Action::Stop));
+        self.button(
+            [mid - 122., 73., 244., 34.],
+            &format!("Vue [V] : {}", s.camera_label()),
+            Action::View,
+            s.eye_view(),
+        );
+        if s.eye_view() {
+            let center = h * 0.5;
+            self.rect([mid - 6., center - 1., 12., 2.], INK);
+            self.rect([mid - 1., center - 6., 2., 12.], INK);
+        }
         if s.panel {
             let area = [20., 83., 216., 185.];
             self.glass(area);

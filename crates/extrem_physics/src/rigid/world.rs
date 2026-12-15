@@ -319,8 +319,9 @@ impl RigidWorld {
 
     /// Wakes a sleeping body.
     pub fn activate(&mut self, id: BodyId) {
-        if let Some(body) = self.body_mut(id)
-            && body.motion_type != MotionType::Static
+        if let Some(body) = self
+            .body_mut(id)
+            .filter(|b| b.motion_type != MotionType::Static)
         {
             body.sleeping = false;
             body.sleep_timer = 0.0;
@@ -497,8 +498,10 @@ impl RigidWorld {
             let rt = rot.transpose();
             let local_origin = rt.mul_vec(origin - body.position);
             let local_dir = rt.mul_vec(ray);
-            if let Some((t, n)) = body.shape.cast_ray(local_origin, local_dir)
-                && t < limit
+            if let Some((t, n)) = body
+                .shape
+                .cast_ray(local_origin, local_dir)
+                .filter(|&(t, _)| t < limit)
             {
                 best = Some(RayHit {
                     body: body.id,
@@ -589,9 +592,7 @@ impl RigidWorld {
 
         // Integrate positions of moving bodies.
         for (slot, sb) in self.slots.iter().zip(solver_bodies.iter_mut()) {
-            if let Some(b) = &slot.body
-                && b.is_active()
-            {
+            if slot.body.as_ref().is_some_and(|b| b.is_active()) {
                 sb.com += sb.v * dt;
                 sb.rotation = integrate_rotation(sb.rotation, sb.w, dt);
             }
@@ -604,9 +605,7 @@ impl RigidWorld {
 
         // Write back.
         for (slot, sb) in self.slots.iter_mut().zip(solver_bodies.iter()) {
-            if let Some(b) = slot.body.as_mut()
-                && b.is_active()
-            {
+            if let Some(b) = slot.body.as_mut().filter(|b| b.is_active()) {
                 b.linear_velocity = sb.v;
                 b.angular_velocity = sb.w;
                 b.rotation = sb.rotation.normalized();
@@ -882,8 +881,8 @@ impl RigidWorld {
         }
         // An island may sleep only if every member may.
         let mut can_sleep = vec![true; n];
-        for i in 0..n {
-            let Some(b) = &self.slots[i].body else {
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(b) = &slot.body else {
                 continue;
             };
             if !b.is_dynamic() || b.sleeping {
@@ -894,9 +893,9 @@ impl RigidWorld {
                 can_sleep[r] = false;
             }
         }
-        for i in 0..n {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
             let r = find(&mut parent, i);
-            let Some(b) = self.slots[i].body.as_mut() else {
+            let Some(b) = slot.body.as_mut() else {
                 continue;
             };
             if b.is_dynamic() && !b.sleeping && can_sleep[r] {
