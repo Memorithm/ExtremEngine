@@ -511,6 +511,7 @@ dependencies = [
  "extrem_ecs",
  "extrem_math",
  "extrem_scene",
+ "extrem_terrain",
 ]
 
 [[package]]

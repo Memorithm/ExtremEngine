@@ -10,6 +10,7 @@ description = "Headless editor commands and inspection tools for ExtremEngine"
 extrem_ecs = { path = "../extrem_ecs" }
 extrem_math = { path = "../extrem_math" }
 extrem_scene = { path = "../extrem_scene" }
+extrem_terrain = { path = "../extrem_terrain" }
 
 [lints]
 workspace = true
