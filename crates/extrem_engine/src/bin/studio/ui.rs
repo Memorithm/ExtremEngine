@@ -741,6 +741,7 @@ fn w_role(world: &World, id: Entity) -> &'static str {
         BodyRole::Floating => "Flottant   >",
         BodyRole::Hearth => "Foyer   >",
         BodyRole::Start => "Départ   >",
+        BodyRole::Goal => "Arrivée   >",
     }
 }
 

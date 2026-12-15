@@ -8,8 +8,10 @@ use std::{
 
 const MARKER: &str = "project.extrem";
 const MAX_ENTRIES: usize = 4096;
-pub(crate) const TEMPLATES: [&str; 4] = ["Pavillon", "Vide", "Atelier", "Lagon"];
-pub(super) const LETTERS: &str = "éèêëàùôîçÉÀÈ";
+pub(crate) const TEMPLATES: [&str; 7] = [
+    "Pavillon", "Vide", "Atelier", "Lagon", "Prairie", "Cour", "Île",
+];
+pub(super) const LETTERS: &str = "éèêëàùôîçÉÀÈÎ";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Entry {

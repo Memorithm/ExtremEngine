@@ -534,6 +534,7 @@ dependencies = [
  "extrem_window",
  "ron",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

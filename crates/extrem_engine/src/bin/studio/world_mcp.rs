@@ -1,0 +1,352 @@
+//! Local, line-delimited MCP transport for the Studio world creator.
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+
+const MAX_LINE: usize = 16 * 1024;
+const LATEST: &str = "2025-11-25";
+
+#[derive(Clone, Copy, Default)]
+enum Session {
+    #[default]
+    AwaitInitialize,
+    AwaitReady(&'static str),
+    Ready(&'static str),
+}
+
+pub(super) fn run<F>(handler: F) -> io::Result<()>
+where
+    F: FnMut(&str, Value) -> Result<Value, String>,
+{
+    serve(&mut io::stdin().lock(), &mut io::stdout().lock(), handler)
+}
+
+fn serve<R, W, F>(input: &mut R, output: &mut W, mut handler: F) -> io::Result<()>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut(&str, Value) -> Result<Value, String>,
+{
+    let mut line = Vec::new();
+    let mut session = Session::default();
+    while let Some(too_long) = read_line(input, &mut line)? {
+        let response = if too_long {
+            Some(error(Value::Null, -32700, "Frame too large"))
+        } else {
+            match serde_json::from_slice::<Value>(&line) {
+                Ok(request) => dispatch(request, &mut session, &mut handler),
+                Err(_) => Some(error(Value::Null, -32700, "Invalid JSON")),
+            }
+        };
+        if let Some(response) = response {
+            serde_json::to_writer(&mut *output, &response)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+    }
+    Ok(())
+}
+
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    line.clear();
+    let mut too_long = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok((too_long || !line.is_empty()).then_some(too_long));
+        }
+        let end = available.iter().position(|byte| *byte == b'\n');
+        let count = end.unwrap_or(available.len());
+        if !too_long && count <= MAX_LINE - line.len() {
+            line.extend_from_slice(&available[..count]);
+        } else {
+            too_long = true;
+        }
+        input.consume(count + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(Some(too_long));
+        }
+    }
+}
+
+fn success(id: Value, value: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": value})
+}
+
+fn error(id: Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn negotiate(requested: &str) -> &'static str {
+    match requested {
+        "2024-11-05" => "2024-11-05",
+        "2025-06-18" => "2025-06-18",
+        _ => LATEST,
+    }
+}
+
+fn tool_list() -> Value {
+    json!({"tools": [
+        {
+            "name": "world_templates",
+            "description": "Lister les modèles de monde disponibles dans Extrem Studio.",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false},
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
+        },
+        {
+            "name": "world_create",
+            "description": "Créer un nouveau projet Extrem Studio sans écraser un projet existant.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 24},
+                    "template": {"type": "string", "enum": ["prairie", "cour", "ile"]},
+                    "objects": {
+                        "type": "array", "maxItems": 32, "items": {
+                            "type": "object",
+                            "properties": {
+                                "kind": {"type": "string", "enum": ["block", "wall", "platform", "tree", "start"]},
+                                "x": {"type": "number", "minimum": -30, "maximum": 30},
+                                "z": {"type": "number", "minimum": -30, "maximum": 30}
+                            },
+                            "required": ["kind", "x", "z"], "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["name", "template"], "additionalProperties": false
+            },
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
+        }
+    ]})
+}
+
+fn valid_args(name: &str, args: &Value) -> bool {
+    let Some(args) = args.as_object() else {
+        return false;
+    };
+    if name == "world_templates" {
+        return args.is_empty();
+    }
+    if !args
+        .keys()
+        .all(|k| matches!(k.as_str(), "name" | "template" | "objects"))
+    {
+        return false;
+    }
+    if !args.get("name").and_then(Value::as_str).is_some_and(|s| {
+        !s.trim().is_empty() && s.chars().count() <= 24 && !s.chars().any(char::is_control)
+    }) || !matches!(
+        args.get("template").and_then(Value::as_str),
+        Some("prairie" | "cour" | "ile")
+    ) {
+        return false;
+    }
+    args.get("objects").is_none_or(|value| {
+        value.as_array().is_some_and(|objects| {
+            objects.len() <= 32
+                && objects.iter().all(|object| {
+                    object.as_object().is_some_and(|obj| {
+                        obj.len() == 3
+                            && matches!(
+                                obj.get("kind").and_then(Value::as_str),
+                                Some("block" | "wall" | "platform" | "tree" | "start")
+                            )
+                            && ["x", "z"].iter().all(|key| {
+                                obj.get(*key)
+                                    .and_then(Value::as_f64)
+                                    .is_some_and(|p| (-30.0..=30.0).contains(&p))
+                            })
+                    })
+                })
+        })
+    })
+}
+
+fn dispatch(
+    request: Value,
+    session: &mut Session,
+    handler: &mut impl FnMut(&str, Value) -> Result<Value, String>,
+) -> Option<Value> {
+    let id = request.get("id").cloned();
+    let method = request.get("method").and_then(Value::as_str);
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || method.is_none()
+        || id
+            .as_ref()
+            .is_some_and(|id| !(id.is_string() || id.is_i64() || id.is_u64()))
+    {
+        return Some(error(Value::Null, -32600, "Invalid request"));
+    }
+    let method = method.unwrap_or_default();
+    let params = request.get("params");
+    let Some(id) = id else {
+        if let ("notifications/initialized", Session::AwaitReady(version)) = (method, *session) {
+            *session = Session::Ready(version);
+        }
+        return None;
+    };
+    if method == "ping" {
+        return Some(success(id, json!({})));
+    }
+    if method == "initialize" {
+        if !matches!(session, Session::AwaitInitialize) {
+            return Some(error(id, -32600, "Session already initialized"));
+        }
+        let Some(version) = params
+            .and_then(|p| p.get("protocolVersion"))
+            .and_then(Value::as_str)
+        else {
+            return Some(error(id, -32602, "Missing protocolVersion"));
+        };
+        let version = negotiate(version);
+        *session = Session::AwaitReady(version);
+        return Some(success(
+            id,
+            json!({
+                "protocolVersion": version,
+                "capabilities": {"tools": {"listChanged": false}},
+                "serverInfo": {"name": "extrem-studio-world", "version": env!("CARGO_PKG_VERSION")}
+            }),
+        ));
+    }
+    let Session::Ready(version) = *session else {
+        return Some(error(id, -32002, "Session not initialized"));
+    };
+    Some(match method {
+        "tools/list" => success(id, tool_list()),
+        "tools/call" => {
+            let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
+                return Some(error(id, -32602, "Missing tool name"));
+            };
+            if !matches!(name, "world_templates" | "world_create") {
+                return Some(error(id, -32602, "Unknown tool"));
+            }
+            let args = params
+                .and_then(|p| p.get("arguments"))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            if !valid_args(name, &args) {
+                return Some(error(id, -32602, "Invalid tool arguments"));
+            }
+            match handler(name, args) {
+                Ok(value) => {
+                    let mut result =
+                        json!({"content": [{"type": "text", "text": value.to_string()}]});
+                    if version >= "2025-06-18" && value.is_object() {
+                        result["structuredContent"] = value;
+                    }
+                    success(id, result)
+                }
+                Err(message) => success(
+                    id,
+                    json!({
+                        "content": [{"type": "text", "text": message}], "isError": true
+                    }),
+                ),
+            }
+        }
+        _ => error(id, -32601, "Method not found"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn invoke(
+        source: &str,
+        handler: impl FnMut(&str, Value) -> Result<Value, String>,
+    ) -> Vec<Value> {
+        let mut output = Vec::new();
+        serve(&mut Cursor::new(source), &mut output, handler).unwrap();
+        String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    const START: &str = concat!(
+        r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+        "\n",
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        "\n",
+    );
+
+    #[test]
+    fn lists_and_calls_with_id_and_no_notification_output() {
+        let source = format!(
+            "{START}{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":"list","method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"world_create","arguments":{"name":"Île","template":"ile","objects":[{"kind":"tree","x":-30,"z":30}]}}}"#
+        );
+        let replies = invoke(&source, |name, args| {
+            assert_eq!(name, "world_create");
+            assert_eq!(args["name"], "Île");
+            Ok(json!({"created": true}))
+        });
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["result"]["protocolVersion"], LATEST);
+        assert_eq!(replies[1]["id"], "list");
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(replies[2]["result"]["structuredContent"]["created"], true);
+    }
+
+    #[test]
+    fn never_calls_handler_for_invalid_frames_notifications_or_tools() {
+        let source = format!(
+            "{}\n{START}{}\n{}\n{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
+            r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"world_templates"}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"unknown"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"world_create","arguments":{"name":"A","template":"ile","objects":[{"kind":"wall","x":31,"z":0}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"world_create","arguments":{"name":"A","template":"ile","path":"/tmp"}}}"#,
+            "not JSON"
+        );
+        let replies = invoke(&source, |_, _| panic!("never invoke handler"));
+        assert_eq!(replies.len(), 6);
+        for (index, code) in [
+            (0, -32002),
+            (2, -32602),
+            (3, -32602),
+            (4, -32602),
+            (5, -32700),
+        ] {
+            assert_eq!(replies[index]["error"]["code"], code);
+        }
+    }
+
+    #[test]
+    fn drains_oversized_frame_and_resumes_at_newline() {
+        let source = format!(
+            "{}\n{START}{}\n",
+            "x".repeat(MAX_LINE + 1),
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+        );
+        let replies = invoke(&source, |_, _| panic!("never invoke handler"));
+        assert_eq!(replies.len(), 3);
+        assert_eq!(replies[0]["error"]["code"], -32700);
+        assert_eq!(replies[2]["result"], json!({}));
+    }
+
+    #[test]
+    fn tool_error_and_older_version_text_result() {
+        let source = format!(
+            "{}\n{}\n{}\n{}\n",
+            r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"world_templates"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"world_create","arguments":{"name":"A","template":"ile"}}}"#
+        );
+        let replies = invoke(&source, |name, _| {
+            if name == "world_templates" {
+                Ok(json!({"templates": ["ile"]}))
+            } else {
+                Err("Le projet existe déjà".into())
+            }
+        });
+        assert_eq!(replies[0]["result"]["protocolVersion"], "2024-11-05");
+        assert!(replies[1]["result"].get("structuredContent").is_none());
+        assert_eq!(replies[2]["result"]["isError"], true);
+    }
+}

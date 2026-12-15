@@ -16,7 +16,7 @@ L’archive contient l’empreinte SHA-256 de l’exécutable. Cet installateur 
 cargo run --release --locked -p extrem_engine --bin studio
 ```
 
-Le bouton **Projets** ouvre le [gestionnaire de projets](docs/projets.md). Nommez une scène de départ, créez son dossier ou reprenez un projet existant. Les versions et les ressources de chaque projet restent séparées.
+Le bouton **Projets** ouvre le [gestionnaire de projets](docs/projets.md). Nommez une scène de départ, créez son dossier ou reprenez un projet existant. Les versions et les ressources de chaque projet restent séparées. Pour démarrer avec un parcours jouable ou créer un monde depuis un assistant local, voir [Créer des mondes et des jeux](docs/STUDIO_MONDES.md).
 
 Dans **Atelier**, appuyez sur **F5** puis **E** pour rejouer la chute vue au ras de l’eau. Appuyez de nouveau sur **E** pour revenir. Pour la [photographie à ouverture finie et le développement hors ligne](docs/STUDIO_SIMULATION.md#prise-de-vue), Studio peut aussi figer le pas 125 et produire un négatif numérique de la scène.
 

@@ -189,6 +189,8 @@ pub(super) struct Session {
     pub impacts: impacts::Impacts,
     pub airborne: airborne::Airborne,
     pub contact: PhysicsStats,
+    goal: Option<Vec3>,
+    pub goal_reached: bool,
     pub grounded: bool,
     pub swimming: bool,
     pub diving: bool,
@@ -221,7 +223,16 @@ pub(super) struct Session {
 }
 pub(super) const GRAVITIES: [f32; 4] = [1.62, 3.71, 9.81, 24.79];
 
+fn reached_goal(player: Vec3, goal: Vec3) -> bool {
+    let d = player - goal;
+    d.x * d.x + d.z * d.z <= 0.95 * 0.95 && d.y.abs() <= 1.2
+}
+
 impl Session {
+    pub fn has_goal(&self) -> bool {
+        self.goal.is_some()
+    }
+
     pub fn start(studio: &Studio, original: &World) -> Result<(Self, World)> {
         let mut scene = World::new();
         let w = &mut scene;
@@ -232,6 +243,7 @@ impl Session {
         let mut hearth = None;
         let mut trees = Vec::new();
         let mut start = None;
+        let mut goal = None;
         let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
             if !visible(original, source) {
@@ -297,6 +309,12 @@ impl Session {
             }
             w.insert(id, mesh)?;
             w.insert(id, mat)?;
+            if role == BodyRole::Goal {
+                if goal.replace(t.translation).is_some() {
+                    return Err("plusieurs arrivées visibles".into());
+                }
+                continue;
+            }
             if mat.pattern == SurfacePattern::Pool {
                 continue;
             }
@@ -447,6 +465,8 @@ impl Session {
                 impacts: impacts::Impacts::default(),
                 airborne: airborne::Airborne::new(&cover, &soils),
                 contact: PhysicsStats::default(),
+                goal,
+                goal_reached: false,
                 grounded: false,
                 swimming: false,
                 diving: false,
@@ -471,7 +491,7 @@ impl Session {
                 sky,
                 sun,
                 original_light,
-                yaw: -0.32,
+                yaw: if goal.is_some() { 0. } else { -0.32 },
                 pitch: 0.31,
                 distance: 5.85,
                 accumulator: 0.,
@@ -712,6 +732,7 @@ impl Session {
             });
         self.grounded |= v.y == 0. && p.y <= HALF + 0.001;
         self.height = p.y - HALF;
+        self.goal_reached |= self.goal.is_some_and(|goal| reached_goal(p, goal));
         let vertical_speed = v.y;
         v.y = 0.;
         self.speed = v.length();

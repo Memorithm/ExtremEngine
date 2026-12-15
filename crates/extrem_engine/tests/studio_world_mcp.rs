@@ -1,0 +1,103 @@
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn studio_mcp_publishes_one_project_and_never_replaces_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "extrem-mcp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let scratch = Scratch(dir);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_studio"))
+        .arg("--mcp")
+        .env("HOME", &scratch.0)
+        .env("USERPROFILE", &scratch.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id, name, arguments| {
+        json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+               "params":{"name":name, "arguments":arguments}})
+    };
+    let plan = json!({"name":"La Passe","template":"ile",
+                      "objects":[{"kind":"tree","x":2,"z":6}]});
+    let requests = [
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"studio-world-tests","version":"1"}
+        }}),
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        call(3, "world_templates", json!({})),
+        call(4, "world_create", plan.clone()),
+        call(5, "world_create", plan),
+        call(
+            6,
+            "world_create",
+            json!({"name":"../escape","template":"cour"}),
+        ),
+    ];
+    let mut input = child.stdin.take().unwrap();
+    for request in requests {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 6);
+    for (i, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], (i + 1) as u64);
+    }
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        replies[2]["result"]["structuredContent"]["templates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        replies[3]["result"]["structuredContent"]["name"],
+        "La Passe"
+    );
+    assert_eq!(replies[4]["result"]["isError"], true);
+    assert_eq!(replies[5]["result"]["isError"], true);
+    let projects = scratch.0.join("ExtremStudio").join("Projets");
+    assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 1);
+    let project = projects.join("La Passe");
+    assert!(
+        std::fs::read_to_string(project.join("project.extrem"))
+            .unwrap()
+            .ends_with("Île\n")
+    );
+    let mut scenes = std::fs::read_dir(project.join("Scenes")).unwrap();
+    let scene = std::fs::read_to_string(scenes.next().unwrap().unwrap().path()).unwrap();
+    assert!(scene.contains("Goal"));
+    assert!(scenes.next().is_none());
+}

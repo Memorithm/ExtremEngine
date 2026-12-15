@@ -119,6 +119,19 @@ impl Ui {
             return;
         }
         let (w, h) = (size.x, size.y);
+        if s.has_goal() {
+            self.glass([17., 73., 250., 31.]);
+            self.text(
+                28.,
+                80.,
+                if s.goal_reached {
+                    "ARRIVÉE ATTEINTE"
+                } else {
+                    "OBJECTIF : REJOINDRE LA BALISE"
+                },
+                MINT,
+            );
+        }
         let tone = if s.paused { AMBER } else { MINT };
         let bones = s.bone_lines(world, size);
         for &(a, b) in &bones {
