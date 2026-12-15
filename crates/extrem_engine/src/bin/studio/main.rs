@@ -12,6 +12,7 @@ use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
 mod olive;
 mod starter;
+mod terrain;
 mod ui;
 mod workbench;
 mod world_mcp;
