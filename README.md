@@ -4,6 +4,12 @@
 
 Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent le même moteur Rust. Les produits choisissent leurs modules et leur backend. Les tests sans fenêtre, le rendu hors écran et la présentation native suivent le même cycle de simulation. Le [module WebAssembly](docs/WEB_RUNTIME.md) prépare un canvas WebGPU et utilise le présentateur de validation. Le rendu du jeu dans un navigateur reste à intégrer.
 
+## Installer Extrem Studio sur Windows
+
+Dans [la CI de la branche principale](https://github.com/Memorithm/ExtremEngine/actions/workflows/ci.yml?query=branch%3Amain), ouvrez la dernière exécution réussie et téléchargez l’artefact `studio-windows-x64-installer-…`. Il faut être connecté à GitHub. Décompressez l’archive, puis exécutez `ExtremStudio-Setup-x64.exe`. Le programme s’installe pour votre compte, sans droit administrateur, et crée un raccourci **Extrem Studio** dans le menu Démarrer. Il se désinstalle depuis **Paramètres → Applications** sans supprimer vos fichiers de projet.
+
+L’archive contient l’empreinte SHA-256 de l’exécutable. Cet installateur de CI n’est pas signé. Pour utiliser Studio sans installation, choisissez plutôt l’artefact `studio-windows-x64-release-…` et lancez `studio.exe`.
+
 ## Extrem Studio 14 · optique et matières
 
 ```sh
