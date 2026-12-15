@@ -3,6 +3,8 @@ use extrem_math::{Mat4, Quat, Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Model-space matrices for skinning with nonuniform skeletal transforms.
+pub mod affine_skinning;
 pub mod biped;
 pub mod ik;
 pub mod layers;
