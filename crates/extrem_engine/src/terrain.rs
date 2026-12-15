@@ -1,0 +1,382 @@
+//! Terrain drawing through the existing world-mesh path.
+//!
+//! [`TerrainRenderer`] selects level-of-detail patches around the camera,
+//! builds one [`MeshData`] per patch and keeps one [`MeshInstance`] entity
+//! per visible patch in the [`World`]. The regular [`crate::MeshExtractor`]
+//! then draws them like any other mesh, so terrain shares lighting,
+//! materials, shadows and the GPU budget with the rest of the scene.
+//!
+//! Patch meshes are cached and rebuilt only when the camera changes the
+//! selection or when a region they read (their own or a neighbour, for
+//! border vertices and normals) changes revision.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
+
+use extrem_ecs::{Entity, World, WorldError};
+use extrem_gpu::{MeshData, MeshError, MeshVertex};
+use extrem_math::{Transform, Vec3};
+use extrem_terrain::{
+    LodSettings, RegionCoord, Terrain, TerrainError, TerrainPalette, TerrainPatch,
+};
+
+use crate::MeshInstance;
+
+/// Marks entities owned by a [`TerrainRenderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainPatchTag(pub TerrainPatch);
+
+/// Failure while updating terrain draw entities.
+#[derive(Debug)]
+pub enum TerrainRenderError {
+    Terrain(TerrainError),
+    Mesh(MeshError),
+    World(WorldError),
+}
+
+impl fmt::Display for TerrainRenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Terrain(error) => write!(f, "terrain: {error}"),
+            Self::Mesh(error) => write!(f, "terrain mesh: {error:?}"),
+            Self::World(error) => write!(f, "terrain entities: {error:?}"),
+        }
+    }
+}
+
+impl std::error::Error for TerrainRenderError {}
+
+impl From<TerrainError> for TerrainRenderError {
+    fn from(error: TerrainError) -> Self {
+        Self::Terrain(error)
+    }
+}
+
+impl From<MeshError> for TerrainRenderError {
+    fn from(error: MeshError) -> Self {
+        Self::Mesh(error)
+    }
+}
+
+impl From<WorldError> for TerrainRenderError {
+    fn from(error: WorldError) -> Self {
+        Self::World(error)
+    }
+}
+
+/// What one [`TerrainRenderer::sync`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TerrainRenderStats {
+    /// Patches selected for the camera.
+    pub patches: usize,
+    /// Selected patches that produced triangles and have an entity.
+    pub drawn: usize,
+    /// Patch meshes built this call (cache misses).
+    pub rebuilt: usize,
+    /// Patch entities removed because they left the selection.
+    pub despawned: usize,
+}
+
+type Dependencies = [Option<u64>; 9];
+
+struct CachedPatch {
+    dependencies: Dependencies,
+    mesh: Option<Arc<MeshData>>,
+    entity: Option<Entity>,
+}
+
+/// Keeps terrain patch entities in sync with a camera and a [`Terrain`].
+pub struct TerrainRenderer {
+    pub settings: LodSettings,
+    pub palette: TerrainPalette,
+    /// Depth of the crack-hiding skirts, in world units.
+    pub skirt_depth: f32,
+    /// Shininess given to terrain instances.
+    pub shininess: f32,
+    cache: HashMap<TerrainPatch, CachedPatch>,
+}
+
+impl Default for TerrainRenderer {
+    fn default() -> Self {
+        Self::new(LodSettings::default(), TerrainPalette::default())
+    }
+}
+
+impl TerrainRenderer {
+    pub fn new(settings: LodSettings, palette: TerrainPalette) -> Self {
+        Self {
+            settings,
+            palette,
+            skirt_depth: 2.0,
+            shininess: 0.0,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// Drops every cached mesh so the next sync rebuilds all patches, for
+    /// example after changing the palette.
+    pub fn invalidate(&mut self) {
+        for cached in self.cache.values_mut() {
+            cached.dependencies = [Some(u64::MAX); 9];
+        }
+    }
+
+    /// Updates patch entities for a camera at `camera`.
+    ///
+    /// On error, entities already updated stay valid and the next call
+    /// retries the rest.
+    pub fn sync(
+        &mut self,
+        world: &mut World,
+        terrain: &Terrain,
+        camera: Vec3,
+    ) -> Result<TerrainRenderStats, TerrainRenderError> {
+        let patches = terrain.select_patches(camera, &self.settings)?;
+        let mut stats = TerrainRenderStats {
+            patches: patches.len(),
+            ..TerrainRenderStats::default()
+        };
+
+        // Retire patches that left the selection.
+        let keep: HashSet<TerrainPatch> = patches.iter().copied().collect();
+        let stale: Vec<TerrainPatch> = self
+            .cache
+            .keys()
+            .filter(|patch| !keep.contains(patch))
+            .copied()
+            .collect();
+        for patch in stale {
+            if let Some(cached) = self.cache.remove(&patch) {
+                if let Some(entity) = cached.entity {
+                    if world.contains(entity) {
+                        world.despawn(entity)?;
+                    }
+                    stats.despawned += 1;
+                }
+            }
+        }
+
+        for patch in patches {
+            let dependencies = dependencies(terrain, patch.region);
+            let fresh = self
+                .cache
+                .get(&patch)
+                .is_some_and(|cached| cached.dependencies == dependencies);
+            if !fresh {
+                let mesh = self.build_mesh(terrain, &patch)?;
+                stats.rebuilt += 1;
+                let entity = self.cache.get(&patch).and_then(|cached| cached.entity);
+                let entity = self.place(world, entity, patch, mesh.as_ref())?;
+                self.cache.insert(
+                    patch,
+                    CachedPatch {
+                        dependencies,
+                        mesh,
+                        entity,
+                    },
+                );
+            } else if let Some(cached) = self.cache.get_mut(&patch) {
+                // Entities removed by someone else are recreated.
+                if cached.entity.is_some_and(|entity| !world.contains(entity)) {
+                    let mesh = cached.mesh.clone();
+                    cached.entity = None;
+                    let entity = Self::spawn_patch(world, patch, mesh.as_ref(), self.shininess)?;
+                    if let Some(cached) = self.cache.get_mut(&patch) {
+                        cached.entity = entity;
+                    }
+                }
+            }
+            if self
+                .cache
+                .get(&patch)
+                .is_some_and(|cached| cached.entity.is_some())
+            {
+                stats.drawn += 1;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Removes every patch entity and empties the cache.
+    pub fn clear(&mut self, world: &mut World) -> Result<(), TerrainRenderError> {
+        for (_, cached) in self.cache.drain() {
+            if let Some(entity) = cached.entity {
+                if world.contains(entity) {
+                    world.despawn(entity)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_mesh(
+        &self,
+        terrain: &Terrain,
+        patch: &TerrainPatch,
+    ) -> Result<Option<Arc<MeshData>>, TerrainRenderError> {
+        let mesh = terrain.build_patch_mesh(patch, &self.palette, self.skirt_depth)?;
+        if mesh.is_empty() {
+            return Ok(None);
+        }
+        let vertices = mesh
+            .positions
+            .iter()
+            .zip(&mesh.colors)
+            .map(|(&position, &color)| MeshVertex { position, color })
+            .collect();
+        Ok(Some(MeshData::new_with_normals(
+            vertices,
+            mesh.normals,
+            mesh.indices,
+        )?))
+    }
+
+    fn place(
+        &self,
+        world: &mut World,
+        entity: Option<Entity>,
+        patch: TerrainPatch,
+        mesh: Option<&Arc<MeshData>>,
+    ) -> Result<Option<Entity>, TerrainRenderError> {
+        match (entity, mesh) {
+            (Some(entity), Some(mesh)) if world.contains(entity) => {
+                if let Some(instance) = world.get_mut::<MeshInstance>(entity) {
+                    instance.geometry = Arc::clone(mesh);
+                    return Ok(Some(entity));
+                }
+                world.despawn(entity)?;
+                Self::spawn_patch(world, patch, Some(mesh), self.shininess)
+            }
+            (Some(entity), _) => {
+                if world.contains(entity) {
+                    world.despawn(entity)?;
+                }
+                Self::spawn_patch(world, patch, mesh, self.shininess)
+            }
+            (None, _) => Self::spawn_patch(world, patch, mesh, self.shininess),
+        }
+    }
+
+    fn spawn_patch(
+        world: &mut World,
+        patch: TerrainPatch,
+        mesh: Option<&Arc<MeshData>>,
+        shininess: f32,
+    ) -> Result<Option<Entity>, TerrainRenderError> {
+        let Some(mesh) = mesh else {
+            return Ok(None);
+        };
+        let entity = world.try_spawn(TerrainPatchTag(patch))?;
+        world.insert(
+            entity,
+            MeshInstance {
+                geometry: Arc::clone(mesh),
+                color: [1.0; 4],
+                shininess,
+            },
+        )?;
+        world.insert(entity, Transform::IDENTITY)?;
+        Ok(Some(entity))
+    }
+}
+
+/// Revisions of the patch's region and its eight neighbours.
+fn dependencies(terrain: &Terrain, region: RegionCoord) -> Dependencies {
+    let mut out = [None; 9];
+    let mut k = 0;
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            out[k] = terrain.region_revision(RegionCoord::new(region.x + dx, region.z + dz));
+            k += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MeshExtractor;
+    use extrem_terrain::{Brush, BrushOp, TerrainConfig};
+
+    fn terrain() -> Terrain {
+        let mut terrain = Terrain::new(TerrainConfig::new(64, 1.0).unwrap());
+        terrain.add_region(RegionCoord::new(0, 0)).unwrap();
+        terrain.add_region(RegionCoord::new(1, 0)).unwrap();
+        terrain
+    }
+
+    fn settings() -> LodSettings {
+        LodSettings {
+            patch_cells: 16,
+            detail_distance: 1.5,
+            max_patches: 64,
+        }
+    }
+
+    #[test]
+    fn sync_spawns_one_drawable_entity_per_patch() {
+        let terrain = terrain();
+        let mut world = World::new();
+        let mut renderer = TerrainRenderer::new(settings(), TerrainPalette::default());
+        let stats = renderer
+            .sync(&mut world, &terrain, Vec3::new(32.0, 5.0, 32.0))
+            .unwrap();
+        assert!(stats.patches > 2, "near camera refines");
+        assert_eq!(stats.drawn, stats.patches);
+        assert_eq!(stats.rebuilt, stats.patches);
+        assert_eq!(world.component_count::<TerrainPatchTag>(), stats.patches);
+
+        let mut extractor = MeshExtractor::default();
+        let extracted = extractor.extract(&world).unwrap();
+        assert_eq!(extracted.visible, stats.patches);
+    }
+
+    #[test]
+    fn unchanged_frames_reuse_meshes_and_edits_rebuild_affected_patches() {
+        let mut terrain = terrain();
+        let mut world = World::new();
+        let mut renderer = TerrainRenderer::new(settings(), TerrainPalette::default());
+        let camera = Vec3::new(32.0, 5.0, 32.0);
+        let first = renderer.sync(&mut world, &terrain, camera).unwrap();
+
+        let again = renderer.sync(&mut world, &terrain, camera).unwrap();
+        assert_eq!(again.rebuilt, 0);
+        assert_eq!(again.despawned, 0);
+        assert_eq!(world.component_count::<TerrainPatchTag>(), first.patches);
+
+        let brush = Brush {
+            radius: 3.0,
+            ..Brush::default()
+        };
+        terrain
+            .apply_brush([10.0, 10.0], &brush, BrushOp::Raise)
+            .unwrap();
+        let edited = renderer.sync(&mut world, &terrain, camera).unwrap();
+        // Region (0, 0) changed: its patches and those of its neighbour
+        // (1, 0), which reads its border, are rebuilt.
+        assert_eq!(edited.rebuilt, edited.patches);
+        assert_eq!(world.component_count::<TerrainPatchTag>(), edited.patches);
+    }
+
+    #[test]
+    fn moving_the_camera_retires_old_patches() {
+        let terrain = terrain();
+        let mut world = World::new();
+        let mut renderer = TerrainRenderer::new(settings(), TerrainPalette::default());
+        let near = renderer
+            .sync(&mut world, &terrain, Vec3::new(5.0, 2.0, 5.0))
+            .unwrap();
+        let far = renderer
+            .sync(&mut world, &terrain, Vec3::new(5_000.0, 2.0, 5_000.0))
+            .unwrap();
+        assert_eq!(far.patches, 2);
+        assert!(far.despawned > 0);
+        assert_eq!(world.component_count::<TerrainPatchTag>(), 2);
+        assert!(near.patches > far.patches);
+
+        renderer.clear(&mut world).unwrap();
+        assert_eq!(world.component_count::<TerrainPatchTag>(), 0);
+    }
+}

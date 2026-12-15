@@ -213,7 +213,7 @@ impl Terrain {
 
     /// Solidity and navigability of a `step`-sized quad. Returns `None` if
     /// any unit quad it covers is not solid.
-    fn coarse_quad(&self, qx: i64, qz: i64, step: i64) -> Option<bool> {
+    pub(crate) fn coarse_quad(&self, qx: i64, qz: i64, step: i64) -> Option<bool> {
         let mut navigable = true;
         for dz in 0..step {
             for dx in 0..step {
