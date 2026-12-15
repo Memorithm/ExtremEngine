@@ -1,4 +1,5 @@
 use super::*;
+pub(super) mod versions;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -227,7 +228,7 @@ pub fn save(app: &Studio, world: &World) -> Result<String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let name = format!("studio-{stamp}.ron");
+    let name = versions::next_name(dir, stamp)?;
     let path = dir.join(&name);
     let mut file = std::fs::File::create_new(&path)?;
     if let Err(e) = file
@@ -242,22 +243,12 @@ pub fn save(app: &Studio, world: &World) -> Result<String> {
 }
 
 pub fn latest(dir: &Path) -> Result<(World, Scene)> {
-    let path = std::fs::read_dir(dir)?
-        .filter_map(|entry| entry.ok())
-        .map(|e| e.path())
-        .filter_map(|path| {
-            let time = path
-                .file_name()?
-                .to_str()?
-                .strip_prefix("studio-")?
-                .strip_suffix(".ron")?
-                .parse::<u128>()
-                .ok()?;
-            Some((time, path))
-        })
-        .max()
-        .map(|(_, path)| path)
-        .ok_or("aucune version")?;
+    let data = read_revision(dir, &versions::latest(dir)?)?;
+    decode_revision(dir, &data)
+}
+
+pub(super) fn read_revision(dir: &Path, revision: &versions::Revision) -> Result<String> {
+    let path = dir.join(revision.filename());
     let meta = path.symlink_metadata()?;
     if !meta.is_file() || !projects::plain(&meta) {
         return Err("Fichier de scène invalide".into());
@@ -269,9 +260,13 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
     if data.len() > 1_048_576 {
         return Err("fichier trop grand".into());
     }
+    Ok(data)
+}
+
+pub(super) fn decode_revision(dir: &Path, data: &str) -> Result<(World, Scene)> {
     let mut world = World::new();
     let limits = extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?;
-    let scene = lighting::decode(&mut world, &data, limits, dir)?;
+    let scene = lighting::decode(&mut world, data, limits, dir)?;
     if !matches!(
         scene.name.as_str(),
         "Studio 1" | "Studio 3" | "Atelier" | "Baie"

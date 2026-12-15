@@ -28,6 +28,7 @@ impl Ui {
     pub(crate) fn projects(&mut self, b: &Browser, active: Option<&str>, size: Vec3, mouse: Vec3) {
         use Action::Projects as Act;
         use Command::*;
+        use projects::Source;
         self.rects.clear();
         self.hits.clear();
         self.mouse = mouse;
@@ -49,7 +50,7 @@ impl Ui {
         );
         self.button(
             [x + 830., y + 15., 106., 35.],
-            if b.request.is_some() {
+            if b.request.is_some() || b.history.is_some() {
                 "Retour"
             } else {
                 "Fermer"
@@ -63,10 +64,15 @@ impl Ui {
             self.text(
                 x + 114.,
                 y + 157.,
-                if req.create {
-                    "CRÉER LE PROJET"
-                } else {
-                    "OUVRIR LE PROJET"
+                &match &req.source {
+                    Source::Template => "CRÉER LE PROJET".into(),
+                    Source::Latest => "OUVRIR LE PROJET".into(),
+                    Source::Recovery {
+                        revision, number, ..
+                    } => format!(
+                        "RESTAURER UNE COPIE     /     V{number}     /     {}",
+                        revision.date()
+                    ),
                 },
                 MINT,
             );
@@ -82,13 +88,19 @@ impl Ui {
             self.text(
                 x + 114.,
                 y + 237.,
-                "Enregistrer la scène actuelle avant de changer de projet ?",
+                if matches!(req.source, Source::Recovery { .. }) {
+                    "Enregistrer la scène actuelle avant de restaurer cette version ?"
+                } else {
+                    "Enregistrer la scène actuelle avant de changer de projet ?"
+                },
                 INK,
             );
             self.text(
                 x + 114.,
                 y + 269.,
-                "Les modifications non enregistrées de la scène actuelle seront perdues.",
+                if matches!(req.source,Source::Recovery{..}) {
+                    "La copie deviendra la dernière version. Les sauvegardes existantes seront conservées."
+                } else {"Les modifications non enregistrées de la scène actuelle seront perdues."},
                 DIM,
             );
             self.button(
@@ -104,6 +116,70 @@ impl Ui {
                 false,
             );
             self.button([x + 723., y + 322., 122., 41.], "Annuler", Act(Back), false);
+        } else if let Some(h) = &b.history {
+            let left = x + 26.;
+            self.text(
+                left,
+                y + 90.,
+                &format!(
+                    "VERSIONS    /    {}    /    {}",
+                    h.entry.name,
+                    h.items.len()
+                ),
+                MINT,
+            );
+            self.button(
+                [x + 809., y + 81., 127., 34.],
+                "Actualiser",
+                Act(Refresh),
+                false,
+            );
+            if h.items.is_empty() {
+                self.text(left, y + 166., "Aucune version enregistrée.", DIM);
+            }
+            for (i, item) in h.items.iter().enumerate().skip(h.page * ROWS).take(ROWS) {
+                let top = y + 134. + (i % ROWS) as f32 * 47.;
+                self.rect([left, top, 908., 41.], if i == 0 { ACTIVE } else { BG });
+                self.text(
+                    left + 13.,
+                    top + 11.,
+                    &format!("V{}", h.items.len() - i),
+                    INK,
+                );
+                self.text(left + 136., top + 11., &item.date(), INK);
+                if i == 0 {
+                    self.text(left + 466., top + 11., "Dernière version", MINT);
+                }
+                self.button(
+                    [left + 701., top + 4., 202., 33.],
+                    "Restaurer une copie",
+                    Act(Restore(i)),
+                    false,
+                );
+            }
+            let pages = h.items.len().div_ceil(ROWS).max(1);
+            if h.page > 0 {
+                self.button(
+                    [left, y + 423., 122., 35.],
+                    "Précédent",
+                    Act(Page(-1)),
+                    false,
+                );
+            }
+            self.text(
+                left + 420.,
+                y + 431.,
+                &format!("{}   /   {}", h.page + 1, pages),
+                DIM,
+            );
+            if h.page + 1 < pages {
+                self.button(
+                    [left + 791., y + 423., 116., 35.],
+                    "Suivant",
+                    Act(Page(1)),
+                    false,
+                );
+            }
         } else {
             let left = x + 27.;
             self.text(left, y + 90., "NOUVEAU PROJET", MINT);
@@ -136,7 +212,7 @@ impl Ui {
                 true,
             );
             self.rect([x + 419., y + 88., 1., 369.], BOX);
-            let col = x + 449.;
+            let col = x + 433.;
             self.text(
                 col,
                 y + 90.,
@@ -156,13 +232,19 @@ impl Ui {
             for (i, entry) in b.entries.iter().enumerate().skip(b.page * ROWS).take(ROWS) {
                 let top = y + 134. + (i % ROWS) as f32 * 47.;
                 let current = active == Some(entry.name.as_str());
-                self.rect([col, top, 487., 41.], if current { ACTIVE } else { BG });
-                self.text(col + 10., top + 11., &entry.name, INK);
+                self.rect([col, top, 504., 41.], if current { ACTIVE } else { BG });
+                self.text(col + 7., top + 11., &entry.name, INK);
+                self.button(
+                    [col + 346., top + 4., 84., 33.],
+                    "Versions",
+                    Act(Versions(i)),
+                    false,
+                );
                 if current {
-                    self.text(col + 383., top + 11., "Ouvert", MINT);
+                    self.text(col + 439., top + 11., "Ouvert", MINT);
                 } else {
                     self.button(
-                        [col + 371., top + 4., 111., 33.],
+                        [col + 434., top + 4., 68., 33.],
                         "Ouvrir",
                         Act(Open(i)),
                         false,
@@ -194,7 +276,9 @@ impl Ui {
             }
         }
         self.rect([x, y + 482., 960., 70.], BG);
-        if b.error.is_empty() {
+        if b.error.is_empty() && b.history.is_some() {
+            self.text(x+26.,y+508.,"Une restauration crée une nouvelle version. Les ressources d'origine doivent toujours être disponibles.",DIM);
+        } else if b.error.is_empty() {
             self.text(
                 x + 26.,
                 y + 508.,
