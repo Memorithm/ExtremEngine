@@ -1,6 +1,37 @@
 # Skeletal Animation Subsystem (`extrem_animation`)
 
-`extrem_animation` is the current low-level skeletal-animation foundation. It is not yet a complete character-animation stack or GPU skinning pipeline.
+## Observer le pilote dans Studio
+
+1. Lancez une scène avec **F5**. Ouvrez **Paramètres** si les panneaux sont masqués. Si la lune occupe le panneau de gauche, fermez **Climat**.
+2. Cliquez sur **Squelette** à côté de **Pilote**. Les traits verts relient les articulations de la pose affichée. Les points ambre indiquent leurs pivots. Le dessin est superposé à la vue, y compris derrière les surfaces. Il se masque en vue photo et en plongée.
+3. Déplacez le personnage avec les flèches. Maintenez **Maj** pour courir et utilisez **Espace** pour sauter. Le panneau distingue repos, marche, course, envol, descente, réception et nage.
+4. Appuyez sur **P**, puis **Pas suivant**. **Mémoriser** et **Restaurer** permettent de comparer deux reprises. Relancer le jeu crée une horloge neuve.
+
+## Contrat de mouvement
+
+Le point d’entrée est `extrem_engine::animation::biped`. Un `BipedRig` immuable peut être partagé. Chaque personnage a son propre `Motion`. À chaque pas de 1/120 s, Studio fournit le déplacement horizontal effectif après collision, la vitesse verticale, le contact au sol et la nage. Le modèle garde le bassin, la colonne, le thorax et la tête ainsi que trois articulations par membre. Les 31 pièces rigides de la combinaison sont fixées à leurs os dans le repère de repos.
+
+Le cycle de marche est piloté par la distance. Marche et course sont lues à la même phase. Les épaules, les coudes et les poignets utilisent des pistes de rotations. Un masque limite les transitions du haut du corps aux descendants du thorax. Le bassin descend pour conserver la portée des jambes. La vitesse de chute pilote une flexion amortie à la réception. L’animation ne déplace jamais le corps physique.
+
+Les chevilles suivent une cible calculée sur le plan de support. Le recul du pied compense le déplacement du corps pendant l’appui en ligne droite à vitesse stabilisée. Les essais couvrent 3,1 et 5,6 unités par seconde. Les virages, les transitions et les sols inclinés ne bénéficient pas de ce verrouillage. La détection physique des empreintes conserve son propre rythme. Le pilote reste porté par sa boîte de collision, sans collision par membre.
+
+## Réutilisation
+
+- `ik::two_bone` calcule une articulation intermédiaire dans le plan défini par une cible et un point de guidage. Il rapproche les cibles inaccessibles sans étirer les segments. Une cible confondue avec la racine est refusée.
+- `layers::JointMask` sélectionne une branche ou des poids individuels. `LocalPose::layered` permet le remplacement ou l’ajout d’un écart local par rapport à une pose de référence.
+- `skin::deform` déforme les positions et les normales sur CPU avec quatre influences au maximum. La somme des poids doit être égale à un à 0,0001 près. Les normales utilisent l’inverse transposée de la partie linéaire mélangée. Une erreur renvoie l’indice du sommet et sa cause. La combinaison rigide utilise directement les transformations des os.
+- La lecture d’une pose ne change aucune horloge. Les tests comparent deux rejeux de 522 pas depuis une même sauvegarde en vol. L’égalité est vérifiée dans une même exécution.
+
+## Reproduire les essais
+
+```sh
+cargo test --locked -p extrem_animation
+cargo test --release --locked -p extrem_animation --test character
+cargo test --locked -p extrem_engine --bin studio play::
+cargo run --locked -p extrem_engine --bin studio -- --headless controle.ppm
+```
+
+La dernière commande écrit notamment `controle.skeleton.ppm`. Au pas 240 en pause, elle vérifie que l’affichage du squelette change la vue et que sa désactivation restaure les pixels de la scène.
 
 ## Implemented runtime contracts
 
@@ -46,10 +77,10 @@ No learned policy is bundled. Hard correctness invariants are deliberately separ
 
 - glTF/GLB skin/animation import;
 - animation events/notifies;
-- additive/layer masks and N-way blends;
+- general N-way blends;
 - root motion;
-- animation graph/state machine;
-- IK/retargeting;
+- authored animation graphs;
+- terrain queries per foot, multi-chain constraints and retargeting;
 - morph targets;
 - actual GPU LBS/DQS shaders;
 - motion matching and Recovery-Aware Motion Matching experiments.

@@ -27,6 +27,7 @@ use extrem_render::{
 };
 pub use extrem_render::{RenderGraphError, RenderPlanPreparationStats};
 
+pub use extrem_animation as animation;
 pub use extrem_app::{Stage, Time, frame, lod, quality};
 pub use extrem_assets::geometry_codec::{
     GeometryCodec, GeometryDecodeError, GeometryDecoder, decode_with,
