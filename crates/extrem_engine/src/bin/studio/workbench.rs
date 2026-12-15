@@ -15,6 +15,10 @@ pub(super) struct Preferences {
     pub grid: bool,
     pub snap: bool,
     pub shelf: bool,
+    #[serde(default)]
+    pub hide_scene: bool,
+    #[serde(default)]
+    pub hide_inspector: bool,
 }
 
 impl Default for Preferences {
@@ -30,6 +34,8 @@ impl Preferences {
             grid,
             snap,
             shelf,
+            hide_scene: false,
+            hide_inspector: false,
         }
     }
 
@@ -38,6 +44,8 @@ impl Preferences {
             Field::Grid => &mut self.grid,
             Field::Snap => &mut self.snap,
             Field::Shelf => &mut self.shelf,
+            Field::Scene => &mut self.hide_scene,
+            Field::Inspector => &mut self.hide_inspector,
         };
         *value = !*value;
     }
@@ -131,6 +139,14 @@ pub(super) enum Item {
     Snap,
     Shelf,
     Home,
+    Frame,
+    Copy,
+    View,
+    Flight,
+    Scene,
+    Inspector,
+    Focus,
+    Standard,
     Play,
 }
 
@@ -146,6 +162,14 @@ impl Item {
             Self::Snap => Action::Snap,
             Self::Shelf => Action::Shelf,
             Self::Home => Action::Home,
+            Self::Frame => Action::Frame,
+            Self::Copy => Action::Copy,
+            Self::View => Action::View,
+            Self::Flight => Action::Flight,
+            Self::Scene => Action::ScenePanel,
+            Self::Inspector => Action::InspectorPanel,
+            Self::Focus => Action::Panels(false),
+            Self::Standard => Action::Panels(true),
             Self::Play => Action::Play,
         }
     }
@@ -156,6 +180,8 @@ pub(super) enum Field {
     Grid,
     Snap,
     Shelf,
+    Scene,
+    Inspector,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +193,7 @@ pub(super) enum Command {
     Close,
     Hold,
     Toggle(Field),
+    Reset,
     Apply,
 }
 
@@ -243,6 +270,9 @@ impl Workbench {
                 draft.set(field);
                 self.panel = Panel::Preferences(draft);
             }
+            (Panel::Preferences(_), Command::Reset) => {
+                self.panel = Panel::Preferences(Preferences::default());
+            }
             (Panel::Preferences(draft), Command::Apply) => {
                 match self
                     .path
@@ -281,6 +311,22 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn old_preferences_keep_both_panels_visible() -> io::Result<()> {
+        let dir = scratch();
+        fs::create_dir_all(&dir)?;
+        let path = dir.join("preferences.ron");
+        fs::write(&path, "(version:1,grid:false,snap:true,shelf:false)")?;
+        assert_eq!(read(&path)?, Preferences::new(false, true, false));
+        let mut next = read(&path)?;
+        next.set(Field::Scene);
+        next.set(Field::Inspector);
+        write(&path, next)?;
+        assert_eq!(read(&path)?, next);
+        fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

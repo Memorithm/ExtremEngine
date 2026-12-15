@@ -417,14 +417,16 @@ impl Ui {
                 self.gizmo(&app.orbit, *world.get::<Transform>(id).unwrap(), size)
             }
         }
-        for r in [
-            [0.0, 0.0, w, 64.0],
-            [0.0, 64.0, 238.0, h],
-            [right, 64.0, 238.0, h],
-            [0.0, h - 40.0, w, 40.0],
+        for (r, show) in [
+            ([0.0, 0.0, w, 64.0], true),
+            ([0.0, 64.0, 238.0, h], !app.hide_scene),
+            ([right, 64.0, 238.0, h], !app.hide_inspector),
+            ([0.0, h - 40.0, w, 40.0], true),
         ] {
-            self.rect(r, PANEL);
-            self.hits.push((r, Action::Idle));
+            if show {
+                self.rect(r, PANEL);
+                self.hits.push((r, Action::Idle));
+            }
         }
         self.rect([0.0, 0.0, w, 64.0], BG);
         for i in 0..3 {
@@ -514,182 +516,186 @@ impl Ui {
             BG,
         );
         self.hits.push((play, Action::Play));
-        self.text(17.0, 81.0, "SCÈNE", DIM);
-        self.text(174.0, 81.0, &format!("{:02}", app.scene.roots.len()), DIM);
-        self.text(17.0, 111.0, "Pavillon  /  Objets", INK);
-        let rows = capacity(h);
-        for (i, &id) in app
-            .scene
-            .roots
-            .iter()
-            .skip(app.scroll)
-            .take(rows)
-            .enumerate()
-        {
-            let y = 145.0 + 31.0 * i as f32;
-            let area = [8.0, y, 222.0, 29.0];
-            let key = &world.get::<Name>(id).unwrap().0;
-            let name = assets::label(key);
-            if Some(id) == app.editor.selection {
-                self.rect(area, ACTIVE)
-            } else if contains(area, mouse) {
-                self.rect(area, BOX)
-            }
-            self.hits.push((area, Action::Select(id)));
-            self.rect(
-                [20.0, y + 9.0, 10.0, 10.0],
-                if key.starts_with('@') {
-                    0x62c9ff
-                } else {
-                    MATERIALS[material(name)].1
-                },
-            );
-            let on = visible(world, id);
-            self.text(
-                40.0,
-                y + 5.0,
-                &name.chars().take(15).collect::<String>(),
-                if on { INK } else { DIM },
-            );
-            let cy = y + 14.0;
-            let tint = if on { DIM } else { 0x636e83 };
-            for dy in -4i32..=4 {
-                let half = (8 - dy.abs() * dy.abs() / 3) as f32;
-                self.rect([207.0 - half, cy + dy as f32, half * 2.0, 1.0], tint);
-            }
-            self.rect([204.0, cy - 2.0, 6.0, 5.0], PANEL);
-            if !on {
-                self.line(
-                    Vec3::new(199.0, cy - 6.0, 0.0),
-                    Vec3::new(215.0, cy + 6.0, 0.0),
-                    INK,
-                    2.0,
-                )
-            }
-            self.hits.push(([188.0, y, 40.0, 29.0], Action::Show(id)));
-        }
-        if app.scene.roots.len() > rows {
-            let step = rows as f32 * 31.0 / app.scene.roots.len() as f32;
-            self.rect(
-                [
-                    233.0,
-                    145.0 + step * app.scroll as f32,
-                    3.0,
-                    step * rows as f32,
-                ],
-                DIM,
-            );
-        }
-        self.text(17.0, h - 183.0, "AJOUTER UN VOLUME", DIM);
-        for (i, &(s, c)) in MATERIALS.iter().enumerate() {
-            let x = 15.0 + (i % 2) as f32 * 105.0;
-            let y = h - 156.0 + (i / 2) as f32 * 28.0;
-            self.button([x, y, 100.0, 25.0], s, Action::Add(i), false);
-            self.rect([x, y, 3.0, 25.0], c);
-        }
-        let x = right + 17.0;
-        self.button(
-            [x, 77.0, 84.0, 30.0],
-            "Objet",
-            Action::Inspector(false),
-            !app.shading,
-        );
-        self.button(
-            [x + 90.0, 77.0, 114.0, 30.0],
-            "Aspect",
-            Action::Inspector(true),
-            app.shading,
-        );
-        if app.shading {
-            self.appearance(app, world, x)
-        } else if let Some(id) = app.editor.selection {
-            let snap = app.editor.inspect(world, id).unwrap();
-            let t = snap.transform.unwrap();
-            self.text(
-                x,
-                116.0,
-                &assets::label(&snap.name.unwrap())
-                    .chars()
-                    .take(21)
-                    .collect::<String>(),
-                INK,
-            );
-            self.button(
-                [x, 152.0, 88.0, 30.0],
-                if visible(world, id) {
-                    "Masquer"
-                } else {
-                    "Afficher"
-                },
-                Action::Show(id),
-                false,
-            );
-            let role = w_role(world, id);
-            self.button(
-                [x + 94., 152., 110., 30.],
-                role,
-                Action::CycleRole,
-                role != "Fixe   >",
-            );
-            for (g, (label, v)) in [("POSITION", t.translation), ("DIMENSIONS", t.scale)]
-                .into_iter()
+        if !app.hide_scene {
+            self.text(17.0, 81.0, "SCÈNE", DIM);
+            self.text(174.0, 81.0, &format!("{:02}", app.scene.roots.len()), DIM);
+            self.text(17.0, 111.0, "Pavillon  /  Objets", INK);
+            let rows = capacity(h);
+            for (i, &id) in app
+                .scene
+                .roots
+                .iter()
+                .skip(app.scroll)
+                .take(rows)
                 .enumerate()
             {
-                let y = 200.0 + g as f32 * 130.0;
-                self.text(x, y, label, DIM);
-                for (i, value) in [v.x, v.y, v.z].into_iter().enumerate() {
-                    let yy = y + 25.0 + i as f32 * 33.0;
-                    self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
-                    self.rect([x + 22.0, yy, 108.0, 29.0], BG);
-                    self.text(x + 32.0, yy + 5.0, &format!("{value:.2}"), INK);
-                    self.button(
-                        [x + 136.0, yy, 31.0, 29.0],
-                        "-",
-                        Action::Step(g, i, -1),
-                        false,
-                    );
-                    self.button(
-                        [x + 172.0, yy, 31.0, 29.0],
-                        "+",
-                        Action::Step(g, i, 1),
-                        false,
-                    );
+                let y = 145.0 + 31.0 * i as f32;
+                let area = [8.0, y, 222.0, 29.0];
+                let key = &world.get::<Name>(id).unwrap().0;
+                let name = assets::label(key);
+                if Some(id) == app.editor.selection {
+                    self.rect(area, ACTIVE)
+                } else if contains(area, mouse) {
+                    self.rect(area, BOX)
                 }
-            }
-            self.text(x, 460.0, "ROTATION   /   15°", DIM);
-            let e = t.rotation.to_euler();
-            for (i, a) in [e.x, e.y, e.z].into_iter().enumerate() {
-                let yy = 485.0 + i as f32 * 33.0;
-                self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
-                self.rect([x + 22.0, yy, 108.0, 29.0], BG);
+                self.hits.push((area, Action::Select(id)));
+                self.rect(
+                    [20.0, y + 9.0, 10.0, 10.0],
+                    if key.starts_with('@') {
+                        0x62c9ff
+                    } else {
+                        MATERIALS[material(name)].1
+                    },
+                );
+                let on = visible(world, id);
                 self.text(
-                    x + 32.0,
-                    yy + 5.0,
-                    &format!("{}°", a.to_degrees().round() as i32),
+                    40.0,
+                    y + 5.0,
+                    &name.chars().take(15).collect::<String>(),
+                    if on { INK } else { DIM },
+                );
+                let cy = y + 14.0;
+                let tint = if on { DIM } else { 0x636e83 };
+                for dy in -4i32..=4 {
+                    let half = (8 - dy.abs() * dy.abs() / 3) as f32;
+                    self.rect([207.0 - half, cy + dy as f32, half * 2.0, 1.0], tint);
+                }
+                self.rect([204.0, cy - 2.0, 6.0, 5.0], PANEL);
+                if !on {
+                    self.line(
+                        Vec3::new(199.0, cy - 6.0, 0.0),
+                        Vec3::new(215.0, cy + 6.0, 0.0),
+                        INK,
+                        2.0,
+                    )
+                }
+                self.hits.push(([188.0, y, 40.0, 29.0], Action::Show(id)));
+            }
+            if app.scene.roots.len() > rows {
+                let step = rows as f32 * 31.0 / app.scene.roots.len() as f32;
+                self.rect(
+                    [
+                        233.0,
+                        145.0 + step * app.scroll as f32,
+                        3.0,
+                        step * rows as f32,
+                    ],
+                    DIM,
+                );
+            }
+            self.text(17.0, h - 183.0, "AJOUTER UN VOLUME", DIM);
+            for (i, &(s, c)) in MATERIALS.iter().enumerate() {
+                let x = 15.0 + (i % 2) as f32 * 105.0;
+                let y = h - 156.0 + (i / 2) as f32 * 28.0;
+                self.button([x, y, 100.0, 25.0], s, Action::Add(i), false);
+                self.rect([x, y, 3.0, 25.0], c);
+            }
+        }
+        if !app.hide_inspector {
+            let x = right + 17.0;
+            self.button(
+                [x, 77.0, 84.0, 30.0],
+                "Objet",
+                Action::Inspector(false),
+                !app.shading,
+            );
+            self.button(
+                [x + 90.0, 77.0, 114.0, 30.0],
+                "Aspect",
+                Action::Inspector(true),
+                app.shading,
+            );
+            if app.shading {
+                self.appearance(app, world, x)
+            } else if let Some(id) = app.editor.selection {
+                let snap = app.editor.inspect(world, id).unwrap();
+                let t = snap.transform.unwrap();
+                self.text(
+                    x,
+                    116.0,
+                    &assets::label(&snap.name.unwrap())
+                        .chars()
+                        .take(21)
+                        .collect::<String>(),
                     INK,
                 );
-                self.button([x + 136.0, yy, 31.0, 29.0], "-", Action::Turn(i, -1), false);
-                self.button([x + 172.0, yy, 31.0, 29.0], "+", Action::Turn(i, 1), false);
+                self.button(
+                    [x, 152.0, 88.0, 30.0],
+                    if visible(world, id) {
+                        "Masquer"
+                    } else {
+                        "Afficher"
+                    },
+                    Action::Show(id),
+                    false,
+                );
+                let role = w_role(world, id);
+                self.button(
+                    [x + 94., 152., 110., 30.],
+                    role,
+                    Action::CycleRole,
+                    role != "Fixe   >",
+                );
+                for (g, (label, v)) in [("POSITION", t.translation), ("DIMENSIONS", t.scale)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let y = 200.0 + g as f32 * 130.0;
+                    self.text(x, y, label, DIM);
+                    for (i, value) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        let yy = y + 25.0 + i as f32 * 33.0;
+                        self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
+                        self.rect([x + 22.0, yy, 108.0, 29.0], BG);
+                        self.text(x + 32.0, yy + 5.0, &format!("{value:.2}"), INK);
+                        self.button(
+                            [x + 136.0, yy, 31.0, 29.0],
+                            "-",
+                            Action::Step(g, i, -1),
+                            false,
+                        );
+                        self.button(
+                            [x + 172.0, yy, 31.0, 29.0],
+                            "+",
+                            Action::Step(g, i, 1),
+                            false,
+                        );
+                    }
+                }
+                self.text(x, 460.0, "ROTATION   /   15°", DIM);
+                let e = t.rotation.to_euler();
+                for (i, a) in [e.x, e.y, e.z].into_iter().enumerate() {
+                    let yy = 485.0 + i as f32 * 33.0;
+                    self.text(x, yy + 5.0, ["X", "Y", "Z"][i], AXES[i]);
+                    self.rect([x + 22.0, yy, 108.0, 29.0], BG);
+                    self.text(
+                        x + 32.0,
+                        yy + 5.0,
+                        &format!("{}°", a.to_degrees().round() as i32),
+                        INK,
+                    );
+                    self.button([x + 136.0, yy, 31.0, 29.0], "-", Action::Turn(i, -1), false);
+                    self.button([x + 172.0, yy, 31.0, 29.0], "+", Action::Turn(i, 1), false);
+                }
+                self.button([x, 594.0, 99.0, 32.0], "Cadrer", Action::Frame, false);
+                self.button(
+                    [x + 105.0, 594.0, 99.0, 32.0],
+                    "Dupliquer",
+                    Action::Copy,
+                    false,
+                );
+                self.button(
+                    [x, 635.0, 204.0, 32.0],
+                    if app.confirm == Some(Action::Delete) {
+                        "Confirmer la suppression"
+                    } else {
+                        "Supprimer"
+                    },
+                    Action::Delete,
+                    false,
+                );
+            } else {
+                self.text(x, 119.0, "Aucune sélection", DIM)
             }
-            self.button([x, 594.0, 99.0, 32.0], "Cadrer", Action::Frame, false);
-            self.button(
-                [x + 105.0, 594.0, 99.0, 32.0],
-                "Dupliquer",
-                Action::Copy,
-                false,
-            );
-            self.button(
-                [x, 635.0, 204.0, 32.0],
-                if app.confirm == Some(Action::Delete) {
-                    "Confirmer la suppression"
-                } else {
-                    "Supprimer"
-                },
-                Action::Delete,
-                false,
-            );
-        } else {
-            self.text(x, 119.0, "Aucune sélection", DIM)
         }
         self.button(
             [251.0, 78.0, 163.0, 31.0],

@@ -51,6 +51,9 @@ enum Action {
     Sky(play::sky::Control),
     Tune(usize, i32),
     Shelf,
+    ScenePanel,
+    InspectorPanel,
+    Panels(bool),
     Refresh,
     Page(i32),
     Place(usize),
@@ -73,6 +76,15 @@ enum Action {
     Copy,
     Delete,
 }
+fn editor_shortcut(input: &Input) -> Option<Action> {
+    if !input.keys.pressed(KeyCode::Control) || input.keys.pressed(KeyCode::Shift) {
+        return None;
+    }
+    input
+        .keys
+        .first_just_pressed(&[(KeyCode::S, Action::Save), (KeyCode::D, Action::Copy)])
+}
+
 struct Drag {
     id: Entity,
     start: Transform,
@@ -88,6 +100,8 @@ struct Studio {
     shading: bool,
     catalog: assets::Catalog,
     shelf: bool,
+    hide_scene: bool,
+    hide_inspector: bool,
     page: usize,
     pending: Option<usize>,
     editor: EditorState,
@@ -107,7 +121,10 @@ struct Studio {
 }
 impl Studio {
     fn view_preferences(&self) -> workbench::Preferences {
-        workbench::Preferences::new(self.grid, self.snap, self.shelf)
+        let mut preferences = workbench::Preferences::new(self.grid, self.snap, self.shelf);
+        preferences.hide_scene = self.hide_scene;
+        preferences.hide_inspector = self.hide_inspector;
+        preferences
     }
 
     fn set_view_preferences(
@@ -123,6 +140,8 @@ impl Studio {
         self.grid = preferences.grid;
         self.snap = preferences.snap;
         self.shelf = preferences.shelf;
+        self.hide_scene = preferences.hide_scene;
+        self.hide_inspector = preferences.hide_inspector;
         Ok(())
     }
 
@@ -207,6 +226,8 @@ impl Studio {
             shading: false,
             catalog,
             shelf: true,
+            hide_scene: false,
+            hide_inspector: false,
             page: 0,
             pending: None,
             editor,
@@ -331,6 +352,13 @@ impl Studio {
             Inspector(shading) => self.shading = shading,
             Tune(field, d) => self.tune(w, field, d)?,
             Shelf => self.shelf = !self.shelf,
+            ScenePanel => self.hide_scene = !self.hide_scene,
+            InspectorPanel => self.hide_inspector = !self.hide_inspector,
+            Panels(show) => {
+                self.hide_scene = !show;
+                self.hide_inspector = !show;
+                self.shelf = show;
+            }
             Page(step) => {
                 self.page = self
                     .page
@@ -577,7 +605,7 @@ impl Studio {
             }
         } else if hit.is_none() || matches!(hit, Some(Action::Drag(_))) {
             self.orbit.navigate(input, size);
-        } else if p.x < 238.0 && input.mouse.wheel != 0.0 {
+        } else if !self.hide_scene && p.x < 238.0 && input.mouse.wheel != 0.0 {
             self.scroll = self
                 .scroll
                 .saturating_add_signed(if input.mouse.wheel > 0.0 { -2 } else { 2 })
@@ -670,6 +698,8 @@ impl App {
             && self.studio.orbit.fly
             && self.studio.drag.is_none()
             && !input.mouse_buttons.just_pressed(MouseButton::Left)
+            && !(input.keys.pressed(KeyCode::Control)
+                && (input.keys.pressed(KeyCode::S) || input.keys.pressed(KeyCode::D)))
             && Orbit::movement(input) != Vec3::ZERO;
         if moving {
             self.studio.orbit.travel(input, dt)
@@ -679,6 +709,7 @@ impl App {
             || self.projects.browser.is_some()
             || self.session.is_some()
             || input.keys.just_pressed(KeyCode::F5)
+            || editor_shortcut(input).is_some()
             || self.extent != (width, height)
             || self.cursor != input.mouse.position
             || self.studio.drag.is_some()
@@ -887,6 +918,15 @@ impl App {
             Ok(())
         } else if overlay_input {
             click.map_or(Ok(()), |action| self.studio.action(world, action))
+        } else if let Some(action) = editor_shortcut(input).filter(|_| {
+            self.studio.drag.is_none()
+                && self.studio.pending.is_none()
+                && !input.mouse_buttons.pressed(MouseButton::Left)
+                && !input.mouse_buttons.pressed(MouseButton::Right)
+                && !input.mouse_buttons.pressed(MouseButton::Middle)
+                && !input.keys.just_pressed(KeyCode::Escape)
+        }) {
+            self.studio.action(world, action)
         } else {
             self.studio.input(world, &logical, p, size, hit)
         };
