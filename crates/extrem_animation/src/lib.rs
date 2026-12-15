@@ -2,6 +2,8 @@ use extrem_ecs::World;
 use extrem_math::{Mat4, Quat, Transform, Vec3};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+/// Model-space affine palettes and CPU position skinning.
+pub mod affine_skinning;
 
 const QUATERNION_NORM_TOLERANCE: f32 = 1.0e-3;
 
