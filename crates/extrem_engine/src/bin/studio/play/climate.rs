@@ -1,7 +1,7 @@
 use super::*;
 use extrem_engine::MeshVertex;
 use extrem_gpu::{Particle, ParticleKind, Weather};
-use extrem_physics::bark::{Backend, CONTACT, Case, Olive, Tissue, Trial};
+use extrem_physics::bark::{Backend, CONTACT, Olive, Tissue, Trial};
 use extrem_physics::climate::{Front, Regime};
 use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
@@ -106,7 +106,7 @@ pub(crate) struct Climate {
     last_flash: f32,
     fuel: Fuel,
     bark: Option<Wood>,
-    pub(super) study: Option<Case>,
+    pub(super) study: Option<Box<Trial>>,
     pub(super) impulse: u8,
     pub(super) hide_flash: bool,
     flood_pending: bool,
@@ -224,8 +224,8 @@ impl Climate {
             // Do not ignite the separate hearth or emit incandescent particles on contact.
             // Soil moisture is not the initial water content of the wood.
             if self.bark.is_none() {
-                self.bark = match self.study {
-                    Some(case) => Some(Wood::Study(Trial::new(case))),
+                self.bark = match self.study.take() {
+                    Some(trial) => Some(Wood::Study(*trial)),
                     None => Olive::new(self.strike_tissue.unwrap_or_default()).map(Wood::Session),
                 };
             }
@@ -890,13 +890,26 @@ mod tests {
     }
     #[test]
     fn study_and_reference_publish_the_same_material_steps() -> Result<()> {
-        for case in Case::ALL {
+        use extrem_physics::bark::Case;
+        use extrem_physics::impact::Material;
+        let bridges = [
+            (Material::Steel, false),
+            (Material::Steel, true),
+            (Material::Glass, false),
+            (Material::Glass, true),
+            (Material::Masonry, false),
+            (Material::Masonry, true),
+            (Material::Soil, false),
+            (Material::Soil, true),
+        ]
+        .map(|(material, connected)| Trial::bridge(material, connected).unwrap());
+        for mut expected in Case::ALL.map(Trial::new).into_iter().chain(bridges) {
             let mut c = Climate::new(None, Vec3::ZERO, &[], Vec3::ZERO)?;
             c.tree = Some((Vec3::ZERO, 4.65));
-            c.study = Some(case);
+            c.study = Some(Box::new(expected.clone()));
             assert!(c.trial().is_none());
             c.strike(Vec3::ZERO);
-            let mut expected = Trial::new(case);
+            assert!(c.study.is_none());
             for tick in 1..=768 {
                 c.step(tick, 9.81, &[], Vec3::ZERO);
                 if tick.is_multiple_of(4) {

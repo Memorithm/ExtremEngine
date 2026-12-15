@@ -1,7 +1,8 @@
 //! Fixed-camera studies using the workshop scene, water solver and WGPU passes.
 use super::*;
 use extrem_gpu::{Particle, ParticleKind, SurfaceMark};
-use extrem_physics::bark::Case;
+use extrem_physics::bark::{Case, Trial};
+use extrem_physics::impact::Material as Insert;
 use std::io::Write;
 const W: u32 = 960;
 const H: u32 = 540;
@@ -172,6 +173,20 @@ fn macro_phase(frame: usize) -> f32 {
     let t = (frame as f32 / 199.).clamp(0., 1.);
     -(0.19 + 0.36 * t)
 }
+fn material_mode(mode: &str) -> Option<(Insert, bool, &'static str)> {
+    match mode {
+        "material-cut" => Some((Insert::Steel, false, "Acier isolé")),
+        "material-steel" => Some((Insert::Steel, true, "Acier relié")),
+        "material-soil-cut" => Some((Insert::Soil, false, "Sol isolé")),
+        "material-soil" => Some((Insert::Soil, true, "Sol relié")),
+        "material-glass-cut" => Some((Insert::Glass, false, "Verre isolé")),
+        "material-glass" => Some((Insert::Glass, true, "Verre relié")),
+        "material-masonry-cut" => Some((Insert::Masonry, false, "Maçonnerie isolée")),
+        "material-masonry" => Some((Insert::Masonry, true, "Maçonnerie reliée")),
+        _ => None,
+    }
+}
+
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
     let scans = matches!(
         arg.as_deref(),
@@ -180,10 +195,12 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
     let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
     let study = arg.as_deref().unwrap_or("");
     let mode = study.strip_suffix("-check").unwrap_or(study);
+    let bridge = material_mode(mode);
     let trial_case = match mode {
         "olive-a" => Some(Case::Split),
         "olive-b" => Some(Case::Local),
         "olive-c" => Some(Case::Spread),
+        _ if bridge.is_some() => Some(Case::Isolated),
         _ => None,
     };
     let sequence = trial_case.is_some();
@@ -240,7 +257,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check|olive-a|olive-b|olive-c]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check|olive-a|olive-b|olive-c|material-cut|material-steel|material-soil|material-soil-cut|material-glass|material-glass-cut|material-masonry|material-masonry-cut]"
                 .into(),
         );
     }
@@ -298,7 +315,12 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             .clock
             .set_minutes(if fire { 17 * 60 + 38 } else { 15 * 60 });
         if olive {
-            run.climate.study = trial_case;
+            run.climate.study = match bridge {
+                Some((material, connected, _)) => Some(Box::new(
+                    Trial::bridge(material, connected).map_err(|_| "invalid contact setup")?,
+                )),
+                None => trial_case.map(|case| Box::new(Trial::new(case))),
+            };
             run.climate.strike_tissue = Some(extrem_physics::bark::Tissue {
                 moisture: 156,
                 cavity: cavity.then_some(8),
@@ -455,7 +477,15 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
                 }
                 run.update(app.engine.world_mut(), &Input::default(), STEP, false);
                 if let Some(t) = run.climate.trial().filter(|_| run.tick.is_multiple_of(4)) {
-                    eprintln!("TRACE,{}", t.record());
+                    if let Some((material, connected, _)) = bridge {
+                        eprintln!(
+                            "TRACE,{material:?},{},{}",
+                            u8::from(connected),
+                            t.material_record()
+                        );
+                    } else {
+                        eprintln!("TRACE,{}", t.record());
+                    }
                 }
                 if ground && k == 5 {
                     run.climate.drains();
@@ -587,8 +617,10 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
             if let Some(case) = trial_case {
                 let trial = run.climate.trial();
                 let step = trial.map_or(0, |t| t.step());
-                eprintln!("FRAME,{},{frame},{},{step}", case.name(), run.tick);
-                app.ui.olive_panel(case, trial, frame);
+                let label = if bridge.is_some() { mode } else { case.name() };
+                eprintln!("FRAME,{label},{frame},{},{step}", run.tick);
+                app.ui
+                    .olive_panel(case, trial, frame, bridge.map(|(_, _, name)| name));
                 gpu.set_overlay(&app.ui.rects)?;
             }
             gpu.set_water_phase(phase)?;
@@ -615,6 +647,22 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn study_modes_cover_each_material_with_and_without_its_last_contact() {
+        for (material, off, on) in [
+            (Insert::Steel, "material-cut", "material-steel"),
+            (Insert::Glass, "material-glass-cut", "material-glass"),
+            (Insert::Masonry, "material-masonry-cut", "material-masonry"),
+            (Insert::Soil, "material-soil-cut", "material-soil"),
+        ] {
+            let (a, cut, left) = material_mode(off).unwrap();
+            let (b, linked, right) = material_mode(on).unwrap();
+            assert_eq!((a, cut, b, linked), (material, false, material, true));
+            assert_ne!(left, right);
+        }
+        assert!(material_mode("material-wood").is_none());
+        assert!(material_mode("material-glass-cut-cut").is_none());
+    }
     #[test]
     fn macro_progress_is_bounded_and_one_way() {
         for f in 1..200 {
