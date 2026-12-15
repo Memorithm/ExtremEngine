@@ -41,10 +41,14 @@ impl<T: Copy + PartialEq> Store<T> {
     }
 
     fn compress(&mut self) {
-        if let Self::Dense(values) = self
-            && let Some(first) = values.first().copied()
-            && values.iter().all(|value| *value == first)
-        {
+        let uniform = match self {
+            Self::Dense(values) => values
+                .first()
+                .copied()
+                .filter(|first| values.iter().all(|value| value == first)),
+            Self::Uniform(_) => None,
+        };
+        if let Some(first) = uniform {
             *self = Self::Uniform(first);
         }
     }

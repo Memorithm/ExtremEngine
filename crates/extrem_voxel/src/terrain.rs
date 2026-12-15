@@ -217,12 +217,15 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
             .collect();
         leaving.sort_unstable();
         for block in leaving {
-            if self.map.is_modified(block)
-                && let (Some(stream), Some(voxels)) = (self.stream.as_mut(), self.map.block(block))
-                && let Err(error) = stream.save_block(block, voxels)
-            {
-                report.errors.push((block, error));
-                continue;
+            if self.map.is_modified(block) {
+                let saved = match (self.stream.as_mut(), self.map.block(block)) {
+                    (Some(stream), Some(voxels)) => stream.save_block(block, voxels),
+                    _ => Ok(()),
+                };
+                if let Err(error) = saved {
+                    report.errors.push((block, error));
+                    continue;
+                }
             }
             self.map.remove_block(block);
             report.unloaded.push(block);

@@ -114,9 +114,13 @@ impl BlockyLibrary {
     pub fn add(&mut self, model: BlockyModel) -> Result<u16, VoxelError> {
         let id = u16::try_from(self.models.len())
             .map_err(|_| VoxelError::InvalidSettings("too many block models"))?;
-        if let BlockyGeometry::Custom { triangles, .. } = &model.geometry
-            && triangles.iter().flatten().flatten().any(|v| !v.is_finite())
-        {
+        let non_finite = match &model.geometry {
+            BlockyGeometry::Custom { triangles, .. } => {
+                triangles.iter().flatten().flatten().any(|v| !v.is_finite())
+            }
+            _ => false,
+        };
+        if non_finite {
             return Err(VoxelError::NonFinite);
         }
         self.models.push(model);
