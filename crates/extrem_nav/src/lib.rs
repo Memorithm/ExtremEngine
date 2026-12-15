@@ -1,0 +1,438 @@
+//! Navigation mesh generation for walking characters.
+//!
+//! [`build_nav_mesh`] turns level triangles into convex polygons covering the
+//! floor that a character of a given height, radius, step height and slope
+//! limit can stand on. The pipeline is:
+//!
+//! 1. voxelize the triangles into solid column spans, marking tops of gentle
+//!    triangles as walkable;
+//! 2. keep low obstacles walkable, reject ledges and spans without head room;
+//! 3. link neighbouring floors and shrink the floor by the character radius;
+//! 4. split the floor into regions without holes;
+//! 5. trace and simplify each region outline;
+//! 6. triangulate outlines and merge triangles into convex polygons with
+//!    shared-edge adjacency.
+//!
+//! Space is Y-up. Triangles face up when `(b − a) × (c − a)` points to +Y,
+//! which is the counter-clockwise front-face convention of the engine meshes.
+//! Polygon heights are those of the voxel floor, within one `cell_height`.
+//! Everything is computed on the calling thread with ordered containers: the
+//! same input and configuration produce the same mesh.
+
+mod compact;
+mod contour;
+mod heightfield;
+mod polymesh;
+mod region;
+
+use std::fmt;
+
+use compact::CompactHeightfield;
+use heightfield::{Heightfield, SPAN_MAX};
+
+/// Area id of surfaces nobody can walk on.
+pub const NULL_AREA: u8 = 0;
+/// Default area id given to walkable triangles.
+pub const WALKABLE_AREA: u8 = 63;
+/// Largest number of vertices a navigation polygon may have.
+pub const MAX_VERTS_PER_POLYGON: usize = 12;
+/// Largest grid accepted, in columns, to bound memory before allocation.
+pub const MAX_GRID_COLUMNS: usize = 1 << 24;
+
+/// Voxel resolution and character dimensions, in world units unless noted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavMeshConfig {
+    /// Horizontal size of a voxel column.
+    pub cell_size: f32,
+    /// Vertical size of a voxel.
+    pub cell_height: f32,
+    /// Minimum head room above a walkable floor.
+    pub agent_height: f32,
+    /// Clearance kept between the floor edge and walls or drops.
+    pub agent_radius: f32,
+    /// Highest step a character can climb or descend.
+    pub agent_max_climb: f32,
+    /// Steepest walkable triangle, in degrees from horizontal.
+    pub agent_max_slope_degrees: f32,
+    /// Connected floor patches smaller than this many cells are discarded.
+    pub min_region_area: u32,
+    /// Longest polygon edge along walls; `0.0` disables the limit.
+    pub max_edge_length: f32,
+    /// Largest distance, in cells, between a simplified wall and the voxels.
+    pub max_simplification_error: f32,
+    /// Vertex limit of merged polygons, from 3 to [`MAX_VERTS_PER_POLYGON`].
+    pub max_verts_per_polygon: usize,
+}
+
+impl Default for NavMeshConfig {
+    fn default() -> Self {
+        Self {
+            cell_size: 0.3,
+            cell_height: 0.2,
+            agent_height: 2.0,
+            agent_radius: 0.6,
+            agent_max_climb: 0.9,
+            agent_max_slope_degrees: 45.0,
+            min_region_area: 64,
+            max_edge_length: 12.0,
+            max_simplification_error: 1.3,
+            max_verts_per_polygon: 6,
+        }
+    }
+}
+
+impl NavMeshConfig {
+    pub fn validate(&self) -> Result<(), NavMeshError> {
+        let positive = |value: f32, name: &'static str| {
+            if value.is_finite() && value > 0.0 {
+                Ok(())
+            } else {
+                Err(NavMeshError::InvalidConfig(name))
+            }
+        };
+        let non_negative = |value: f32, name: &'static str| {
+            if value.is_finite() && value >= 0.0 {
+                Ok(())
+            } else {
+                Err(NavMeshError::InvalidConfig(name))
+            }
+        };
+        positive(self.cell_size, "cell_size")?;
+        positive(self.cell_height, "cell_height")?;
+        positive(self.agent_height, "agent_height")?;
+        non_negative(self.agent_radius, "agent_radius")?;
+        non_negative(self.agent_max_climb, "agent_max_climb")?;
+        non_negative(self.max_edge_length, "max_edge_length")?;
+        non_negative(self.max_simplification_error, "max_simplification_error")?;
+        if !(self.agent_max_slope_degrees.is_finite()
+            && (0.0..90.0).contains(&self.agent_max_slope_degrees))
+        {
+            return Err(NavMeshError::InvalidConfig("agent_max_slope_degrees"));
+        }
+        if !(3..=MAX_VERTS_PER_POLYGON).contains(&self.max_verts_per_polygon) {
+            return Err(NavMeshError::InvalidConfig("max_verts_per_polygon"));
+        }
+        let voxels = [
+            self.agent_height / self.cell_height,
+            self.agent_max_climb / self.cell_height,
+            self.agent_radius / self.cell_size,
+            self.max_edge_length / self.cell_size,
+        ];
+        if voxels
+            .iter()
+            .any(|v| !v.is_finite() || *v >= SPAN_MAX as f32)
+        {
+            return Err(NavMeshError::InvalidConfig("dimensions exceed voxel range"));
+        }
+        Ok(())
+    }
+
+    fn walkable_height(&self) -> i32 {
+        (self.agent_height / self.cell_height).ceil() as i32
+    }
+
+    fn walkable_climb(&self) -> i32 {
+        (self.agent_max_climb / self.cell_height).floor() as i32
+    }
+
+    fn walkable_radius(&self) -> i32 {
+        (self.agent_radius / self.cell_size).ceil() as i32
+    }
+}
+
+/// Indexed triangle list describing the level, in world space.
+#[derive(Clone, Copy, Debug)]
+pub struct TriangleMesh<'a> {
+    pub vertices: &'a [[f32; 3]],
+    /// Three vertex indices per triangle.
+    pub indices: &'a [u32],
+    /// Optional area id per triangle. [`NULL_AREA`] marks a triangle as
+    /// solid but never walkable; other ids are kept on the polygons. Without
+    /// it, gentle triangles receive [`WALKABLE_AREA`].
+    pub areas: Option<&'a [u8]>,
+}
+
+impl<'a> TriangleMesh<'a> {
+    pub fn new(vertices: &'a [[f32; 3]], indices: &'a [u32]) -> Self {
+        Self {
+            vertices,
+            indices,
+            areas: None,
+        }
+    }
+
+    fn validate(&self) -> Result<(), NavMeshError> {
+        if !self.indices.len().is_multiple_of(3) {
+            return Err(NavMeshError::IndexCountNotMultipleOfThree(
+                self.indices.len(),
+            ));
+        }
+        if self.indices.is_empty() || self.vertices.is_empty() {
+            return Err(NavMeshError::EmptyGeometry);
+        }
+        if let Some(index) = self
+            .vertices
+            .iter()
+            .position(|v| !v.iter().all(|c| c.is_finite()))
+        {
+            return Err(NavMeshError::NonFiniteVertex(index));
+        }
+        if let Some(&index) = self
+            .indices
+            .iter()
+            .find(|&&i| i as usize >= self.vertices.len())
+        {
+            return Err(NavMeshError::IndexOutOfRange {
+                index,
+                vertex_count: self.vertices.len(),
+            });
+        }
+        if let Some(areas) = self.areas
+            && areas.len() != self.indices.len() / 3
+        {
+            return Err(NavMeshError::AreaCountMismatch {
+                areas: areas.len(),
+                triangles: self.indices.len() / 3,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum NavMeshError {
+    InvalidConfig(&'static str),
+    IndexCountNotMultipleOfThree(usize),
+    EmptyGeometry,
+    NonFiniteVertex(usize),
+    IndexOutOfRange { index: u32, vertex_count: usize },
+    AreaCountMismatch { areas: usize, triangles: usize },
+    GridTooLarge { width: usize, depth: usize },
+    HeightRangeTooLarge,
+    TooManyLayers { x: usize, z: usize },
+    TooManyRegions,
+}
+
+impl fmt::Display for NavMeshError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(field) => write!(f, "invalid navigation configuration: {field}"),
+            Self::IndexCountNotMultipleOfThree(n) => {
+                write!(f, "{n} indices do not form whole triangles")
+            }
+            Self::EmptyGeometry => write!(f, "no triangles to voxelize"),
+            Self::NonFiniteVertex(i) => write!(f, "vertex {i} is not finite"),
+            Self::IndexOutOfRange {
+                index,
+                vertex_count,
+            } => write!(f, "index {index} exceeds {vertex_count} vertices"),
+            Self::AreaCountMismatch { areas, triangles } => {
+                write!(f, "{areas} area ids for {triangles} triangles")
+            }
+            Self::GridTooLarge { width, depth } => write!(
+                f,
+                "{width}×{depth} columns exceed the {MAX_GRID_COLUMNS}-column limit"
+            ),
+            Self::HeightRangeTooLarge => write!(f, "level height exceeds the voxel range"),
+            Self::TooManyLayers { x, z } => write!(f, "column ({x}, {z}) has too many floors"),
+            Self::TooManyRegions => write!(f, "too many floor regions"),
+        }
+    }
+}
+
+impl std::error::Error for NavMeshError {}
+
+/// Counts observed at each stage of a build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NavMeshBuildReport {
+    pub grid_width: usize,
+    pub grid_depth: usize,
+    pub solid_spans: usize,
+    pub walkable_spans: usize,
+    pub regions: usize,
+    pub contours: usize,
+    /// Outlines that could not be used because they wound backwards.
+    pub skipped_contours: usize,
+    /// Outlines whose triangulation stopped before covering them.
+    pub triangulation_failures: usize,
+    pub polygons: usize,
+}
+
+/// A convex navigation polygon. Edge `i` runs from `vertices[i]` to
+/// `vertices[(i + 1) % n]` and `neighbors[i]` is the polygon across it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavPolygon {
+    pub vertices: Vec<u32>,
+    pub neighbors: Vec<Option<u32>>,
+    pub region: u16,
+    pub area: u8,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NavMesh {
+    vertices: Vec<[f32; 3]>,
+    polygons: Vec<NavPolygon>,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    report: NavMeshBuildReport,
+}
+
+impl NavMesh {
+    pub fn vertices(&self) -> &[[f32; 3]] {
+        &self.vertices
+    }
+
+    pub fn polygons(&self) -> &[NavPolygon] {
+        &self.polygons
+    }
+
+    /// World bounds of the voxel grid the mesh was built in.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        (self.bounds_min, self.bounds_max)
+    }
+
+    pub fn report(&self) -> NavMeshBuildReport {
+        self.report
+    }
+
+    /// Area of polygon `index` projected on the XZ plane.
+    pub fn polygon_area_xz(&self, index: usize) -> f32 {
+        let poly = &self.polygons[index];
+        let n = poly.vertices.len();
+        let mut twice = 0.0f32;
+        for i in 0..n {
+            let a = self.vertices[poly.vertices[i] as usize];
+            let b = self.vertices[poly.vertices[(i + 1) % n] as usize];
+            twice += a[0] * b[2] - b[0] * a[2];
+        }
+        twice.abs() * 0.5
+    }
+
+    /// Total walkable area projected on the XZ plane.
+    pub fn total_area_xz(&self) -> f32 {
+        (0..self.polygons.len())
+            .map(|i| self.polygon_area_xz(i))
+            .sum()
+    }
+}
+
+/// Builds a navigation mesh for one character profile.
+pub fn build_nav_mesh(
+    input: &TriangleMesh<'_>,
+    config: &NavMeshConfig,
+) -> Result<NavMesh, NavMeshError> {
+    config.validate()?;
+    input.validate()?;
+
+    let mut bmin = input.vertices[0];
+    let mut bmax = input.vertices[0];
+    for v in input.vertices {
+        for a in 0..3 {
+            bmin[a] = bmin[a].min(v[a]);
+            bmax[a] = bmax[a].max(v[a]);
+        }
+    }
+    let columns = |extent: f32| ((extent / config.cell_size) + 0.5) as usize;
+    let width = columns(bmax[0] - bmin[0]).max(1);
+    let depth = columns(bmax[2] - bmin[2]).max(1);
+    if width
+        .checked_mul(depth)
+        .is_none_or(|n| n > MAX_GRID_COLUMNS)
+    {
+        return Err(NavMeshError::GridTooLarge { width, depth });
+    }
+    if (bmax[1] - bmin[1]) / config.cell_height >= (SPAN_MAX - 1) as f32 {
+        return Err(NavMeshError::HeightRangeTooLarge);
+    }
+
+    let walkable_height = config.walkable_height();
+    let walkable_climb = config.walkable_climb();
+    let walkable_cos = config.agent_max_slope_degrees.to_radians().cos();
+
+    let mut hf = Heightfield::new(
+        width,
+        depth,
+        bmin,
+        bmax,
+        config.cell_size,
+        config.cell_height,
+    );
+    for (t, tri) in input.indices.chunks_exact(3).enumerate() {
+        let v = [
+            input.vertices[tri[0] as usize],
+            input.vertices[tri[1] as usize],
+            input.vertices[tri[2] as usize],
+        ];
+        let requested = input.areas.map_or(WALKABLE_AREA, |areas| areas[t]);
+        let area = if is_walkable_slope(v, walkable_cos) {
+            requested
+        } else {
+            NULL_AREA
+        };
+        hf.rasterize_triangle(v, area, walkable_climb);
+    }
+    hf.filter_low_hanging_obstacles(walkable_climb);
+    hf.filter_ledges(walkable_height, walkable_climb);
+    hf.filter_low_height_spans(walkable_height);
+
+    let mut chf = CompactHeightfield::build(&hf, walkable_height, walkable_climb)?;
+    chf.erode(config.walkable_radius());
+    let walkable_spans = chf.walkable_span_count();
+    let regions = region::build_regions(&mut chf, config.min_region_area)?;
+
+    let max_edge = (config.max_edge_length / config.cell_size) as i32;
+    let contours = contour::build_contours(&chf, config.max_simplification_error, max_edge);
+    let raw = polymesh::build_poly_mesh(&contours.contours, config.max_verts_per_polygon);
+
+    let vertices = raw
+        .vertices
+        .iter()
+        .map(|v| {
+            [
+                bmin[0] + v[0] as f32 * config.cell_size,
+                bmin[1] + v[1] as f32 * config.cell_height,
+                bmin[2] + v[2] as f32 * config.cell_size,
+            ]
+        })
+        .collect();
+    let polygons: Vec<NavPolygon> = raw
+        .polygons
+        .into_iter()
+        .map(|p| NavPolygon {
+            vertices: p.vertices,
+            neighbors: p.neighbors,
+            region: p.region,
+            area: p.area,
+        })
+        .collect();
+    let report = NavMeshBuildReport {
+        grid_width: width,
+        grid_depth: depth,
+        solid_spans: hf.span_count(),
+        walkable_spans,
+        regions: usize::from(regions),
+        contours: contours.contours.len(),
+        skipped_contours: contours.skipped,
+        triangulation_failures: raw.triangulation_failures,
+        polygons: polygons.len(),
+    };
+    Ok(NavMesh {
+        vertices,
+        polygons,
+        bounds_min: bmin,
+        bounds_max: bmax,
+        report,
+    })
+}
+
+fn is_walkable_slope(v: [[f32; 3]; 3], walkable_cos: f32) -> bool {
+    let e0 = [v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]];
+    let e1 = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
+    let n = [
+        e0[1] * e1[2] - e0[2] * e1[1],
+        e0[2] * e1[0] - e0[0] * e1[2],
+        e0[0] * e1[1] - e0[1] * e1[0],
+    ];
+    let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    len > 0.0 && n[1] / len > walkable_cos
+}
