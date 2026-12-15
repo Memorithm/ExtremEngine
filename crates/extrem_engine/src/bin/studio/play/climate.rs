@@ -895,6 +895,11 @@ mod tests {
         let bridges = [
             (Material::Steel, false),
             (Material::Steel, true),
+            (Material::Glass, false),
+            (Material::Glass, true),
+            (Material::Masonry, false),
+            (Material::Masonry, true),
+            (Material::Soil, false),
             (Material::Soil, true),
         ]
         .map(|(material, connected)| Trial::bridge(material, connected).unwrap());

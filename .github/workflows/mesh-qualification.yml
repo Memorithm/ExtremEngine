@@ -48,6 +48,7 @@ jobs:
           cargo run --locked -p extrem_physics --example material_replay -- --resume > "$RUNNER_TEMP/resumed.csv"
           cmp evidence/material-replay.csv "$RUNNER_TEMP/resumed.csv"
           sha256sum evidence/material-replay.csv
+          echo '31cf9a1bbff507d42e8480bb8e428ad6cf2583c104dfb1d1231d4455e45b69c5  evidence/material-replay.csv' | sha256sum --check -
           cp docs/materials.md evidence/materials.md
       - name: CPU contracts and documentation
         run: |

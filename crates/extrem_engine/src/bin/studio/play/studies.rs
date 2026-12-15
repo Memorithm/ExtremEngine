@@ -173,6 +173,20 @@ fn macro_phase(frame: usize) -> f32 {
     let t = (frame as f32 / 199.).clamp(0., 1.);
     -(0.19 + 0.36 * t)
 }
+fn material_mode(mode: &str) -> Option<(Insert, bool, &'static str)> {
+    match mode {
+        "material-cut" => Some((Insert::Steel, false, "Acier isolé")),
+        "material-steel" => Some((Insert::Steel, true, "Acier relié")),
+        "material-soil-cut" => Some((Insert::Soil, false, "Sol isolé")),
+        "material-soil" => Some((Insert::Soil, true, "Sol relié")),
+        "material-glass-cut" => Some((Insert::Glass, false, "Verre isolé")),
+        "material-glass" => Some((Insert::Glass, true, "Verre relié")),
+        "material-masonry-cut" => Some((Insert::Masonry, false, "Maçonnerie isolée")),
+        "material-masonry" => Some((Insert::Masonry, true, "Maçonnerie reliée")),
+        _ => None,
+    }
+}
+
 pub(crate) fn record(arg: Option<String>) -> Result<()> {
     let scans = matches!(
         arg.as_deref(),
@@ -181,14 +195,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
     let direct = matches!(arg.as_deref(), Some("scans-direct" | "scans-direct-check"));
     let study = arg.as_deref().unwrap_or("");
     let mode = study.strip_suffix("-check").unwrap_or(study);
-    let bridge = match mode {
-        "material-cut" => Some((Insert::Steel, false, "Acier isolé")),
-        "material-steel" => Some((Insert::Steel, true, "Acier relié")),
-        "material-soil" => Some((Insert::Soil, true, "Sol relié")),
-        "material-glass" => Some((Insert::Glass, true, "Verre relié")),
-        "material-masonry" => Some((Insert::Masonry, true, "Maçonnerie")),
-        _ => None,
-    };
+    let bridge = material_mode(mode);
     let trial_case = match mode {
         "olive-a" => Some(Case::Split),
         "olive-b" => Some(Case::Local),
@@ -250,7 +257,7 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
         )
     {
         return Err(
-            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check|olive-a|olive-b|olive-c|material-cut|material-steel|material-soil|material-glass|material-masonry]"
+            "expected --studies [0|1|2|3|check|ice|ice-check|fire|fire-check|storm|storm-check|cinema|cinema-check|scans|scans-check|scans-direct|scans-direct-check|olive-wet|olive-dry|olive-wet-check|olive-dry-check|olive-split|olive-split-check|olive-split-detail|olive-split-detail-check|olive-wet-clip|olive-split-clip|olive-wet-clip-check|olive-split-clip-check|olive-a|olive-b|olive-c|material-cut|material-steel|material-soil|material-soil-cut|material-glass|material-glass-cut|material-masonry|material-masonry-cut]"
                 .into(),
         );
     }
@@ -640,6 +647,22 @@ pub(crate) fn record(arg: Option<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn study_modes_cover_each_material_with_and_without_its_last_contact() {
+        for (material, off, on) in [
+            (Insert::Steel, "material-cut", "material-steel"),
+            (Insert::Glass, "material-glass-cut", "material-glass"),
+            (Insert::Masonry, "material-masonry-cut", "material-masonry"),
+            (Insert::Soil, "material-soil-cut", "material-soil"),
+        ] {
+            let (a, cut, left) = material_mode(off).unwrap();
+            let (b, linked, right) = material_mode(on).unwrap();
+            assert_eq!((a, cut, b, linked), (material, false, material, true));
+            assert_ne!(left, right);
+        }
+        assert!(material_mode("material-wood").is_none());
+        assert!(material_mode("material-glass-cut-cut").is_none());
+    }
     #[test]
     fn macro_progress_is_bounded_and_one_way() {
         for f in 1..200 {

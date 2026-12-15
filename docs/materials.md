@@ -102,9 +102,33 @@ les échanges signés de la branche avec les solides. La consommation peut
 précéder les flammes.
 
 Dans le film material.mp4, les panneaux correspondent à material-cut,
-material-steel et material-soil. Les modes material-glass et
-material-masonry sont également disponibles. Les températures T1 et T2
+material-steel et material-soil. Les huit commandes de scène sont disponibles
+avec `--studies`. Un témoin conserve les mêmes inserts et retire le contact
+avec la branche est.
+
+| Profil | Témoin | Jonction complète |
+| --- | --- | --- |
+| Acier | material-cut | material-steel |
+| Verre | material-glass-cut | material-glass |
+| Maçonnerie | material-masonry-cut | material-masonry |
+| Sol | material-soil-cut | material-soil |
+
+La scène est comparée à la voie de référence sur 768 pas du monde pour
+chaque montage. Seuls les trois panneaux indiqués ci-dessus sont filmés.
+Les températures T1 et T2
 sont des indices. Chaque prise échantillonne 80 images de 384 × 512 pixels
 en huit secondes et fournit 192 pas de matière après l'impulsion.
 La qualification compare les traces avec le rejeu hors écran, contrôle
 les 16 premières vues sans le bandeau et décode les deux films.
+
+## Variantes de contrôle
+
+`cargo test --locked -p extrem_physics --test contact_variants` compare
+256 réseaux sur 360 pas, avec une reprise par réseau. La graine
+`0x151220260083` fixe les mélanges, les positions, les masses, les poids,
+les stocks et les pas de reprise. Chaque scénario comporte 32 chaînes
+proches du tronc et 32 réparties sur toute la plage des coordonnées.
+La voie native reçoit les solides et les liaisons en ordre inverse, avec
+les extrémités permutées. Les 92 160 comparaisons portent sur les états
+entiers complets et les trois bilans, sans tolérance. Ce test contrôle la
+cohérence numérique du calcul, sans établir de calibration physique.
