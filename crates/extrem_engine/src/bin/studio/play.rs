@@ -15,6 +15,7 @@ pub(crate) mod impacts;
 pub(crate) mod sky;
 pub(crate) mod studies;
 mod tracks;
+mod viewpoint;
 use climate::{Climate, Pool};
 
 const HALF: f32 = 0.86;
@@ -201,6 +202,7 @@ pub(super) struct Session {
     pub missed: u64,
     pub photo: bool,
     close: bool,
+    view: viewpoint::Mode,
     pub panel: bool,
     pub skeleton: bool,
     pub bounce: bool,
@@ -226,6 +228,14 @@ pub(super) const GRAVITIES: [f32; 4] = [1.62, 3.71, 9.81, 24.79];
 fn reached_goal(player: Vec3, goal: Vec3) -> bool {
     let d = player - goal;
     d.x * d.x + d.z * d.z <= 0.95 * 0.95 && d.y.abs() <= 1.2
+}
+
+pub(super) fn session_action(input: &Input, click: Option<Action>) -> Action {
+    input
+        .keys
+        .first_just_pressed(&[(KeyCode::P, Action::Pause), (KeyCode::V, Action::View)])
+        .or(click)
+        .unwrap_or(Action::Idle)
 }
 
 impl Session {
@@ -477,6 +487,7 @@ impl Session {
                 missed: 0,
                 photo: false,
                 close: false,
+                view: viewpoint::Mode::Follow,
                 panel: true,
                 skeleton: false,
                 bounce: true,
@@ -570,6 +581,11 @@ impl Session {
     pub fn control(&mut self, action: Action) {
         match action {
             Action::Skeleton => self.skeleton = !self.skeleton,
+            Action::View => {
+                self.view = self.view.next();
+                self.photo = false;
+                self.close = false;
+            }
             Action::Pause => {
                 self.paused = !self.paused;
                 self.jump = false;
@@ -741,11 +757,7 @@ impl Session {
         self.avatar
             .advance(travel / STEP, vertical_speed, self.grounded, self.swimming);
         self.depth = level.map_or(0., |h| (h - p.y).max(0.));
-        let diving = self.swimming && self.depth > if self.diving { 0.67 } else { 0.84 };
-        if diving != self.diving {
-            self.avatar.show(w, !diving && !self.photo);
-            self.diving = diving;
-        }
+        self.diving = self.swimming && self.depth > if self.diving { 0.67 } else { 0.84 };
         self.footfalls(pos, p, was_grounded, down);
         self.tick += 1;
         self.climate.step(self.tick, g, &self.cover, p);
@@ -755,7 +767,7 @@ impl Session {
     pub fn closeup(&mut self, w: &mut World) {
         self.close = !self.close;
         self.photo = self.close;
-        self.avatar.show(w, !self.photo && !self.diving);
+        self.avatar.show(w, self.show_pilot());
         if self.close {
             self.drop_again(w);
         }
@@ -765,19 +777,14 @@ impl Session {
         if input.keys.just_pressed(KeyCode::R) {
             self.close = false;
             self.photo = !self.photo;
-            self.avatar.show(w, !self.photo && !self.diving);
         }
         if !self.paused {
             if input.mouse_buttons.pressed(MouseButton::Right) {
                 self.yaw -= input.mouse.delta.0 * 0.005;
-                self.pitch = (self.pitch + input.mouse.delta.1 * 0.004).clamp(
-                    if self.diving || self.photo {
-                        -1.4
-                    } else {
-                        -0.08
-                    },
-                    1.2,
-                );
+                if self.view != viewpoint::Mode::Survey || self.diving {
+                    self.pitch =
+                        (self.pitch + input.mouse.delta.1 * 0.004).clamp(self.pitch_min(), 1.2);
+                }
             }
             self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
             self.jump |= input.keys.just_pressed(KeyCode::Space);
@@ -797,42 +804,8 @@ impl Session {
         }
         let p = w.get::<Transform>(self.player).unwrap().translation;
         self.avatar.pose(w, p);
-        let focus = p + Vec3::Y * 0.38;
-        if !self.diving && !self.photo {
-            self.pitch = self.pitch.max(-0.08);
-        }
-        let r = Quat::from_euler(-self.pitch, self.yaw, 0.);
-        let back = r.rotate_vec3(Vec3::Z);
-        let d = self
-            .cover
-            .iter()
-            .map(|b| b.clip(focus, back, self.distance))
-            .fold(self.distance, f32::min)
-            .clamp(0.24, self.distance);
-        let eye = if self.diving {
-            p + Vec3::Y * 0.55
-        } else {
-            focus + back * d
-        };
-        w.get_mut::<Transform>(self.sky).unwrap().translation = eye;
-        *w.get_mut::<Transform>(self.camera).unwrap() = Transform {
-            translation: eye,
-            rotation: r,
-            scale: Vec3::ONE,
-        };
-        let camera = w.get_mut::<Camera>(self.camera).unwrap();
-        if let Projection::Perspective { fov_y_radians, .. } = &mut camera.projection {
-            *fov_y_radians = if self.close {
-                lens::angle()
-            } else {
-                54_f32.to_radians()
-            };
-        }
-        if self.close {
-            let view = lens::camera([0.; 2]);
-            *w.get_mut::<Transform>(self.camera).unwrap() = view;
-            w.get_mut::<Transform>(self.sky).unwrap().translation = view.translation;
-        }
+        self.avatar.show(w, self.show_pilot());
+        self.update_camera(w, p);
         let sun = w.get_mut::<DirectionalLight>(self.sun).unwrap();
         *sun = self
             .climate
