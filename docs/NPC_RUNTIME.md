@@ -38,3 +38,32 @@ vérifie l'ordre et l'absence de perte sur son corpus, pas le débit en jeu.
 Lots suivants : plans sur plusieurs étapes, mémoire datée et rôles, puis
 inspection et restauration depuis le studio. Les charges de scène et le
 classement par modèle seront qualifiés séparément sur des usages déclarés.
+
+## Autonomous character routines
+
+`npc::routine` adds a reusable character component on top of the decision
+kernel. A `Book` authors activities once. Each character has its own four need
+levels, growth rates, temperament weights and memory of the last completed
+activity. The four drives are named by the game. Per step, the score measures
+how much current need would be relieved, weighted by temperament, less a
+repetition cost. Author priority and known availability still come first.
+
+A character commits to an activity, requests travel, waits for an observed
+arrival, then performs it for a bounded duration. A more urgent eligible goal,
+loss of an observation, loss of arrival or a travel timeout can interrupt it.
+Interruption never earns relief. Ordinary utility changes do not discard an
+active plan. The scene must supply fresh observations, validate the preceding
+order and own movement, resources, contention and world changes. Tick each
+character once per logical step and restore the routine, position, pending
+order and scene clock together. There is no inference service or new crate
+dependency.
+
+Run `cargo run -p extrem_engine --example npc_village` for two residents
+starting at the same place with the same needs. Their temperaments take them
+in different directions before an incident, and the cafe's opening schedule
+constrains both independently of player input. The scene uses discrete
+one-dimensional movement for a verifiable reference, not production
+navigation. Its ECS checkpoint test replays the same decisions exactly twice
+and diverges when an incident is removed. Run
+`cargo test -p extrem_engine --example npc_village` for that check. This
+example does not integrate a visual scene or character authoring in Studio.

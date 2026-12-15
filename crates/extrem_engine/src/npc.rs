@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
+/// Persistent character routines and autonomous goals.
+pub mod routine;
 
 /// Packed three-valued observations. A clear known bit means "unobserved",
 /// even when the corresponding value bit is zero.
