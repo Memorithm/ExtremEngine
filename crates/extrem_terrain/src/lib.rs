@@ -22,6 +22,7 @@
 //! navigation input therefore agree exactly with each other.
 
 pub mod brush;
+pub mod collision;
 pub mod control;
 pub mod geometry;
 pub mod lod;
@@ -34,6 +35,7 @@ use extrem_math::Vec3;
 use serde::{Deserialize, Serialize};
 
 pub use brush::{Brush, BrushOp, EditRecord, Falloff};
+pub use collision::HeightfieldTile;
 pub use control::{ControlFields, ControlWord, MAX_TEXTURE_ID};
 pub use geometry::{GeometryFilter, GeometryRequest, TerrainGeometry, TriangleFlags};
 pub use lod::{LodSettings, PatchMesh, TerrainPalette, TerrainPatch};
