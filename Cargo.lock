@@ -600,6 +600,15 @@ name = "extrem_science"
 version = "0.1.0"
 
 [[package]]
+name = "extrem_terrain"
+version = "0.1.0"
+dependencies = [
+ "extrem_math",
+ "ron",
+ "serde",
+]
+
+[[package]]
 name = "extrem_web"
 version = "0.1.0"
 dependencies = [
