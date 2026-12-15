@@ -149,11 +149,22 @@ impl WindowHost {
         config: WindowConfig,
         on_frame: impl FnMut(&Arc<Window>, &mut Input) -> Result<(), Box<dyn Error>> + 'static,
     ) -> Result<(), WindowError> {
+        let mut frame = on_frame;
+        Self::try_run_with_text(config, move |w, i, _| frame(w, i))
+    }
+
+    /// The extra slice contains text in event order for this frame only.
+    /// A backspace is represented by U+0008, independently of the key layout.
+    pub fn try_run_with_text(
+        config: WindowConfig,
+        on_frame: impl FnMut(&Arc<Window>, &mut Input, &str) -> Result<(), Box<dyn Error>> + 'static,
+    ) -> Result<(), WindowError> {
         let event_loop = EventLoop::new().map_err(WindowError::EventLoop)?;
         let mut application = WindowApplication {
             config,
             window: None,
             input: Input::default(),
+            text: String::new(),
             on_frame: Box::new(on_frame),
             error: None,
         };
@@ -164,12 +175,23 @@ impl WindowHost {
     }
 }
 
-type WindowFrameCallback = Box<dyn FnMut(&Arc<Window>, &mut Input) -> Result<(), Box<dyn Error>>>;
+type WindowFrameCallback =
+    Box<dyn FnMut(&Arc<Window>, &mut Input, &str) -> Result<(), Box<dyn Error>>>;
+
+fn append_text(buffer: &mut String, text: &str) {
+    for c in text.chars().filter(|c| !c.is_control() || *c == '\u{8}') {
+        if buffer.len() + c.len_utf8() > 256 {
+            break;
+        }
+        buffer.push(c);
+    }
+}
 
 struct WindowApplication {
     config: WindowConfig,
     window: Option<Arc<Window>>,
     input: Input,
+    text: String,
     on_frame: WindowFrameCallback,
     error: Option<WindowError>,
 }
@@ -207,12 +229,27 @@ impl ApplicationHandler for WindowApplication {
         process_window_event(&mut self.input, &event);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Focused(false) => self.text.clear(),
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if event.state == ElementState::Pressed
+                && !self.input.keys.pressed(KeyCode::Control) =>
+            {
+                if event.physical_key == PhysicalKey::Code(WinitKeyCode::Backspace) {
+                    append_text(&mut self.text, "\u{8}");
+                } else if let Some(text) = event.text {
+                    append_text(&mut self.text, &text);
+                }
+            }
             WindowEvent::RedrawRequested => {
-                if let Err(error) = (self.on_frame)(window, &mut self.input) {
+                if let Err(error) = (self.on_frame)(window, &mut self.input, &self.text) {
                     self.error = Some(WindowError::Frame(error));
                     event_loop.exit();
                     return;
                 }
+                self.text.clear();
                 self.input.end_frame();
                 window.request_redraw();
             }
@@ -262,6 +299,16 @@ mod tests {
             },
         );
         assert_eq!(input.mouse.wheel, 1.5);
+    }
+
+    #[test]
+    fn frame_text_keeps_order_and_bounds_whole_characters() {
+        let mut value = String::new();
+        super::append_text(&mut value, "é\u{8}A\n\r");
+        assert_eq!(value, "é\u{8}A");
+        super::append_text(&mut value, &"x".repeat(251));
+        super::append_text(&mut value, "é");
+        assert_eq!(value.len(), 255);
     }
 
     #[test]

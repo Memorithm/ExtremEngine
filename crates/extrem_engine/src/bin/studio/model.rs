@@ -258,6 +258,10 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
         .max()
         .map(|(_, path)| path)
         .ok_or("aucune version")?;
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || !projects::plain(&meta) {
+        return Err("Fichier de scène invalide".into());
+    }
     let mut data = String::new();
     std::fs::File::open(path)?
         .take(1_048_577)
@@ -268,8 +272,10 @@ pub fn latest(dir: &Path) -> Result<(World, Scene)> {
     let mut world = World::new();
     let limits = extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?;
     let scene = lighting::decode(&mut world, &data, limits, dir)?;
-    if !matches!(scene.name.as_str(), "Studio 1" | "Studio 3")
-        || scene.roots.len() > MAX
+    if !matches!(
+        scene.name.as_str(),
+        "Studio 1" | "Studio 3" | "Atelier" | "Baie"
+    ) || scene.roots.len() > MAX
         || world.entity_count() != scene.roots.len()
         || scene.roots.iter().any(|id| {
             !world.get::<Transform>(*id).is_some_and(|t| valid(*t))
