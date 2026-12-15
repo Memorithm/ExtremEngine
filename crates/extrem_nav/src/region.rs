@@ -42,9 +42,8 @@ pub(crate) fn build_regions(
                     continue;
                 }
                 let mut run = 0usize;
-                if let Some((_, _, ai)) = chf.neighbor(x, z, i, 0)
-                    && chf.areas[ai] == chf.areas[i]
-                {
+                let same_area = |&(_, _, ai): &(usize, usize, usize)| chf.areas[ai] == chf.areas[i];
+                if let Some((_, _, ai)) = chf.neighbor(x, z, i, 0).filter(same_area) {
                     run = usize::from(regions[ai]);
                 }
                 if run == 0 {
@@ -54,10 +53,11 @@ pub(crate) fn build_regions(
                     }
                     sweeps.push(Sweep::default());
                 }
-                if let Some((_, _, ai)) = chf.neighbor(x, z, i, 3)
-                    && regions[ai] != 0
-                    && chf.areas[ai] == chf.areas[i]
-                {
+                let below = chf
+                    .neighbor(x, z, i, 3)
+                    .filter(same_area)
+                    .filter(|&(_, _, ai)| regions[ai] != 0);
+                if let Some((_, _, ai)) = below {
                     let nr = regions[ai];
                     let sweep = &mut sweeps[run];
                     if sweep.neighbor == 0 || sweep.neighbor == nr {

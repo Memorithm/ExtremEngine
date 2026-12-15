@@ -337,8 +337,9 @@ fn merge_polygons(polys: &mut Vec<Vec<u32>>, verts: &[[i32; 3]], max_verts: usiz
         let mut best: Option<(i64, usize, usize, usize, usize)> = None;
         for j in 0..polys.len() {
             for k in j + 1..polys.len() {
-                if let Some((value, ea, eb)) = merge_value(&polys[j], &polys[k], verts, max_verts)
-                    && best.is_none_or(|b| value > b.0)
+                let candidate = merge_value(&polys[j], &polys[k], verts, max_verts);
+                if let Some((value, ea, eb)) =
+                    candidate.filter(|&(value, _, _)| best.is_none_or(|b| value > b.0))
                 {
                     best = Some((value, j, k, ea, eb));
                 }

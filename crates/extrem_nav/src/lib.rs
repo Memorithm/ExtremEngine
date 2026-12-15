@@ -187,9 +187,7 @@ impl<'a> TriangleMesh<'a> {
                 vertex_count: self.vertices.len(),
             });
         }
-        if let Some(areas) = self.areas
-            && areas.len() != self.indices.len() / 3
-        {
+        if let Some(areas) = self.areas.filter(|a| a.len() != self.indices.len() / 3) {
             return Err(NavMeshError::AreaCountMismatch {
                 areas: areas.len(),
                 triangles: self.indices.len() / 3,

@@ -180,11 +180,12 @@ impl Heightfield {
             let mut previous: Option<(bool, u8, u16)> = None;
             for span in column.iter_mut() {
                 let walkable = span.area != NULL_AREA;
-                if let Some((prev_walkable, prev_area, prev_top)) = previous
-                    && !walkable
-                    && prev_walkable
-                    && i32::from(span.smax) - i32::from(prev_top) <= walkable_climb
-                {
+                let climbs_onto = previous.filter(|&(prev_walkable, _, prev_top)| {
+                    !walkable
+                        && prev_walkable
+                        && i32::from(span.smax) - i32::from(prev_top) <= walkable_climb
+                });
+                if let Some((_, prev_area, _)) = climbs_onto {
                     span.area = prev_area;
                 }
                 previous = Some((walkable, span.area, span.smax));
