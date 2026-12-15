@@ -75,14 +75,19 @@ impl Settings {
         self.quarters(col, row) as f32 * 0.25
     }
 
+    #[cfg(test)]
     pub fn surface(self, x: f32, z: f32) -> Option<f32> {
-        if !(-HALF..HALF).contains(&x) || !(-HALF..HALF).contains(&z) {
-            return None;
-        }
-        let col = ((x + HALF) / SIZE).floor() as usize;
-        let row = ((z + HALF) / SIZE).floor() as usize;
-        Some(self.height(col.min(SIDE - 1), row.min(SIDE - 1)))
+        let (col, row) = coordinates(x, z)?;
+        Some(self.height(col, row))
     }
+}
+
+pub(super) fn coordinates(x: f32, z: f32) -> Option<(usize, usize)> {
+    if !(-HALF..HALF).contains(&x) || !(-HALF..HALF).contains(&z) {
+        return None;
+    }
+    let index = |value: f32| (((value + HALF) / SIZE).floor() as usize).min(SIDE - 1);
+    Some((index(x), index(z)))
 }
 
 pub(super) fn center(index: usize) -> f32 {

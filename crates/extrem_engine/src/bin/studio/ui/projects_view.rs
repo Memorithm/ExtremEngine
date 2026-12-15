@@ -80,11 +80,11 @@ impl Ui {
                 x + 114.,
                 y + 193.,
                 &match &req.source {
-                    Source::Template(Some(t)) => format!(
-                        "{}   /   Vallons   /   Graine {}   /   Relief {}",
+                    Source::Template(options) => format!(
+                        "{}   /   {}   /   {}",
                         req.entry.name,
-                        t.seed,
-                        t.label()
+                        TEMPLATES[req.entry.template],
+                        options.scenario.label()
                     ),
                     _ => format!(
                         "{}     /     {}",
@@ -200,57 +200,70 @@ impl Ui {
                 self.text(left + 12., y + 177., &format!("{}|", b.name), INK);
             }
             self.text(left, y + 235., "Choisissez votre monde", DIM);
-            for (order, i) in [4, 5, 6, terrain::TEMPLATE, 0, 1, 2, 3]
+            for (order, i) in [4, 5, 6, 7, 11, 12, 8, 9, 10, 0, 1, 2, 3]
                 .into_iter()
                 .enumerate()
             {
                 self.button(
                     [
                         left + (order % 3) as f32 * 124.,
-                        y + 260. + (order / 3) as f32 * 42.,
+                        y + 253. + (order / 3) as f32 * 29.,
                         115.,
-                        34.,
+                        25.,
                     ],
                     TEMPLATES[i],
                     Act(Pick(i)),
                     b.template == i,
                 );
             }
-            let vallons = b.template == terrain::TEMPLATE;
-            if vallons {
+            if starter::landscape(b.template) || underground::preset(b.template) {
                 self.text(
                     left,
-                    y + 391.,
+                    y + 409.,
                     &format!("Graine {:04}", b.terrain.seed),
                     INK,
                 );
                 self.button(
-                    [left + 122., y + 384., 32., 30.],
+                    [left + 122., y + 402., 32., 26.],
                     "-",
                     Act(TerrainSeed(-1)),
                     false,
                 );
                 self.button(
-                    [left + 162., y + 384., 32., 30.],
+                    [left + 162., y + 402., 32., 26.],
                     "+",
                     Act(TerrainSeed(1)),
                     false,
                 );
-                self.button(
-                    [left + 222., y + 384., 141., 30.],
-                    &format!("Relief : {}", b.terrain.label()),
-                    Act(TerrainRelief),
-                    false,
-                );
+                if starter::landscape(b.template) {
+                    self.button(
+                        [left + 222., y + 402., 141., 26.],
+                        &format!("Relief : {}", b.terrain.label()),
+                        Act(TerrainRelief),
+                        false,
+                    );
+                } else {
+                    self.button(
+                        [left + 222., y + 402., 141., 26.],
+                        &format!("Passage : {}", b.underground.label()),
+                        Act(UndergroundWidth),
+                        false,
+                    );
+                }
             }
             self.button(
-                [left, y + if vallons { 430. } else { 394. }, 197., 42.],
+                [left, y + 439., 197., 34.],
                 "Créer le projet",
                 Act(Create),
                 true,
             );
-            if !vallons {
-                self.text(left, y + 448., "Jouer : F5  /  Sauvegarder : Ctrl+S", DIM);
+            if b.template >= 4 {
+                self.button(
+                    [left + 205., y + 439., 158., 34.],
+                    b.scenario.label(),
+                    Act(Scenario),
+                    false,
+                );
             }
             self.rect([x + 419., y + 88., 1., 369.], BOX);
             let col = x + 433.;

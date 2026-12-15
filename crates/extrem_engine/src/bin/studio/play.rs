@@ -239,6 +239,11 @@ pub(super) fn session_action(input: &Input, click: Option<Action>) -> Action {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(super) fn test_position(&self, world: &World) -> Vec3 {
+        world.get::<Transform>(self.player).unwrap().translation
+    }
+
     pub fn has_goal(&self) -> bool {
         self.goal.is_some()
     }
@@ -325,7 +330,7 @@ impl Session {
                 }
                 continue;
             }
-            if mat.pattern == SurfacePattern::Pool {
+            if role == BodyRole::Decoration || mat.pattern == SurfacePattern::Pool {
                 continue;
             }
             let name = original
