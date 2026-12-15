@@ -114,3 +114,19 @@ les préférences.
 
 Le premier lot garde la hiérarchie, l’inspecteur, la caméra et les raccourcis
 existants. Il ne modifie pas le format des scènes et n’active ni IA ni réseau.
+
+### Disposition et actions rapides
+
+Affichage permet de masquer séparément la hiérarchie et l’inspecteur. La vue
+dégagée masque les deux panneaux latéraux et les ressources ; « Disposition
+standard » les retrouve sans toucher à la caméra, à la sélection ni aux objets.
+Les panneaux masqués ne bloquent plus les clics dans leur ancienne zone. Ces
+changements sont provisoires tant qu’ils ne sont pas appliqués dans Préférences.
+Les anciennes préférences restent lisibles et affichent les deux panneaux.
+Réinitialiser recharge les valeurs d’origine dans l’aperçu des préférences ;
+Appliquer reste nécessaire pour écrire le fichier.
+
+Affichage donne aussi accès au cadrage, à la projection et au mode de caméra.
+Les commandes qui exigent une sélection restent indisponibles sans objet.
+Ctrl+S enregistre et Ctrl+D duplique en mode édition, sans déclenchement dans
+les panneaux modaux, la simulation ou pendant un placement.

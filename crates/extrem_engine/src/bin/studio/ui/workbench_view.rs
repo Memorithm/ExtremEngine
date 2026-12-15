@@ -35,14 +35,16 @@ impl Ui {
                         (Field::Grid, "Afficher la grille", p.grid),
                         (Field::Snap, "Déplacement par pas de 0,25", p.snap),
                         (Field::Shelf, "Afficher les ressources", p.shelf),
+                        (Field::Scene, "Afficher la hiérarchie", !p.hide_scene),
+                        (Field::Inspector, "Afficher l’inspecteur", !p.hide_inspector),
                     ]
                     .into_iter()
                     .enumerate()
                     {
-                        let top = y + 102. + i as f32 * 51.;
+                        let top = y + 91. + i as f32 * 31.;
                         self.text(x + 26., top + 8., label, INK);
                         self.button(
-                            [x + 431., top, 102., 37.],
+                            [x + 431., top, 102., 28.],
                             if enabled { "Oui" } else { "Non" },
                             Work(C::Toggle(field)),
                             enabled,
@@ -52,6 +54,12 @@ impl Ui {
                         let warning: String = studio.status.chars().take(56).collect();
                         self.text(x + 24., y + 242., &warning, 0xffbc8b);
                     }
+                    self.button(
+                        [x + 24., y + 274., 138., 37.],
+                        "Réinitialiser",
+                        Work(C::Reset),
+                        false,
+                    );
                     self.button(
                         [x + 301., y + 274., 106., 37.],
                         "Annuler",
@@ -110,7 +118,7 @@ impl Ui {
         let entries: &[(&str, C, bool)] = match menu {
             Menu::File => &[
                 ("Projets…", C::Invoke(Item::Projects), true),
-                ("Enregistrer", C::Invoke(Item::Save), true),
+                ("Enregistrer   Ctrl+S", C::Invoke(Item::Save), true),
                 ("Recharger la version", C::Invoke(Item::Reload), true),
             ],
             Menu::Edit => &[
@@ -125,6 +133,11 @@ impl Ui {
                     studio.editor.redo_len() > 0,
                 ),
                 ("Préférences…", C::Preferences, true),
+                (
+                    "Dupliquer   Ctrl+D",
+                    C::Invoke(Item::Copy),
+                    studio.editor.selection.is_some(),
+                ),
             ],
             Menu::View => &[
                 (
@@ -155,16 +168,45 @@ impl Ui {
                     true,
                 ),
                 ("Vue initiale", C::Invoke(Item::Home), true),
+                (
+                    "Cadrer la sélection",
+                    C::Invoke(Item::Frame),
+                    studio.editor.selection.is_some(),
+                ),
+                ("Perspective / orthographique", C::Invoke(Item::View), true),
+                ("Orbite / vol libre", C::Invoke(Item::Flight), true),
+                (
+                    if studio.hide_scene {
+                        "Afficher la hiérarchie"
+                    } else {
+                        "Masquer la hiérarchie"
+                    },
+                    C::Invoke(Item::Scene),
+                    true,
+                ),
+                (
+                    if studio.hide_inspector {
+                        "Afficher l’inspecteur"
+                    } else {
+                        "Masquer l’inspecteur"
+                    },
+                    C::Invoke(Item::Inspector),
+                    true,
+                ),
+                ("Vue dégagée", C::Invoke(Item::Focus), true),
+                ("Disposition standard", C::Invoke(Item::Standard), true),
             ],
             Menu::Play => &[("Jouer   F5", C::Invoke(Item::Play), true)],
             Menu::Help => &[("Prise en main", C::Help, true)],
         };
         let height = entries.len() as f32 * 33. + 12.;
-        self.rect([x, 23., 265., height], BG);
-        self.rect([x, 23., 265., 2.], BLUE);
-        self.hits.push(([x, 23., 265., height], Work(C::Hold)));
+        const MENU_WIDTH: f32 = 340.;
+        self.rect([x, 23., MENU_WIDTH, height], BG);
+        self.rect([x, 23., MENU_WIDTH, 2.], BLUE);
+        self.hits
+            .push(([x, 23., MENU_WIDTH, height], Work(C::Hold)));
         for (i, &(label, command, enabled)) in entries.iter().enumerate() {
-            let r = [x + 6., 29. + i as f32 * 33., 253., 30.];
+            let r = [x + 6., 29. + i as f32 * 33., MENU_WIDTH - 12., 30.];
             if enabled {
                 self.button(r, label, Work(command), false);
             } else {
@@ -178,6 +220,55 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::workbench::Preferences;
+
+    #[test]
+    fn layout_hides_panels_without_leaving_invisible_hits() -> Result<()> {
+        let mut world = World::new();
+        let scene = model::pavilion(&mut world)?;
+        let mut studio = Studio::install(&mut world, scene, PathBuf::new())?;
+        let mut ui = Ui::new();
+        let size = Vec3::new(1180., 730., 1.);
+        let left = Vec3::new(70., 95., 0.);
+        let right = Vec3::new(1020., 90., 0.);
+        ui.paint(&studio, &world, size, Vec3::ZERO);
+        assert_eq!(ui.hit(left), Some(Action::Idle));
+        assert_eq!(ui.hit(right), Some(Action::Inspector(false)));
+        studio.snap = false;
+        let selection = studio.editor.selection;
+        let roots = studio.scene.roots.clone();
+        studio.action(&mut world, Action::Panels(false))?;
+        assert!(!studio.shelf);
+        ui.paint(&studio, &world, size, Vec3::ZERO);
+        assert_eq!(ui.hit(left), None);
+        assert_eq!(ui.hit(right), None);
+        studio.action(&mut world, Action::Panels(true))?;
+        assert!(studio.shelf);
+        assert!(!studio.snap);
+        assert_eq!(studio.editor.selection, selection);
+        assert_eq!(studio.scene.roots, roots);
+        ui.paint(&studio, &world, size, Vec3::ZERO);
+        assert_eq!(ui.hit(left), Some(Action::Idle));
+        assert_eq!(ui.hit(right), Some(Action::Inspector(false)));
+        Ok(())
+    }
+
+    #[test]
+    fn editor_shortcuts_are_edge_triggered() {
+        let mut input = Input::default();
+        input.keys.press(KeyCode::S);
+        assert_eq!(editor_shortcut(&input), None);
+        input.keys.release(KeyCode::S);
+        input.end_frame();
+        input.keys.press(KeyCode::Control);
+        input.keys.press(KeyCode::S);
+        input.keys.press(KeyCode::D);
+        assert_eq!(editor_shortcut(&input), Some(Action::Save));
+        input.end_frame();
+        assert_eq!(editor_shortcut(&input), None);
+        input.keys.release(KeyCode::D);
+        input.keys.press(KeyCode::D);
+        assert_eq!(editor_shortcut(&input), Some(Action::Copy));
+    }
 
     #[test]
     fn workbench_consumes_toolbar_clicks_while_preferences_are_open() -> Result<()> {
