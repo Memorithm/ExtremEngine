@@ -7,8 +7,7 @@ const LIMIT: usize = 24;
 #[derive(Clone, Default)]
 pub(super) struct Tracks {
     prints: Vec<SurfaceContact>,
-    distance: f32,
-    left: bool,
+    planted: [bool; 2],
     in_water: bool,
     damp: f32,
     pub total: u64,
@@ -61,6 +60,16 @@ impl Session {
         delta.y = 0.;
         let stride = delta.length();
         let bottom = p - Vec3::Y * HALF;
+        // The rendered model may belong to the previous frame. Read ankle
+        // targets from this exact physics step, including during catch-up.
+        let feet = self.avatar.motion.feet();
+        let landing = self.grounded && !was_grounded && down > 1.;
+        let mut strike = [false; 2];
+        for (i, foot) in feet.iter().enumerate() {
+            let contact = self.grounded && !self.swimming && foot.planted;
+            strike[i] = contact && (landing || (was_grounded && stride > 0.00001 && !t.planted[i]));
+            t.planted[i] = contact;
+        }
         let water = c.pool.as_ref().and_then(|pool| {
             let (u, v) = pool.coords(p)?;
             Some((u, v, pool.center.y + pool.field.height(u, v)?))
@@ -90,35 +99,23 @@ impl Session {
             if self.speed > 0.05 && self.tick.is_multiple_of(6) {
                 pool.field.impact(u, v, 1.85);
             }
-            if stride > 0. && self.grounded {
-                t.distance += stride;
-                if t.distance > 0.79 {
-                    t.distance = 0.;
-                    self.impacts.kick(center, ParticleKind::Splash, 0.16);
-                }
+            if !entering && strike.contains(&true) {
+                self.impacts.kick(center, ParticleKind::Splash, 0.16);
             }
             return;
         }
-        if !self.grounded || self.swimming {
-            t.distance = 0.;
+        if !strike.contains(&true) {
             return;
         }
-        let landing = !was_grounded && down > 1.0;
-        t.distance += stride;
-        if !landing && t.distance < 0.84 {
-            return;
-        }
-        t.distance = 0.;
-        let axis = if stride > 0.00001 {
-            delta * (1. / stride)
-        } else {
-            Quat::from_axis_angle(Vec3::Y, self.avatar.facing).rotate_vec3(Vec3::Z * -1.)
-        };
-        let side = Vec3::new(-axis.z, 0., axis.x);
+        let yaw = Quat::from_axis_angle(Vec3::Y, self.avatar.facing);
+        let axis = yaw.rotate_vec3(Vec3::Z * -1.);
         let energy = (0.09 + stride * 3.1 + down.max(0.) * 0.048).min(0.61);
-        for _ in 0..if landing { 2 } else { 1 } {
-            t.left = !t.left;
-            let at = bottom + side * (if t.left { -0.13 } else { 0.13 });
+        for (foot, active) in feet.into_iter().zip(strike) {
+            if !active {
+                continue;
+            }
+            let at = bottom
+                + yaw.rotate_vec3(Vec3::new(foot.ankle.x, 0., foot.ankle.z + avatar::SOLE_Z));
             if !self
                 .cover
                 .iter()
@@ -260,7 +257,16 @@ mod tests {
         let mut input = Input::default();
         input.keys.press(KeyCode::W);
         for _ in 0..135 {
+            let count = run.print_count();
             run.update(&mut w, &input, STEP, false);
+            if run.print_count() > count {
+                let mark = run.tracks.prints.last().unwrap();
+                // Check the actual shell transforms after rendering the pose.
+                assert!(run.avatar.transforms(&w).iter().any(|shell| {
+                    let d = shell.translation - vec(mark.center);
+                    d.x.abs() < 1e-5 && d.z.abs() < 1e-5 && (0.08..0.10).contains(&d.y)
+                }));
+            }
         }
         assert!(run.print_count() >= 3);
         let tracks = &run.tracks.prints;
@@ -292,6 +298,27 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn prints_are_identical_when_four_physics_steps_share_one_frame() -> Result<()> {
+        let (mut a, mut wa) = workshop()?;
+        let (mut b, mut wb) = workshop()?;
+        let start = Vec3::new(-3.7, 0.96 + HALF, 4.);
+        wa.get_mut::<Transform>(a.player).unwrap().translation = start;
+        wb.get_mut::<Transform>(b.player).unwrap().translation = start;
+        let mut input = Input::default();
+        input.keys.press(KeyCode::W);
+        for _ in 0..30 {
+            a.update(&mut wa, &input, STEP * 4., false);
+            for _ in 0..4 {
+                b.update(&mut wb, &input, STEP, false);
+            }
+        }
+        assert_eq!(a.tick, b.tick);
+        assert!(a.print_count() >= 3);
+        assert_eq!(a.tracks.prints, b.tracks.prints);
+        Ok(())
+    }
+
+    #[test]
     fn crossing_the_pool_wets_shoes_and_dry_steps_fade() -> Result<()> {
         let (mut run, _) = workshop()?;
         let pool = run.climate.pool.as_ref().unwrap();
@@ -300,10 +327,17 @@ mod tests {
         assert!(run.tracks.in_water);
         assert_eq!(run.tracks.damp, 1.);
         run.grounded = true;
-        for i in 0..2 {
-            let p = Vec3::new(2., 0.96 + HALF, 4. + i as f32);
-            run.tracks.distance = 0.84;
-            run.footfalls(p - Vec3::Z * 0.03, p, true, 0.);
+        let mut p = Vec3::new(2., 0.96 + HALF, 5.52);
+        let v = Vec3::Z * -3.1;
+        run.footfalls(p, p, true, 0.);
+        for _ in 0..60 {
+            let old = p;
+            p += v * STEP;
+            run.avatar.advance(v, 0., true, false);
+            run.footfalls(old, p, true, 0.);
+            if run.print_count() >= 2 {
+                break;
+            }
         }
         assert_eq!(run.print_count(), 2);
         assert!(

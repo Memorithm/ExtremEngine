@@ -13,7 +13,15 @@ Le point d’entrée est `extrem_engine::animation::biped`. Un `BipedRig` immuab
 
 Le cycle de marche est piloté par la distance. Marche et course sont lues à la même phase. Les épaules, les coudes et les poignets utilisent des pistes de rotations. Un masque limite les transitions du haut du corps aux descendants du thorax. Le bassin descend pour conserver la portée des jambes. La vitesse de chute pilote une flexion amortie à la réception. L’animation ne déplace jamais le corps physique.
 
-Les chevilles suivent une cible calculée sur le plan de support. Le recul du pied compense le déplacement du corps pendant l’appui en ligne droite à vitesse stabilisée. Les essais couvrent 3,1 et 5,6 unités par seconde. Les virages, les transitions et les sols inclinés ne bénéficient pas de ce verrouillage. La détection physique des empreintes conserve son propre rythme. Le pilote reste porté par sa boîte de collision, sans collision par membre.
+Les chevilles suivent une cible calculée sur le plan de support. Le recul du pied compense le déplacement du corps pendant l’appui en ligne droite à vitesse stabilisée. Les virages, les transitions et les sols inclinés ne bénéficient pas de ce verrouillage. Le pilote reste porté par sa boîte de collision, sans collision par membre.
+
+### Appuis et empreintes
+
+`Motion::feet()` retourne les deux cibles de cheville dans le repère du personnage, gauche puis droite. La cinématique inverse et les empreintes lisent les mêmes cibles au pas de simulation. Une prise d’appui pendant un déplacement ou une réception déclenche une vérification de la surface sous la semelle. La marque utilise la position et l’orientation de la chaussure. La pause, les lectures de pose et les appuis maintenus ne génèrent aucune nouvelle empreinte.
+
+En marche stabilisée, chaque pied reste au sol pendant 0,68 / 1,28 du cycle, soit 53,125 %. Le décalage d’un demi-cycle laisse toujours au moins un appui. En course à 5,6 unités par seconde, le rapport passe à 0,54 / 2,52 et laisse une phase de suspension. Sous 1,5 unité par seconde, la distance parcourue par le pied et la longueur du cycle sont réduites dans la même proportion.
+
+Les tests vérifient 360 pas après stabilisation pour chacune des vitesses 0,12, 0,6, 1,5, 3,1, 3,99, 4 et 5,6. Ils comparent les cibles aux chevilles après résolution, le maintien en coordonnées monde, les doubles appuis et les suspensions. Dans Studio, un autre test compare les empreintes avec un puis quatre pas physiques par image.
 
 ## Réutilisation
 

@@ -53,6 +53,9 @@ struct Part {
     offset: Vec3,
 }
 
+// Shared by the boot geometry and the contact on the supporting surface.
+pub(super) const SOLE_Z: f32 = -0.041;
+
 #[derive(Clone)]
 pub(super) struct Pilot {
     parts: Vec<Part>,
@@ -125,7 +128,7 @@ impl Pilot {
             part([d * 0.13, 0.37, 0.], [0.19, 0.19, 0.24], ink, shin)?;
             part([d * 0.13, 0.245, 0.], [0.23, 0.25, 0.27], pearl, shin)?;
             part([d * 0.13, 0.17, 0.], [0.23, 0.055, 0.27], stripe, shin)?;
-            part([d * 0.13, 0.084, -0.041], [0.238, 0.155, 0.38], ink, foot)?;
+            part([d * 0.13, 0.084, SOLE_Z], [0.238, 0.155, 0.38], ink, foot)?;
         }
         Ok(Self {
             parts,

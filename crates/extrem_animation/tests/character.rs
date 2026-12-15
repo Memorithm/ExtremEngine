@@ -348,3 +348,79 @@ fn bad_inputs_do_not_advance_the_clock() {
     motion.advance(ground(5.6), 0.).unwrap();
     assert_eq!(motion, saved);
 }
+
+#[test]
+fn supported_ankles_match_the_solved_pose_at_slow_walk_walk_and_run() {
+    let rig = BipedRig::new().unwrap();
+    for speed in [0.12, 0.6, 1.5, 3.1, 3.99, 4., 5.6] {
+        let mut m = Motion::default();
+        for _ in 0..240 {
+            m.advance(ground(speed), DT).unwrap();
+        }
+        let mut previous = m.feet();
+        let mut strikes = [0; 2];
+        let mut flight = 0;
+        let mut double = 0;
+        for _ in 0..360 {
+            m.advance(ground(speed), DT).unwrap();
+            let feet = m.feet();
+            let pose = rig.sample(&m).unwrap();
+            check_lengths(&rig, &pose);
+            match feet.iter().filter(|f| f.planted).count() {
+                0 => flight += 1,
+                2 => double += 1,
+                _ => {}
+            }
+            for (i, foot) in feet.iter().enumerate() {
+                let bone = [Bone::LeftFoot, Bone::RightFoot][i];
+                let ankle = bone.transform(&pose).unwrap();
+                close(ankle.translation, foot.ankle);
+                if foot.planted {
+                    close(ankle.rotation.rotate_vec3(Vec3::Y), Vec3::Y);
+                    assert_eq!(foot.ankle.y, 0.084);
+                    if previous[i].planted {
+                        close(foot.ankle - Vec3::Z * speed * DT, previous[i].ankle);
+                    } else {
+                        strikes[i] += 1;
+                    }
+                }
+            }
+            previous = feet;
+        }
+        assert!(strikes.iter().all(|n| *n >= 3));
+        if speed < 4. {
+            assert_eq!(flight, 0, "walk speed {speed}");
+            assert!(double > 0);
+        } else {
+            assert!(flight > 0);
+            assert_eq!(double, 0);
+        }
+    }
+}
+
+#[test]
+fn support_resets_in_air_and_water_and_both_feet_land_together() {
+    let mut m = Motion::default();
+    for _ in 0..65 {
+        m.advance(ground(5.6), DT).unwrap();
+    }
+    for (swimming, vertical_speed) in [(false, 3.), (false, -4.), (true, 0.)] {
+        let input = MotionInput {
+            swimming,
+            grounded: false,
+            vertical_speed,
+            speed: 2.,
+        };
+        m.advance(input, DT).unwrap();
+        assert!(m.feet().iter().all(|f| !f.planted));
+        if !swimming && vertical_speed < 0. {
+            m.advance(ground(3.1), DT).unwrap();
+            assert!(m.feet().iter().all(|f| f.planted && f.ankle.y == 0.084));
+            assert_eq!(m.state(), State::Landing);
+        }
+    }
+    for _ in 0..240 {
+        m.advance(ground(0.), DT).unwrap();
+    }
+    assert!(m.feet().iter().all(|f| f.planted));
+}
