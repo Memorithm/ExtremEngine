@@ -15,6 +15,7 @@ pub struct Balance {
     pub overflow: f64,
 }
 
+#[derive(Clone)]
 pub struct RainFilm {
     origin: [f32; 2],
     cell: f32,

@@ -2,6 +2,9 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
 
+mod snapshot;
+pub use snapshot::{IncompleteSnapshot, SnapshotBuilder};
+
 /// Stable generational identifier for an entity in a [`World`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Entity {

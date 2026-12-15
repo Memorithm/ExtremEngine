@@ -44,12 +44,14 @@ pub(super) fn bevel(radius: f32) -> Result<Arc<MeshData>> {
     Ok(MeshData::new_with_normals(v, n, indices)?)
 }
 
+#[derive(Clone)]
 struct Part {
     id: Entity,
     local: Vec3,
     hinge: f32,
     swing: f32,
 }
+#[derive(Clone)]
 pub(super) struct Pilot {
     parts: Vec<Part>,
     walk: f32,
@@ -138,6 +140,11 @@ impl Pilot {
             w.insert(part.id, Visibility(visible))
                 .expect("live pilot part");
         }
+    }
+    pub(super) fn intact(&self, w: &World) -> bool {
+        self.parts
+            .iter()
+            .all(|p| w.get::<Transform>(p.id).is_some() && w.get::<MeshInstance>(p.id).is_some())
     }
     pub fn pose(&self, w: &mut World, center: Vec3) {
         let yaw = Quat::from_axis_angle(Vec3::Y, self.facing);

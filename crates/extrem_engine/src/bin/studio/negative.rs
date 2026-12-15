@@ -30,7 +30,7 @@ fn develop(tick: u32) -> Result<Vec<u8>> {
         .join("Scenes");
     let studio = Studio::install(&mut w, scene, dir)?;
     studio.sync_lighting(&mut w)?;
-    let mut run = play::Session::start(&studio, &mut w)?;
+    let (mut run, mut w) = play::Session::start(&studio, &w)?;
     run.workshop();
     for _ in 0..tick {
         run.update(&mut w, &Input::default(), STEP, false)

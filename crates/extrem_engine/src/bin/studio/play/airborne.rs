@@ -4,6 +4,7 @@ use extrem_gpu::{Particle, ParticleKind, SurfaceMark};
 
 const LIMIT: usize = 520;
 const DEPOSITS: usize = 12;
+#[derive(Clone)]
 struct Grain {
     pos: Vec3,
     velocity: Vec3,
@@ -14,6 +15,7 @@ struct Grain {
     bounced: bool,
 }
 
+#[derive(Clone)]
 pub struct Airborne {
     cover: Vec<Bounds>,
     soils: Vec<Bounds>,
