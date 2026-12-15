@@ -1391,7 +1391,7 @@ fn capture(path: String) -> Result<()> {
     for pixel in pixels.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3])
     }
-    std::fs::write(path, ppm)?;
+    std::fs::write(&path, ppm)?;
     println!(
         "Studio: {} objects, overlay, viewport edit and exact undo verified",
         app.studio.scene.roots.len()
