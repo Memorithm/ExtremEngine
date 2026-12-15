@@ -191,16 +191,16 @@ impl Ui {
             } else {
                 self.text(left + 12., y + 177., &format!("{}|", b.name), INK);
             }
-            self.text(left, y + 235., "Scène de départ", DIM);
-            for (i, t) in TEMPLATES.iter().enumerate() {
+            self.text(left, y + 235., "Choisissez votre monde", DIM);
+            for (order, i) in [4, 5, 6, 0, 1, 2, 3].into_iter().enumerate() {
                 self.button(
                     [
-                        left + (i % 2) as f32 * 187.,
-                        y + 268. + (i / 2) as f32 * 48.,
-                        176.,
-                        39.,
+                        left + (order % 3) as f32 * 124.,
+                        y + 260. + (order / 3) as f32 * 42.,
+                        115.,
+                        34.,
                     ],
-                    t,
+                    TEMPLATES[i],
                     Act(Pick(i)),
                     b.template == i,
                 );
@@ -211,6 +211,7 @@ impl Ui {
                 Act(Create),
                 true,
             );
+            self.text(left, y + 448., "Jouer : F5  /  Sauvegarder : Ctrl+S", DIM);
             self.rect([x + 419., y + 88., 1., 369.], BOX);
             let col = x + 433.;
             self.text(

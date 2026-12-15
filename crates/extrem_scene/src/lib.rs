@@ -15,6 +15,7 @@ pub enum BodyRole {
     Floating,
     Hearth,
     Start,
+    Goal,
 }
 
 mod appearance;

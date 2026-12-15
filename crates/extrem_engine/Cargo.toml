@@ -12,6 +12,7 @@ elastic-quality = ["dep:elastic"]
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 ron.workspace = true
 extrem_animation = { path = "../extrem_animation" }
 extrem_app = { path = "../extrem_app" }

@@ -11,8 +11,10 @@ mod projects;
 use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
 mod olive;
+mod starter;
 mod ui;
 mod workbench;
+mod world_mcp;
 use camera::Orbit;
 use extrem_ecs::World;
 use extrem_engine::{
@@ -343,7 +345,8 @@ impl Studio {
                     BodyRole::Heavy => BodyRole::Floating,
                     BodyRole::Floating => BodyRole::Hearth,
                     BodyRole::Hearth => BodyRole::Start,
-                    BodyRole::Start => BodyRole::Fixed,
+                    BodyRole::Start => BodyRole::Goal,
+                    BodyRole::Goal => BodyRole::Fixed,
                 };
                 self.editor
                     .apply(w, EditorCommand::SetBodyRole { entity, value })?;
@@ -1611,6 +1614,12 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let demo = match mode.as_deref() {
+        Some("--mcp") => {
+            if args.next().is_some() {
+                return Err("Options MCP non reconnues".into());
+            }
+            return Ok(projects::serve_worlds()?);
+        }
         Some("--atelier") => Demo::Workshop,
         Some("--lune") => Demo::Moon,
         Some("--lagon") => Demo::Lagoon,

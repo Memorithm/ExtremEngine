@@ -101,7 +101,10 @@ impl Manager {
     ) {
         use Command::*;
         if cmd == Browse && self.browser.is_none() {
-            self.browser = Some(Browser::default());
+            self.browser = Some(Browser {
+                template: 4,
+                ..Browser::default()
+            });
         }
         let Some(b) = self.browser.as_mut() else {
             return;
@@ -251,13 +254,17 @@ impl Browser {
 }
 
 fn create_scene(dir: &Path, template: usize) -> Result<String> {
+    create_scene_with(dir, template, &[])
+}
+
+fn create_scene_with(dir: &Path, template: usize, objects: &[starter::Object]) -> Result<String> {
     let mut world = World::new();
     let scene = match template {
         0 => model::pavilion(&mut world)?,
         1 => Scene::new("Studio 1"),
         2 => model::workshop(&mut world)?,
         3 => model::lagoon(&mut world)?,
-        _ => return Err("Modèle absent".into()),
+        _ => starter::build(&mut world, template, objects)?,
     };
     let studio = Studio::install(&mut world, scene, dir.to_owned())?;
     studio.write_version(&world)
@@ -283,7 +290,16 @@ fn prepare(
     };
     studio.configure_view(demo);
     studio.project = Some(entry.clone());
-    studio.status = format!("Projet ouvert   /   {}", entry.name);
+    studio.status = if entry.template >= 4 {
+        studio.orbit.center = Vec3::new(0., 0.7, 0.);
+        studio.orbit.zoom = 0.52;
+        format!(
+            "{}   /   F5 tester le parcours   /   Ctrl+S enregistrer",
+            entry.name
+        )
+    } else {
+        format!("Projet ouvert   /   {}", entry.name)
+    };
     studio.sync_lighting(&mut world)?;
     Ok((studio, world, demo))
 }
@@ -365,6 +381,7 @@ pub(super) fn verify(app: &mut App, path: &str) -> Result<()> {
     app.advance(WIDTH, HEIGHT, &shortcut, 0.)?;
     assert!(app.session.is_none());
     app.projects.edit("Alléa\u{8}e");
+    pick(app, Pick(0))?;
     pick(app, Create)?;
     pick(app, Back)?;
     assert!(!temp.root().exists());
@@ -428,6 +445,44 @@ pub(super) fn verify(app: &mut App, path: &str) -> Result<()> {
         "Versions: corrupt V3 refused, live scene saved as V4, V1 restored as V5 with identical pixels after reload"
     );
     Ok(())
+}
+
+pub(super) fn serve_worlds() -> std::io::Result<()> {
+    let manager = Manager::default();
+    let mut created = 0;
+    world_mcp::run(|name, args| match name {
+        "world_templates" if args.as_object().is_some_and(|v| v.is_empty()) => {
+            Ok(serde_json::json!({
+                "templates": starter::PRESETS.map(|(id, label, _)| serde_json::json!({"id": id, "label": label}))
+            }))
+        }
+        "world_create" if created < 8 => {
+            let plan: starter::Plan = serde_json::from_value(args)
+                .map_err(|_| "Paramètres de création invalides".to_string())?;
+            let root = manager
+                .root
+                .as_deref()
+                .ok_or("Dossier Studio indisponible")?;
+            let result = publish_starter(root, &plan);
+            let entry = result.map_err(|e| e.to_string())?;
+            created += 1;
+            Ok(serde_json::json!({
+                "name": entry.name,
+                "destination": "Extrem Studio / Projets",
+                "next": "Actualiser, ouvrir le projet, puis F5 pour jouer"
+            }))
+        }
+        "world_create" => Err("Limite de créations atteinte pour cette session".into()),
+        _ => Err("Outil ou paramètres inconnus".into()),
+    })
+}
+
+fn publish_starter(root: &Path, plan: &starter::Plan) -> Result<Entry> {
+    let entry = Entry::new(&plan.name, plan.template()?)?;
+    entry.create(root, |dir| {
+        create_scene_with(dir, entry.template, &plan.objects)
+    })?;
+    Ok(entry)
 }
 
 #[cfg(test)]
@@ -581,6 +636,68 @@ mod tests {
         assert!(demo == Demo::Pavilion);
         s.action(&mut w, Action::Undo)?;
         assert_ne!(w.get::<Transform>(id), Some(&t));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod starter_roundtrip {
+    use super::*;
+
+    #[test]
+    fn published_worlds_reopen_and_win_in_a_separate_session() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        for (template, title, _) in starter::PRESETS {
+            let plan = serde_json::from_value(serde_json::json!({
+                "name": title,
+                "template": template,
+                "objects": [{"kind":"tree", "x": 3.5, "z": -5.}]
+            }))?;
+            let entry = publish_starter(&root, &plan)?;
+            assert!(publish_starter(&root, &plan).is_err());
+            let (studio, authored, _) = load(&root, &entry)?;
+            let baseline = lighting::encode(&studio, &authored)?;
+            assert!(
+                authored
+                    .iter::<Name>()
+                    .filter(|(_, n)| n.0 == "Olivier")
+                    .count()
+                    >= 1
+            );
+            let (mut run, mut simulation) = play::Session::start(&studio, &authored)?;
+            assert!(run.has_goal() && !run.goal_reached);
+            let mut input = Input::default();
+            input.keys.press(KeyCode::ArrowUp);
+            for _ in 0..165 {
+                run.update(&mut simulation, &input, 1. / 30., false);
+                if run.goal_reached {
+                    break;
+                }
+            }
+            assert!(
+                run.goal_reached,
+                "L'arrivée de {title} doit être atteignable"
+            );
+            assert_eq!(baseline, lighting::encode(&studio, &authored)?);
+            let (opened, world, _) = load(&root, &entry)?;
+            assert_eq!(baseline, lighting::encode(&opened, &world)?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_world_is_not_published() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        for plan in [
+            serde_json::json!({"name":"../Avant","template":"prairie"}),
+            serde_json::json!({"name":"Avant","template":"prairie",
+                "objects":[{"kind":"tree","x":31,"z":0}]}),
+        ] {
+            assert!(publish_starter(&root, &serde_json::from_value(plan)?).is_err());
+            assert!(catalog::scan(&root)?.is_empty());
+        }
         Ok(())
     }
 }
