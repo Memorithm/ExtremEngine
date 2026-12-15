@@ -53,6 +53,31 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
             "world_create",
             json!({"name":"../escape","template":"cour"}),
         ),
+        call(
+            7,
+            "world_create",
+            json!({
+                "name":"Haut Vallon","template":"vallons",
+                "terrain":{"seed":73,"relief":"marque"},
+                "objects":[{"kind":"tree","x":10,"z":2}]
+            }),
+        ),
+        call(
+            8,
+            "world_create",
+            json!({
+                "name":"Refuse","template":"vallons",
+                "terrain":{"seed":10000,"relief":"marque"}
+            }),
+        ),
+        call(
+            9,
+            "world_create",
+            json!({
+                "name":"Ancien Tunnel","template":"conduites",
+                "souterrain":{"seed":73,"largeur":"etroit"}, "scenario":"exploration"
+            }),
+        ),
     ];
     let mut input = child.stdin.take().unwrap();
     for request in requests {
@@ -70,7 +95,7 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert_eq!(replies.len(), 6);
+    assert_eq!(replies.len(), 9);
     for (i, reply) in replies.iter().enumerate() {
         assert_eq!(reply["id"], (i + 1) as u64);
     }
@@ -80,7 +105,7 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        9
     );
     assert_eq!(
         replies[3]["result"]["structuredContent"]["name"],
@@ -88,8 +113,17 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
     );
     assert_eq!(replies[4]["result"]["isError"], true);
     assert_eq!(replies[5]["result"]["isError"], true);
+    assert_eq!(
+        replies[6]["result"]["structuredContent"]["name"],
+        "Haut Vallon"
+    );
+    assert_eq!(replies[7]["error"]["code"], -32602);
+    assert_eq!(
+        replies[8]["result"]["structuredContent"]["name"],
+        "Ancien Tunnel"
+    );
     let projects = scratch.0.join("ExtremStudio").join("Projets");
-    assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 3);
     let project = projects.join("La Passe");
     assert!(
         std::fs::read_to_string(project.join("project.extrem"))
@@ -100,4 +134,19 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
     let scene = std::fs::read_to_string(scenes.next().unwrap().unwrap().path()).unwrap();
     assert!(scene.contains("Goal"));
     assert!(scenes.next().is_none());
+    let terrain = projects.join("Haut Vallon");
+    assert!(
+        std::fs::read_to_string(terrain.join("project.extrem"))
+            .unwrap()
+            .ends_with("Vallons\n")
+    );
+    let file = std::fs::read_dir(terrain.join("Scenes"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let scene = std::fs::read_to_string(file).unwrap();
+    assert_eq!(scene.matches("Tuile ").count(), 81);
+    assert!(scene.contains("Goal"));
 }

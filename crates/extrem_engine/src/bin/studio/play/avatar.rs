@@ -164,8 +164,10 @@ impl Pilot {
     }
     pub fn show(&self, w: &mut World, visible: bool) {
         for part in &self.parts {
-            w.insert(part.id, Visibility(visible))
-                .expect("live pilot part");
+            if super::visible(w, part.id) != visible {
+                w.insert(part.id, Visibility(visible))
+                    .expect("live pilot part");
+            }
         }
     }
     pub(super) fn intact(&self, w: &World) -> bool {
@@ -173,6 +175,13 @@ impl Pilot {
             .iter()
             .all(|p| w.get::<Transform>(p.id).is_some() && w.get::<MeshInstance>(p.id).is_some())
     }
+    #[cfg(test)]
+    pub(super) fn all_visible(&self, w: &World, expected: bool) -> bool {
+        self.parts
+            .iter()
+            .all(|p| super::visible(w, p.id) == expected)
+    }
+
     #[cfg(test)]
     pub(super) fn transforms(&self, w: &World) -> Vec<Transform> {
         self.parts
@@ -214,7 +223,7 @@ impl Session {
     /// logical pixels; the UI applies display scaling once.
     pub(crate) fn bone_lines(&self, world: &World, size: Vec3) -> Vec<(Vec3, Vec3)> {
         let mut lines = Vec::new();
-        if !self.skeleton || self.diving || self.photo {
+        if !self.skeleton || !self.show_pilot() {
             return lines;
         }
         let (Some(camera), Some(eye), Some(player)) = (
