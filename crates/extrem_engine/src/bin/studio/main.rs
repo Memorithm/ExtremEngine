@@ -1382,7 +1382,8 @@ fn capture(path: String) -> Result<()> {
     let before = viewport(&pixels);
     verify_play(&mut app, &path, &before)?;
     assert!(before.chunks_exact(4).any(|p| p[1] > 130 && p[2] > 130));
-    assert_eq!(&pixels[..3], &[20, 24, 32]);
+    // The top-left pixel now belongs to the menu bar, not the toolbar.
+    assert_eq!(&pixels[..3], &[27, 32, 43], "menu-bar background");
     // Compare only the viewport, excluding button hover and status text.
     for (x, y, action, restored) in [
         (1405.0, 246.0, Action::Step(0, 0, 1), false),
