@@ -136,8 +136,10 @@ impl Terrain {
         let range = match request.area {
             None => None,
             Some((min, max)) => {
-                if !(min[0].is_finite() && min[1].is_finite())
-                    || !(max[0].is_finite() && max[1].is_finite())
+                if !(min[0].is_finite()
+                    && min[1].is_finite()
+                    && max[0].is_finite()
+                    && max[1].is_finite())
                 {
                     return Err(TerrainError::NonFiniteValue);
                 }

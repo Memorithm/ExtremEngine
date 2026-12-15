@@ -8,8 +8,20 @@ use std::{
 
 const MARKER: &str = "project.extrem";
 const MAX_ENTRIES: usize = 4096;
-pub(crate) const TEMPLATES: [&str; 7] = [
-    "Pavillon", "Vide", "Atelier", "Lagon", "Prairie", "Cour", "Île",
+pub(crate) const TEMPLATES: [&str; 13] = [
+    "Pavillon",
+    "Vide",
+    "Atelier",
+    "Lagon",
+    "Prairie",
+    "Cour",
+    "Île",
+    "Vallons",
+    "Labyrinthe",
+    "Grotte",
+    "Conduites",
+    "Montagne",
+    "Rivière",
 ];
 pub(super) const LETTERS: &str = "éèêëàùôîçÉÀÈÎ";
 

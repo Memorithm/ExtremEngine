@@ -16,6 +16,7 @@ pub enum BodyRole {
     Hearth,
     Start,
     Goal,
+    Decoration,
 }
 
 mod appearance;

@@ -99,12 +99,31 @@ fn tool_list() -> Value {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "minLength": 1, "maxLength": 24},
-                    "template": {"type": "string", "enum": ["prairie", "cour", "ile"]},
+                    "template": {"type": "string", "enum": ["prairie", "cour", "ile", "vallons", "labyrinthe", "grotte", "conduites", "montagne", "riviere"]},
+                    "terrain": {
+                        "description": "Options de Vallons, Montagne et Rivière.",
+                        "type": "object",
+                        "properties": {
+                            "seed": {"type": "integer", "minimum": 0, "maximum": 9999},
+                            "relief": {"type": "string", "enum": ["doux", "marque"]}
+                        },
+                        "required": ["seed", "relief"], "additionalProperties": false
+                    },
+                    "scenario": {"type": "string", "enum": ["parcours", "exploration"]},
+                    "souterrain": {
+                        "description": "Options de Labyrinthe, Grotte et Conduites.",
+                        "type": "object",
+                        "properties": {
+                            "seed": {"type": "integer", "minimum": 0, "maximum": 9999},
+                            "largeur": {"type": "string", "enum": ["etroit", "moyen", "large"]}
+                        },
+                        "required": ["seed", "largeur"], "additionalProperties": false
+                    },
                     "objects": {
                         "type": "array", "maxItems": 32, "items": {
                             "type": "object",
                             "properties": {
-                                "kind": {"type": "string", "enum": ["block", "wall", "platform", "tree", "start"]},
+                                "kind": {"type": "string", "enum": ["block", "wall", "platform", "tree", "conifere", "feuillu", "buisson", "start"]},
                                 "x": {"type": "number", "minimum": -30, "maximum": 30},
                                 "z": {"type": "number", "minimum": -30, "maximum": 30}
                             },
@@ -126,17 +145,55 @@ fn valid_args(name: &str, args: &Value) -> bool {
     if name == "world_templates" {
         return args.is_empty();
     }
-    if !args
-        .keys()
-        .all(|k| matches!(k.as_str(), "name" | "template" | "objects"))
+    if !args.keys().all(|k| {
+        matches!(
+            k.as_str(),
+            "name" | "template" | "objects" | "terrain" | "souterrain" | "scenario"
+        )
+    }) {
+        return false;
+    }
+    let Some(template) = args.get("template").and_then(Value::as_str) else {
+        return false;
+    };
+    let Some((_, _, preset)) = super::starter::PRESETS
+        .iter()
+        .find(|(id, _, _)| *id == template)
+    else {
+        return false;
+    };
+    if !args.get("name").and_then(Value::as_str).is_some_and(|s| {
+        !s.trim().is_empty() && s.chars().count() <= 24 && !s.chars().any(char::is_control)
+    }) || !args
+        .get("scenario")
+        .is_none_or(|value| matches!(value.as_str(), Some("parcours" | "exploration")))
     {
         return false;
     }
-    if !args.get("name").and_then(Value::as_str).is_some_and(|s| {
-        !s.trim().is_empty() && s.chars().count() <= 24 && !s.chars().any(char::is_control)
-    }) || !matches!(
-        args.get("template").and_then(Value::as_str),
-        Some("prairie" | "cour" | "ile")
+    let settings = |key, field, choices: &[&str], permitted| {
+        args.get(key).is_none_or(|value| {
+            permitted
+                && value.as_object().is_some_and(|v| {
+                    v.len() == 2
+                        && v.get("seed")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|seed| seed <= u64::from(super::terrain::SEED_MAX))
+                        && v.get(field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|x| choices.contains(&x))
+                })
+        })
+    };
+    if !settings(
+        "terrain",
+        "relief",
+        &["doux", "marque"],
+        super::starter::landscape(*preset),
+    ) || !settings(
+        "souterrain",
+        "largeur",
+        &["etroit", "moyen", "large"],
+        super::underground::preset(*preset),
     ) {
         return false;
     }
@@ -148,7 +205,16 @@ fn valid_args(name: &str, args: &Value) -> bool {
                         obj.len() == 3
                             && matches!(
                                 obj.get("kind").and_then(Value::as_str),
-                                Some("block" | "wall" | "platform" | "tree" | "start")
+                                Some(
+                                    "block"
+                                        | "wall"
+                                        | "platform"
+                                        | "tree"
+                                        | "conifere"
+                                        | "feuillu"
+                                        | "buisson"
+                                        | "start"
+                                )
                             )
                             && ["x", "z"].iter().all(|key| {
                                 obj.get(*key)

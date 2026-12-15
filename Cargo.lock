@@ -563,6 +563,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "extrem_nav"
+version = "0.1.0"
+
+[[package]]
 name = "extrem_physics"
 version = "0.1.0"
 dependencies = [
