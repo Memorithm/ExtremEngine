@@ -213,6 +213,8 @@ mod tests {
             segment(&mut run, &mut world);
             let expected = &target.run;
             assert_eq!(run.tick, expected.tick);
+            assert_eq!(run.avatar.motion, expected.avatar.motion);
+            assert_eq!(run.avatar.facing, expected.avatar.facing);
             assert_eq!(run.accumulator.to_bits(), expected.accumulator.to_bits());
             assert_eq!(run.climate.trial(), expected.climate.trial());
             assert_eq!(run.climate.hits, expected.climate.hits);

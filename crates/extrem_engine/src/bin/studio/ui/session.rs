@@ -104,7 +104,14 @@ impl Ui {
         );
         self.meter(x, 646., a.ground.snow, SKY);
     }
-    pub fn simulation(&mut self, s: &Session, size: Vec3, mouse: Vec3, point: &play::Slot) {
+    pub fn simulation(
+        &mut self,
+        s: &Session,
+        world: &World,
+        size: Vec3,
+        mouse: Vec3,
+        point: &play::Slot,
+    ) {
         self.rects.clear();
         self.hits.clear();
         self.mouse = mouse;
@@ -113,6 +120,19 @@ impl Ui {
         }
         let (w, h) = (size.x, size.y);
         let tone = if s.paused { AMBER } else { MINT };
+        let bones = s.bone_lines(world, size);
+        for &(a, b) in &bones {
+            if (a - b).length() <= 480. {
+                self.line(a, b, 0x0b1524, 5.);
+                self.line(a, b, MINT, 2.);
+            }
+        }
+        for (a, b) in bones {
+            for p in [a, b] {
+                self.rect([p.x - 4., p.y - 4., 8., 8.], 0x0b1524);
+                self.rect([p.x - 2.5, p.y - 2.5, 5., 5.], AMBER);
+            }
+        }
         self.rect([0., 0., w, 60.], BG);
         self.rect([0., 59., w, 1.], tone);
         for i in 0..3 {
@@ -245,21 +265,14 @@ impl Ui {
                 );
                 self.text(x, 236., "R    Vue photo", DIM);
             } else {
-                self.text(x, 98., "PERSONNAGE", DIM);
-                self.text(
-                    x,
-                    127.,
-                    if s.diving {
-                        "Plongée"
-                    } else if s.swimming {
-                        "Nage"
-                    } else if s.grounded {
-                        "Au sol"
-                    } else {
-                        "En l'air"
-                    },
-                    tone,
+                self.text(x, 98., "PILOTE", DIM);
+                self.button(
+                    [120., 91., 101., 32.],
+                    "Squelette",
+                    Action::Skeleton,
+                    s.skeleton,
                 );
+                self.text(x, 127., s.movement(), tone);
                 self.text(x + 107., 127., &format!("{:.1} m/s", s.speed), INK);
                 self.meter(x, 154., s.speed / 5.6, tone);
                 self.text(

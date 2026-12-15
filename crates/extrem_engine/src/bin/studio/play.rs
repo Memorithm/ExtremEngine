@@ -200,6 +200,7 @@ pub(super) struct Session {
     pub photo: bool,
     close: bool,
     pub panel: bool,
+    pub skeleton: bool,
     pub bounce: bool,
     pub sway: bool,
     tracks: tracks::Tracks,
@@ -457,6 +458,7 @@ impl Session {
                 photo: false,
                 close: false,
                 panel: true,
+                skeleton: false,
                 bounce: true,
                 sway: true,
                 tracks: tracks::Tracks::default(),
@@ -547,6 +549,7 @@ impl Session {
     }
     pub fn control(&mut self, action: Action) {
         match action {
+            Action::Skeleton => self.skeleton = !self.skeleton,
             Action::Pause => {
                 self.paused = !self.paused;
                 self.jump = false;
@@ -709,9 +712,13 @@ impl Session {
             });
         self.grounded |= v.y == 0. && p.y <= HALF + 0.001;
         self.height = p.y - HALF;
+        let vertical_speed = v.y;
         v.y = 0.;
         self.speed = v.length();
-        self.avatar.advance(v, self.grounded, self.swimming);
+        // Follow actual travel after collision, including a blocked input.
+        let travel = Vec3::new(p.x - pos.x, 0., p.z - pos.z);
+        self.avatar
+            .advance(travel / STEP, vertical_speed, self.grounded, self.swimming);
         self.depth = level.map_or(0., |h| (h - p.y).max(0.));
         let diving = self.swimming && self.depth > if self.diving { 0.67 } else { 0.84 };
         if diving != self.diving {
@@ -922,13 +929,19 @@ mod tests {
         }
         assert_eq!(a.tick, b.tick);
         assert_eq!(w.get::<Transform>(a.player), v.get::<Transform>(b.player));
+        assert_eq!(a.avatar.motion, b.avatar.motion);
+        assert_eq!(a.avatar.transforms(&w), b.avatar.transforms(&v));
         assert_eq!(a.climate.hits, b.climate.hits);
         a.weather(&w);
         b.weather(&v);
         assert_eq!(a.climate.surface_map, b.climate.surface_map);
         assert!(a.grounded && a.contact.rejected_bodies == 0);
         a.control(Action::Pause);
+        let frozen = a.avatar.transforms(&w);
+        let clock = a.avatar.motion.clone();
         a.update(&mut w, &input, 5., false);
+        assert_eq!(a.avatar.transforms(&w), frozen);
+        assert_eq!(a.avatar.motion, clock);
         assert_eq!(a.tick, 120);
         a.update(&mut w, &input, 5., true);
         assert_eq!(a.tick, 121);

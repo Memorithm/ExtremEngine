@@ -1,4 +1,5 @@
-use extrem_animation::affine_skinning::{AffinePalette, PositionSkin, SkinVertex, SkinningError};
+use extrem_animation::affine_skinning::{AffinePalette, PaletteError};
+use extrem_animation::skin::{self, SkinError, SkinVertex};
 use extrem_animation::{
     AnimationClip, AnimationError, InterpolationMode, Joint, JointId, Keyframe, LocalPose,
     ModelPose, Skeleton, Track, sample_clip,
@@ -23,14 +24,14 @@ fn joint(parent: Option<usize>, local: Vec3, model: Vec3) -> Joint {
 
 fn rigid(joint: usize, p: Vec3) -> SkinVertex {
     SkinVertex {
-        bind_position: p,
-        joints: [
-            JointId(joint),
-            JointId(usize::MAX),
-            JointId(usize::MAX),
-            JointId(usize::MAX),
+        position: p,
+        normal: Vec3::X,
+        influences: [
+            (JointId(joint), 1.0),
+            (JointId(usize::MAX), 0.0),
+            (JointId(usize::MAX), 0.0),
+            (JointId(usize::MAX), 0.0),
         ],
-        weights: [1.0, 0.0, 0.0, 0.0],
     }
 }
 
@@ -45,8 +46,7 @@ fn scaled_parent_and_rotated_child_require_affine_composition() {
     pose.transforms[0].scale = Vec3::new(2.0, 1.0, 1.0);
     pose.transforms[1].rotation = Quat::from_axis_angle(Vec3::Z, FRAC_PI_2);
     let matrix = AffinePalette::from_local_pose(&skeleton, &pose).unwrap();
-    let mesh = PositionSkin::new(&skeleton, vec![rigid(1, Vec3::X)]).unwrap();
-    let point = mesh.deform(&matrix).unwrap()[0];
+    let point = skin::deform(&[rigid(1, Vec3::X)], matrix.skin_matrices()).unwrap()[0].position;
     near(point, Vec3::Y);
     let lossy = ModelPose::from_local_pose(&pose, &skeleton)
         .unwrap()
@@ -145,17 +145,26 @@ fn independent_reference_for_sampled_poses_and_weighted_vertices() {
     .unwrap();
     let vertices: Vec<_> = (0..16)
         .map(|i| SkinVertex {
-            bind_position: Vec3::new(i as f32 * 0.125, -0.75 + i as f32 * 0.125, 0.125),
-            joints: [JointId(0), JointId(1), JointId(2), JointId(3)],
-            weights: [0.125, 0.25, 0.5, 0.125],
+            position: Vec3::new(i as f32 * 0.125, -0.75 + i as f32 * 0.125, 0.125),
+            normal: Vec3::X,
+            influences: [
+                (JointId(0), 0.125),
+                (JointId(1), 0.25),
+                (JointId(2), 0.5),
+                (JointId(3), 0.125),
+            ],
         })
         .collect();
-    let binding = PositionSkin::new(&skeleton, vertices.clone()).unwrap();
     let rest =
         AffinePalette::from_local_pose(&skeleton, &LocalPose::from_bind_pose(&skeleton)).unwrap();
     assert!(rest.skin_matrices().iter().all(|&m| m == Mat4::IDENTITY));
-    for (p, v) in binding.deform(&rest).unwrap().into_iter().zip(&vertices) {
-        near(p, v.bind_position);
+    for (p, v) in skin::deform(&vertices, rest.skin_matrices())
+        .unwrap()
+        .into_iter()
+        .zip(&vertices)
+    {
+        near(p.position, v.position);
+        near(p.normal, v.normal);
     }
     let bind_positions = [[0., 0., 0.], [1., 0., 0.], [1., 1., 0.], [0., -1., 0.]];
     let mut comparisons = 0;
@@ -185,24 +194,41 @@ fn independent_reference_for_sampled_poses_and_weighted_vertices() {
         ];
         let pose = sample_clip(&clip, &skeleton, t as f32, false).unwrap();
         let palette = AffinePalette::from_local_pose(&skeleton, &pose).unwrap();
-        for (i, p) in binding.deform(&palette).unwrap().into_iter().enumerate() {
+        for (i, p) in skin::deform(&vertices, palette.skin_matrices())
+            .unwrap()
+            .into_iter()
+            .enumerate()
+        {
             let v = vertices[i];
             let source = [
-                f64::from(v.bind_position.x),
-                f64::from(v.bind_position.y),
-                f64::from(v.bind_position.z),
+                f64::from(v.position.x),
+                f64::from(v.position.y),
+                f64::from(v.position.z),
             ];
             let mut expected = [0.; 3];
+            let mut tangent = [0.; 2];
             for (j, b) in bind_positions.iter().enumerate() {
                 let offset = std::array::from_fn(|k| source[k] - b[k]);
                 let posed = f64_reference(j, offset, &locals);
+                let along_y = f64_reference(j, [offset[0], offset[1] + 1.0, offset[2]], &locals);
+                let weight = f64::from(v.influences[j].1);
+                for k in 0..2 {
+                    tangent[k] += (along_y[k] - posed[k]) * weight;
+                }
                 for k in 0..3 {
-                    expected[k] += posed[k] * f64::from(v.weights[j]);
+                    expected[k] += posed[k] * weight;
                 }
             }
             near(
-                p,
+                p.position,
                 Vec3::new(expected[0] as f32, expected[1] as f32, expected[2] as f32),
+            );
+            // Positive planar determinant in this fixture. A clockwise
+            // perpendicular to the transformed tangent is the normal to +X.
+            let norm = tangent[0].hypot(tangent[1]);
+            near(
+                p.normal,
+                Vec3::new((tangent[1] / norm) as f32, (-tangent[0] / norm) as f32, 0.0),
             );
             comparisons += 1;
         }
@@ -220,72 +246,49 @@ fn reflected_scale_and_multiple_roots_are_not_silently_removed() {
     let mut pose = LocalPose::from_bind_pose(&skeleton);
     pose.transforms[0].scale = Vec3::new(-1., 1., 1.);
     let p = AffinePalette::from_local_pose(&skeleton, &pose).unwrap();
-    let skin = PositionSkin::new(&skeleton, vec![rigid(0, Vec3::X), rigid(1, Vec3::X)]).unwrap();
-    let output = skin.deform(&p).unwrap();
-    near(output[0], Vec3::X * -1.0);
-    near(output[1], Vec3::X);
-    let clone = skeleton.clone();
-    let foreign = AffinePalette::from_local_pose(&clone, &pose).unwrap();
-    assert_eq!(skin.deform(&foreign), Err(SkinningError::SkeletonMismatch));
+    let output = skin::deform(&[rigid(0, Vec3::X), rigid(1, Vec3::X)], p.skin_matrices()).unwrap();
+    near(output[0].position, Vec3::X * -1.0);
+    near(output[0].normal, Vec3::X * -1.0);
+    near(output[1].position, Vec3::X);
+    near(output[1].normal, Vec3::X);
 }
 
 #[test]
 fn malformed_assets_and_nonfinite_results_fail_closed() {
     let skeleton = Skeleton::new(vec![joint(None, Vec3::ZERO, Vec3::ZERO)]).unwrap();
     let mut pose = LocalPose::from_bind_pose(&skeleton);
-    assert_eq!(
-        PositionSkin::new(&skeleton, vec![rigid(1, Vec3::ZERO)]).unwrap_err(),
-        SkinningError::InvalidInfluence {
-            vertex: 0,
-            joint: 1
-        }
-    );
-    for weights in [
-        [0.; 4],
-        [f32::NAN, 0., 0., 0.],
-        [1.1, -0.1, 0., 0.],
-        [0.1, 0., 0., 0.],
-    ] {
-        assert_eq!(
-            PositionSkin::new(
-                &skeleton,
-                vec![SkinVertex {
-                    weights,
-                    ..rigid(0, Vec3::ZERO)
-                }]
-            )
-            .unwrap_err(),
-            SkinningError::InvalidWeights { vertex: 0 }
-        );
-    }
     let mut bad = joint(None, Vec3::ZERO, Vec3::ZERO);
     bad.inverse_bind_matrix.data[3] = 0.1;
     let bad = Skeleton::new(vec![bad]).unwrap();
     assert_eq!(
         AffinePalette::from_local_pose(&bad, &pose).unwrap_err(),
-        SkinningError::NonAffineInverseBind { joint: 0 }
+        PaletteError::NonAffineInverseBind { joint: 0 }
     );
     pose.transforms[0].rotation = Quat::new(0.0, 0.0, 0.0, 2.0);
     assert_eq!(
         AffinePalette::from_local_pose(&skeleton, &pose).unwrap_err(),
-        SkinningError::InvalidRotation { joint: 0 }
+        PaletteError::InvalidRotation { joint: 0 }
     );
     pose.transforms[0].rotation = Quat::IDENTITY;
     pose.transforms[0].scale = Vec3::new(2., 2., 2.);
     let palette = AffinePalette::from_local_pose(&skeleton, &pose).unwrap();
-    let s = PositionSkin::new(
-        &skeleton,
-        vec![rigid(0, Vec3::X), rigid(0, Vec3::new(f32::MAX, 0., 0.))],
-    )
-    .unwrap();
     assert_eq!(
-        s.deform(&palette),
-        Err(SkinningError::NonFiniteOutput { vertex: 1 })
+        skin::deform(
+            &[rigid(0, Vec3::X), rigid(0, Vec3::new(f32::MAX, 0., 0.))],
+            palette.skin_matrices()
+        ),
+        Err((1, SkinError::InvalidVertex))
+    );
+    pose.transforms[0].scale = Vec3::new(0.0, 1.0, 1.0);
+    let singular = AffinePalette::from_local_pose(&skeleton, &pose).unwrap();
+    assert_eq!(
+        skin::deform(&[rigid(0, Vec3::X)], singular.skin_matrices()),
+        Err((0, SkinError::Singular))
     );
     let empty = LocalPose { transforms: vec![] };
     assert_eq!(
         AffinePalette::from_local_pose(&skeleton, &empty).unwrap_err(),
-        SkinningError::Animation(AnimationError::PoseSkeletonMismatch {
+        PaletteError::Animation(AnimationError::PoseSkeletonMismatch {
             pose_len: 0,
             skeleton_len: 1
         })
@@ -293,18 +296,39 @@ fn malformed_assets_and_nonfinite_results_fail_closed() {
 }
 
 #[test]
-fn near_unit_input_weights_are_normalized() {
+fn existing_deformer_is_the_only_authority_for_weights_and_joint_indices() {
     let skeleton = Skeleton::new(vec![joint(None, Vec3::ZERO, Vec3::ZERO)]).unwrap();
     let p =
         AffinePalette::from_local_pose(&skeleton, &LocalPose::from_bind_pose(&skeleton)).unwrap();
-    let s = PositionSkin::new(
-        &skeleton,
-        vec![SkinVertex {
-            joints: [JointId(0); 4],
-            weights: [0.5002, 0.5, 0., 0.],
-            ..rigid(0, Vec3::new(3., 4., 5.))
-        }],
-    )
-    .unwrap();
-    near(s.deform(&p).unwrap()[0], Vec3::new(3., 4., 5.));
+    let vertices = [rigid(0, Vec3::Y), rigid(2, Vec3::Y)];
+    assert_eq!(
+        skin::deform(&vertices, p.skin_matrices()),
+        Err((1, SkinError::MissingJoint(JointId(2))))
+    );
+    let near_unit = SkinVertex {
+        influences: [
+            (JointId(0), 0.50002),
+            (JointId(0), 0.5),
+            (JointId(1), 0.0),
+            (JointId(1), 0.0),
+        ],
+        ..rigid(0, Vec3::new(3., 4., 5.))
+    };
+    near(
+        skin::deform(&[near_unit], p.skin_matrices()).unwrap()[0].position,
+        Vec3::new(3., 4., 5.),
+    );
+    let invalid = SkinVertex {
+        influences: [
+            (JointId(0), 0.8),
+            (JointId(0), 0.0),
+            (JointId(0), 0.0),
+            (JointId(0), 0.0),
+        ],
+        ..near_unit
+    };
+    assert_eq!(
+        skin::deform(&[invalid], p.skin_matrices()),
+        Err((0, SkinError::Weight))
+    );
 }
