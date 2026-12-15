@@ -1,0 +1,63 @@
+# Terrain voxel (`extrem_voxel`)
+
+Le crate `extrem_voxel` fournit un terrain volumique modifiable pendant le jeu : mondes en cubes ou surfaces lisses, génération procédurale, chargement autour du joueur, édition, lancer de rayons et sauvegarde des blocs modifiés. Il ne dépend que de `extrem_math` et ne contient aucun code `unsafe`.
+
+## Modèle de données
+
+- Un voxel porte deux canaux : un **type** (`u16`, `0` = air) et une **distance signée** (`f32`, négative dans la matière, en unités de voxel).
+- `VoxelBuffer` stocke une boîte de voxels. Un canal dont toutes les valeurs sont égales est gardé sous forme d'une valeur unique.
+- `VoxelMap` découpe l'espace en blocs de 4 à 64 voxels de côté. Chaque écriture marque sale le bloc concerné et les voisins dont la bordure dépend du voxel modifié.
+
+## Génération
+
+Tout générateur implémente `VoxelGenerator` et doit être pur : mêmes entrées, mêmes voxels, quel que soit l'ordre de demande des blocs. Le bruit est déterministe pour une graine donnée, sur toutes les plateformes.
+
+| Générateur | Usage |
+|---|---|
+| `FlatGenerator` | sol plat |
+| `NoiseHeightmapGenerator` | collines par bruit fractal 2D, couches de matériaux (`Strata`) |
+| `Noise3dGenerator` | relief volumique : surplombs, arches, grottes |
+| `SphereGenerator` | boule pleine, planètes et scènes de test |
+| `FnGenerator` | toute fonction distance `p -> (distance, type)` |
+
+Les distances sont bornées à ±4 voxels. Les blocs entièrement au-dessus ou au-dessous d'un relief en hauteur sont remplis sans échantillonnage.
+
+## Maillage
+
+- **Cubes** (`MesherKind::Blocky`) : chaque type renvoie à un `BlockyModel` de la `BlockyLibrary` (air, cube, ou triangles libres pour dalles et plantes). Les faces entre deux cubes de même classe de transparence sont supprimées. L'occlusion ambiante des coins est inscrite dans la couleur des sommets et le quadrilatère est coupé selon la diagonale la plus claire. Un type inconnu de la bibliothèque est traité comme de l'air.
+- **Lisse** (`MesherKind::Smooth`) : un sommet par cellule traversée par la surface, placé à la moyenne des passages par zéro, normale tirée du gradient. Chaque bloc émet seulement les arêtes qui partent de ses propres voxels et calcule les sommets de bordure comme ses voisins : les blocs se raccordent sans fissure. Chaque sommet garde le type de voxel qui l'a produit, pour mélanger les textures dans le shader.
+
+Les maillages sont produits dans le repère local du bloc ; `VoxelTerrain::block_world_origin` donne la translation. Les triangles sont dans le sens trigonométrique vus de l'extérieur.
+
+## Terrain en flux
+
+`VoxelTerrain::update(position_du_joueur)` :
+
+1. décharge les blocs au-delà du rayon de vue plus un bloc de marge, après sauvegarde des blocs modifiés (un bloc dont la sauvegarde échoue reste chargé) ;
+2. charge les blocs manquants les plus proches, depuis le flux de sauvegarde puis depuis le générateur ;
+3. remaille les blocs sales dont les 26 voisins sont chargés.
+
+Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_per_update` ; `TerrainUpdate` liste ce qui a changé et ce qui reste en attente.
+
+## Édition et requêtes
+
+- `VoxelTool` : `sphere`, `aabb` et `set_voxel`, en mode `Add(type)`, `Remove` ou `Paint(type)`. Les voxels de blocs non chargés sont ignorés et comptés.
+- `VoxelTerrain::raycast` : parcours voxel par voxel pour les cubes, marche sur le champ de distance puis dichotomie pour le lisse.
+- `VoxelTerrain::is_solid` et `VoxelTerrain::collect_triangles` exposent la solidité et des triangles en unités du monde sans notion de voxel, pour la construction du maillage de navigation ou des collisions.
+
+## Persistance
+
+`VoxelStream` abstrait le stockage ; `MemoryStream` garde les blocs encodés en mémoire. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
+
+## Étapes suivantes
+
+1. Niveaux de détail en octree autour du joueur et raccord des maillages entre niveaux.
+2. Génération et maillage en tâches parallèles, fichiers de régions sur disque.
+3. Collisions avec `extrem_physics`, instanciation de végétation et d'objets sur la surface.
+4. Branchement au rendu GPU (`extrem_gpu::MeshData`) et à Studio.
+
+## Vérification
+
+```sh
+cargo test --locked -p extrem_voxel
+```
