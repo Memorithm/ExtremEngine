@@ -2,7 +2,7 @@
 //! floor cells that a character can step across.
 
 use crate::heightfield::{DIR_X, DIR_Z, Heightfield, SPAN_MAX};
-use crate::{NULL_AREA, NavMeshError};
+use crate::{AreaVolume, NULL_AREA, NavMeshError};
 
 pub(crate) const NOT_CONNECTED: u8 = u8::MAX;
 
@@ -24,6 +24,9 @@ pub(crate) struct CompactHeightfield {
     pub cells: Vec<(u32, u32)>,
     pub spans: Vec<CompactSpan>,
     pub areas: Vec<u8>,
+    pub bmin: [f32; 3],
+    pub cell_size: f32,
+    pub cell_height: f32,
 }
 
 impl CompactHeightfield {
@@ -60,6 +63,9 @@ impl CompactHeightfield {
             cells,
             spans,
             areas,
+            bmin: hf.bmin,
+            cell_size: hf.cell_size,
+            cell_height: hf.cell_height,
         };
         for z in 0..chf.depth {
             for x in 0..chf.width {
@@ -203,5 +209,155 @@ impl CompactHeightfield {
                 *area = NULL_AREA;
             }
         }
+    }
+
+    /// Replaces each walkable area id by the median of its 3×3
+    /// neighbourhood, which removes isolated speckles left by small
+    /// triangles. Unconnected neighbours count as the span's own area.
+    pub fn median_filter_areas(&mut self) {
+        let mut filtered = self.areas.clone();
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                for i in self.column(x, z) {
+                    if self.areas[i] == NULL_AREA {
+                        continue;
+                    }
+                    let own = self.areas[i];
+                    let mut samples = [own; 9];
+                    for dir in 0..4 {
+                        if let Some((ax, az, ai)) = self.neighbor(x, z, i, dir) {
+                            if self.areas[ai] != NULL_AREA {
+                                samples[dir * 2] = self.areas[ai];
+                            }
+                            if let Some((_, _, ai2)) = self.neighbor(ax, az, ai, (dir + 1) & 3) {
+                                if self.areas[ai2] != NULL_AREA {
+                                    samples[dir * 2 + 1] = self.areas[ai2];
+                                }
+                            }
+                        }
+                    }
+                    samples.sort_unstable();
+                    filtered[i] = samples[4];
+                }
+            }
+        }
+        self.areas = filtered;
+    }
+
+    /// Gives `area` to walkable spans whose floor lies inside `volume`.
+    pub fn mark_volume(&mut self, volume: &AreaVolume) {
+        let (vmin, vmax) = volume.bounds();
+        let ics = 1.0 / self.cell_size;
+        let ich = 1.0 / self.cell_height;
+        let to_cell = |v: f32, origin: f32, inv: f32| ((v - origin) * inv).floor() as i64;
+        let minx = to_cell(vmin[0], self.bmin[0], ics).max(0);
+        let maxx = to_cell(vmax[0], self.bmin[0], ics).min(self.width as i64 - 1);
+        let minz = to_cell(vmin[2], self.bmin[2], ics).max(0);
+        let maxz = to_cell(vmax[2], self.bmin[2], ics).min(self.depth as i64 - 1);
+        let miny = to_cell(vmin[1], self.bmin[1], ich);
+        let maxy = to_cell(vmax[1], self.bmin[1], ich);
+        if minx > maxx || minz > maxz {
+            return;
+        }
+        for z in minz as usize..=maxz as usize {
+            for x in minx as usize..=maxx as usize {
+                let cx = self.bmin[0] + (x as f32 + 0.5) * self.cell_size;
+                let cz = self.bmin[2] + (z as f32 + 0.5) * self.cell_size;
+                for i in self.column(x, z) {
+                    if self.areas[i] == NULL_AREA {
+                        continue;
+                    }
+                    let y = i64::from(self.spans[i].y);
+                    if y >= miny && y <= maxy && volume.contains_xz(cx, cz) {
+                        self.areas[i] = volume.area();
+                    }
+                }
+            }
+        }
+    }
+
+    /// Chamfer distance, in half cells, from each span to the nearest
+    /// boundary between areas, then smoothed by a 3×3 box filter.
+    pub fn distance_field(&self) -> (Vec<u16>, u16) {
+        let n = self.spans.len();
+        let mut dist = vec![u16::MAX; n];
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                for i in self.column(x, z) {
+                    let area = self.areas[i];
+                    let same = (0..4)
+                        .filter(|&dir| {
+                            self.neighbor(x, z, i, dir)
+                                .is_some_and(|(_, _, ai)| self.areas[ai] == area)
+                        })
+                        .count();
+                    if same != 4 {
+                        dist[i] = 0;
+                    }
+                }
+            }
+        }
+        let relax = |dist: &mut [u16], i: usize, from: usize, cost: u16| {
+            let candidate = dist[from].saturating_add(cost);
+            if candidate < dist[i] {
+                dist[i] = candidate;
+            }
+        };
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                for i in self.column(x, z) {
+                    for (straight, diagonal) in [(0, 3), (3, 2)] {
+                        if let Some((ax, az, ai)) = self.neighbor(x, z, i, straight) {
+                            relax(&mut dist, i, ai, 2);
+                            if let Some((_, _, aai)) = self.neighbor(ax, az, ai, diagonal) {
+                                relax(&mut dist, i, aai, 3);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for z in (0..self.depth).rev() {
+            for x in (0..self.width).rev() {
+                for i in self.column(x, z) {
+                    for (straight, diagonal) in [(2, 1), (1, 0)] {
+                        if let Some((ax, az, ai)) = self.neighbor(x, z, i, straight) {
+                            relax(&mut dist, i, ai, 2);
+                            if let Some((_, _, aai)) = self.neighbor(ax, az, ai, diagonal) {
+                                relax(&mut dist, i, aai, 3);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let threshold = 2u32;
+        let mut blurred = dist.clone();
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                for i in self.column(x, z) {
+                    let cd = u32::from(dist[i]);
+                    if cd <= threshold {
+                        continue;
+                    }
+                    let mut sum = cd;
+                    for dir in 0..4 {
+                        match self.neighbor(x, z, i, dir) {
+                            Some((ax, az, ai)) => {
+                                sum += u32::from(dist[ai]);
+                                sum += self
+                                    .neighbor(ax, az, ai, (dir + 1) & 3)
+                                    .map_or(cd, |(_, _, ai2)| u32::from(dist[ai2]));
+                            }
+                            None => sum += cd * 2,
+                        }
+                    }
+                    blurred[i] = ((sum + 5) / 9).min(u32::from(u16::MAX)) as u16;
+                }
+            }
+        }
+        let max = blurred.iter().copied().max().unwrap_or(0);
+        (blurred, max)
     }
 }

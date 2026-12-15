@@ -8,9 +8,12 @@
 //!    triangles as walkable;
 //! 2. keep low obstacles walkable, reject ledges and spans without head room;
 //! 3. link neighbouring floors and shrink the floor by the character radius;
-//! 4. split the floor into regions without holes;
-//! 5. trace and simplify each region outline;
-//! 6. triangulate outlines and merge triangles into convex polygons with
+//! 4. optionally smooth area ids, then relabel the floor inside
+//!    [`AreaVolume`]s;
+//! 5. split the floor into regions with the chosen [`Partition`];
+//! 6. trace and simplify each region outline, bridging holes into the
+//!    outline around them;
+//! 7. triangulate outlines and merge triangles into convex polygons with
 //!    shared-edge adjacency.
 //!
 //! Space is Y-up. Triangles face up when `(b − a) × (c − a)` points to +Y,
@@ -21,6 +24,7 @@
 
 mod compact;
 mod contour;
+mod geom;
 mod heightfield;
 mod polymesh;
 mod region;
@@ -56,6 +60,12 @@ pub struct NavMeshConfig {
     pub agent_max_slope_degrees: f32,
     /// Connected floor patches smaller than this many cells are discarded.
     pub min_region_area: u32,
+    /// Regions up to this many cells join a neighbour when possible.
+    pub merge_region_area: u32,
+    /// How the walkable floor is split into regions.
+    pub partition: Partition,
+    /// Smooths area ids with a 3×3 median before partitioning.
+    pub median_area_filter: bool,
     /// Longest polygon edge along walls; `0.0` disables the limit.
     pub max_edge_length: f32,
     /// Largest distance, in cells, between a simplified wall and the voxels.
@@ -74,6 +84,9 @@ impl Default for NavMeshConfig {
             agent_max_climb: 0.9,
             agent_max_slope_degrees: 45.0,
             min_region_area: 64,
+            merge_region_area: 400,
+            partition: Partition::Watershed,
+            median_area_filter: false,
             max_edge_length: 12.0,
             max_simplification_error: 1.3,
             max_verts_per_polygon: 6,
@@ -140,6 +153,144 @@ impl NavMeshConfig {
     }
 }
 
+/// Strategy used to split the walkable floor into regions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Partition {
+    /// Compact regions grown from the middle of open spaces. Best polygon
+    /// layout; the slowest of the three.
+    #[default]
+    Watershed,
+    /// Row sweep. Fastest and hole-free, with long thin polygons.
+    Monotone,
+    /// Row sweep joined into non-overlapping layers. Few large regions.
+    Layers,
+}
+
+/// A volume that assigns an area id to the walkable floor inside it, after
+/// the radius is applied: water, grass, a forbidden zone ([`NULL_AREA`]).
+/// Later volumes override earlier ones.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AreaVolume {
+    /// Vertical prism over a simple polygon given on the XZ plane.
+    Prism {
+        points: Vec<[f32; 2]>,
+        min_y: f32,
+        max_y: f32,
+        area: u8,
+    },
+    /// Axis-aligned box.
+    Box {
+        min: [f32; 3],
+        max: [f32; 3],
+        area: u8,
+    },
+    /// Upright cylinder standing on `base`.
+    Cylinder {
+        base: [f32; 3],
+        radius: f32,
+        height: f32,
+        area: u8,
+    },
+}
+
+impl AreaVolume {
+    pub fn area(&self) -> u8 {
+        match self {
+            Self::Prism { area, .. } | Self::Box { area, .. } | Self::Cylinder { area, .. } => {
+                *area
+            }
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        match self {
+            Self::Prism {
+                points,
+                min_y,
+                max_y,
+                ..
+            } => {
+                let mut lo = [f32::INFINITY, *min_y, f32::INFINITY];
+                let mut hi = [f32::NEG_INFINITY, *max_y, f32::NEG_INFINITY];
+                for p in points {
+                    lo[0] = lo[0].min(p[0]);
+                    lo[2] = lo[2].min(p[1]);
+                    hi[0] = hi[0].max(p[0]);
+                    hi[2] = hi[2].max(p[1]);
+                }
+                (lo, hi)
+            }
+            Self::Box { min, max, .. } => (*min, *max),
+            Self::Cylinder {
+                base,
+                radius,
+                height,
+                ..
+            } => (
+                [base[0] - radius, base[1], base[2] - radius],
+                [base[0] + radius, base[1] + height, base[2] + radius],
+            ),
+        }
+    }
+
+    pub(crate) fn contains_xz(&self, x: f32, z: f32) -> bool {
+        match self {
+            Self::Prism { points, .. } => {
+                let mut inside = false;
+                let n = points.len();
+                let mut j = n - 1;
+                for i in 0..n {
+                    let (pi, pj) = (points[i], points[j]);
+                    if (pi[1] > z) != (pj[1] > z)
+                        && x < (pj[0] - pi[0]) * (z - pi[1]) / (pj[1] - pi[1]) + pi[0]
+                    {
+                        inside = !inside;
+                    }
+                    j = i;
+                }
+                inside
+            }
+            Self::Box { .. } => true,
+            Self::Cylinder { base, radius, .. } => {
+                let dx = x - base[0];
+                let dz = z - base[2];
+                dx * dx + dz * dz <= radius * radius
+            }
+        }
+    }
+
+    fn validate(&self) -> Result<(), NavMeshError> {
+        let finite = |values: &[f32]| values.iter().all(|v| v.is_finite());
+        let valid = match self {
+            Self::Prism {
+                points,
+                min_y,
+                max_y,
+                ..
+            } => {
+                points.len() >= 3
+                    && points.iter().all(|p| finite(p))
+                    && finite(&[*min_y, *max_y])
+                    && min_y <= max_y
+            }
+            Self::Box { min, max, .. } => {
+                finite(min) && finite(max) && (0..3).all(|a| min[a] <= max[a])
+            }
+            Self::Cylinder {
+                base,
+                radius,
+                height,
+                ..
+            } => finite(base) && finite(&[*radius, *height]) && *radius > 0.0 && *height >= 0.0,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(NavMeshError::InvalidVolume)
+        }
+    }
+}
+
 /// Indexed triangle list describing the level, in world space.
 #[derive(Clone, Copy, Debug)]
 pub struct TriangleMesh<'a> {
@@ -150,6 +301,8 @@ pub struct TriangleMesh<'a> {
     /// solid but never walkable; other ids are kept on the polygons. Without
     /// it, gentle triangles receive [`WALKABLE_AREA`].
     pub areas: Option<&'a [u8]>,
+    /// Volumes that relabel the floor, applied in order.
+    pub volumes: &'a [AreaVolume],
 }
 
 impl<'a> TriangleMesh<'a> {
@@ -158,6 +311,7 @@ impl<'a> TriangleMesh<'a> {
             vertices,
             indices,
             areas: None,
+            volumes: &[],
         }
     }
 
@@ -193,7 +347,7 @@ impl<'a> TriangleMesh<'a> {
                 triangles: self.indices.len() / 3,
             });
         }
-        Ok(())
+        self.volumes.iter().try_for_each(AreaVolume::validate)
     }
 }
 
@@ -209,6 +363,7 @@ pub enum NavMeshError {
     HeightRangeTooLarge,
     TooManyLayers { x: usize, z: usize },
     TooManyRegions,
+    InvalidVolume,
 }
 
 impl fmt::Display for NavMeshError {
@@ -234,6 +389,7 @@ impl fmt::Display for NavMeshError {
             Self::HeightRangeTooLarge => write!(f, "level height exceeds the voxel range"),
             Self::TooManyLayers { x, z } => write!(f, "column ({x}, {z}) has too many floors"),
             Self::TooManyRegions => write!(f, "too many floor regions"),
+            Self::InvalidVolume => write!(f, "area volume is degenerate or not finite"),
         }
     }
 }
@@ -249,7 +405,9 @@ pub struct NavMeshBuildReport {
     pub walkable_spans: usize,
     pub regions: usize,
     pub contours: usize,
-    /// Outlines that could not be used because they wound backwards.
+    /// Holes bridged into the outline of the region around them.
+    pub merged_holes: usize,
+    /// Holes left out because no bridge to their region outline was found.
     pub skipped_contours: usize,
     /// Outlines whose triangulation stopped before covering them.
     pub triangulation_failures: usize,
@@ -375,8 +533,19 @@ pub fn build_nav_mesh(
 
     let mut chf = CompactHeightfield::build(&hf, walkable_height, walkable_climb)?;
     chf.erode(config.walkable_radius());
+    if config.median_area_filter {
+        chf.median_filter_areas();
+    }
+    for volume in input.volumes {
+        chf.mark_volume(volume);
+    }
     let walkable_spans = chf.walkable_span_count();
-    let regions = region::build_regions(&mut chf, config.min_region_area)?;
+    let regions = region::build_regions(
+        &mut chf,
+        config.partition,
+        config.min_region_area,
+        config.merge_region_area,
+    )?;
 
     let max_edge = (config.max_edge_length / config.cell_size) as i32;
     let contours = contour::build_contours(&chf, config.max_simplification_error, max_edge);
@@ -410,6 +579,7 @@ pub fn build_nav_mesh(
         walkable_spans,
         regions: usize::from(regions),
         contours: contours.contours.len(),
+        merged_holes: contours.merged_holes,
         skipped_contours: contours.skipped,
         triangulation_failures: raw.triangulation_failures,
         polygons: polygons.len(),

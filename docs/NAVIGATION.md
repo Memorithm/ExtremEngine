@@ -3,8 +3,9 @@
 `extrem_nav` construit, pour un profil de personnage, le maillage des sols
 sur lesquels il peut marcher. Le décideur des personnages
 ([NPC_RUNTIME.md](NPC_RUNTIME.md)) choisit une destination ; la navigation
-fournira le chemin puis le déplacement. Ce premier lot couvre la génération du
-maillage. La recherche de chemin et le pilotage de groupes viendront ensuite.
+fournira le chemin puis le déplacement. Les deux premiers lots couvrent la
+génération du maillage, ses trois partitions et le marquage des zones. La
+recherche de chemin et le pilotage de groupes viendront ensuite.
 
 ## Génération du maillage
 
@@ -19,7 +20,7 @@ for polygon in nav.polygons() {
 
 L'espace est orienté Y vers le haut. Un triangle regarde vers le haut quand
 `(b − a) × (c − a)` pointe vers +Y, comme les faces avant des maillages du
-moteur. Le calcul se déroule en six étapes :
+moteur. Le calcul se déroule en sept étapes :
 
 1. **Voxelisation.** Chaque triangle est découpé colonne par colonne
    (`cell_size` à l'horizontale, `cell_height` à la verticale). Les intervalles
@@ -33,21 +34,44 @@ moteur. Le calcul se déroule en six étapes :
    reste franchissable et si l'espace commun laisse passer le personnage. Le
    sol est ensuite rétréci de `agent_radius` autour des murs et des vides
    (distance de chanfrein 2/3).
-4. **Régions.** Un balayage partage le sol en régions d'un seul tenant et sans
-   trou. Les groupes de régions reliées plus petits que `min_region_area`
-   cellules sont supprimés.
-5. **Contours.** Le contour de chaque région suit les arêtes des cellules puis
+4. **Zones.** Un filtre médian 3×3 facultatif (`median_area_filter`) efface
+   les petites taches d'identifiant de surface. Les volumes
+   (`TriangleMesh::volumes`) réattribuent ensuite le sol qu'ils contiennent,
+   dans l'ordre : prisme vertical sur un polygone du plan XZ, boîte ou
+   cylindre. Un volume `NULL_AREA` interdit la zone.
+5. **Régions.** Le sol est partagé selon `partition` :
+   - `Watershed` (par défaut) calcule la distance de chaque cellule au bord,
+     la lisse, puis fait croître des régions depuis le centre des espaces
+     ouverts, niveau par niveau. Les régions sont compactes et peuvent
+     entourer un obstacle.
+   - `Monotone` balaie les rangées. Une suite de cellules rejoint la région de
+     la rangée précédente si elle est la seule à la toucher. C'est la
+     partition la plus simple, sans trou, aux polygones longs et fins.
+   - `Layers` regroupe les régions du balayage tant qu'aucune colonne n'en
+     superpose deux. Les régions sont peu nombreuses et larges, avec des trous.
+
+   Pour `Watershed` et `Monotone`, les groupes de régions reliées plus petits
+   que `min_region_area` cellules sont supprimés. Une région d'au plus
+   `merge_region_area` cellules, ou qui ne touche aucun mur, rejoint sa plus
+   petite voisine compatible : même surface, pas d'étage commun, et un seul
+   tronçon de frontière partagé. Pour `Layers`, seules les couches trop
+   petites disparaissent.
+6. **Contours.** Le contour de chaque région suit les arêtes des cellules puis
    se simplifie. Un mur ne s'écarte pas de plus de
    `max_simplification_error` cellules des voxels. Aucun segment de mur ne
    dépasse `max_edge_length`. Les frontières entre régions restent identiques
-   des deux côtés.
-6. **Polygones.** Chaque contour est triangulé par découpe d'oreilles. Les
+   des deux côtés. Un contour orienté en sens inverse est un trou. Il est
+   rattaché au contour extérieur de sa région par la plus courte diagonale
+   qui ne coupe aucune arête, du trou le plus à gauche au plus à droite.
+7. **Polygones.** Chaque contour est triangulé par découpe d'oreilles. Les
    triangles fusionnent ensuite en polygones convexes d'au plus
    `max_verts_per_polygon` sommets. Chaque arête indique le polygone voisin.
 
 Les identifiants de surface (`TriangleMesh::areas`) suivent le sol jusqu'aux
 polygones. `NULL_AREA` rend un triangle solide sans le rendre praticable. Sans
-liste, les triangles praticables reçoivent `WALKABLE_AREA`.
+liste, les triangles praticables reçoivent `WALKABLE_AREA`. Quand deux surfaces
+se rejoignent à moins d'une hauteur de marche, l'identifiant le plus élevé
+l'emporte. Il sert donc aussi de priorité.
 
 ## Contrats
 
@@ -59,9 +83,9 @@ liste, les triangles praticables reçoivent `WALKABLE_AREA`.
   conteneurs ordonnés. Une même entrée et une même configuration donnent le
   même maillage dans un même environnement.
 - **Rapport :** `NavMesh::report` donne la taille de la grille, le nombre
-  d'intervalles pleins et praticables, de régions, de contours et de polygones.
-  Il compte aussi les contours écartés et les triangulations incomplètes. Les
-  tests exigent zéro pour ces deux compteurs.
+  d'intervalles pleins et praticables, de régions, de contours, de trous
+  rattachés et de polygones. Il compte aussi les trous non rattachés et les
+  triangulations incomplètes. Les tests exigent zéro pour ces deux compteurs.
 - **Précision :** la hauteur des sommets est celle du sol voxelisé, à
   `cell_height` près. Le tracé peut couper un angle arrondi par le rayon d'au
   plus `max_simplification_error` cellules.
@@ -77,23 +101,25 @@ cargo test --locked -p extrem_nav
 cargo run --locked -p extrem_nav --example navmesh_courtyard
 ```
 
-Les tests construisent des scènes à partir de quads et de boîtes. Ils vérifient
+Les scénarios s'exécutent une fois par partition. Ils construisent des scènes
+à partir de quads et de boîtes. Ils vérifient
 la surface d'un sol plat, le dégagement autour d'un pilier, le refus d'une
 rampe trop raide et le blocage d'un sol sous une dalle trop basse. Ils
 contrôlent aussi les deux étages sous une dalle haute, le seuil de marche,
 l'escalier menant à une terrasse et les surfaces nulles ou personnalisées. Une
 série de 24 scènes encombrées de boîtes aléatoires, avec graine fixe, vérifie
 que chaque polygone est convexe. Elle vérifie aussi que l'adjacence est
-symétrique et qu'aucun contour n'est perdu. L'exemple décrit une cour avec
-escalier, passerelle, rampe infranchissable et caisses. Aucune mesure de
+symétrique et qu'aucun contour n'est perdu. Des tests dédiés couvrent le
+rattachement du trou autour d'un pilier, la fusion des régions, l'ordre des
+volumes, le filtre médian et le refus des volumes dégénérés. L'exemple décrit une cour avec
+escalier, passerelle, rampe infranchissable et caisses, et compare les trois
+partitions. Aucune mesure de
 performance n'est revendiquée.
 
 ## Étapes suivantes
 
-1. **Partition par bassins de distance et par couches**, au choix avec le
-   balayage actuel. Les régions sont plus compactes et les contours avec trous
-   sont pris en charge. Volumes convexes pour marquer des zones (eau, herbe,
-   interdit).
+1. ~~Partition par bassins de distance et par couches, contours avec trous,
+   volumes de zones et filtre médian.~~ Livré.
 2. **Maillage de détail** : hauteurs échantillonnées à l'intérieur des
    polygones, pour suivre le relief à `detail_sample_error` près.
 3. **Requêtes** : polygone le plus proche, recherche de chemin A* sur les

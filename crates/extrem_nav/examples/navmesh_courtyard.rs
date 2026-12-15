@@ -4,7 +4,7 @@
 //!
 //! `cargo run -p extrem_nav --example navmesh_courtyard`
 
-use extrem_nav::{NavMeshConfig, TriangleMesh, build_nav_mesh};
+use extrem_nav::{NavMeshConfig, Partition, TriangleMesh, build_nav_mesh};
 
 #[derive(Default)]
 struct Level {
@@ -63,34 +63,34 @@ fn courtyard() -> Level {
 
 fn main() {
     let level = courtyard();
-    let config = NavMeshConfig::default();
-    let nav = build_nav_mesh(&TriangleMesh::new(&level.vertices, &level.indices), &config)
-        .expect("courtyard navigation mesh");
-    let report = nav.report();
-    println!(
-        "{} triangles → grid {}×{}, {} solid spans, {} walkable",
-        level.indices.len() / 3,
-        report.grid_width,
-        report.grid_depth,
-        report.solid_spans,
-        report.walkable_spans
-    );
-    println!(
-        "{} regions, {} outlines, {} polygons, {} vertices, {:.1} m² walkable",
-        report.regions,
-        report.contours,
-        report.polygons,
-        nav.vertices().len(),
-        nav.total_area_xz()
-    );
-    let terrace = nav
-        .polygons()
-        .iter()
-        .filter(|p| {
-            p.vertices
-                .iter()
-                .all(|&v| (nav.vertices()[v as usize][1] - 2.0).abs() < 0.3)
-        })
-        .count();
-    println!("{terrace} polygons on the terrace");
+    println!("{} triangles", level.indices.len() / 3);
+    for partition in [Partition::Watershed, Partition::Monotone, Partition::Layers] {
+        let config = NavMeshConfig {
+            partition,
+            ..NavMeshConfig::default()
+        };
+        let nav = build_nav_mesh(&TriangleMesh::new(&level.vertices, &level.indices), &config)
+            .expect("courtyard navigation mesh");
+        let report = nav.report();
+        let terrace = nav
+            .polygons()
+            .iter()
+            .filter(|p| {
+                p.vertices
+                    .iter()
+                    .all(|&v| (nav.vertices()[v as usize][1] - 2.0).abs() < 0.3)
+            })
+            .count();
+        println!(
+            "{partition:?}: grid {}×{}, {} walkable spans, {} regions, {} holes bridged, \
+             {} polygons ({terrace} on the terrace), {:.1} m² walkable",
+            report.grid_width,
+            report.grid_depth,
+            report.walkable_spans,
+            report.regions,
+            report.merged_holes,
+            report.polygons,
+            nav.total_area_xz()
+        );
+    }
 }

@@ -1,7 +1,10 @@
 //! Region outlines traced along cell edges, then simplified.
 
+use std::collections::BTreeMap;
+
 use crate::NULL_AREA;
 use crate::compact::CompactHeightfield;
+use crate::geom::{intersect, left, left_on, same_xz};
 
 pub(crate) const REGION_MASK: i32 = 0xffff;
 pub(crate) const AREA_BORDER: i32 = 0x2_0000;
@@ -20,7 +23,8 @@ pub(crate) struct Contour {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ContourSet {
     pub contours: Vec<Contour>,
-    /// Outlines discarded because they wound the wrong way.
+    pub merged_holes: usize,
+    /// Holes that could not be bridged into an outline.
     pub skipped: usize,
 }
 
@@ -52,6 +56,7 @@ pub(crate) fn build_contours(
     }
 
     let mut set = ContourSet::default();
+    let mut traced = Vec::new();
     for z in 0..chf.depth {
         for x in 0..chf.width {
             for i in chf.column(x, z) {
@@ -69,11 +74,7 @@ pub(crate) fn build_contours(
                 if simplified.len() < 3 {
                     continue;
                 }
-                if signed_area2(&simplified) < 0 {
-                    set.skipped += 1;
-                    continue;
-                }
-                set.contours.push(Contour {
+                traced.push(Contour {
                     vertices: simplified,
                     region: reg,
                     area: chf.areas[i],
@@ -81,7 +82,130 @@ pub(crate) fn build_contours(
             }
         }
     }
+
+    // Outlines wind positively, holes negatively. Bridge every hole into the
+    // single outline of its region.
+    let (outlines, holes): (Vec<Contour>, Vec<Contour>) = traced
+        .into_iter()
+        .partition(|c| signed_area2(&c.vertices) > 0);
+    set.contours = outlines;
+    let mut by_region: BTreeMap<u16, Vec<Contour>> = BTreeMap::new();
+    for hole in holes {
+        by_region.entry(hole.region).or_default().push(hole);
+    }
+    for (region, holes) in by_region {
+        let mut owners = set
+            .contours
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.region == region)
+            .map(|(k, _)| k);
+        let (Some(owner), None) = (owners.next(), owners.next()) else {
+            set.skipped += holes.len();
+            continue;
+        };
+        let (merged, skipped) = merge_holes(&mut set.contours[owner], holes);
+        set.merged_holes += merged;
+        set.skipped += skipped;
+    }
     set
+}
+
+/// Leftmost (then lowest Z) vertex of a hole.
+fn leftmost(vertices: &[ContourVertex]) -> usize {
+    let mut best = 0;
+    for (i, v) in vertices.iter().enumerate() {
+        let b = vertices[best];
+        if v[0] < b[0] || (v[0] == b[0] && v[2] < b[2]) {
+            best = i;
+        }
+    }
+    best
+}
+
+/// `point` lies inside the cone formed at vertex `i` of `ring`.
+fn in_cone(ring: &[ContourVertex], i: usize, point: &ContourVertex) -> bool {
+    let n = ring.len();
+    let pi = &ring[i];
+    let next = &ring[(i + 1) % n];
+    let prev = &ring[(i + n - 1) % n];
+    if left_on(prev, pi, next) {
+        return left(pi, point, prev) && left(point, pi, next);
+    }
+    !(left_on(pi, point, next) && left_on(point, pi, prev))
+}
+
+/// The segment crosses an edge of `ring`, ignoring edges at vertex `skip`
+/// and edges sharing an endpoint with the segment.
+fn crosses(
+    ring: &[ContourVertex],
+    skip: Option<usize>,
+    d0: &ContourVertex,
+    d1: &ContourVertex,
+) -> bool {
+    let n = ring.len();
+    (0..n).any(|k| {
+        let k1 = (k + 1) % n;
+        if skip.is_some_and(|s| s == k || s == k1) {
+            return false;
+        }
+        let (p0, p1) = (&ring[k], &ring[k1]);
+        if same_xz(d0, p0) || same_xz(d1, p0) || same_xz(d0, p1) || same_xz(d1, p1) {
+            return false;
+        }
+        intersect(d0, d1, p0, p1)
+    })
+}
+
+/// Joins each hole to the outline by the shortest diagonal that crosses no
+/// edge, from left to right. Returns the merged and skipped counts.
+fn merge_holes(outline: &mut Contour, mut holes: Vec<Contour>) -> (usize, usize) {
+    let mut starts: Vec<(usize, Contour)> = holes
+        .drain(..)
+        .map(|h| (leftmost(&h.vertices), h))
+        .collect();
+    starts.sort_by_key(|(l, h)| (h.vertices[*l][0], h.vertices[*l][2]));
+    let (mut merged, mut skipped) = (0, 0);
+    for h in 0..starts.len() {
+        let (start, hole) = &starts[h];
+        let hn = hole.vertices.len();
+        let mut bridge = None;
+        for step in 0..hn {
+            let hv = (start + step) % hn;
+            let corner = hole.vertices[hv];
+            let mut diagonals: Vec<(i64, usize)> = (0..outline.vertices.len())
+                .filter(|&j| in_cone(&outline.vertices, j, &corner))
+                .map(|j| {
+                    let dx = i64::from(outline.vertices[j][0] - corner[0]);
+                    let dz = i64::from(outline.vertices[j][2] - corner[2]);
+                    (dx * dx + dz * dz, j)
+                })
+                .collect();
+            diagonals.sort_unstable();
+            let found = diagonals.into_iter().map(|(_, j)| j).find(|&j| {
+                let pt = outline.vertices[j];
+                !crosses(&outline.vertices, Some(j), &pt, &corner)
+                    && !starts[h..]
+                        .iter()
+                        .any(|(_, other)| crosses(&other.vertices, None, &pt, &corner))
+            });
+            if let Some(j) = found {
+                bridge = Some((j, hv));
+                break;
+            }
+        }
+        let Some((oi, hi)) = bridge else {
+            skipped += 1;
+            continue;
+        };
+        let on = outline.vertices.len();
+        let mut joined = Vec::with_capacity(on + hn + 2);
+        joined.extend((0..=on).map(|k| outline.vertices[(oi + k) % on]));
+        joined.extend((0..=hn).map(|k| hole.vertices[(hi + k) % hn]));
+        outline.vertices = joined;
+        merged += 1;
+    }
+    (merged, skipped)
 }
 
 fn walk_contour(
