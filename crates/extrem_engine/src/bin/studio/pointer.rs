@@ -1,0 +1,280 @@
+//! Mouse tools share scene picking, placement and the editor's undo history.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Asset(usize),
+    Primitive(usize),
+    Move,
+    Paint(Finish),
+}
+
+pub(super) fn plane_at(orbit: &Orbit, p: Vec3, size: Vec3, height: f32) -> Option<Vec3> {
+    let (eye, ray) = orbit.ray(p, size);
+    let point = eye + ray * ((height - eye.y) / ray.y);
+    orbit.project(point, size)?;
+    point
+        .is_finite()
+        .then_some(Vec3::new(point.x, height, point.z))
+}
+
+impl Studio {
+    pub(super) fn snap_offset(&self, x: f32) -> f32 {
+        if self.snap {
+            (x * 4.0).round() * 0.25
+        } else {
+            x
+        }
+    }
+
+    pub(super) fn pointer_pick(&self, w: &World, p: Vec3, size: Vec3) -> Option<(Entity, f32)> {
+        let (eye, ray) = self.orbit.ray(p, size);
+        self.scene
+            .roots
+            .iter()
+            .copied()
+            .filter(|&id| visible(w, id))
+            .filter_map(|id| {
+                let t = *w.get::<Transform>(id)?;
+                let near = self.orbit.pick(p, size, t)?;
+                let mesh = &w.get::<MeshInstance>(id)?.geometry;
+                let depth = if Arc::ptr_eq(mesh, &self.cube) {
+                    near
+                } else {
+                    assets::triangle_hit(mesh, t, eye, ray)?
+                };
+                Some((id, depth))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    pub(super) fn placement(&self, world: &World, p: Vec3, size: Vec3) -> Option<Transform> {
+        let scale = match self.pending? {
+            Mode::Asset(i) => self.catalog.items.get(i)?.dimensions,
+            Mode::Primitive(m) if m == olive::INDEX => olive::SIZE,
+            Mode::Primitive(m) if m < MATERIALS.len() => Vec3::new(1.0, 1.0, 1.0),
+            _ => return None,
+        };
+        let mut point = if let Some((_, depth)) = self.pointer_pick(world, p, size) {
+            let (origin, ray) = self.orbit.ray(p, size);
+            origin + ray * depth
+        } else {
+            self.orbit.ground(p, size)?
+        };
+        point.x = self.snap_offset(point.x);
+        point.z = self.snap_offset(point.z);
+        point.y += scale.y * 0.5;
+        let t = Transform {
+            translation: point,
+            scale,
+            ..Transform::IDENTITY
+        };
+        model::valid(t).then_some(t)
+    }
+
+    pub(super) fn pointer_click(
+        &mut self,
+        w: &mut World,
+        mode: Mode,
+        p: Vec3,
+        size: Vec3,
+        left_held: bool,
+    ) -> Result<()> {
+        self.confirm = None;
+        match mode {
+            Mode::Asset(i) | Mode::Primitive(i) => {
+                let t = self.placement(w, p, size).ok_or("surface hors champ")?;
+                if matches!(mode, Mode::Asset(_)) {
+                    self.place(w, i, t)?;
+                } else {
+                    self.add(w, i, t)?;
+                }
+                self.pending = None;
+            }
+            Mode::Move | Mode::Paint(_) => {
+                let Some((id, depth)) = self.pointer_pick(w, p, size) else {
+                    return Ok(());
+                };
+                self.editor.selection = Some(id);
+                match mode {
+                    Mode::Move if left_held => {
+                        let start = *w.get::<Transform>(id).ok_or("Objet absent")?;
+                        let (origin, ray) = self.orbit.ray(p, size);
+                        self.drag = Some(Drag {
+                            id,
+                            start,
+                            axis: Vec3::ZERO,
+                            origin: p,
+                            dir: Vec3::ZERO,
+                            k: 0.0,
+                            plane: Some(origin + ray * depth),
+                        });
+                    }
+                    Mode::Paint(finish) => {
+                        let value = Appearance::Surface(finish);
+                        if w.get::<Appearance>(id) != Some(&value) {
+                            self.editor
+                                .apply(w, EditorCommand::SetAppearance { entity: id, value })?;
+                            self.status =
+                                "Aspect appliqué   /   Annuler restaure le précédent".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const SIZE: Vec3 = Vec3::new(1440., 900., 50.);
+
+    fn click(studio: &mut Studio, w: &mut World, p: Vec3, hit: Option<Action>) -> Result<()> {
+        let mut input = Input::default();
+        input.mouse_buttons.press(MouseButton::Left);
+        studio.input(w, &input, p, SIZE, hit)
+    }
+
+    #[test]
+    fn palette_arms_placement_and_uses_picked_platform_elevation() -> Result<()> {
+        let mut w = World::new();
+        let mut scene = Scene::new("Studio 1");
+        scene.spawn_entity(
+            &mut w,
+            "Bois 01",
+            Transform {
+                translation: Vec3::new(0., 1.5, 0.),
+                scale: Vec3::new(8., 1., 8.),
+                ..Transform::IDENTITY
+            },
+        )?;
+        let mut studio = Studio::install(&mut w, scene, PathBuf::new())?;
+        let p = studio
+            .orbit
+            .project(Vec3::new(0.33, 2., -0.61), SIZE)
+            .ok_or("projection")?;
+        click(&mut studio, &mut w, p, Some(Action::Add(0)))?;
+        assert_eq!(studio.scene.roots.len(), 1);
+        click(&mut studio, &mut w, p, Some(Action::Idle))?;
+        assert_eq!(studio.scene.roots.len(), 1);
+        click(&mut studio, &mut w, p, None)?;
+        assert_eq!(studio.scene.roots.len(), 2);
+        let id = studio.editor.selection.ok_or("sélection")?;
+        let t = w.get::<Transform>(id).ok_or("transformation")?;
+        assert_eq!((t.translation.x, t.translation.z), (0.25, -0.5));
+        assert!((t.translation.y - 2.5).abs() < 1e-4);
+        assert!(studio.pending.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_drag_is_snapped_and_commits_one_undo_without_moving_camera() -> Result<()> {
+        let mut w = World::new();
+        let mut scene = Scene::new("Studio 1");
+        let start = Transform::from_translation(Vec3::Y);
+        let id = scene.spawn_entity(&mut w, "Bois 01", start)?;
+        let mut studio = Studio::install(&mut w, scene, PathBuf::new())?;
+        studio.action(&mut w, Action::MovePointer)?;
+        let from = studio
+            .orbit
+            .project(Vec3::new(0., 1.5, 0.), SIZE)
+            .ok_or("projection")?;
+        let to = studio
+            .orbit
+            .project(Vec3::new(1.38, 1.5, -0.36), SIZE)
+            .ok_or("projection")?;
+        let camera = studio.orbit.transform();
+        let mut input = Input::default();
+        input.mouse_buttons.press(MouseButton::Left);
+        studio.input(&mut w, &input, from, SIZE, None)?;
+        input.end_frame();
+        studio.input(&mut w, &input, to, SIZE, None)?;
+        assert_eq!(studio.editor.undo_len(), 0);
+        input.mouse_buttons.release(MouseButton::Left);
+        studio.input(&mut w, &input, to, SIZE, None)?;
+        assert_eq!(studio.editor.undo_len(), 1);
+        assert_eq!(studio.orbit.transform(), camera);
+        assert_eq!(
+            w.get::<Transform>(id).unwrap().translation,
+            Vec3::new(1.5, 1., -0.25)
+        );
+        studio.action(&mut w, Action::Undo)?;
+        assert_eq!(w.get::<Transform>(id), Some(&start));
+        Ok(())
+    }
+
+    #[test]
+    fn drag_escape_or_releasing_on_a_panel_restores_the_original_position() -> Result<()> {
+        for esc in [true, false] {
+            let mut w = World::new();
+            let mut scene = Scene::new("Studio 1");
+            let id = scene.spawn_entity(&mut w, "Bois 01", Transform::IDENTITY)?;
+            let mut studio = Studio::install(&mut w, scene, PathBuf::new())?;
+            studio.action(&mut w, Action::MovePointer)?;
+            let from = studio
+                .orbit
+                .project(Vec3::Y * 0.5, SIZE)
+                .ok_or("projection")?;
+            let to = studio
+                .orbit
+                .project(Vec3::new(1.0, 0.5, 0.0), SIZE)
+                .ok_or("projection")?;
+            let mut input = Input::default();
+            input.mouse_buttons.press(MouseButton::Left);
+            studio.input(&mut w, &input, from, SIZE, None)?;
+            input.end_frame();
+            studio.input(&mut w, &input, to, SIZE, None)?;
+            assert_ne!(w.get::<Transform>(id), Some(&Transform::IDENTITY));
+            if esc {
+                input.keys.press(KeyCode::Escape);
+                studio.input(&mut w, &input, to, SIZE, None)?;
+            } else {
+                input.mouse_buttons.release(MouseButton::Left);
+                studio.input(&mut w, &input, to, SIZE, Some(Action::Idle))?;
+            }
+            assert_eq!(w.get::<Transform>(id), Some(&Transform::IDENTITY));
+            assert_eq!(studio.editor.undo_len(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn painting_copies_finish_without_geometry_change_and_survives_save_reload() -> Result<()> {
+        let mut w = World::new();
+        let mut scene = Scene::new("Studio 1");
+        let source = scene.spawn_entity(
+            &mut w,
+            "Bois 01",
+            Transform::from_translation(Vec3::X * -3.),
+        )?;
+        let target = scene.spawn_entity(&mut w, "Béton 01", Transform::IDENTITY)?;
+        let mut studio = Studio::install(&mut w, scene, PathBuf::new())?;
+        let before = lighting::surface(&w, target);
+        let finish = lighting::surface(&w, source);
+        let target_geometry = Arc::clone(&w.get::<MeshInstance>(target).unwrap().geometry);
+        let p = studio.orbit.project(Vec3::ZERO, SIZE).ok_or("projection")?;
+        assert_ne!(before, finish);
+        studio.action(&mut w, Action::Select(source))?;
+        studio.action(&mut w, Action::PaintPointer)?;
+        click(&mut studio, &mut w, p, Some(Action::Idle))?;
+        assert_eq!(lighting::surface(&w, target), before);
+        click(&mut studio, &mut w, p, None)?;
+        assert_eq!(lighting::surface(&w, target), finish);
+        click(&mut studio, &mut w, p, None)?;
+        assert_eq!(studio.editor.undo_len(), 1);
+        assert!(Arc::ptr_eq(
+            &target_geometry,
+            &w.get::<MeshInstance>(target).unwrap().geometry
+        ));
+        studio.action(&mut w, Action::Undo)?;
+        assert_eq!(lighting::surface(&w, target), before);
+        studio.action(&mut w, Action::Redo)?;
+        let ron = lighting::encode(&studio, &w)?;
+        let (reopened, scene) = model::decode_revision(&studio.dir, &ron)?;
+        assert_eq!(lighting::surface(&reopened, scene.roots[1]), finish);
+        Ok(())
+    }
+}

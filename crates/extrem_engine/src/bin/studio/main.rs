@@ -7,6 +7,7 @@ mod lens;
 mod lighting;
 mod negative;
 mod play;
+mod pointer;
 mod projects;
 use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
@@ -59,6 +60,8 @@ enum Action {
     Refresh,
     Page(i32),
     Place(usize),
+    MovePointer,
+    PaintPointer,
     Drag(usize),
     Undo,
     Redo,
@@ -94,6 +97,7 @@ struct Drag {
     origin: Vec3,
     dir: Vec3,
     k: f32,
+    plane: Option<Vec3>,
 }
 struct Studio {
     scene: Scene,
@@ -105,7 +109,7 @@ struct Studio {
     hide_scene: bool,
     hide_inspector: bool,
     page: usize,
-    pending: Option<usize>,
+    pending: Option<pointer::Mode>,
     editor: EditorState,
     orbit: Orbit,
     camera: Entity,
@@ -289,21 +293,6 @@ impl Studio {
         self.status = format!("{}   /   Modèle placé", assets::label(&asset.key));
         Ok(())
     }
-    fn placement(&self, p: Vec3, size: Vec3) -> Option<Transform> {
-        let asset = &self.catalog.items[self.pending?];
-        let mut point = self.orbit.ground(p, size)?;
-        if self.snap {
-            point.x = (point.x * 4.0).round() * 0.25;
-            point.z = (point.z * 4.0).round() * 0.25;
-        }
-        point.y = asset.dimensions.y * 0.5;
-        let t = Transform {
-            translation: point,
-            scale: asset.dimensions,
-            ..Transform::IDENTITY
-        };
-        model::valid(t).then_some(t)
-    }
     fn set(&mut self, w: &mut World, entity: Entity, transform: Transform) -> Result<()> {
         if !model::valid(transform) {
             return Err("dimensions".into());
@@ -315,7 +304,11 @@ impl Studio {
     fn action(&mut self, w: &mut World, a: Action) -> Result<()> {
         use Action::*;
         self.check_access(a)?;
-        self.pending = None;
+        if a == Idle {
+            self.confirm = None;
+            return Ok(());
+        }
+        let previous_pointer = self.pending.take();
         if self.confirm.take() != Some(a) && matches!(a, Load | Delete) {
             self.confirm = Some(a);
             self.status = if a == Load {
@@ -390,7 +383,7 @@ impl Studio {
                 self.catalog = catalog;
             }
             Place(i) => {
-                self.pending = Some(i);
+                self.pending = Some(pointer::Mode::Asset(i));
                 self.status = "Cliquez au sol pour placer   /   Échap pour annuler".into()
             }
             Home => self.orbit = Orbit::default(),
@@ -433,12 +426,28 @@ impl Studio {
                 )?;
             }
             Add(m) => {
-                let mut t = Transform::from_translation(self.orbit.center);
-                if m == olive::INDEX {
-                    t.scale = olive::SIZE;
-                    t.translation.y = t.scale.y * 0.5;
+                self.pending = Some(pointer::Mode::Primitive(m));
+                self.status = "Cliquez une surface pour placer le volume   /   Échap annule".into();
+            }
+            MovePointer => {
+                if previous_pointer != Some(pointer::Mode::Move) {
+                    self.pending = Some(pointer::Mode::Move);
+                    self.status = "Glissez un objet horizontalement   /   Échap termine".into();
                 }
-                self.add(w, m, t)?;
+            }
+            PaintPointer => {
+                if !matches!(previous_pointer, Some(pointer::Mode::Paint(_))) {
+                    let source = self
+                        .editor
+                        .selection
+                        .ok_or("sélectionnez un objet source")?;
+                    let finish = lighting::surface(w, source);
+                    if finish.pattern == 5 && self.image.is_none() {
+                        return Err("Texture BMP de la scène indisponible".into());
+                    }
+                    self.pending = Some(pointer::Mode::Paint(finish));
+                    self.status = "Aspect prélevé   /   Cliquez les objets à peindre".into();
+                }
             }
             _ => {
                 let Some(id) = self.editor.selection else {
@@ -513,15 +522,22 @@ impl Studio {
             let cancel = input.keys.just_pressed(KeyCode::Escape)
                 || (!buttons.pressed(left) && !buttons.just_released(left));
             let mut t = d.start;
-            let shift = (p - d.origin).dot(d.dir) / d.dir.length_squared();
-            let divisor = 1.0 + d.k * shift;
-            let mut length = if divisor > 0.0 { shift / divisor } else { 0.0 };
-            if self.snap {
-                length = (length * 4.0).round() * 0.25
+            if let Some(anchor) = d.plane {
+                if hit.is_none() {
+                    if let Some(current) = pointer::plane_at(&self.orbit, p, size, anchor.y) {
+                        let shift = current - anchor;
+                        t.translation.x += self.snap_offset(shift.x);
+                        t.translation.z += self.snap_offset(shift.z);
+                    }
+                }
+            } else {
+                let shift = (p - d.origin).dot(d.dir) / d.dir.length_squared();
+                let divisor = 1.0 + d.k * shift;
+                let length = if divisor > 0.0 { shift / divisor } else { 0.0 };
+                t.translation += d.axis * self.snap_offset(length);
             }
-            t.translation += d.axis * length;
             if cancel || !model::valid(t) || self.orbit.project(t.translation, size).is_none() {
-                t = d.start
+                t = d.start;
             }
             if cancel || buttons.just_released(left) {
                 *w.get_mut::<Transform>(d.id).unwrap() = d.start;
@@ -534,16 +550,14 @@ impl Studio {
             }
             return Ok(());
         }
-        if let Some(i) = self.pending {
+        if let Some(mode) = self.pending {
             if input.keys.just_pressed(KeyCode::Escape) {
                 self.pending = None;
-                self.status = "Placement annulé".into();
+                self.status = "Outil désactivé".into();
                 return Ok(());
             }
-            if buttons.just_pressed(left) && matches!(hit, None | Some(Action::Drag(_))) {
-                let t = self.placement(p, size).ok_or("sol hors champ")?;
-                self.place(w, i, t)?;
-                self.pending = None;
+            if buttons.just_pressed(left) && hit.is_none() {
+                self.pointer_click(w, mode, p, size, buttons.pressed(left))?;
                 return Ok(());
             }
         }
@@ -565,37 +579,14 @@ impl Studio {
                             origin: p,
                             dir,
                             k,
+                            plane: None,
                         });
                     }
                 }
                 Some(a) => self.action(w, a)?,
                 None => {
                     self.confirm = None;
-                    self.editor.selection = self
-                        .scene
-                        .roots
-                        .iter()
-                        .copied()
-                        .filter(|&id| visible(w, id))
-                        .filter_map(|id| {
-                            let t = *w.get::<Transform>(id)?;
-                            let depth = self.orbit.pick(p, size, t)?;
-                            let depth =
-                                if !Arc::ptr_eq(&w.get::<MeshInstance>(id)?.geometry, &self.cube) {
-                                    let (eye, ray) = self.orbit.ray(p, size);
-                                    assets::triangle_hit(
-                                        &w.get::<MeshInstance>(id)?.geometry,
-                                        t,
-                                        eye,
-                                        ray,
-                                    )?
-                                } else {
-                                    depth
-                                };
-                            Some((id, depth))
-                        })
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|pair| pair.0);
+                    self.editor.selection = self.pointer_pick(w, p, size).map(|pair| pair.0);
                     if let Some(i) = self
                         .scene
                         .roots
@@ -848,11 +839,7 @@ impl App {
             self.studio.status = "Édition   /   Scène restaurée".into();
         }
         if let Some(run) = self.session.as_mut() {
-            let action = if input.keys.just_pressed(KeyCode::P) {
-                Action::Pause
-            } else {
-                click.unwrap_or(Action::Idle)
-            };
+            let action = play::session_action(input, click);
             if !start && matches!(action, Action::SavePoint | Action::RestorePoint) {
                 // Transport consumes the frame, including any simultaneous input.
                 self.point.command(action, run, world);
@@ -1871,7 +1858,15 @@ mod tests {
     fn olives_share_geometry_and_keep_distinct_edits() -> Result<()> {
         let mut w = World::new();
         let mut s = Studio::install(&mut w, Scene::new("Studio 1"), PathBuf::new())?;
-        s.action(&mut w, Action::Add(olive::INDEX))?;
+        s.add(
+            &mut w,
+            olive::INDEX,
+            Transform {
+                scale: olive::SIZE,
+                translation: Vec3::Y * (olive::SIZE.y * 0.5),
+                ..Transform::IDENTITY
+            },
+        )?;
         let first = s.editor.selection.unwrap();
         s.action(&mut w, Action::Copy)?;
         let second = s.editor.selection.unwrap();

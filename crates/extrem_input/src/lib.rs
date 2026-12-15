@@ -21,6 +21,7 @@ pub enum KeyCode {
     S,
     Shift,
     Space,
+    V,
     W,
     Unknown(u32),
 }
