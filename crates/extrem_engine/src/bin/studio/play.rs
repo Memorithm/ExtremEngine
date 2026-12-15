@@ -7,8 +7,10 @@ use extrem_physics::environment::{STEP, Water, buoyancy};
 use extrem_physics::impact::Material;
 pub(crate) mod airborne;
 mod avatar;
+mod checkpoint;
 mod climate;
 mod column;
+pub(super) use checkpoint::Slot;
 pub(crate) mod impacts;
 pub(crate) mod sky;
 pub(crate) mod studies;
@@ -137,6 +139,7 @@ fn body(w: &mut World, id: Entity, half: Vec3) -> Result<()> {
     w.insert(id, Velocity::default())?;
     Ok(())
 }
+#[derive(Clone)]
 struct Immersion {
     rest: Quat,
     tilt: Vec3,
@@ -174,8 +177,9 @@ impl Immersion {
         })
     }
 }
+#[derive(Clone)]
 pub(super) struct Session {
-    pub edit: World,
+    identity: Arc<()>,
     pub paused: bool,
     pub tick: u64,
     pub gravity: usize,
@@ -217,7 +221,7 @@ pub(super) struct Session {
 pub(super) const GRAVITIES: [f32; 4] = [1.62, 3.71, 9.81, 24.79];
 
 impl Session {
-    pub fn start(studio: &Studio, original: &mut World) -> Result<Self> {
+    pub fn start(studio: &Studio, original: &World) -> Result<(Self, World)> {
         let mut scene = World::new();
         let w = &mut scene;
         let mut cover = Vec::new();
@@ -430,47 +434,49 @@ impl Session {
             .filter(|(p, _, _)| (*p - fire).length() < 0.65)
             .min_by(|a, b| (a.0 - fire).length().total_cmp(&(b.0 - fire).length()));
         climate.tree = selected.map(|(base, h, _)| (base, h));
-        let edit = std::mem::replace(original, scene);
-        Ok(Self {
-            edit,
-            paused: false,
-            tick: 0,
-            gravity: 2,
-            climate,
-            stem: selected.map(|(_, _, id)| id),
-            published_gap: [0; 32],
-            impacts: impacts::Impacts::default(),
-            airborne: airborne::Airborne::new(&cover, &soils),
-            contact: PhysicsStats::default(),
-            grounded: false,
-            swimming: false,
-            diving: false,
-            depth: 0.,
-            exiting: false,
-            speed: 0.,
-            height: pos.y - HALF,
-            missed: 0,
-            photo: false,
-            close: false,
-            panel: true,
-            bounce: true,
-            sway: true,
-            tracks: tracks::Tracks::default(),
-            hide_prints: false,
-            player,
-            avatar,
-            props,
-            cover,
-            camera,
-            sky,
-            sun,
-            original_light,
-            yaw: -0.32,
-            pitch: 0.31,
-            distance: 5.85,
-            accumulator: 0.,
-            jump: false,
-        })
+        Ok((
+            Self {
+                identity: Arc::new(()),
+                paused: false,
+                tick: 0,
+                gravity: 2,
+                climate,
+                stem: selected.map(|(_, _, id)| id),
+                published_gap: [0; 32],
+                impacts: impacts::Impacts::default(),
+                airborne: airborne::Airborne::new(&cover, &soils),
+                contact: PhysicsStats::default(),
+                grounded: false,
+                swimming: false,
+                diving: false,
+                depth: 0.,
+                exiting: false,
+                speed: 0.,
+                height: pos.y - HALF,
+                missed: 0,
+                photo: false,
+                close: false,
+                panel: true,
+                bounce: true,
+                sway: true,
+                tracks: tracks::Tracks::default(),
+                hide_prints: false,
+                player,
+                avatar,
+                props,
+                cover,
+                camera,
+                sky,
+                sun,
+                original_light,
+                yaw: -0.32,
+                pitch: 0.31,
+                distance: 5.85,
+                accumulator: 0.,
+                jump: false,
+            },
+            scene,
+        ))
     }
 
     pub fn extract_wood(&mut self, w: &mut World, rest: &MeshData) -> Result<()> {
@@ -831,7 +837,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn sample() -> Result<(Session, World)> {
+    pub(super) fn sample() -> Result<(Session, World)> {
         let mut world = World::new();
         let scene = model::pavilion(&mut world)?;
         let studio = Studio::install(
@@ -840,8 +846,7 @@ mod tests {
             std::env::temp_dir().join("preview-test").join("Scenes"),
         )?;
         studio.sync_lighting(&mut world)?;
-        let run = Session::start(&studio, &mut world)?;
-        Ok((run, world))
+        Session::start(&studio, &world)
     }
     #[test]
     fn lens_restores_camera_without_advancing_time() -> Result<()> {
@@ -938,7 +943,7 @@ mod tests {
         let scene = model::lagoon(&mut w)?;
         let studio = Studio::install(&mut w, scene, PathBuf::new())?;
         studio.sync_lighting(&mut w)?;
-        let mut run = Session::start(&studio, &mut w)?;
+        let (mut run, mut w) = Session::start(&studio, &w)?;
         let mut keys = Input::default();
         keys.keys.press(KeyCode::W);
         for _ in 0..52 {

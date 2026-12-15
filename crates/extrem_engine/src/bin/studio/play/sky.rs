@@ -20,6 +20,7 @@ pub(crate) enum Control {
     Regime(Regime),
 }
 
+#[derive(Clone)]
 pub(crate) struct Sky {
     pub phase: u8,
     pub lunar_cycle: bool,

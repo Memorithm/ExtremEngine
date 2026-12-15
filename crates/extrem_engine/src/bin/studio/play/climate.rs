@@ -7,6 +7,7 @@ use extrem_physics::environment::{COLS, Parcel, ROWS, Water};
 use extrem_physics::rain::{INTERVAL, RainFilm};
 use extrem_physics::reactive::{Gas, GroundPulse};
 
+#[derive(Clone)]
 pub(crate) struct Pool {
     pub center: Vec3,
     pub size: Vec3,
@@ -63,6 +64,7 @@ pub(super) fn rain_surface(cover: &[Bounds], p: Vec3, last: f32) -> f32 {
     }
     0.
 }
+#[derive(Clone)]
 struct Noise(u32);
 impl Noise {
     fn next(&mut self) -> f32 {
@@ -87,6 +89,7 @@ impl std::ops::Deref for Wood {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Climate {
     pub sky: sky::Sky,
     pub pool: Option<Pool>,
@@ -140,7 +143,7 @@ pub(crate) struct Climate {
     pub sprites: Vec<Particle>,
 }
 // Accelerated scene response. Moisture dries slowly, cumulative damage never heals.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Fuel {
     water: f32,
     film: f32,

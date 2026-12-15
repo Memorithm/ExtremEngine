@@ -4,7 +4,7 @@ use extrem_gpu::{ContactKind, ParticleKind, SurfaceContact};
 use extrem_physics::impact::Response;
 const LIMIT: usize = 24;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Tracks {
     prints: Vec<SurfaceContact>,
     distance: f32,
@@ -203,7 +203,7 @@ mod tests {
         let scene = model::workshop(&mut w)?;
         let studio = Studio::install(&mut w, scene, PathBuf::new())?;
         studio.sync_lighting(&mut w)?;
-        let mut run = Session::start(&studio, &mut w)?;
+        let (mut run, w) = Session::start(&studio, &w)?;
         run.workshop();
         Ok((run, w))
     }
