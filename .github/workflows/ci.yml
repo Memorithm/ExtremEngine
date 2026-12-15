@@ -103,3 +103,17 @@ jobs:
             target/release/FONT-LICENSE.txt
           if-no-files-found: error
           retention-days: 30
+      - name: Build and verify Windows installer
+        if: runner.os == 'Windows'
+        timeout-minutes: 8
+        shell: pwsh
+        run: ./packaging/windows/build.ps1 -SmokeTest
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: runner.os == 'Windows'
+        with:
+          name: studio-windows-x64-installer-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            target/windows-installer/ExtremStudio-Setup-x64.exe
+            target/windows-installer/ExtremStudio-Setup-x64.exe.sha256
+          if-no-files-found: error
+          retention-days: 30
