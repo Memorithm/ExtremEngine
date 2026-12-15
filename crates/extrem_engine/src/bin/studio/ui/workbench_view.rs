@@ -1,0 +1,220 @@
+use super::*;
+use crate::workbench::{Command as C, Field, Item, Menu, Panel};
+
+const TABS: [(Menu, &str, f32, f32); 5] = [
+    (Menu::File, "Fichier", 47., 89.),
+    (Menu::Edit, "Édition", 141., 87.),
+    (Menu::View, "Affichage", 233., 113.),
+    (Menu::Play, "Simulation", 351., 126.),
+    (Menu::Help, "Aide", 482., 68.),
+];
+
+impl Ui {
+    pub(crate) fn workbench(&mut self, studio: &Studio, size: Vec3, panel: Panel) {
+        use Action::Workbench as Work;
+        if matches!(panel, Panel::Preferences(_) | Panel::Help) {
+            let scrim = [0., 0., size.x, size.y];
+            self.rect(scrim, 0x080d16);
+            self.rects.last_mut().unwrap().rgba[3] = 220;
+            self.hits.push((scrim, Work(C::Close)));
+            let x = (size.x - 560.) * 0.5;
+            let y = (size.y - 340.) * 0.5;
+            self.rect([x, y, 560., 340.], PANEL);
+            self.rect([x, y, 560., 3.], BLUE);
+            self.hits.push(([x, y, 560., 340.], Work(C::Hold)));
+            match panel {
+                Panel::Preferences(p) => {
+                    self.text(x + 24., y + 23., "Préférences de l'éditeur", INK);
+                    self.text(
+                        x + 24.,
+                        y + 59.,
+                        "Appliquées au démarrage et à la scène actuelle.",
+                        DIM,
+                    );
+                    for (i, (field, label, enabled)) in [
+                        (Field::Grid, "Afficher la grille", p.grid),
+                        (Field::Snap, "Déplacement par pas de 0,25", p.snap),
+                        (Field::Shelf, "Afficher les ressources", p.shelf),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        let top = y + 102. + i as f32 * 51.;
+                        self.text(x + 26., top + 8., label, INK);
+                        self.button(
+                            [x + 431., top, 102., 37.],
+                            if enabled { "Oui" } else { "Non" },
+                            Work(C::Toggle(field)),
+                            enabled,
+                        );
+                    }
+                    if studio.status.starts_with("Préférences indisponibles") {
+                        let warning: String = studio.status.chars().take(56).collect();
+                        self.text(x + 24., y + 242., &warning, 0xffbc8b);
+                    }
+                    self.button(
+                        [x + 301., y + 274., 106., 37.],
+                        "Annuler",
+                        Work(C::Close),
+                        false,
+                    );
+                    self.button(
+                        [x + 414., y + 274., 119., 37.],
+                        "Appliquer",
+                        Work(C::Apply),
+                        true,
+                    );
+                }
+                Panel::Help => {
+                    self.text(x + 24., y + 23., "Repères d'Extrem Studio", INK);
+                    for (i, hint) in [
+                        "Fichier : créer, ouvrir et enregistrer un projet",
+                        "Édition : annuler, rétablir et régler l'éditeur",
+                        "Clic droit : tourner la vue",
+                        "Clic milieu : déplacer la vue",
+                        "Molette : zoomer",
+                        "F5 : jouer   /   Échap : revenir à l'éditeur",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        self.text(x + 26., y + 66. + i as f32 * 29., hint, DIM);
+                    }
+                    self.button(
+                        [x + 414., y + 274., 119., 37.],
+                        "Fermer",
+                        Work(C::Close),
+                        false,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if let Panel::Menu(_) = panel {
+            self.hits.push(([0., 0., size.x, size.y], Work(C::Close)));
+        }
+        self.rect([0., 0., size.x, 23.], PANEL);
+        self.rect([0., 22., size.x, 1.], 0x384657);
+        for (menu, title, x, width) in TABS {
+            self.button(
+                [x, 1., width, 21.],
+                title,
+                Work(C::Menu(menu)),
+                panel == Panel::Menu(menu),
+            );
+        }
+        let Panel::Menu(menu) = panel else { return };
+        let x = TABS.iter().find(|t| t.0 == menu).unwrap().2;
+        let entries: &[(&str, C, bool)] = match menu {
+            Menu::File => &[
+                ("Projets…", C::Invoke(Item::Projects), true),
+                ("Enregistrer", C::Invoke(Item::Save), true),
+                ("Recharger la version", C::Invoke(Item::Reload), true),
+            ],
+            Menu::Edit => &[
+                (
+                    "Annuler",
+                    C::Invoke(Item::Undo),
+                    studio.editor.undo_len() > 0,
+                ),
+                (
+                    "Rétablir",
+                    C::Invoke(Item::Redo),
+                    studio.editor.redo_len() > 0,
+                ),
+                ("Préférences…", C::Preferences, true),
+            ],
+            Menu::View => &[
+                (
+                    if studio.grid {
+                        "Masquer la grille"
+                    } else {
+                        "Afficher la grille"
+                    },
+                    C::Invoke(Item::Grid),
+                    true,
+                ),
+                (
+                    if studio.snap {
+                        "Désactiver le pas"
+                    } else {
+                        "Activer le pas"
+                    },
+                    C::Invoke(Item::Snap),
+                    true,
+                ),
+                (
+                    if studio.shelf {
+                        "Masquer les ressources"
+                    } else {
+                        "Afficher les ressources"
+                    },
+                    C::Invoke(Item::Shelf),
+                    true,
+                ),
+                ("Vue initiale", C::Invoke(Item::Home), true),
+            ],
+            Menu::Play => &[("Jouer   F5", C::Invoke(Item::Play), true)],
+            Menu::Help => &[("Prise en main", C::Help, true)],
+        };
+        let height = entries.len() as f32 * 33. + 12.;
+        self.rect([x, 23., 265., height], BG);
+        self.rect([x, 23., 265., 2.], BLUE);
+        self.hits.push(([x, 23., 265., height], Work(C::Hold)));
+        for (i, &(label, command, enabled)) in entries.iter().enumerate() {
+            let r = [x + 6., 29. + i as f32 * 33., 253., 30.];
+            if enabled {
+                self.button(r, label, Work(command), false);
+            } else {
+                self.text(r[0] + 9., r[1] + 6., label, DIM);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workbench::Preferences;
+
+    #[test]
+    fn workbench_consumes_toolbar_clicks_while_preferences_are_open() -> Result<()> {
+        let mut world = World::new();
+        let scene = model::pavilion(&mut world)?;
+        let studio = Studio::install(&mut world, scene, PathBuf::new())?;
+        let mut ui = Ui::new();
+        let size = Vec3::new(1180., 730., 1.);
+        let position = |x, y| Vec3::new(x, y, 0.);
+        ui.paint(&studio, &world, size, Vec3::ZERO);
+        ui.workbench(&studio, size, Panel::Closed);
+        assert_eq!(
+            ui.hit(position(160., 10.)),
+            Some(Action::Workbench(C::Menu(Menu::Edit)))
+        );
+        ui.workbench(&studio, size, Panel::Menu(Menu::Edit));
+        assert_eq!(
+            ui.hit(position(180., 38.)),
+            Some(Action::Workbench(C::Hold))
+        );
+        assert_eq!(
+            ui.hit(position(180., 100.)),
+            Some(Action::Workbench(C::Preferences))
+        );
+        assert_eq!(
+            ui.hit(position(920., 36.)),
+            Some(Action::Workbench(C::Close))
+        );
+        ui.workbench(&studio, size, Panel::Preferences(Preferences::default()));
+        assert_eq!(
+            ui.hit(position(100., 35.)),
+            Some(Action::Workbench(C::Close))
+        );
+        assert_eq!(
+            ui.hit(position(756., 484.)),
+            Some(Action::Workbench(C::Apply))
+        );
+        Ok(())
+    }
+}

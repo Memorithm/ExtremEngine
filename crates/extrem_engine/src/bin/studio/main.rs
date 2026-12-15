@@ -12,6 +12,7 @@ use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
 mod olive;
 mod ui;
+mod workbench;
 use camera::Orbit;
 use extrem_ecs::World;
 use extrem_engine::{
@@ -32,6 +33,7 @@ fn visible(w: &World, id: Entity) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Idle,
+    Workbench(workbench::Command),
     Projects(projects::Command),
     Inspector(bool),
     CycleRole,
@@ -104,6 +106,26 @@ struct Studio {
     drag: Option<Drag>,
 }
 impl Studio {
+    fn view_preferences(&self) -> workbench::Preferences {
+        workbench::Preferences::new(self.grid, self.snap, self.shelf)
+    }
+
+    fn set_view_preferences(
+        &mut self,
+        world: &mut World,
+        preferences: workbench::Preferences,
+    ) -> Result<()> {
+        if self.grid != preferences.grid {
+            for &id in &self.lines {
+                world.insert(id, Visibility(preferences.grid))?;
+            }
+        }
+        self.grid = preferences.grid;
+        self.snap = preferences.snap;
+        self.shelf = preferences.shelf;
+        Ok(())
+    }
+
     fn configure_view(&mut self, demo: Demo) {
         if demo == Demo::Workshop {
             self.orbit.center = Vec3::new(0., 1.4, 1.5);
@@ -363,6 +385,7 @@ impl Studio {
                 let (mut staged, scene) = model::latest(&self.dir)?;
                 let mut next = Self::install(&mut staged, scene, self.dir.clone())?;
                 next.project = self.project.clone();
+                next.set_view_preferences(&mut staged, self.view_preferences())?;
                 next.status = "Dernière version chargée".into();
                 *w = staged;
                 *self = next;
@@ -583,6 +606,7 @@ struct App {
     engine: Engine<WgpuMeshRenderer>,
     studio: Studio,
     ui: ui::Ui,
+    workbench: workbench::Workbench,
     extent: (u32, u32),
     cursor: (f32, f32),
     last_frame: std::time::Instant,
@@ -615,11 +639,24 @@ impl App {
             point: play::Slot::default(),
             projects: projects::Manager::default(),
             ui: ui::Ui::new(),
+            workbench: workbench::Workbench::default(),
             extent: (0, 0),
             cursor: (0.0, 0.0),
             last_frame: std::time::Instant::now(),
         })
     }
+    fn load_user_preferences(&mut self) -> Result<()> {
+        match self.workbench.connect_preferences() {
+            Ok(prefs) => self
+                .studio
+                .set_view_preferences(self.engine.world_mut(), prefs),
+            Err(err) => {
+                self.studio.status = format!("Préférences indisponibles   /   {err}");
+                Ok(())
+            }
+        }
+    }
+
     fn frame(&mut self, width: u32, height: u32, input: &Input) -> Result<()> {
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -628,6 +665,7 @@ impl App {
     }
     fn advance(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
         let moving = self.projects.browser.is_none()
+            && self.workbench.panel == workbench::Panel::Closed
             && self.session.is_none()
             && self.studio.orbit.fly
             && self.studio.drag.is_none()
@@ -689,13 +727,33 @@ impl App {
                 self.ui.simulation(session, world, size, p, &self.point)
             } else {
                 self.ui.edit(&self.studio, world, size, p, &self.projects);
+                if self.projects.browser.is_none() {
+                    self.ui.workbench(&self.studio, size, self.workbench.panel);
+                }
             }
         }
         let hit = self.ui.hit(p);
         let mut logical = input.clone();
         logical.mouse.delta = (input.mouse.delta.0 / scale, input.mouse.delta.1 / scale);
-        let click = hit.filter(|_| input.mouse_buttons.just_pressed(MouseButton::Left));
+        let mut click = hit.filter(|_| input.mouse_buttons.just_pressed(MouseButton::Left));
         let browsing = self.projects.browser.is_some();
+        let mut overlay_input = false;
+        if !browsing && self.session.is_none() && self.studio.drag.is_none() {
+            let routed = self.workbench.route(
+                click,
+                input.keys.just_pressed(KeyCode::Escape),
+                self.studio.view_preferences(),
+            );
+            overlay_input = routed.captured;
+            click = routed.action;
+            if let Some(prefs) = routed.settings {
+                self.studio.set_view_preferences(world, prefs)?;
+                self.studio.status = "Préférences enregistrées".into();
+            }
+            if let Some(err) = routed.error {
+                self.studio.status = format!("Préférences indisponibles   /   {err}");
+            }
+        }
         let launch = self.session.is_none()
             && self.studio.drag.is_none()
             && click == Some(Action::Projects(projects::Command::Browse));
@@ -709,14 +767,19 @@ impl App {
                 None
             };
             if let Some(cmd) = command {
+                let preferences = self.studio.view_preferences();
                 self.projects
                     .handle(cmd, &mut self.studio, world, &mut self.demo);
+                if matches!(cmd, projects::Command::Commit(_)) && self.projects.browser.is_none() {
+                    self.studio.set_view_preferences(world, preferences)?;
+                }
             }
         }
         let start = !project_input
             && self.session.is_none()
             && self.studio.drag.is_none()
-            && (click == Some(Action::Play) || input.keys.just_pressed(KeyCode::F5));
+            && (click == Some(Action::Play)
+                || (!overlay_input && input.keys.just_pressed(KeyCode::F5)));
         if start {
             self.studio.sync_lighting(world)?;
             match play::Session::start(&self.studio, world) {
@@ -822,6 +885,8 @@ impl App {
         }
         let edit_input = if start || stop || project_input {
             Ok(())
+        } else if overlay_input {
+            click.map_or(Ok(()), |action| self.studio.action(world, action))
         } else {
             self.studio.input(world, &logical, p, size, hit)
         };
@@ -847,6 +912,9 @@ impl App {
         self.studio.sync_lighting(world)?;
         let shadows = self.studio.sun_settings(world).shadows;
         self.ui.edit(&self.studio, world, size, p, &self.projects);
+        if self.projects.browser.is_none() {
+            self.ui.workbench(&self.studio, size, self.workbench.panel);
+        }
         let gpu = self.engine.renderer_mut().gpu_mut();
         gpu.set_landscape(true, false);
         gpu.set_material_maps(
@@ -1541,10 +1609,12 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             if app.is_none() {
-                app = Some(App::new(
+                let mut studio_app = App::new(
                     MeshRenderer::for_surface(Arc::clone(window), s.width, s.height)?,
                     demo,
-                )?)
+                )?;
+                studio_app.load_user_preferences()?;
+                app = Some(studio_app);
             }
             let app = app.as_mut().unwrap();
             app.projects.edit(text);

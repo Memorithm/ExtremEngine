@@ -1,6 +1,7 @@
 use super::*;
 mod projects_view;
 mod session;
+mod workbench_view;
 use extrem_gpu::OverlayRect;
 use std::collections::HashMap;
 
@@ -430,7 +431,7 @@ impl Ui {
             self.rect(
                 [
                     19.0,
-                    17.0 + i as f32 * 10.0,
+                    26.0 + i as f32 * 9.0,
                     if i == 1 { 16.0 } else { 25.0 },
                     6.0,
                 ],
@@ -438,12 +439,12 @@ impl Ui {
             );
         }
         self.button(
-            [54., 15., 104., 34.],
+            [54., 23., 104., 34.],
             "Projets   ▾",
             Action::Projects(projects::Command::Browse),
             false,
         );
-        self.text(169., 22., "STUDIO", DIM);
+        self.text(169., 30., "STUDIO", DIM);
         if let Some(project) = &app.project {
             let name: String = project.name.chars().take(12).collect();
             let suffix = if name.len() < project.name.len() {
@@ -453,40 +454,40 @@ impl Ui {
             };
             self.text(548., 83., &format!("{name}{suffix}"), 0x89d7cc);
         }
-        self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
-        self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
-        self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
+        self.button([251.0, 23.0, 92.0, 34.0], "Annuler", Action::Undo, false);
+        self.button([349.0, 23.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
+        self.button([455.0, 23.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);
         self.button(
-            [533.0, 15.0, 90.0, 34.0],
+            [533.0, 23.0, 90.0, 34.0],
             "Pas 0.25",
             Action::Snap,
             app.snap,
         );
         self.button(
-            [629.0, 15.0, 106.0, 34.0],
+            [629.0, 23.0, 106.0, 34.0],
             "Vue initiale",
             Action::Home,
             false,
         );
         self.button(
-            [right + 4.0, 15.0, 96.0, 34.0],
+            [right + 4.0, 23.0, 96.0, 34.0],
             "Recharger",
             Action::Load,
             false,
         );
         self.button(
-            [right + 106.0, 15.0, 117.0, 34.0],
+            [right + 106.0, 23.0, 117.0, 34.0],
             "Enregistrer",
             Action::Save,
             true,
         );
         self.button(
-            [742.0, 15.0, 120.0, 34.0],
+            [742.0, 23.0, 120.0, 34.0],
             "Ressources",
             Action::Shelf,
             app.shelf,
         );
-        let play = [872., 15., (right - 879.).min(108.), 34.];
+        let play = [872., 23., (right - 879.).min(108.), 34.];
         self.rect(
             play,
             if contains(play, mouse) {
@@ -499,7 +500,7 @@ impl Ui {
             self.rect(
                 [
                     882. + j as f32,
-                    25. + j as f32 * 0.68,
+                    33. + j as f32 * 0.68,
                     1.,
                     14. - j as f32 * 1.36,
                 ],
@@ -508,7 +509,7 @@ impl Ui {
         }
         self.text(
             896.,
-            23.,
+            31.,
             if play[2] > 95. { "Jouer   F5" } else { "Jouer" },
             BG,
         );
