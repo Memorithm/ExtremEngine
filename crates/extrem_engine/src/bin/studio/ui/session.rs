@@ -104,7 +104,7 @@ impl Ui {
         );
         self.meter(x, 646., a.ground.snow, SKY);
     }
-    pub fn simulation(&mut self, s: &Session, size: Vec3, mouse: Vec3) {
+    pub fn simulation(&mut self, s: &Session, size: Vec3, mouse: Vec3, point: &play::Slot) {
         self.rects.clear();
         self.hits.clear();
         self.mouse = mouse;
@@ -463,24 +463,43 @@ impl Ui {
             Action::Dust,
             s.airborne.show_wind,
         );
-        self.text(
-            368.,
-            h - 32.,
-            &format!(
-                "Sol  {}    Eau  {}    Grains  {}    Traces  {}",
-                s.impacts.landed,
-                s.impacts.water,
-                s.airborne.count(),
-                s.print_count()
-            ),
-            SKY,
-        );
-        let hint = if s.swimming {
-            "Ctrl   Plonger     Espace   Remonter"
+        if s.paused {
+            self.button(
+                [365., h - 38., 139., 31.],
+                "Mémoriser",
+                Action::SavePoint,
+                false,
+            );
+            if point.available() {
+                self.button(
+                    [512., h - 38., 139., 31.],
+                    "Restaurer",
+                    Action::RestorePoint,
+                    false,
+                );
+            }
+            let (label, error) = point.label();
+            self.text(667., h - 32., &label, if error { AMBER } else { MINT });
         } else {
-            "ZQSD   Marcher     R   Vue photo"
-        };
-        self.text(w - 486., h - 32., hint, INK);
+            self.text(
+                368.,
+                h - 32.,
+                &format!(
+                    "Sol  {}    Eau  {}    Grains  {}    Traces  {}",
+                    s.impacts.landed,
+                    s.impacts.water,
+                    s.airborne.count(),
+                    s.print_count()
+                ),
+                SKY,
+            );
+            let hint = if s.swimming {
+                "Ctrl   Plonger     Espace   Remonter"
+            } else {
+                "ZQSD   Marcher     R   Vue photo"
+            };
+            self.text(w - 486., h - 32., hint, INK);
+        }
         let note = if s.missed > 0 {
             format!("{} trames limitées", s.missed)
         } else {

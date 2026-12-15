@@ -17,6 +17,7 @@ const AIR: Cell = Cell {
     oxygen: 1.,
     rate: 0.,
 };
+#[derive(Clone)]
 pub struct Gas {
     cells: Vec<Cell>,
     next: Vec<Cell>,
@@ -136,6 +137,7 @@ impl Gas {
     }
 }
 /// Surface conductance and decaying potential, with no SI calibration.
+#[derive(Clone)]
 pub struct GroundPulse {
     potential: [f32; 1024],
     map: [u8; 1024],

@@ -27,6 +27,7 @@ pub struct Mark {
     pub kind: u8,
 }
 
+#[derive(Clone)]
 struct Debris {
     pos: Vec3,
     velocity: Vec3,
@@ -40,6 +41,7 @@ struct Debris {
 
 // Six short-lived, depth-tested water sheets. Each wedge is an instance
 // in the existing particle pass and shares both edges with its neighbours.
+#[derive(Clone)]
 struct Crown {
     center: Vec3,
     radius: f32,
@@ -48,7 +50,7 @@ struct Crown {
 }
 const SECTORS: usize = 128;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Impacts {
     pub marks: Vec<Mark>,
     pub landed: u64,
@@ -422,7 +424,7 @@ mod tests {
         }
         let studio = Studio::install(&mut world, scene, PathBuf::new())?;
         studio.sync_lighting(&mut world)?;
-        let mut run = Session::start(&studio, &mut world)?;
+        let (mut run, mut world) = Session::start(&studio, &world)?;
         run.workshop();
         let mut previous = 0.;
         for n in 1..=2 {

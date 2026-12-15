@@ -1,7 +1,7 @@
 //! Upwind transport along the flame. One update per 120 Hz physics tick.
 //! The rows store lateral drift, remaining heat and an advected fluctuation.
 use extrem_math::Vec3;
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Column(pub [[f32; 4]; 16]);
 impl Column {
     pub fn step(&mut self, wind: Vec3, heat: f32, water: bool, t: f32) {

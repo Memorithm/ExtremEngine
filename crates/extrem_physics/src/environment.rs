@@ -8,6 +8,7 @@ pub const ROWS: usize = 64;
 const LEN: usize = COLS * ROWS;
 
 /// Damped wave equation with reflecting boundaries and a conservative CFL cap.
+#[derive(Clone)]
 pub struct Water {
     h: Vec<f32>,
     v: Vec<f32>,
@@ -369,6 +370,7 @@ mod tests {
 /// Reconstruct a local optical field from moving thermal parcels. The origin
 /// is at the centre of the base. Cells are cubic with an edge of 0.0625 m.
 /// Components store optical density and density-weighted excess heat.
+#[derive(Clone)]
 pub struct Plume {
     cells: Vec<[f32; 2]>,
 }

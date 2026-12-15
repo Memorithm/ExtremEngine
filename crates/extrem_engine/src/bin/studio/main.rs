@@ -37,6 +37,8 @@ enum Action {
     Pause,
     Stop,
     NextFrame,
+    SavePoint,
+    RestorePoint,
     Again,
     Wear,
     Dust,
@@ -545,6 +547,9 @@ enum Demo {
 struct App {
     demo: Demo,
     session: Option<play::Session>,
+    // Neither the editor nor the saved point belongs to the cloned play state.
+    edit: World,
+    point: play::Slot,
     engine: Engine<WgpuMeshRenderer>,
     studio: Studio,
     ui: ui::Ui,
@@ -597,6 +602,8 @@ impl App {
             engine,
             studio,
             session: None,
+            edit: World::new(),
+            point: play::Slot::default(),
             ui: ui::Ui::new(),
             extent: (0, 0),
             cursor: (0.0, 0.0),
@@ -667,7 +674,7 @@ impl App {
                 *world.get_mut::<Transform>(d.id).unwrap() = d.start;
             }
             if let Some(session) = &self.session {
-                self.ui.simulation(session, size, p)
+                self.ui.simulation(session, size, p, &self.point)
             } else {
                 self.ui.paint(&self.studio, world, size, p);
             }
@@ -682,7 +689,9 @@ impl App {
         if start {
             self.studio.sync_lighting(world)?;
             match play::Session::start(&self.studio, world) {
-                Ok(mut run) => {
+                Ok((mut run, preview)) => {
+                    self.edit = std::mem::replace(world, preview);
+                    self.point = play::Slot::default();
                     if self.demo == Demo::Courtyard {
                         run.courtyard();
                     }
@@ -705,7 +714,9 @@ impl App {
         let stop = self.session.is_some()
             && (input.keys.just_pressed(KeyCode::Escape) || click == Some(Action::Stop));
         if stop {
-            *world = self.session.take().unwrap().edit;
+            self.session = None;
+            self.point = play::Slot::default();
+            *world = std::mem::take(&mut self.edit);
             self.studio.status = "Édition   /   Scène restaurée".into();
         }
         if let Some(run) = self.session.as_mut() {
@@ -714,31 +725,36 @@ impl App {
             } else {
                 click.unwrap_or(Action::Idle)
             };
-            if !start {
-                match action {
-                    Action::Wear => run.airborne.show_wear = !run.airborne.show_wear,
-                    Action::Dust => run.airborne.show_wind = !run.airborne.show_wind,
-                    Action::Again => run.drop_again(world),
-                    _ => run.control(action),
+            if !start && matches!(action, Action::SavePoint | Action::RestorePoint) {
+                // Transport consumes the frame, including any simultaneous input.
+                self.point.command(action, run, world);
+            } else {
+                if !start {
+                    match action {
+                        Action::Wear => run.airborne.show_wear = !run.airborne.show_wear,
+                        Action::Dust => run.airborne.show_wind = !run.airborne.show_wind,
+                        Action::Again => run.drop_again(world),
+                        _ => run.control(action),
+                    }
                 }
+                if self.demo == Demo::Workshop && input.keys.just_pressed(KeyCode::E) {
+                    run.closeup(world);
+                }
+                run.update(
+                    world,
+                    &logical,
+                    if start || action == Action::Pause {
+                        0.
+                    } else {
+                        dt
+                    },
+                    action == Action::NextFrame,
+                );
+                run.extract_wood(world, &self.studio.olive)?;
             }
-            if self.demo == Demo::Workshop && input.keys.just_pressed(KeyCode::E) {
-                run.closeup(world);
-            }
-            run.update(
-                world,
-                &logical,
-                if start || action == Action::Pause {
-                    0.
-                } else {
-                    dt
-                },
-                action == Action::NextFrame,
-            );
-            run.extract_wood(world, &self.studio.olive)?;
             let weather = run.weather(world);
             let contacts = run.contacts(world);
-            self.ui.simulation(run, size, p);
+            self.ui.simulation(run, size, p, &self.point);
             let gpu = self.engine.renderer_mut().gpu_mut();
             gpu.resize(width, height)?;
             gpu.set_landscape(run.bounce, run.sway);
@@ -752,7 +768,7 @@ impl App {
                     .as_ref()
                     .map(|img| Arc::clone(&img.texture)),
                 self.studio.image.as_ref().and_then(|i| i.detail.clone()),
-                self.studio.sun_settings(&run.edit).shadows,
+                self.studio.sun_settings(&self.edit).shadows,
             )?;
             gpu.set_pool_optics(
                 run.climate.refraction,
@@ -977,6 +993,9 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
     std::fs::write(std::path::Path::new(path).with_extension("play.ppm"), ppm)?;
     click(app, 661., 30., Action::Pause)?;
     let frozen = get(app)?;
+    click(app, 430., 878., Action::SavePoint)?;
+    assert!(app.point.available(), "{:?}", app.point.label());
+    assert_eq!(app.session.as_ref().unwrap().tick, 240);
     // Compare the world, excluding both HUD panels and the transport bar.
     let changed = |a: &[u8], b: &[u8]| {
         a.chunks_exact(4)
@@ -1058,9 +1077,25 @@ fn verify_play(app: &mut App, path: &str, initial: &[u8]) -> Result<()> {
     app.advance(WIDTH, HEIGHT, &jump, 0.08)?;
     let run = app.session.as_ref().unwrap();
     assert!(!run.grounded && run.speed > 2.9 && run.height > 0.45);
-    assert!(viewport(&get(app)?) != viewport(&frozen));
+    let jumped_tick = run.tick;
+    let jumped = get(app)?;
+    assert!(viewport(&jumped) != viewport(&frozen));
+    click(app, 661., 30., Action::Pause)?;
+    click(app, 580., 878., Action::RestorePoint)?;
+    let restored = app.session.as_ref().unwrap();
+    assert!(restored.paused && restored.tick == 240);
+    assert_eq!(changed(&frozen, &get(app)?), 0);
+    click(app, 770., 30., Action::NextFrame)?;
+    click(app, 661., 30., Action::Pause)?;
+    app.advance(WIDTH, HEIGHT, &jump, 0.08)?;
+    assert_eq!(app.session.as_ref().unwrap().tick, jumped_tick);
+    assert_eq!(changed(&jumped, &get(app)?), 0);
+    println!(
+        "Studio checkpoint: restored step 240 and replayed jump to {jumped_tick}, zero changed scene pixels"
+    );
     click(app, 1355., 30., Action::Stop)?;
     assert!(app.session.is_none());
+    assert!(!app.point.available());
     assert_eq!(before, lighting::encode(&app.studio, app.engine.world())?);
     assert!(
         viewport(&get(app)?) == initial,
