@@ -1,4 +1,5 @@
 use super::*;
+mod material_view;
 mod projects_view;
 mod session;
 mod workbench_view;

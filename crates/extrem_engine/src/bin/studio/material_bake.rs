@@ -18,13 +18,13 @@ const FILES: [&str; 7] = [
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
-    version: u8,
-    size: [usize; 2],
-    graph: Graph,
+pub(super) struct Document {
+    pub version: u8,
+    pub size: [usize; 2],
+    pub graph: Graph,
 }
 
-fn example() -> Document {
+pub(super) fn example() -> Document {
     Document {
         version: 1,
         size: [128, 128],
@@ -73,7 +73,7 @@ pub(super) fn example_json() -> Result<String> {
     Ok(serde_json::to_string_pretty(&example())?)
 }
 
-fn read(path: &Path) -> Result<Document> {
+pub(super) fn read(path: &Path) -> Result<Document> {
     let metadata = path.symlink_metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_DOCUMENT {
         return Err("Graphe non standard ou plus grand que 64 Kio".into());
@@ -130,7 +130,13 @@ fn pack_detail(material: &Material) -> Vec<[u8; 4]> {
 }
 
 pub(super) fn export(input: &Path, output: &Path) -> Result<()> {
-    let doc = read(input)?;
+    write(&read(input)?, output)
+}
+
+pub(super) fn write(doc: &Document, output: &Path) -> Result<()> {
+    if doc.version != 1 {
+        return Err("Version de graphe non reconnue".into());
+    }
     let material = doc.graph.bake(doc.size)?;
     let packed = pack_detail(&material);
     let sources = [
@@ -140,7 +146,7 @@ pub(super) fn export(input: &Path, output: &Path) -> Result<()> {
         bmp(material.size, &material.height),
         bmp(material.size, &material.normal),
         bmp(material.size, &packed),
-        serde_json::to_vec_pretty(&doc)?,
+        serde_json::to_vec_pretty(doc)?,
     ];
     // Claim a new directory only. On failure remove only files we created.
     fs::create_dir(output)?;
