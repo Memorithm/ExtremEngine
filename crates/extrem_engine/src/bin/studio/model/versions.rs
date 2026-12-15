@@ -172,16 +172,25 @@ mod tests {
         assert_eq!(date(253_402_300_800), "Date hors plage");
     }
     fn scratch() -> Result<std::path::PathBuf> {
-        let dir = std::env::temp_dir().join(format!(
-            "extrem-revisions-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir)?;
-        Ok(dir)
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(Error::other)?
+            .as_nanos();
+        for _ in 0..32 {
+            let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "extrem-revisions-{}-{stamp}-{sequence}",
+                std::process::id(),
+            ));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::other("dossier de test unique indisponible"))
     }
 
     #[test]

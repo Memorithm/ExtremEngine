@@ -95,3 +95,22 @@ root manifest declares Rust 1.85, while ExtremEngine's current CI covers MSRV 1.
 its `tdi-operator` crate is for tridiagonal research operators, not an editor.
 No TDI dependency or source change is made by this increment. A shared journal
 should be extracted only with a concrete consumer and compatibility tests.
+
+## Espace de travail d’Extrem Studio
+
+Les menus Fichier, Édition, Affichage, Simulation et Aide regroupent les
+commandes existantes. La barre d’accès rapide reste disponible. Un menu ouvert
+intercepte les clics : fermer le menu ne sélectionne aucun objet dans la scène.
+Échap referme le menu ou les préférences sans déplacer le pilote ni modifier
+la scène.
+
+Édition → Préférences enregistre les valeurs de grille, d’aimantation et
+d’affichage des ressources dans `ExtremStudio/preferences.ron`, sous le dossier
+de configuration de l’utilisateur. Le réglage est séparé des projets et des
+sauvegardes. Une erreur de lecture conserve les valeurs par défaut ; une erreur
+d’écriture conserve les réglages précédents. Les modifications provisoires de
+la barre d’accès rapide restent en mémoire, sauf si elles sont confirmées dans
+les préférences.
+
+Le premier lot garde la hiérarchie, l’inspecteur, la caméra et les raccourcis
+existants. Il ne modifie pas le format des scènes et n’active ni IA ni réseau.
