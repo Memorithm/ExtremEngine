@@ -131,6 +131,7 @@ pub(super) enum Menu {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Item {
     Projects,
+    Materials,
     Save,
     Reload,
     Undo,
@@ -154,6 +155,7 @@ impl Item {
     fn action(self) -> Action {
         match self {
             Self::Projects => Action::Projects(super::projects::Command::Browse),
+            Self::Materials => Action::Material(super::material_editor::Command::Open),
             Self::Save => Action::Save,
             Self::Reload => Action::Load,
             Self::Undo => Action::Undo,

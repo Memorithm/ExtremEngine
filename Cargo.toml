@@ -20,6 +20,7 @@ members = [
     "crates/extrem_web",
     "crates/extrem_voxel",
     "crates/extrem_nav",
+    "crates/extrem_terrain",
 ]
 
 [workspace.package]
