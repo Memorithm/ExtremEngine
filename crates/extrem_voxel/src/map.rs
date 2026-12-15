@@ -6,7 +6,7 @@ use crate::buffer::VoxelBuffer;
 use crate::{BlockPos, VoxelError, VoxelPos, div_floor};
 
 /// Voxels copied before a block's minimum corner when preparing it for meshing.
-pub const MESH_PAD_MIN: i32 = 1;
+pub const MESH_PAD_MIN: i32 = 2;
 /// Voxels copied after a block's maximum corner when preparing it for meshing.
 pub const MESH_PAD_MAX: i32 = 2;
 
@@ -345,9 +345,9 @@ mod tests {
         map.set_type([-1, 0, 0], 9).unwrap();
         map.set_type([5, 0, 0], 8).unwrap();
         let padded = map.padded_block([0, 0, 0]).unwrap();
-        assert_eq!(padded.size(), [7; 3]);
-        assert_eq!(padded.voxel_type([0, 1, 1]), Some(9));
-        assert_eq!(padded.voxel_type([6, 1, 1]), Some(8));
+        assert_eq!(padded.size(), [8; 3]);
+        assert_eq!(padded.voxel_type([1, 2, 2]), Some(9));
+        assert_eq!(padded.voxel_type([7, 2, 2]), Some(8));
         assert!(map.is_area_loaded([-4, 0, 0], [12, 4, 4]));
         assert!(!map.is_area_loaded([-5, 0, 0], [12, 4, 4]));
     }

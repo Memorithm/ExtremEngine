@@ -24,17 +24,22 @@ const VERSION: u16 = 1;
 
 /// Storage for edited blocks. Implementations decide where bytes live.
 pub trait VoxelStream: Send {
-    /// Loads a saved block, or `Ok(None)` when the stream has none at that position.
-    fn load_block(&mut self, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError>;
-    /// Saves a block, replacing any previous version.
-    fn save_block(&mut self, block: BlockPos, voxels: &VoxelBuffer) -> Result<(), VoxelError>;
+    /// Loads a saved block of a level of detail, or `Ok(None)` when there is none.
+    fn load_block(&mut self, lod: u8, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError>;
+    /// Saves a block of a level of detail, replacing any previous version.
+    fn save_block(
+        &mut self,
+        lod: u8,
+        block: BlockPos,
+        voxels: &VoxelBuffer,
+    ) -> Result<(), VoxelError>;
 }
 
 /// In-memory stream holding encoded blocks. Useful for tests, editors and sessions
 /// that persist elsewhere.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStream {
-    blocks: HashMap<BlockPos, Vec<u8>>,
+    blocks: HashMap<(u8, BlockPos), Vec<u8>>,
 }
 
 impl MemoryStream {
@@ -53,21 +58,26 @@ impl MemoryStream {
     }
 
     /// Encoded bytes of a saved block.
-    pub fn encoded(&self, block: BlockPos) -> Option<&[u8]> {
-        self.blocks.get(&block).map(Vec::as_slice)
+    pub fn encoded(&self, lod: u8, block: BlockPos) -> Option<&[u8]> {
+        self.blocks.get(&(lod, block)).map(Vec::as_slice)
     }
 }
 
 impl VoxelStream for MemoryStream {
-    fn load_block(&mut self, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError> {
+    fn load_block(&mut self, lod: u8, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError> {
         self.blocks
-            .get(&block)
+            .get(&(lod, block))
             .map(|bytes| decode_block(bytes))
             .transpose()
     }
 
-    fn save_block(&mut self, block: BlockPos, voxels: &VoxelBuffer) -> Result<(), VoxelError> {
-        self.blocks.insert(block, encode_block(voxels));
+    fn save_block(
+        &mut self,
+        lod: u8,
+        block: BlockPos,
+        voxels: &VoxelBuffer,
+    ) -> Result<(), VoxelError> {
+        self.blocks.insert((lod, block), encode_block(voxels));
         Ok(())
     }
 }
@@ -264,9 +274,9 @@ mod tests {
     #[test]
     fn memory_stream_round_trips() {
         let mut stream = MemoryStream::new();
-        assert_eq!(stream.load_block([1, 2, 3]).unwrap(), None);
-        stream.save_block([1, 2, 3], &sample()).unwrap();
-        assert_eq!(stream.load_block([1, 2, 3]).unwrap(), Some(sample()));
+        assert_eq!(stream.load_block(0, [1, 2, 3]).unwrap(), None);
+        stream.save_block(0, [1, 2, 3], &sample()).unwrap();
+        assert_eq!(stream.load_block(0, [1, 2, 3]).unwrap(), Some(sample()));
         assert_eq!(stream.len(), 1);
     }
 }
