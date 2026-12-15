@@ -6,7 +6,9 @@ use extrem_kernels::{Line, N};
 
 mod olive;
 pub use olive::{Axis, Balance, Olive};
-pub use olive::{Case, Contacts, Trial};
+pub use olive::{
+    Bond, Case, ContactError, Contacts, Reading, ResumeError, Site, Solid, StepError, Trial,
+};
 
 pub const CONTACT: usize = 21;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

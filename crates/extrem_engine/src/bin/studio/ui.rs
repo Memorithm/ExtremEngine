@@ -95,13 +95,14 @@ impl Ui {
         case: extrem_physics::bark::Case,
         trial: Option<&extrem_physics::bark::Trial>,
         frame: usize,
+        bridge: Option<&str>,
     ) {
         use extrem_physics::bark::{Axis, Backend, Case};
         let (title, tint) = match case {
             Case::Split => ("A   Fissure", 0x7dc7ff),
             Case::Local => ("B   Extinction", 0x60debf),
             Case::Spread => ("C   Propagation", 0xffb76a),
-            Case::Isolated => ("D   Témoin", DIM),
+            Case::Isolated => (bridge.unwrap_or("D   Témoin"), 0x7dc7ff),
         };
         let scale = self.scale;
         self.scale = 1.;
@@ -126,7 +127,16 @@ impl Ui {
                 self.rect([x, 466., 107. * f32::from(value) / 255., 4.], tint);
             }
         }
-        let note = format!("Indices 0-255     Bois est consommé  {used}");
+        let note = if bridge.is_some() {
+            let at = |i| trial.and_then(|t| t.solid(i)).map_or(0, |s| s.temperature);
+            format!(
+                "Indices   T1  {}    T2  {}    Bois est  {used}",
+                at(1),
+                at(2)
+            )
+        } else {
+            format!("Indices 0-255     Bois est consommé  {used}")
+        };
         self.text(13., 481., &note, DIM);
         self.scale = scale;
     }

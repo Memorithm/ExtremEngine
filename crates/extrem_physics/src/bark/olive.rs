@@ -5,11 +5,11 @@ use super::{Backend, Bark, N, Response, Tissue};
 mod contacts;
 mod trial;
 pub use contacts::Contacts;
-pub use trial::{Case, Trial};
+pub use trial::{Bond, Case, ContactError, Reading, ResumeError, Site, Solid, StepError, Trial};
 
 const COUNT: usize = 6;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum Axis {
     Stem,

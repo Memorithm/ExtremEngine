@@ -42,6 +42,13 @@ jobs:
           grep -E '^(backend=|Split |Local |Spread |Isolated )' evidence/olive-timing.txt | tee evidence/olive-events.txt
           rm evidence/olive-timing.txt
           test "$(wc -l < evidence/olive-contacts.csv)" = 1441
+          echo '5a8aa8ec73db337fe7906d48e8bed2335883cc03631f31349b5c83bf2ac27962  evidence/olive-contacts.csv' | sha256sum --check -
+          cargo run --locked -p extrem_physics --example material_replay > evidence/material-replay.csv
+          test "$(wc -l < evidence/material-replay.csv)" = 2881
+          cargo run --locked -p extrem_physics --example material_replay -- --resume > "$RUNNER_TEMP/resumed.csv"
+          cmp evidence/material-replay.csv "$RUNNER_TEMP/resumed.csv"
+          sha256sum evidence/material-replay.csv
+          cp docs/materials.md evidence/materials.md
       - name: CPU contracts and documentation
         run: |
           cargo test -p extrem_gpu -p extrem_engine --all-targets --locked
@@ -93,63 +100,79 @@ jobs:
           export XDG_RUNTIME_DIR="$RUNNER_TEMP/mesh-xdg"
           temp="$RUNNER_TEMP/olive"
           mkdir -p "$temp"
-          {
-            echo "source=$SOURCE_REVISION"
-            echo "checkout=$(git rev-parse HEAD)"
-            echo "world_hz=120 material_hz=30 film_hz=10 frames=80 duration_s=8"
-            echo "panels=split,local,spread impact_tick=192 camera_cut_tick=276"
-            echo "command=target/debug/studio --studies olive-{a,b,c}"
-          } > evidence/olive-film.txt
-          echo "case,frame,tick,step" > evidence/olive-frames.csv
           cp docs/olive-contacts.md evidence/olive-contacts.md
-          sources=()
-          for channel in a b c; do
-            case "$channel" in
-              a) row=split ;;
-              b) row=local ;;
-              c) row=spread ;;
-            esac
-            raw="$temp/$channel.rgba"
-            log="$temp/$channel.log"
-            echo "Capturing $row"
-            target/debug/studio --studies "olive-$channel" > "$raw" 2> "$log" || { tail -n 8 "$log"; exit 1; }
-            echo "$row bytes=$(wc -c < "$raw")"
-            test "$(wc -c < "$raw")" = "$((384 * 512 * 4 * 80))"
-            sed -n 's/^TRACE,//p' "$log" > "$temp/actual"
-            grep "^$row," evidence/olive-contacts.csv | sed -n '1,192p' > "$temp/expected"
-            echo "$row records=$(wc -l < "$temp/actual")"
-            test "$(wc -l < "$temp/actual")" = 192
-            cmp "$temp/actual" "$temp/expected"
-            sed -n 's/^FRAME,//p' "$log" > "$temp/mapping"
-            awk -F, -v name="$row" '{
-              tick = (NR - 1) * 12 + 6
-              step = tick < 192 ? 0 : int((tick - 192) / 4)
-              if ($1 != name || $2 != (NR - 1) * 2 || $3 != tick || $4 != step) {print $0, tick, step; exit 1}
-            } END { if (NR != 80) exit 1 }' "$temp/mapping"
-            cat "$temp/mapping" >> evidence/olive-frames.csv
-            input=(-f rawvideo -pix_fmt rgba -s 384x512 -r 10 -i "$raw")
-            sources+=("${input[@]}")
-            "$ENCODE" -v error "${input[@]}" -vf crop=384:408:0:0 -f framehash -hash sha256 - |
-              awk -F, '/^0,/ {print $NF}' > "$temp/$channel.hash"
-            test "$(wc -l < "$temp/$channel.hash")" = 80
-          done
-          paste "$temp/a.hash" "$temp/b.hash" "$temp/c.hash" | awk '
-            NR <= 16 && ($1 != $2 || $1 != $3) { exit 1 }
-            NR > 16 { ab += ($1 != $2); ac += ($1 != $3); bc += ($2 != $3) }
-            END {
-              print "different_frames_ab=" ab, "ac=" ac, "bc=" bc
-              if (NR != 80 || !ab || !ac || !bc) exit 1
-            }' | tee -a evidence/olive-film.txt
-          "$ENCODE" -v error "${sources[@]}" -filter_complex 'hstack=inputs=3' -an \
-            -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p -movflags +faststart evidence/olive.mp4
-          test "$("$PROBE" -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 evidence/olive.mp4)" = 80
-          "$ENCODE" -v error -xerror -i evidence/olive.mp4 -f null -
-          sha256sum evidence/olive*.csv evidence/olive.mp4 | tee -a evidence/olive-film.txt
-          for time in 2.5 4.5 7.7; do
-            "$ENCODE" -v error -ss "$time" -i evidence/olive.mp4 -frames:v 1 -q:v 3 "evidence/olive-$time.jpg"
-            printf 'VIEW%s=' "$time"
-            "$ENCODE" -v error -i "evidence/olive-$time.jpg" -vf scale=768:-2 -c:v mjpeg -threads 1 -q:v 5 -f image2pipe - | base64 -w0
-            echo
+          for series in olive material; do
+            if [[ "$series" = olive ]]; then
+              table=evidence/olive-contacts.csv
+              panels=split,local,spread
+            else
+              table=evidence/material-replay.csv
+              panels=material-cut,material-steel,material-soil
+            fi
+            {
+              echo "source=$SOURCE_REVISION"
+              echo "checkout=$(cat evidence/olive-revision.txt)"
+              echo "world_hz=120 material_hz=30 film_hz=10 frames=80 duration_s=8"
+              echo "impact_tick=192 camera_cut_tick=276"
+              echo "panels=$panels"
+            } > evidence/${series}-film.txt
+            echo "case,frame,tick,step" > evidence/${series}-frames.csv
+            sources=()
+            for channel in a b c; do
+              mode="$series-$channel"
+              case "$mode" in
+                olive-a) row=split ;;
+                olive-b) row=local ;;
+                olive-c) row=spread ;;
+                material-a) mode=material-cut; row=$mode; prefix=Steel,0 ;;
+                material-b) mode=material-steel; row=$mode; prefix=Steel,1 ;;
+                material-c) mode=material-soil; row=$mode; prefix=Soil,1 ;;
+                *) exit 1 ;;
+              esac
+              if [[ "$series" = olive ]]; then prefix=$row; fi
+              echo "command=target/debug/studio --studies $mode" >> "evidence/${series}-film.txt"
+              raw="$temp/$channel.rgba"
+              log="$temp/$channel.log"
+              echo "Capturing $row"
+              target/debug/studio --studies "$mode" > "$raw" 2> "$log" || { tail -n 8 "$log"; exit 1; }
+              echo "$row bytes=$(wc -c < "$raw")"
+              test "$(wc -c < "$raw")" = "$((384 * 512 * 4 * 80))"
+              sed -n 's/^TRACE,//p' "$log" > "$temp/actual"
+              grep "^$prefix," "$table" | sed -n '1,192p' > "$temp/expected"
+              echo "$row records=$(wc -l < "$temp/actual")"
+              test "$(wc -l < "$temp/actual")" = 192
+              cmp "$temp/actual" "$temp/expected"
+              sed -n 's/^FRAME,//p' "$log" > "$temp/mapping"
+              awk -F, -v name="$row" '{
+                tick = (NR - 1) * 12 + 6
+                step = tick < 192 ? 0 : int((tick - 192) / 4)
+                if ($1 != name || $2 != (NR - 1) * 2 || $3 != tick || $4 != step) {print $0, tick, step; exit 1}
+              } END { if (NR != 80) exit 1 }' "$temp/mapping"
+              cat "$temp/mapping" >> evidence/${series}-frames.csv
+              input=(-f rawvideo -pix_fmt rgba -s 384x512 -r 10 -i "$raw")
+              sources+=("${input[@]}")
+              "$ENCODE" -v error "${input[@]}" -vf crop=384:408:0:0 -f framehash -hash sha256 - |
+                awk -F, '/^0,/ {print $NF}' > "$temp/$channel.hash"
+              test "$(wc -l < "$temp/$channel.hash")" = 80
+            done
+            paste "$temp/a.hash" "$temp/b.hash" "$temp/c.hash" | awk '
+              NR <= 16 && ($1 != $2 || $1 != $3) { exit 1 }
+              NR > 16 { ab += ($1 != $2); ac += ($1 != $3); bc += ($2 != $3) }
+              END {
+                print "different_frames_ab=" ab, "ac=" ac, "bc=" bc
+                if (NR != 80 || !ab || !ac || !bc) exit 1
+              }' | tee -a evidence/${series}-film.txt
+            "$ENCODE" -v error "${sources[@]}" -filter_complex 'hstack=inputs=3' -an \
+              -c:v libx264 -preset veryfast -crf 16 -pix_fmt yuv420p -movflags +faststart evidence/$series.mp4
+            test "$("$PROBE" -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 evidence/$series.mp4)" = 80
+            "$ENCODE" -v error -xerror -i evidence/$series.mp4 -f null -
+            sha256sum evidence/"$series"*.csv evidence/$series.mp4 | tee -a evidence/${series}-film.txt
+            for time in 2.5 4.5 7.7; do
+              "$ENCODE" -v error -ss "$time" -i evidence/$series.mp4 -frames:v 1 -q:v 3 "evidence/$series-$time.jpg"
+              printf 'VIEW%s%s=' "$series" "$time"
+              "$ENCODE" -v error -i "evidence/$series-$time.jpg" -vf scale=768:-2 -c:v mjpeg -threads 1 -q:v 5 -f image2pipe - | base64 -w0
+              echo
+            done
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
