@@ -1,4 +1,5 @@
 use super::*;
+mod projects_view;
 mod session;
 use extrem_gpu::OverlayRect;
 use std::collections::HashMap;
@@ -436,7 +437,22 @@ impl Ui {
                 0x64abff,
             );
         }
-        self.text(56.0, 22.0, "EXTREM  /  STUDIO 14", INK);
+        self.button(
+            [54., 15., 104., 34.],
+            "Projets   ▾",
+            Action::Projects(projects::Command::Browse),
+            false,
+        );
+        self.text(169., 22., "STUDIO", DIM);
+        if let Some(project) = &app.project {
+            let name: String = project.name.chars().take(12).collect();
+            let suffix = if name.len() < project.name.len() {
+                "..."
+            } else {
+                ""
+            };
+            self.text(548., 83., &format!("{name}{suffix}"), 0x89d7cc);
+        }
         self.button([251.0, 15.0, 92.0, 34.0], "Annuler", Action::Undo, false);
         self.button([349.0, 15.0, 85.0, 34.0], "Rétablir", Action::Redo, false);
         self.button([455.0, 15.0, 72.0, 34.0], "Grille", Action::Grid, app.grid);

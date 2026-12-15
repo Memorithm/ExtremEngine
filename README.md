@@ -10,6 +10,8 @@ Jeux 3D, simulation scientifique, édition de scènes et visualisation partagent
 cargo run --release --locked -p extrem_engine --bin studio
 ```
 
+Le bouton **Projets** ouvre le [gestionnaire de projets](docs/projets.md). Nommez une scène de départ, créez son dossier ou reprenez un projet existant. Les versions et les ressources de chaque projet restent séparées.
+
 Dans **Atelier**, appuyez sur **F5** puis **E** pour rejouer la chute vue au ras de l’eau. Appuyez de nouveau sur **E** pour revenir. Pour la [photographie à ouverture finie et le développement hors ligne](docs/STUDIO_SIMULATION.md#prise-de-vue), Studio peut aussi figer le pas 125 et produire un négatif numérique de la scène.
 
 ### Essayer les matériaux dans l’atelier
@@ -73,7 +75,7 @@ Le premier volume fixe visible, non tourné, portant le motif **Eau** et mesuran
 ### Éclairer la scène et modifier un matériau
 
 1. Sélectionnez un objet et ouvrez **Aspect** dans le panneau de droite. Réglez la teinte RVB, la rugosité, la proportion de métal et la répétition du motif. Le verre et l’eau sont opaques dans la vue d’édition.
-2. **Motif** propose une surface unie, du bois, des dalles, de la pierre et de l’eau. Pour utiliser **BMP**, placez une image dans `Assets/Albedo.bmp` auprès de l’exécutable avant de sélectionner ce motif. Utilisez un BMP RVB 24 bits non compressé, DIB de 40 octets, lignes du bas vers le haut, au plus 1024 × 1024 et 4 Mio. Les objets BMP partagent cette image et conservent leur teinte. Pour ajouter un relief, placez aussi `Assets/Relief.bmp` aux mêmes dimensions avant la première sélection. Le rouge et le vert représentent les normales locales X et Y centrées sur 128. Le bleu multiplie la rugosité. Un pixel RVB (128, 128, 255) est neutre. Relancez Studio pour changer de fichier. Les textures intégrées aux modèles restent hors périmètre.
+2. **Motif** propose une surface unie, du bois, des dalles, de la pierre et de l’eau. Pour utiliser **BMP**, placez une image dans `Assets/Albedo.bmp` dans le projet actif ou, hors projet, auprès de l’exécutable avant de sélectionner ce motif. Utilisez un BMP RVB 24 bits non compressé, DIB de 40 octets, lignes du bas vers le haut, au plus 1024 × 1024 et 4 Mio. Les objets BMP partagent cette image et conservent leur teinte. Pour ajouter un relief, placez aussi `Assets/Relief.bmp` aux mêmes dimensions avant la première sélection. Le rouge et le vert représentent les normales locales X et Y centrées sur 128. Le bleu multiplie la rugosité. Un pixel RVB (128, 128, 255) est neutre. Relancez Studio pour changer de fichier. Les textures intégrées aux modèles restent hors périmètre.
 3. Dans **Soleil**, changez l’azimut, la hauteur, l’intensité, la lumière ambiante et les ombres de toute la scène. Les modifications passent par l’historique. **Objet** revient aux transformations.
 4. Studio 14 vérifie les empreintes des cartes utilisées à la sauvegarde et au chargement. Conservez les fichiers originaux de chaque projet. Les scènes des versions 1 à 3 reçoivent des matériaux par défaut à l’ouverture. Les scènes de Studio 4 à 7 conservent leurs matériaux et ignorent le nouveau fichier de relief. Studio 14 conserve le format de sauvegarde de Studio 8.
 
@@ -94,7 +96,7 @@ Glissez un carré X, Y ou Z pour déplacer le volume sur un axe du monde. Les bo
 
 Les sept premiers boutons de couleur créent des cubes au centre de la vue. Le huitième ajoute un **Olivier** à la verticale du centre de la vue, sur le plan Y = 0. Le motif Uni lui permet de suivre le vent en jeu. La teinte dépend du préfixe du nom. Annuler et Rétablir couvrent les transformations et la visibilité. Créer, dupliquer, supprimer ou recharger réinitialise cet historique. Confirmez la suppression ou le rechargement par un deuxième clic.
 
-**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Chaque lancement repart du pavillon. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra et la grille sont propres à la vue.
+**Enregistrer** écrit une nouvelle version RON dans le dossier `Scenes` du projet actif ou, hors projet, à côté de l'exécutable. **Recharger** remplace la scène active par la dernière version de ce dossier. Le lancement ordinaire repart du pavillon. Utilisez **Projets** pour retrouver une scène enregistrée dans son projet. Enregistrez avant de quitter. Cet éditeur accepte les scènes Studio plates de 256 volumes au maximum. La caméra et la grille sont propres à la vue.
 
 Pour reproduire la capture et le contrôle de déplacement et d'annulation sur un adaptateur graphique disponible, ajoutez `-- --headless studio.ppm` à la commande. Les captures sont `studio.ppm`, `studio.play.ppm`, `studio.rain.ppm` et `studio.dive.ppm`. Les glyphes intégrés utilisent la [licence DejaVu](crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt).
 

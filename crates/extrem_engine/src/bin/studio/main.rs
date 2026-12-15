@@ -7,6 +7,7 @@ mod lens;
 mod lighting;
 mod negative;
 mod play;
+mod projects;
 use extrem_scene::{Appearance, BodyRole, Finish, Sun};
 mod model;
 mod olive;
@@ -31,6 +32,7 @@ fn visible(w: &World, id: Entity) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Idle,
+    Projects(projects::Command),
     Inspector(bool),
     CycleRole,
     Play,
@@ -97,9 +99,35 @@ struct Studio {
     confirm: Option<Action>,
     status: String,
     dir: PathBuf,
+    project: Option<projects::Entry>,
     drag: Option<Drag>,
 }
 impl Studio {
+    fn configure_view(&mut self, demo: Demo) {
+        if demo == Demo::Workshop {
+            self.orbit.center = Vec3::new(0., 1.4, 1.5);
+            self.orbit.zoom = 0.56;
+            self.status = "Atelier   /   F5 jouer   /   E gros plan   /   R vue photo".into();
+        }
+        if demo == Demo::Moon {
+            self.orbit.center.z = -3.;
+            self.orbit.zoom = 0.53;
+            self.status = "Baie   /   F5 pour jouer   /   R pour la vue photo".into();
+        }
+        if demo == Demo::Lagoon {
+            self.orbit.center.y += 2.4;
+            self.status = "Lagon   /   F5 puis avancez dans le bassin et maintenez Ctrl".into();
+        }
+        if matches!(demo, Demo::Courtyard | Demo::Twilight) {
+            self.orbit.center.z = 3.35;
+            self.orbit.zoom = 0.68;
+            self.status = "Averse   /   F5 puis flèche gauche pour rejoindre l'abri".into();
+        }
+        if demo == Demo::Twilight {
+            self.status = "Climat   /   F5 pour explorer le ciel et les saisons".into();
+        }
+    }
+
     fn install(w: &mut World, scene: Scene, dir: PathBuf) -> Result<Self> {
         let cube = MeshData::unit_cube()?;
         let olive = olive::mesh()?;
@@ -164,6 +192,7 @@ impl Studio {
             cube,
             olive,
             dir,
+            project: None,
             orbit: Orbit::default(),
             grid: true,
             snap: true,
@@ -239,6 +268,7 @@ impl Studio {
     }
     fn action(&mut self, w: &mut World, a: Action) -> Result<()> {
         use Action::*;
+        self.check_access(a)?;
         self.pending = None;
         if self.confirm.take() != Some(a) && matches!(a, Load | Delete) {
             self.confirm = Some(a);
@@ -326,14 +356,12 @@ impl Studio {
             }
             Snap => self.snap = !self.snap,
             Save => {
-                if self.scene.name == "Studio 3" {
-                    assets::Catalog::scan(&self.dir.with_file_name("Assets"))?.verify(w)?;
-                }
-                self.status = format!("Enregistré   /   Scenes/{}", model::save(self, w)?);
+                self.status = format!("Enregistré   /   Scenes/{}", self.write_version(w)?);
             }
             Load => {
                 let (mut staged, scene) = model::latest(&self.dir)?;
                 let mut next = Self::install(&mut staged, scene, self.dir.clone())?;
+                next.project = self.project.clone();
                 next.status = "Dernière version chargée".into();
                 *w = staged;
                 *self = next;
@@ -550,6 +578,7 @@ struct App {
     // Neither the editor nor the saved point belongs to the cloned play state.
     edit: World,
     point: play::Slot,
+    projects: projects::Manager,
     engine: Engine<WgpuMeshRenderer>,
     studio: Studio,
     ui: ui::Ui,
@@ -575,28 +604,7 @@ impl App {
             .ok_or("dossier")?
             .join("Scenes");
         let mut studio = Studio::install(w, scene, dir)?;
-        if demo == Demo::Workshop {
-            studio.orbit.center = Vec3::new(0., 1.4, 1.5);
-            studio.orbit.zoom = 0.56;
-            studio.status = "Atelier   /   F5 jouer   /   E gros plan   /   R vue photo".into();
-        }
-        if demo == Demo::Moon {
-            studio.orbit.center.z = -3.;
-            studio.orbit.zoom = 0.53;
-            studio.status = "Baie   /   F5 pour jouer   /   R pour la vue photo".into();
-        }
-        if demo == Demo::Lagoon {
-            studio.orbit.center.y += 2.4;
-            studio.status = "Lagon   /   F5 puis avancez dans le bassin et maintenez Ctrl".into();
-        }
-        if matches!(demo, Demo::Courtyard | Demo::Twilight) {
-            studio.orbit.center.z = 3.35;
-            studio.orbit.zoom = 0.68;
-            studio.status = "Averse   /   F5 puis flèche gauche pour rejoindre l'abri".into();
-        }
-        if demo == Demo::Twilight {
-            studio.status = "Climat   /   F5 pour explorer le ciel et les saisons".into();
-        }
+        studio.configure_view(demo);
         Ok(Self {
             demo,
             engine,
@@ -604,6 +612,7 @@ impl App {
             session: None,
             edit: World::new(),
             point: play::Slot::default(),
+            projects: projects::Manager::default(),
             ui: ui::Ui::new(),
             extent: (0, 0),
             cursor: (0.0, 0.0),
@@ -617,7 +626,8 @@ impl App {
         self.advance(width, height, input, dt)
     }
     fn advance(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
-        let moving = self.session.is_none()
+        let moving = self.projects.browser.is_none()
+            && self.session.is_none()
             && self.studio.orbit.fly
             && self.studio.drag.is_none()
             && !input.mouse_buttons.just_pressed(MouseButton::Left)
@@ -627,6 +637,7 @@ impl App {
         }
         // The GPU retains the last UI batch. Only rebuild it for input or layout changes.
         if moving
+            || self.projects.browser.is_some()
             || self.session.is_some()
             || input.keys.just_pressed(KeyCode::F5)
             || self.extent != (width, height)
@@ -676,14 +687,33 @@ impl App {
             if let Some(session) = &self.session {
                 self.ui.simulation(session, size, p, &self.point)
             } else {
-                self.ui.paint(&self.studio, world, size, p);
+                self.ui.edit(&self.studio, world, size, p, &self.projects);
             }
         }
         let hit = self.ui.hit(p);
         let mut logical = input.clone();
         logical.mouse.delta = (input.mouse.delta.0 / scale, input.mouse.delta.1 / scale);
         let click = hit.filter(|_| input.mouse_buttons.just_pressed(MouseButton::Left));
-        let start = self.session.is_none()
+        let browsing = self.projects.browser.is_some();
+        let launch = self.session.is_none()
+            && self.studio.drag.is_none()
+            && click == Some(Action::Projects(projects::Command::Browse));
+        let project_input = browsing || launch;
+        if project_input {
+            let command = if input.keys.just_pressed(KeyCode::Escape) {
+                Some(projects::Command::Back)
+            } else if let Some(Action::Projects(cmd)) = click {
+                Some(cmd)
+            } else {
+                None
+            };
+            if let Some(cmd) = command {
+                self.projects
+                    .handle(cmd, &mut self.studio, world, &mut self.demo);
+            }
+        }
+        let start = !project_input
+            && self.session.is_none()
             && self.studio.drag.is_none()
             && (click == Some(Action::Play) || input.keys.just_pressed(KeyCode::F5));
         if start {
@@ -789,7 +819,7 @@ impl App {
             gpu.set_overlay(&self.ui.rects)?;
             return Ok(());
         }
-        let edit_input = if start || stop {
+        let edit_input = if start || stop || project_input {
             Ok(())
         } else {
             self.studio.input(world, &logical, p, size, hit)
@@ -815,7 +845,7 @@ impl App {
         );
         self.studio.sync_lighting(world)?;
         let shadows = self.studio.sun_settings(world).shadows;
-        self.ui.paint(&self.studio, world, size, p);
+        self.ui.edit(&self.studio, world, size, p, &self.projects);
         let gpu = self.engine.renderer_mut().gpu_mut();
         gpu.set_landscape(true, false);
         gpu.set_material_maps(
@@ -1361,11 +1391,12 @@ fn capture(path: String) -> Result<()> {
     for pixel in pixels.chunks_exact(4) {
         ppm.extend_from_slice(&pixel[..3])
     }
-    std::fs::write(path, ppm)?;
+    std::fs::write(&path, ppm)?;
     println!(
         "Studio: {} objects, overlay, viewport edit and exact undo verified",
         app.studio.scene.roots.len()
     );
+    projects::verify(&mut app, &path)?;
     Ok(())
 }
 // Stream frames directly so the qualification runner needs no temporary
@@ -1474,13 +1505,13 @@ fn main() -> Result<()> {
         _ => Demo::Pavilion,
     };
     let mut app = None;
-    WindowHost::try_run_with_input(
+    WindowHost::try_run_with_text(
         WindowConfig {
             title: "Extrem Studio 14   /   Éditeur 3D".into(),
             width: WIDTH,
             height: HEIGHT,
         },
-        move |window, input| {
+        move |window, input, text| {
             let s = window.inner_size();
             if let Some(App {
                 session: Some(run), ..
@@ -1499,7 +1530,9 @@ fn main() -> Result<()> {
                     demo,
                 )?)
             }
-            app.as_mut().unwrap().frame(s.width, s.height, input)
+            let app = app.as_mut().unwrap();
+            app.projects.edit(text);
+            app.frame(s.width, s.height, input)
         },
     )?;
     Ok(())
