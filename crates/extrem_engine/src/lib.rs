@@ -11,6 +11,7 @@ pub use quality_loop::QualityLoop;
 mod extraction;
 pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms, select_camera};
 mod game;
+pub mod npc;
 pub use game::{GameWindow, run_mesh_game};
 mod mesh;
 pub use mesh::{
