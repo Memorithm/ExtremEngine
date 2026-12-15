@@ -238,17 +238,18 @@ mod tests {
     }
 
     fn editor() -> TerrainEditor {
-        let mut editor = TerrainEditor::default();
-        editor.tool = TerrainTool {
-            brush: Brush {
-                radius: 3.0,
-                strength: 1.0,
-                falloff: Falloff::Smooth,
-                allocate_regions: false,
+        TerrainEditor {
+            tool: TerrainTool {
+                brush: Brush {
+                    radius: 3.0,
+                    strength: 1.0,
+                    falloff: Falloff::Smooth,
+                    allocate_regions: false,
+                },
+                op: BrushOp::Raise,
             },
-            op: BrushOp::Raise,
-        };
-        editor
+            ..TerrainEditor::default()
+        }
     }
 
     #[test]
