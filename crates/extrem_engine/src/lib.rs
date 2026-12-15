@@ -15,7 +15,10 @@ pub mod npc;
 pub use game::{GameWindow, run_mesh_game};
 mod terrain;
 pub use extrem_terrain as terrain_data;
-pub use terrain::{TerrainPatchTag, TerrainRenderError, TerrainRenderStats, TerrainRenderer};
+pub use terrain::{
+    InstanceRenderStats, InstanceRenderer, TerrainInstanceTag, TerrainPatchTag, TerrainRenderError,
+    TerrainRenderStats, TerrainRenderer,
+};
 mod mesh;
 pub use mesh::{
     DirectionalLight, MeshData, MeshError, MeshExtractionStats, MeshExtractor, MeshFrameReport,

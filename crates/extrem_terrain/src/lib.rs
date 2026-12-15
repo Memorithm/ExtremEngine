@@ -25,6 +25,7 @@ pub mod brush;
 pub mod collision;
 pub mod control;
 pub mod geometry;
+pub mod instancer;
 pub mod lod;
 pub mod region;
 
@@ -38,6 +39,7 @@ pub use brush::{Brush, BrushOp, EditRecord, Falloff};
 pub use collision::HeightfieldTile;
 pub use control::{ControlFields, ControlWord, MAX_TEXTURE_ID};
 pub use geometry::{GeometryFilter, GeometryRequest, TerrainGeometry, TriangleFlags};
+pub use instancer::{InstanceCell, InstanceLayer, InstanceTransform, Instancer, ScatterSettings};
 pub use lod::{LodSettings, PatchMesh, TerrainPalette, TerrainPatch};
 pub use region::{DEFAULT_COLOR, Region, RegionCoord, VertexColor};
 

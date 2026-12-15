@@ -6,6 +6,10 @@
 //! then draws them like any other mesh, so terrain shares lighting,
 //! materials, shadows and the GPU budget with the rest of the scene.
 //!
+//! [`InstanceRenderer`] does the same for painted instances (vegetation,
+//! rocks, props), streaming the cells near the camera under an entity
+//! budget.
+//!
 //! Patch meshes are cached and rebuilt only when the camera changes the
 //! selection or when a region they read (their own or a neighbour, for
 //! border vertices and normals) changes revision.
@@ -16,9 +20,10 @@ use std::sync::Arc;
 
 use extrem_ecs::{Entity, World, WorldError};
 use extrem_gpu::{MeshData, MeshError, MeshVertex};
-use extrem_math::{Transform, Vec3};
+use extrem_math::{Quat, Transform, Vec3};
 use extrem_terrain::{
-    LodSettings, RegionCoord, Terrain, TerrainError, TerrainPalette, TerrainPatch,
+    InstanceCell, InstanceLayer, Instancer, LodSettings, RegionCoord, Terrain, TerrainError,
+    TerrainPalette, TerrainPatch,
 };
 
 use crate::MeshInstance;
@@ -294,6 +299,177 @@ fn dependencies(terrain: &Terrain, region: RegionCoord) -> Dependencies {
     out
 }
 
+/// Marks entities owned by an [`InstanceRenderer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerrainInstanceTag {
+    pub cell: InstanceCell,
+    pub index: usize,
+}
+
+/// What one [`InstanceRenderer::sync`] call did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InstanceRenderStats {
+    /// Instance entities alive after the call.
+    pub drawn: usize,
+    /// Cells whose entities were rebuilt.
+    pub rebuilt_cells: usize,
+    /// Instances skipped because the budget was reached.
+    pub over_budget: usize,
+}
+
+struct CachedCell {
+    revision: Option<u64>,
+    entities: Vec<Entity>,
+}
+
+/// Keeps one [`MeshInstance`] entity per painted instance near the camera.
+///
+/// Each instance layer maps to a mesh in `meshes`; layers without a mesh
+/// are not drawn. Cells farther than `view_distance` (measured on the X/Z
+/// plane to the cell rectangle) are released, and the total number of
+/// instance entities never exceeds `max_instances`.
+pub struct InstanceRenderer {
+    pub meshes: HashMap<InstanceLayer, Arc<MeshData>>,
+    pub view_distance: f32,
+    pub max_instances: usize,
+    pub shininess: f32,
+    cache: HashMap<InstanceCell, CachedCell>,
+}
+
+impl Default for InstanceRenderer {
+    fn default() -> Self {
+        Self {
+            meshes: HashMap::new(),
+            view_distance: 96.0,
+            max_instances: 2048,
+            shininess: 0.0,
+            cache: HashMap::new(),
+        }
+    }
+}
+
+impl InstanceRenderer {
+    pub fn sync(
+        &mut self,
+        world: &mut World,
+        instancer: &Instancer,
+        camera: Vec3,
+    ) -> Result<InstanceRenderStats, TerrainRenderError> {
+        if !camera.is_finite() || !self.view_distance.is_finite() {
+            return Err(TerrainRenderError::Terrain(TerrainError::NonFiniteValue));
+        }
+        let size = instancer.cell_size();
+        let reach = self.view_distance.max(0.0);
+        let mut wanted: Vec<(f32, InstanceCell)> = instancer
+            .cells_in(
+                [camera.x - reach, camera.z - reach],
+                [camera.x + reach, camera.z + reach],
+            )
+            .filter(|(cell, _)| self.meshes.contains_key(&cell.layer))
+            .filter_map(|(cell, _)| {
+                let min_x = cell.x as f32 * size;
+                let min_z = cell.z as f32 * size;
+                let dx = (min_x - camera.x).max(camera.x - (min_x + size)).max(0.0);
+                let dz = (min_z - camera.z).max(camera.z - (min_z + size)).max(0.0);
+                let distance = (dx * dx + dz * dz).sqrt();
+                (distance <= reach).then_some((distance, cell))
+            })
+            .collect();
+        // Nearest cells first so the budget favours what the camera sees.
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        let mut stats = InstanceRenderStats::default();
+        let mut budget = self.max_instances;
+        let mut keep = HashSet::new();
+        for (_, cell) in wanted {
+            let items = instancer.cell(cell);
+            if items.len() > budget {
+                stats.over_budget += items.len();
+                continue;
+            }
+            budget -= items.len();
+            keep.insert(cell);
+            let revision = instancer.cell_revision(cell);
+            let fresh = self.cache.get(&cell).is_some_and(|cached| {
+                cached.revision == revision
+                    && cached.entities.iter().all(|entity| world.contains(*entity))
+            });
+            if fresh {
+                continue;
+            }
+            if let Some(old) = self.cache.remove(&cell) {
+                despawn_all(world, &old.entities)?;
+            }
+            let Some(mesh) = self.meshes.get(&cell.layer) else {
+                continue;
+            };
+            let mut entities = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let entity = world.try_spawn(TerrainInstanceTag { cell, index })?;
+                entities.push(entity);
+                world.insert(
+                    entity,
+                    MeshInstance {
+                        geometry: Arc::clone(mesh),
+                        color: [
+                            f32::from(item.tint[0]) / 255.0,
+                            f32::from(item.tint[1]) / 255.0,
+                            f32::from(item.tint[2]) / 255.0,
+                            1.0,
+                        ],
+                        shininess: self.shininess,
+                    },
+                )?;
+                world.insert(
+                    entity,
+                    Transform {
+                        translation: item.position,
+                        rotation: Quat::from_axis_angle(Vec3::Y, item.yaw),
+                        scale: Vec3::ONE * item.scale,
+                    },
+                )?;
+            }
+            stats.rebuilt_cells += 1;
+            self.cache.insert(cell, CachedCell { revision, entities });
+        }
+
+        let stale: Vec<InstanceCell> = self
+            .cache
+            .keys()
+            .filter(|cell| !keep.contains(*cell))
+            .copied()
+            .collect();
+        for cell in stale {
+            if let Some(old) = self.cache.remove(&cell) {
+                despawn_all(world, &old.entities)?;
+            }
+        }
+        stats.drawn = self
+            .cache
+            .values()
+            .map(|cached| cached.entities.len())
+            .sum();
+        Ok(stats)
+    }
+
+    /// Removes every instance entity.
+    pub fn clear(&mut self, world: &mut World) -> Result<(), TerrainRenderError> {
+        for (_, cached) in self.cache.drain() {
+            despawn_all(world, &cached.entities)?;
+        }
+        Ok(())
+    }
+}
+
+fn despawn_all(world: &mut World, entities: &[Entity]) -> Result<(), TerrainRenderError> {
+    for entity in entities {
+        if world.contains(*entity) {
+            world.despawn(*entity)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +554,65 @@ mod tests {
 
         renderer.clear(&mut world).unwrap();
         assert_eq!(world.component_count::<TerrainPatchTag>(), 0);
+    }
+
+    #[test]
+    fn instance_renderer_streams_cells_within_view_and_budget() {
+        use extrem_terrain::{Instancer, ScatterSettings};
+
+        let terrain = terrain();
+        let mut instancer = Instancer::new(16.0).unwrap();
+        let settings = ScatterSettings {
+            density: 0.1,
+            ..ScatterSettings::default()
+        };
+        instancer
+            .scatter(&terrain, [64.0, 32.0], 60.0, 7, &settings)
+            .unwrap();
+        instancer
+            .scatter(&terrain, [64.0, 32.0], 60.0, 8, &settings)
+            .unwrap();
+
+        let mut world = World::new();
+        let mut renderer = InstanceRenderer {
+            view_distance: 20.0,
+            ..InstanceRenderer::default()
+        };
+        renderer.meshes.insert(7, MeshData::unit_cube().unwrap());
+        let camera = Vec3::new(10.0, 3.0, 10.0);
+        let stats = renderer.sync(&mut world, &instancer, camera).unwrap();
+        assert!(stats.drawn > 0);
+        assert_eq!(world.component_count::<TerrainInstanceTag>(), stats.drawn);
+        // Only layer 7 has a mesh.
+        assert!(
+            world
+                .iter::<TerrainInstanceTag>()
+                .all(|(_, tag)| tag.cell.layer == 7)
+        );
+
+        let again = renderer.sync(&mut world, &instancer, camera).unwrap();
+        assert_eq!(again.rebuilt_cells, 0);
+        assert_eq!(again.drawn, stats.drawn);
+
+        renderer.max_instances = 5;
+        let capped = renderer.sync(&mut world, &instancer, camera).unwrap();
+        assert!(capped.drawn <= 5);
+        assert!(capped.over_budget > 0);
+
+        renderer.max_instances = 4096;
+        let far = renderer
+            .sync(&mut world, &instancer, Vec3::new(9_000.0, 0.0, 9_000.0))
+            .unwrap();
+        assert_eq!(far.drawn, 0);
+        assert_eq!(world.component_count::<TerrainInstanceTag>(), 0);
+
+        let mut extractor = MeshExtractor::default();
+        renderer.sync(&mut world, &instancer, camera).unwrap();
+        assert_eq!(
+            extractor.extract(&world).unwrap().visible,
+            world.component_count::<TerrainInstanceTag>()
+        );
+        renderer.clear(&mut world).unwrap();
+        assert_eq!(world.component_count::<TerrainInstanceTag>(), 0);
     }
 }
