@@ -1,6 +1,6 @@
 use super::*;
 pub(super) mod versions;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::Path;
 
 pub const MATERIALS: [(&str, u32); 8] = [
@@ -228,18 +228,7 @@ pub fn save(app: &Studio, world: &World) -> Result<String> {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    let name = versions::next_name(dir, stamp)?;
-    let path = dir.join(&name);
-    let mut file = std::fs::File::create_new(&path)?;
-    if let Err(e) = file
-        .write_all(data.as_bytes())
-        .and_then(|_| file.sync_all())
-    {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(e.into());
-    }
-    Ok(name)
+    Ok(versions::publish(dir, stamp, data.as_bytes())?)
 }
 
 pub fn latest(dir: &Path) -> Result<(World, Scene)> {
@@ -255,9 +244,9 @@ pub(super) fn read_revision(dir: &Path, revision: &versions::Revision) -> Result
     }
     let mut data = String::new();
     std::fs::File::open(path)?
-        .take(1_048_577)
+        .take(versions::MAX_BYTES as u64 + 1)
         .read_to_string(&mut data)?;
-    if data.len() > 1_048_576 {
+    if data.len() > versions::MAX_BYTES {
         return Err("fichier trop grand".into());
     }
     Ok(data)
@@ -265,7 +254,7 @@ pub(super) fn read_revision(dir: &Path, revision: &versions::Revision) -> Result
 
 pub(super) fn decode_revision(dir: &Path, data: &str) -> Result<(World, Scene)> {
     let mut world = World::new();
-    let limits = extrem_engine::SceneLoadLimits::new(1_048_576, 88, MAX, 0)?;
+    let limits = extrem_engine::SceneLoadLimits::new(versions::MAX_BYTES, 88, MAX, 0)?;
     let scene = lighting::decode(&mut world, data, limits, dir)?;
     if !matches!(
         scene.name.as_str(),

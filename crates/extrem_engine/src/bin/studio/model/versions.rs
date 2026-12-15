@@ -1,5 +1,5 @@
 //! Resolve scene revisions by their recorded name, never by a changing row number.
-use std::io::{Error, Result};
+use std::io::{Error, Result, Write};
 use std::path::Path;
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -66,6 +66,38 @@ pub(crate) fn next_name(dir: &Path, now: u128) -> Result<String> {
         _ => now,
     };
     Ok(format!("studio-{stamp}.ron"))
+}
+
+pub(crate) const MAX_BYTES: usize = 1_048_576;
+
+pub(crate) fn publish(dir: &Path, now: u128, data: &[u8]) -> Result<String> {
+    if data.len() > MAX_BYTES {
+        return Err(Error::other("Scène trop grande pour être rechargée"));
+    }
+    publish_with(dir, now, |file| file.write_all(data))
+}
+
+fn publish_with(
+    dir: &Path,
+    now: u128,
+    write: impl FnOnce(&mut std::fs::File) -> Result<()>,
+) -> Result<String> {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+    let name = next_name(dir, now)?;
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}.{serial}.partial", std::process::id()));
+    let mut file = fs::File::create_new(&temp)?;
+    let written = write(&mut file).and_then(|_| file.sync_all());
+    drop(file);
+    // A rename can overwrite a concurrent save. Link only after closing the
+    // complete file and never fall back to writing into the visible history.
+    let published = written.and_then(|_| fs::hard_link(&temp, dir.join(&name)));
+    let _ = fs::remove_file(temp);
+    published?;
+    Ok(name)
 }
 
 impl Revision {
@@ -139,8 +171,7 @@ mod tests {
         assert_eq!(date(253_402_300_799), "31/12/9999    23:59:59 UTC");
         assert_eq!(date(253_402_300_800), "Date hors plage");
     }
-    #[test]
-    fn history_uses_numeric_order_and_preserves_every_original() -> Result<()> {
+    fn scratch() -> Result<std::path::PathBuf> {
         let dir = std::env::temp_dir().join(format!(
             "extrem-revisions-{}-{}",
             std::process::id(),
@@ -150,6 +181,52 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir(&dir)?;
+        Ok(dir)
+    }
+
+    #[test]
+    fn interrupted_save_never_becomes_latest() -> Result<()> {
+        let dir = scratch()?;
+        let original = publish(&dir, 1, b"original")?;
+        let failed = publish_with(&dir, 2, |file| {
+            file.write_all(b"partial")?;
+            assert_eq!(latest(&dir)?.filename(), original);
+            assert_eq!(list(&dir)?.len(), 1);
+            Err(Error::other("interrupted"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(std::fs::read(dir.join(original))?, b"original");
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn competing_save_cannot_replace_the_first_published_copy() -> Result<()> {
+        let dir = scratch()?;
+        let late = publish_with(&dir, 5, |file| {
+            file.write_all(b"late")?;
+            publish(&dir, 5, b"first")?;
+            Ok(())
+        });
+        assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(std::fs::read(dir.join(latest(&dir)?.filename()))?, b"first");
+        assert_eq!(publish(&dir, 5, b"retry")?, "studio-6.ron");
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn save_respects_the_reader_byte_limit() -> Result<()> {
+        let dir = scratch()?;
+        publish(&dir, 1, &vec![0; MAX_BYTES])?;
+        assert!(publish(&dir, 2, &vec![0; MAX_BYTES + 1]).is_err());
+        assert_eq!(latest(&dir)?.filename(), "studio-1.ron");
+        std::fs::remove_dir_all(dir)
+    }
+
+    #[test]
+    fn history_uses_numeric_order_and_preserves_every_original() -> Result<()> {
+        let dir = scratch()?;
         for name in [
             "studio-9.ron",
             "studio-100.ron",
