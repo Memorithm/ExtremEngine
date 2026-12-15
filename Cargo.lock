@@ -480,6 +480,7 @@ dependencies = [
  "extrem_ecs",
  "extrem_math",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
