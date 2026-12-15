@@ -5,6 +5,8 @@ mod depth;
 mod forecast;
 mod lens;
 mod lighting;
+mod material_bake;
+mod material_lab;
 mod negative;
 mod play;
 mod projects;
@@ -1615,6 +1617,24 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let demo = match mode.as_deref() {
+        Some("--materiau") => {
+            let input = args
+                .next()
+                .ok_or("Usage : studio --materiau GRAPHE.json NOUVEAU_DOSSIER")?;
+            let output = args.next().ok_or("Dossier d’export manquant")?;
+            if args.next().is_some() {
+                return Err("Options d’export non reconnues".into());
+            }
+            material_bake::export(std::path::Path::new(&input), std::path::Path::new(&output))?;
+            return Ok(());
+        }
+        Some("--materiau-exemple") => {
+            if args.next().is_some() {
+                return Err("Options d’exemple non reconnues".into());
+            }
+            println!("{}", material_bake::example_json()?);
+            return Ok(());
+        }
         Some("--mcp") => {
             if args.next().is_some() {
                 return Err("Options MCP non reconnues".into());
