@@ -107,6 +107,16 @@ pub enum State {
     Swim,
 }
 
+/// Local-space ankle target used by both the leg solver and contact effects.
+/// Positive pitch is a rotation about local X. Support is a gait signal,
+/// never a substitute for checking the physical surface at the foot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FootTarget {
+    pub ankle: Vec3,
+    pub pitch: f32,
+    pub planted: bool,
+}
+
 /// Only this value must be copied for replay. Sampling never advances time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Motion {
@@ -122,6 +132,7 @@ pub struct Motion {
     compression: f32,
     impact: f32,
     fall_speed: f32,
+    touchdown: bool,
 }
 
 impl Motion {
@@ -145,6 +156,7 @@ impl Motion {
         let ground = input.grounded && !input.swimming;
         let airborne = !input.grounded && !input.swimming;
         let contact = ground && matches!(self.state, State::Rising | State::Falling);
+        self.touchdown = contact;
         if contact {
             self.impact = (self.fall_speed / 5.).clamp(0., 1.);
         }
@@ -184,7 +196,12 @@ impl Motion {
             0.
         };
         smooth(&mut self.moving, activity, 16.);
-        smooth(&mut self.run, ((speed - 3.1) / 2.5).clamp(0., 1.), 12.);
+        let run = if speed >= 4. {
+            ((speed - 3.1) / 2.5).min(1.)
+        } else {
+            0.
+        };
+        smooth(&mut self.run, run, 12.);
         smooth(&mut self.swim, if input.swimming { 1. } else { 0. }, 9.);
         smooth(&mut self.air, if airborne { 1. } else { 0. }, 24.);
         smooth(
@@ -192,8 +209,10 @@ impl Motion {
             (input.vertical_speed / 4.75).clamp(-1., 1.),
             18.,
         );
-        if ground && speed > 0.05 {
-            self.phase = (self.phase + speed * dt / self.stride()).rem_euclid(1.);
+        if activity > 0. {
+            // Short steps at low speed cover less distance per cycle. Scale
+            // the phase denominator by the same factor as the foot travel.
+            self.phase = (self.phase + speed * dt / (self.stride() * activity)).rem_euclid(1.);
         }
         self.breath = (self.breath + dt * 0.31).rem_euclid(1.);
         if input.swimming {
@@ -203,13 +222,22 @@ impl Motion {
     }
 
     fn stride(&self) -> f32 {
-        1.68 + 0.84 * self.run
+        1.28 + 1.24 * self.run
     }
 
-    // Phase zero is heel strike. During support the ankle travels back
-    // exactly as far as the body moves forward at steady walking speed.
-    fn foot(&self, phase: f32, side: f32) -> (Vec3, f32) {
-        let span = 0.54;
+    /// Left then right. Can be queried on every physics step without
+    /// allocating a pose or advancing the animation clock.
+    pub fn feet(&self) -> [FootTarget; 2] {
+        [
+            self.foot(self.phase, -1.),
+            self.foot((self.phase + 0.5).fract(), 1.),
+        ]
+    }
+
+    fn foot(&self, phase: f32, side: f32) -> FootTarget {
+        // Phase zero is heel strike. 0.68 / 1.28 > 0.5 guarantees
+        // overlapping supports at a walk. A run has a flight interval.
+        let span = 0.68 - 0.14 * self.run;
         let support = span / self.stride();
         let swing = ((phase - support) / (1. - support)).clamp(0., 1.);
         let arc = (PI * swing).sin().powi(2);
@@ -224,7 +252,20 @@ impl Motion {
         let swim = Vec3::new(0., 0.095 + 0.045 * kick, 0.19 + kick * 0.14);
         let foot = step.lerp(jump, self.air).lerp(swim, self.swim);
         let pitch = -0.36 * arc * self.moving - 0.16 * self.air - 0.24 * self.swim;
-        (foot + Vec3::new(side * 0.13, ANKLE, 0.), pitch)
+        let ground = matches!(
+            self.state,
+            State::Idle | State::Walk | State::Run | State::Landing
+        );
+        let planted = ground && (self.touchdown || self.moving == 0. || phase <= support);
+        FootTarget {
+            ankle: Vec3::new(
+                side * 0.13,
+                ANKLE + if planted { 0. } else { foot.y },
+                foot.z,
+            ),
+            pitch: if planted { 0. } else { pitch },
+            planted,
+        }
     }
 }
 
@@ -364,16 +405,24 @@ impl BipedRig {
         let local = &mut pose.transforms;
         let torso = local[Spine as usize].rotation * local[Chest as usize].rotation;
         local[Head as usize].rotation = torso.inverse().slerp(Quat::IDENTITY, 0.22);
-        let feet = [m.foot(m.phase, -1.), m.foot((m.phase + 0.5).fract(), 1.)];
+        let feet = m.feet();
         let sway = -0.026 * (TAU * m.phase).cos() * m.moving;
         let mut height = HIP - 0.012 - 0.105 * m.compression + 0.004 * breath;
-        for (target, _) in feet {
+        for FootTarget { ankle: target, .. } in feet {
             let dx = sway;
             let reach = (2. * LENGTH - 0.003).powi(2) - target.z.powi(2) - dx * dx;
             height = height.min(target.y + reach.max(0.).sqrt());
         }
         local[Pelvis as usize].translation = Vec3::new(sway, height, 0.);
-        for ((hip, knee, ankle), (target, pitch)) in LEGS.into_iter().zip(feet) {
+        for (
+            (hip, knee, ankle),
+            FootTarget {
+                ankle: target,
+                pitch,
+                ..
+            },
+        ) in LEGS.into_iter().zip(feet)
+        {
             let root = local[Pelvis as usize].translation + local[hip as usize].translation;
             let pole = root - Vec3::Z;
             let reach = two_bone(root, target, pole, LENGTH, LENGTH)
