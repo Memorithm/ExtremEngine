@@ -39,6 +39,12 @@ Pour déplacer le projet, fermez l'éditeur et copiez le dossier complet. Conser
 - La destination est chargée dans un monde distinct avant le changement. Une erreur laisse l'édition actuelle et son historique disponibles. Une version déjà enregistrée avant une erreur reste sur disque.
 - Le panneau traite des scènes d'édition. Le [point de reprise de la partie](play-checkpoint.md) reste en mémoire. La fermeture de la fenêtre ne déclenche pas d'enregistrement automatique.
 
+## Enregistrement des versions
+
+Studio refuse les scènes de plus de 1 Mio, limite du lecteur. Il écrit et synchronise la scène dans un fichier temporaire avant de publier la version par lien physique. Si deux sauvegardes visent le même nom, la première publiée est conservée. Relancez l’enregistrement pour créer la version suivante.
+
+Le volume doit accepter les liens physiques. En cas de refus, la nouvelle version n’est pas publiée. Après une interruption, un fichier résiduel en `.partial` est ignoré lors du rechargement et dans le panneau des versions. Cette protection ne garantit pas la persistance de la dernière entrée du dossier après une coupure électrique.
+
 ## Contrôles
 
 ```sh
