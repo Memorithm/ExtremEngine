@@ -10,6 +10,18 @@ pub struct Finish {
     pub repeat: u8,
 }
 
+pub const PROCEDURAL_PATTERN_BASE: u8 = 6;
+pub const PROCEDURAL_SLOTS: usize = 8;
+
+impl Finish {
+    pub fn procedural_slot(self) -> Option<usize> {
+        self.pattern
+            .checked_sub(PROCEDURAL_PATTERN_BASE)
+            .map(usize::from)
+            .filter(|&slot| slot < PROCEDURAL_SLOTS)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Sun {
     pub azimuth: i16,
@@ -42,7 +54,7 @@ impl Appearance {
             Self::Surface(f) => {
                 (8..=100).contains(&f.roughness)
                     && f.metallic <= 100
-                    && f.pattern <= 5
+                    && (f.pattern < PROCEDURAL_PATTERN_BASE || f.procedural_slot().is_some())
                     && (1..=120).contains(&f.repeat)
             }
             Self::Light(s) => {

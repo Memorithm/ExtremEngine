@@ -14,6 +14,8 @@ mod physical_props;
 pub(super) use checkpoint::Slot;
 mod citizens;
 pub(crate) mod impacts;
+#[cfg(test)]
+mod linked_character_tests;
 pub(crate) mod sky;
 pub(crate) mod studies;
 mod tracks;
@@ -328,6 +330,9 @@ impl Session {
         let mut start = None;
         let mut goal = None;
         let mut npc_spawns = Vec::new();
+        let mut npc_skins = Vec::new();
+        let mut character_meshes =
+            std::collections::BTreeMap::<CharacterLink, Arc<rig_preview::PlaySkin>>::new();
         let mut npc_goal = None;
         let mut npc_patrol = None;
         let mut physical_markers = Vec::new();
@@ -390,12 +395,49 @@ impl Session {
             {
                 mesh.geometry = bevel.clone();
             }
+            let character = if let Some(link) = original
+                .get::<CharacterLink>(source)
+                .filter(|_| role == BodyRole::Npc)
+            {
+                if let Some(skin) = character_meshes.get(link) {
+                    Some(Arc::clone(skin))
+                } else {
+                    if character_meshes.len() >= 4 {
+                        return Err(
+                            "Au maximum quatre personnages exportés distincts par session".into(),
+                        );
+                    }
+                    let skin = Arc::new(
+                        rig_preview::play_skin(&studio.dir, *link)
+                            .map_err(|error| format!("PNJ Export-{:03} : {error}", link.slot()))?,
+                    );
+                    character_meshes.insert(*link, Arc::clone(&skin));
+                    Some(skin)
+                }
+            } else {
+                None
+            };
+            if let Some(skin) = &character {
+                mesh.geometry = Arc::clone(&skin.rest);
+                mesh.color = [1., 1., 1., 1.];
+                mat = PbrMaterial {
+                    pattern: SurfacePattern::Plain,
+                    roughness: 0.85,
+                    metallic: 0.,
+                    repeat: 1.,
+                };
+                t.scale = Vec3::ONE * (2. * b.half.y);
+                let heading = t.rotation.rotate_vec3(Vec3::Z);
+                t.rotation = Quat::from_axis_angle(Vec3::Y, heading.x.atan2(heading.z));
+            }
             let id = w.try_spawn(t)?;
             if let Some(base) = olive_base {
                 trees.push((base, t.scale.y, id));
             }
             w.insert(id, mesh)?;
-            assets::copy_materials(original, source, w, id)?;
+            if character.is_none() {
+                assets::copy_materials(original, source, w, id)?;
+            }
             w.insert(id, mat)?;
             if matches!(role, BodyRole::Vehicle | BodyRole::Ragdoll) {
                 physical_markers.push((id, role, t));
@@ -403,6 +445,9 @@ impl Session {
             }
             if role == BodyRole::Npc {
                 npc_spawns.push((id, t.translation - Vec3::Y * b.half.y, b.half.y));
+                if let Some(skin) = character {
+                    npc_skins.push((id, skin));
+                }
                 continue;
             }
             if matches!(role, BodyRole::NpcGoal | BodyRole::NpcPatrol) {
@@ -559,7 +604,12 @@ impl Session {
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
-        let citizens = citizens::Preview::start(&cover, &npc_spawns, npc_goal, npc_patrol)?;
+        let mut citizens = citizens::Preview::start(&cover, &npc_spawns, npc_goal, npc_patrol)?;
+        if let Some(citizens) = &mut citizens {
+            for (id, skin) in npc_skins {
+                citizens.attach_skin(id, skin)?;
+            }
+        }
         let physical =
             physical_props::Props::spawn(w, &cover, &physical_markers, &studio.cube, &round)?;
         let mut climate = Climate::new(pool, fire, &cover, pos)?;
@@ -981,6 +1031,8 @@ impl Session {
 }
 
 pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
+    // Never use an existing project as an installation-test fixture.
+    std::fs::create_dir(&dir)?;
     let mut world = World::new();
     let mut scene = Scene::new("Studio 1");
     for (name, pos, scale, role) in [
@@ -1015,8 +1067,12 @@ pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
         world.insert(id, role)?;
     }
     let studio = Studio::install(&mut world, scene, dir.clone())?;
-    let source = lighting::encode(&studio, &world)?;
-    let (mut original, scene) = model::decode_revision(&dir, &source)?;
+    let revision = model::save(&studio, &world)?;
+    let source_path = dir.join(revision);
+    let source = std::fs::read(&source_path)?;
+    drop(studio);
+    drop(world);
+    let (mut original, scene) = model::latest(&dir)?;
     let actor = *scene
         .roots
         .iter()
@@ -1075,6 +1131,7 @@ pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
     assert_eq!(run.citizens.as_ref().unwrap().completed(), 0);
     assert_eq!(finish(&mut run, &mut play_world), ending);
     assert_eq!(*original.get::<Transform>(actor).unwrap(), before);
+    assert_eq!(std::fs::read(source_path)?, source);
     Ok(())
 }
 
@@ -1094,11 +1151,20 @@ mod tests {
     }
     #[test]
     fn saved_scene_runs_authored_npc_without_moving_editor_objects() -> Result<()> {
-        verify_citizen_scene(
-            std::env::temp_dir()
-                .join("studio-citizen-roundtrip")
-                .join("Scenes"),
-        )
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "studio-citizen-roundtrip-{}-{stamp}",
+            std::process::id()
+        ));
+        verify_citizen_scene(dir.clone())?;
+        let versions = model::versions::list(&dir)?;
+        assert_eq!(versions.len(), 1);
+        assert!(verify_citizen_scene(dir.clone()).is_err());
+        assert_eq!(model::versions::list(&dir)?, versions);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

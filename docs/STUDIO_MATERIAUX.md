@@ -57,18 +57,24 @@ projet ne sont pas modifiés. **Rouvrir dernière version** restaure le graphe
 dans le panneau. Le panneau peut être fermé avec **Échap** ; enregistrez avant
 de fermer pour garder le brouillon.
 
-**Appliquer à la sélection** fabrique les deux cartes actives à partir du
-graphe affiché et attribue le motif **BMP** à l’objet sélectionné. Ouvrez
-d’abord un projet nommé, sélectionnez un objet, puis cliquez sur ce bouton
-dans l’atelier. Fermez l’atelier et sauvegardez la scène pour conserver le
-motif, qui est aussi utilisé en jeu. L’annulation dans la scène annule
-l’attribution du motif sans effacer les cartes du dossier **Assets**.
+**Appliquer à la sélection** attribue le graphe affiché à l’objet sélectionné.
+Ouvrez un projet nommé, choisissez un objet, puis cliquez sur ce bouton.
+Modifiez ou rouvrez un autre graphe et appliquez-le à un deuxième objet :
+les deux matériaux sont visibles simultanément, dans l’éditeur et en jeu.
+L’inspecteur affiche **Graphe 1** à **Graphe 8** et permet de réutiliser les
+graphes déjà chargés via **Motif**. Le relief de la normale, la rugosité et
+le métal sont échantillonnés avec l’albédo. Une carte de hauteur est
+exportable, mais ne déforme pas le maillage.
 
-La première application crée `Assets/Albedo.bmp` et `Assets/Relief.bmp`.
-Si l’une de ces cartes existe déjà, l’opération refuse de la remplacer :
-les scènes déjà sauvegardées peuvent la référencer. Utilisez un nouveau
-projet pour essayer un autre jeu de cartes. La commande de versionnement de
-l’atelier reste indépendante et n’active aucune texture.
+Sauvegardez la scène pour conserver les liaisons. Une scène peut référencer
+jusqu’à huit graphes différents, sous forme de fichiers immuables
+`Assets/Graphe-<empreinte>.json`. Appliquer le même graphe à plusieurs
+objets réutilise le fichier et la même place. Annuler dans la scène annule
+l’attribution sans supprimer les fichiers ; rouvrir la scène ne recharge que
+les graphes utilisés par sa dernière version. Les anciens motifs BMP et
+les fichiers `Albedo.bmp` / `Relief.bmp` ne sont pas remplacés.
+L’enregistrement d’une version dans l’atelier reste indépendant de
+l’application d’un graphe à la scène.
 
 L’atelier ne propose pas encore de câbles déplaçables sur une toile, de
 prévisualisation interactive sur modèle 3D ou de peinture pixel par pixel.
@@ -79,7 +85,7 @@ Dans un projet nommé, déposez un GLB statique dans `Assets`, actualisez les
 modèles 3D et placez-le à la souris. L'éditeur et le mode jeu conservent
 les matériaux des primitives importées (facteurs et textures validés par
 l'importeur). Les modèles GLB utilisent leurs propres matériaux, distincts
-du jeu de cartes partagé de l'atelier ; modifier un aspect dans l'inspecteur
+des graphes attribués aux objets de l’atelier ; modifier un aspect dans l'inspecteur
 ne réécrit pas le GLB. La sélection conserve un maillage de repérage invisible
 au rendu. Les références aux fichiers Assets restent vérifiées à la réouverture.
 

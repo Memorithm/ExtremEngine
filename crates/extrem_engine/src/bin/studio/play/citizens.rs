@@ -16,6 +16,15 @@ struct Actor {
     half_height: f32,
     mode: Movement,
     completed: u32,
+    visual: Option<Visual>,
+}
+
+#[derive(Clone)]
+struct Visual {
+    skin: Arc<rig_preview::PlaySkin>,
+    phase: f32,
+    stationary_ticks: u8,
+    previous: Option<Vec3>,
 }
 
 #[derive(Clone)]
@@ -169,6 +178,7 @@ impl Preview {
                     )?)
                 },
                 completed: 0,
+                visual: None,
             });
         }
         Ok(Some(Self {
@@ -176,6 +186,25 @@ impl Preview {
             actors,
             routes: routes.into(),
         }))
+    }
+
+    pub(super) fn attach_skin(
+        &mut self,
+        id: Entity,
+        skin: Arc<rig_preview::PlaySkin>,
+    ) -> Result<()> {
+        let actor = self
+            .actors
+            .iter_mut()
+            .find(|actor| actor.object == id)
+            .ok_or("PNJ non suivi")?;
+        actor.visual = Some(Visual {
+            skin,
+            phase: 0.,
+            stationary_ticks: 2,
+            previous: None,
+        });
+        Ok(())
     }
 
     pub(super) fn for_debug_line(&self, mut emit: impl FnMut(Vec3, Vec3, u32)) {
@@ -231,12 +260,36 @@ impl Preview {
             }
         }
         self.movers.update(STEP)?;
-        for a in &self.actors {
-            let p = self.movers.position(a.object).ok_or("PNJ non suivi")?;
-            world
+        for a in &mut self.actors {
+            let at = vec(self.movers.position(a.object).ok_or("PNJ non suivi")?);
+            let transform = world
                 .get_mut::<Transform>(a.object)
-                .ok_or("Objet du PNJ absent")?
-                .translation = vec(p) + Vec3::Y * a.half_height;
+                .ok_or("Objet du PNJ absent")?;
+            transform.translation = at + Vec3::Y * a.half_height;
+            let Some(v) = &mut a.visual else { continue };
+            let delta = v
+                .previous
+                .replace(at)
+                .map_or(Vec3::ZERO, |previous| at - previous);
+            let distance = Vec3::new(delta.x, 0., delta.z).length();
+            if distance > 0.001 {
+                v.stationary_ticks = 0;
+                v.phase = (v.phase + distance / 1.3).rem_euclid(1.);
+                transform.rotation = Quat::from_axis_angle(Vec3::Y, delta.x.atan2(delta.z));
+            } else {
+                v.stationary_ticks = v.stationary_ticks.saturating_add(1);
+            }
+            let frame = if v.stationary_ticks >= 2 {
+                &v.skin.rest
+            } else {
+                &v.skin.walk[(v.phase * 8.) as usize % 8]
+            };
+            let mesh = world
+                .get_mut::<MeshInstance>(a.object)
+                .ok_or("Maillage de PNJ absent")?;
+            if !Arc::ptr_eq(&mesh.geometry, frame) {
+                mesh.geometry = Arc::clone(frame);
+            }
         }
         Ok(())
     }

@@ -5,9 +5,12 @@ pub use terrain::{TerrainEditError, TerrainEditor, TerrainEditorLimits, TerrainT
 use extrem_ecs::{Entity, World, WorldError};
 use extrem_math::{Transform, Vec3};
 use extrem_scene::{
-    Appearance, BodyRole, HierarchyError, Name, Visibility, despawn_recursive, validate_hierarchy,
+    Appearance, BodyRole, CharacterLink, HierarchyError, Name, Visibility, despawn_recursive,
+    validate_hierarchy,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+
+const MAX_VISIBILITY_BATCH: usize = 256;
 use std::fmt;
 
 /// Commands that can be sent by a GUI, CLI or remote editor client.
@@ -17,6 +20,10 @@ pub enum EditorCommand {
     SetBodyRole {
         entity: Entity,
         value: BodyRole,
+    },
+    SetCharacterLink {
+        entity: Entity,
+        value: Option<CharacterLink>,
     },
     SetAppearance {
         entity: Entity,
@@ -43,6 +50,8 @@ pub enum EditorCommand {
         entity: Entity,
         visible: bool,
     },
+    /// Assigns existing visibility fields atomically as one history entry.
+    SetVisibilityBatch(Vec<(Entity, bool)>),
     /// Removes the component instead of replacing absence with `Visibility(true)`.
     RemoveVisibility(Entity),
     /// Deletes a validated subtree. Successful deletion clears both history stacks.
@@ -50,16 +59,20 @@ pub enum EditorCommand {
 }
 
 impl EditorCommand {
-    fn entity(&self) -> Entity {
+    fn entity(&self) -> Option<Entity> {
         match self {
-            Self::Select(entity) | Self::RemoveVisibility(entity) | Self::Delete(entity) => *entity,
+            Self::Select(entity) | Self::RemoveVisibility(entity) | Self::Delete(entity) => {
+                Some(*entity)
+            }
             Self::SetBodyRole { entity, .. }
+            | Self::SetCharacterLink { entity, .. }
             | Self::SetAppearance { entity, .. }
             | Self::Rename { entity, .. }
             | Self::Translate { entity, .. }
             | Self::SetTranslation { entity, .. }
             | Self::SetTransform { entity, .. }
-            | Self::SetVisible { entity, .. } => *entity,
+            | Self::SetVisible { entity, .. } => Some(*entity),
+            Self::SetVisibilityBatch(_) => None,
         }
     }
 }
@@ -109,6 +122,7 @@ pub enum EditorError {
     InvalidTransform(Entity),
     InvalidAppearance(Entity),
     MissingName(Entity),
+    InvalidVisibilityBatch,
     MissingBodyRole(Entity),
     NonFiniteTranslation(Entity),
     NameTooLong { max_bytes: usize },
@@ -125,6 +139,9 @@ impl fmt::Display for EditorError {
                 write!(formatter, "invalid or missing appearance on {entity}")
             }
             Self::InvalidTransform(entity) => write!(formatter, "invalid transform for {entity}"),
+            Self::InvalidVisibilityBatch => {
+                formatter.write_str("invalid, duplicate or incomplete visibility batch")
+            }
             Self::MissingName(entity) => write!(formatter, "{entity} has no name"),
             Self::NonFiniteTranslation(entity) => {
                 write!(formatter, "translation for {entity} must remain finite")
@@ -191,6 +208,20 @@ impl EditorState {
         self.redo_stack.len()
     }
 
+    /// Entities retained by a reversible visibility batch, including redo.
+    pub fn visibility_batch_entities(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.undo_stack
+            .iter()
+            .chain(&self.redo_stack)
+            .flat_map(|record| {
+                let entries = match &record.forward {
+                    EditorCommand::SetVisibilityBatch(entries) => entries.as_slice(),
+                    _ => &[],
+                };
+                entries.iter().map(|(entity, _)| *entity)
+            })
+    }
+
     /// Drops retained records without changing world state or selection.
     pub fn clear_history(&mut self) {
         self.undo_stack.clear();
@@ -201,7 +232,9 @@ impl EditorState {
     ///
     /// Deletion is an explicit irreversible history barrier, not a fake undoable edit.
     pub fn apply(&mut self, world: &mut World, command: EditorCommand) -> Result<(), EditorError> {
-        ensure_alive(world, command.entity())?;
+        if let Some(entity) = command.entity() {
+            ensure_alive(world, entity)?;
+        }
         let record = self.prepare_record(world, &command)?;
         let forward = record.as_ref().map_or(&command, |record| &record.forward);
         self.execute_raw(world, forward)?;
@@ -278,6 +311,13 @@ impl EditorState {
                     },
                 }
             }
+            EditorCommand::SetCharacterLink { entity, .. } => CommandRecord {
+                forward: command.clone(),
+                inverse: EditorCommand::SetCharacterLink {
+                    entity: *entity,
+                    value: world.get::<CharacterLink>(*entity).copied(),
+                },
+            },
             EditorCommand::SetAppearance { entity, .. } => {
                 let previous = *world
                     .get::<Appearance>(*entity)
@@ -336,6 +376,26 @@ impl EditorState {
                     },
                 }
             }
+            EditorCommand::SetVisibilityBatch(entries) => {
+                validate_visibility_batch(world, entries)?;
+                CommandRecord {
+                    forward: command.clone(),
+                    inverse: EditorCommand::SetVisibilityBatch(
+                        entries
+                            .iter()
+                            .map(|&(entity, _)| {
+                                (
+                                    entity,
+                                    world
+                                        .get::<Visibility>(entity)
+                                        .expect("validated visibility")
+                                        .0,
+                                )
+                            })
+                            .collect(),
+                    ),
+                }
+            }
             EditorCommand::SetVisible { entity, .. } | EditorCommand::RemoveVisibility(entity) => {
                 let inverse = match world.get::<Visibility>(*entity) {
                     Some(previous) => EditorCommand::SetVisible {
@@ -358,13 +418,22 @@ impl EditorState {
         world: &mut World,
         command: &EditorCommand,
     ) -> Result<(), EditorError> {
-        ensure_alive(world, command.entity())?;
+        if let Some(entity) = command.entity() {
+            ensure_alive(world, entity)?;
+        }
         match command {
             EditorCommand::Select(entity) => self.selection = Some(*entity),
             EditorCommand::SetBodyRole { entity, value } => {
                 *world
                     .get_mut::<BodyRole>(*entity)
                     .ok_or(EditorError::MissingBodyRole(*entity))? = *value;
+            }
+            EditorCommand::SetCharacterLink { entity, value } => {
+                if let Some(link) = value {
+                    world.insert(*entity, *link)?;
+                } else {
+                    world.remove::<CharacterLink>(*entity)?;
+                }
             }
             EditorCommand::SetAppearance { entity, value } => {
                 let component = world
@@ -405,6 +474,15 @@ impl EditorState {
             EditorCommand::SetVisible { entity, visible } => {
                 world.insert(*entity, Visibility(*visible))?;
             }
+            EditorCommand::SetVisibilityBatch(entries) => {
+                validate_visibility_batch(world, entries)?;
+                for &(entity, visible) in entries {
+                    world
+                        .get_mut::<Visibility>(entity)
+                        .expect("validated visibility")
+                        .0 = visible;
+                }
+            }
             EditorCommand::RemoveVisibility(entity) => {
                 world.remove::<Visibility>(*entity)?;
             }
@@ -431,6 +509,20 @@ impl EditorState {
             self.selection = None;
         }
     }
+}
+
+fn validate_visibility_batch(world: &World, entries: &[(Entity, bool)]) -> Result<(), EditorError> {
+    if entries.is_empty() || entries.len() > MAX_VISIBILITY_BATCH {
+        return Err(EditorError::InvalidVisibilityBatch);
+    }
+    let mut seen = BTreeSet::new();
+    if entries
+        .iter()
+        .any(|&(entity, _)| !seen.insert(entity) || world.get::<Visibility>(entity).is_none())
+    {
+        return Err(EditorError::InvalidVisibilityBatch);
+    }
+    Ok(())
 }
 
 fn ensure_alive(world: &World, entity: Entity) -> Result<(), EditorError> {

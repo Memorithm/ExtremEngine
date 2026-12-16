@@ -84,11 +84,16 @@ try {
             throw 'The Start menu shortcut was not created.'
         }
 
-        $fixtureScene = Join-Path $testRoot 'fixture\Scenes'
+        $fixtureScene = Join-Path $testRoot 'scene fixture'
         Invoke-SetupStep -File (Join-Path $install 'studio.exe') -Arguments @(
             '--verify-citizen-scene', ('"{0}"' -f $fixtureScene)
         )
-        Write-Host 'Installed Studio saved, reloaded and replayed the citizen scene.'
+        $revisions = @(Get-ChildItem -LiteralPath $fixtureScene -Filter 'studio-*.ron' -File)
+        if ($revisions.Count -ne 1 -or $revisions[0].Length -le 0) {
+            throw 'The installed editor did not write exactly one non-empty fixture scene revision.'
+        }
+        $sceneHash = (Get-FileHash -LiteralPath $revisions[0].FullName -Algorithm SHA256).Hash
+        Write-Host "Installed Studio saved, reloaded and replayed the citizen scene. Scene SHA-256: $sceneHash"
 
         $project = Join-Path $install 'user-project.txt'
         Set-Content -LiteralPath $project -Value 'must survive reinstall and uninstall'

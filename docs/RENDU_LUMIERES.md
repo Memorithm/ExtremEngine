@@ -44,8 +44,13 @@ portée.
   lumière solaire. Surfaces à couleur de sommet : réflecteur lambertien
   `albédo / π · E`.
 
-Le champ `LocalLight::shadow` réserve l'indice de tuile de l'atlas d'ombres
-des lumières locales ; il n'est pas encore échantillonné.
+`LocalLight::shadow = Some(0)` active la carte de profondeur d'un seul spot.
+Sa projection suit le cône de la lumière et réutilise les matrices du
+planificateur d’atlas. Une passe de profondeur 1 024² alimente le filtre de
+comparaison du spot, indépendamment des ombres du soleil. Les autres lumières
+ne sont pas atténuées. Les surfaces natives avec matériau peuvent masquer le
+spot ; les marqueurs d’édition, le ciel et les bassins n’occultent pas la lumière.
+Pas encore d’atlas multi-spots, ni d’ombres ponctuelles ou rectangulaires.
 
 ## Grappes
 
@@ -110,5 +115,9 @@ Dans **Fichier → Préférences…**, la qualité des ombres du soleil passe de
 1 024²), puis **Cascades + contact** (pré-passe de profondeur et recherche
 d’occulteurs proches). Le choix est enregistré dans les préférences locales
 de Studio, s’applique en édition et avec F5 et ne réactive pas un soleil dont
-les ombres sont désactivées. Les ombres des lumières locales ne sont pas
-exposées : l’atlas n’est pas encore échantillonné.
+les ombres sont désactivées.
+
+Pour un spot sélectionné, **Aspect → Ombre du spot** active l’occlusion
+locale en édition et avec F5. La scène conserve ce réglage à la réouverture.
+Il faut désactiver l’ombre du premier spot avant de l’activer sur un autre.
+Une copie du spot reprend ses réglages lumineux mais commence sans ombre.

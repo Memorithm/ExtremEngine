@@ -110,3 +110,64 @@ déforme son maillage avec le même exercice. Le filaire affiche au maximum
 exacte. Un GLB présent mais incohérent est refusé. Sans GLB, seul le squelette
 est affiché. Cet aperçu ne charge ni les textures, ni les animations externes
 et ne crée pas de PNJ.
+
+### Jouer un clip natif dans l’aperçu
+
+Dans le même écran, **Marche** et **Salut** jouent des clips intégrés sur
+le squelette ajusté et, s'il existe, son maillage GLB. Les boutons de **0**
+à **100** placent la tête de lecture par pas de 10 % et mettent en pause ;
+**Lecture** reprend en boucle. Aucune modification du projet.
+
+Pour jouer un clip personnalisé, ajoutez `Personnage.clip.json` à côté de
+`Personnage.rig.json` dans le dernier `Assets/Personnages/Export-NNN`, puis
+ouvrez de nouveau l’aperçu et cliquez sur **Clip du projet** :
+
+```json
+{
+  "version": 1,
+  "name": "Lever le bras",
+  "duration_seconds": 2,
+  "rotations": [
+    {
+      "joint": "upper_arm.R",
+      "keys": [
+        {"at": 0, "delta_xyzw": [0, 0, 0, 1]},
+        {"at": 1, "delta_xyzw": [0, 0, -0.38268343, 0.92387953]},
+        {"at": 2, "delta_xyzw": [0, 0, 0, 1]}
+      ]
+    }
+  ]
+}
+```
+
+Les rotations sont des quaternions unitaires locaux, relatifs à la pose de
+liaison. Le lecteur applique les limites articulaires du rig. Les cibles
+sont des noms exacts de joints ; les clés sont strictement croissantes en
+secondes et incluses dans la durée. La version 1 accepte jusqu’à 64 pistes
+de 64 clés, 128 Kio et des durées de 0,1 à 60 s. Une piste par joint.
+Un fichier invalide est signalé sans remplacer les clips intégrés. Pas
+encore de pistes de translation/échelle, de timeline d’édition ni d’import
+de clips glTF. Le clip personnalisé de l’aperçu ne pilote pas le PNJ en jeu.
+
+### Faire jouer le personnage exporté comme PNJ
+
+1. Dans un projet nommé, exportez le personnage et placez un objet repère
+   à la hauteur voulue sur un sol accessible. Transformez-le en PNJ dans
+   **Personnages**, puis définissez un but et, si nécessaire, un retour
+   de patrouille.
+2. Sélectionnez le PNJ et choisissez **Personnages → Lier le dernier export
+   au PNJ sélectionné**. **Annuler**, **Rétablir** et **Délier** gèrent le lien.
+3. Enregistrez puis lancez **F5**. Le jeu remplace le repère par toutes les
+   faces du maillage du GLB natif. Le PNJ s’oriente dans le sens du trajet
+   et alterne pose de repos et huit poses de marche pré-calculées. Le
+   repère d’auteur ne change pas. Le projet retient le numéro d’export
+   exact, même si un export plus récent existe ensuite.
+
+Si le GLB lié est absent, invalide ou incompatible avec le squelette,
+le lancement refuse ce PNJ et indique le lot à réparer ou à délier, sans
+le substituer silencieusement. Limites : quatre exports distincts par
+session, 24 576 sommets et 147 456 indices par export. Les PNJ partageant
+un export réutilisent les mêmes maillages. Le rendu utilise le matériau
+standard, pas les textures GLB ; le clip personnalisé est réservé à
+l’aperçu. Il s’agit d’une marche à poses discrètes, pas d’un mélange de
+clips ni d’une simulation de peau GPU.

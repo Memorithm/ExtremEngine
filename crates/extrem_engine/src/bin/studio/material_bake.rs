@@ -172,51 +172,6 @@ pub(super) fn write(doc: &Document, output: &Path) -> Result<()> {
     result
 }
 
-/// Install the first scene texture pair without replacing assets referenced by
-/// existing revisions. Remove only files created by this operation on failure.
-pub(super) fn with_scene_maps<T>(
-    graph: &Graph,
-    scene_dir: &Path,
-    finish: impl FnOnce() -> Result<T>,
-) -> Result<T> {
-    let folder = scene_dir.with_file_name("Assets");
-    if !super::projects::catalog::plain(&folder.symlink_metadata()?) || !folder.is_dir() {
-        return Err("Dossier Assets invalide".into());
-    }
-    let material = graph.bake([128; 2])?;
-    let paths = [folder.join("Albedo.bmp"), folder.join("Relief.bmp")];
-    let maps = [
-        bmp(material.size, &material.albedo),
-        bmp(material.size, &pack_detail(&material)),
-    ];
-    let mut created = 0;
-    let result = (|| {
-        for (path, bytes) in paths.iter().zip(&maps) {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        "Une texture de scène existe déjà ; elle n’a pas été remplacée".into()
-                    } else {
-                        Box::<dyn std::error::Error>::from(error)
-                    }
-                })?;
-            created += 1;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-        }
-        finish()
-    })();
-    if result.is_err() {
-        for path in paths.iter().take(created) {
-            let _ = fs::remove_file(path);
-        }
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

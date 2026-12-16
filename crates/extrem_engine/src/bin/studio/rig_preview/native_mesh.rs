@@ -17,6 +17,11 @@ struct Vertex {
     weights: [f32; 4],
 }
 
+pub(super) struct Source {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+}
+
 pub(super) struct Mesh {
     triangles: Vec<[Vertex; 3]>,
     pub(super) total: usize,
@@ -82,7 +87,7 @@ fn accessor<'a>(
     Ok((bin.get(offset..end).ok_or(INVALID)?, count))
 }
 
-impl Mesh {
+impl Source {
     pub(super) fn decode(bytes: &[u8], spec: &RigDefinition, skeleton: &Skeleton) -> Result<Self> {
         if bytes.len() as u64 > MAX_GLB
             || bytes.get(..8) != Some(b"glTF\x02\0\0\0")
@@ -257,37 +262,97 @@ impl Mesh {
                 weights,
             });
         }
-        let total = ni / 3;
+        let indices: Vec<u32> = indices.chunks_exact(4).map(le_u32).collect();
+        if indices.iter().any(|&i| i as usize >= n) {
+            return Err(INVALID.into());
+        }
+        Ok(Self { vertices, indices })
+    }
+
+    pub(super) fn sample(&self) -> Mesh {
+        let total = self.indices.len() / 3;
         let mut triangles = Vec::with_capacity(total.min(PREVIEW_TRIANGLES));
-        for (i, triangle) in indices.chunks_exact(12).enumerate() {
-            let [a, b, c] = std::array::from_fn(|j| le_u32(&triangle[j * 4..j * 4 + 4]) as usize);
-            if [a, b, c].iter().any(|&idx| idx >= n) {
-                return Err(INVALID.into());
-            }
+        for (i, triangle) in self.indices.chunks_exact(3).enumerate() {
             if total <= PREVIEW_TRIANGLES
                 || i * PREVIEW_TRIANGLES / total != (i + 1) * PREVIEW_TRIANGLES / total
             {
-                triangles.push([vertices[a], vertices[b], vertices[c]]);
+                triangles.push(std::array::from_fn(|j| self.vertices[triangle[j] as usize]));
             }
         }
-        Ok(Self { triangles, total })
+        Mesh { triangles, total }
     }
 
+    pub(super) fn normalizer(&self) -> Result<(Vec3, f32)> {
+        if self.vertices.len() > 24_576 || self.indices.len() > 147_456 {
+            return Err(format!(
+                "Personnage trop dense pour l’animation en jeu : {} sommets / {} indices",
+                self.vertices.len(),
+                self.indices.len()
+            )
+            .into());
+        }
+        let mut lo = Vec3::ONE * f32::INFINITY;
+        let mut hi = Vec3::ONE * f32::NEG_INFINITY;
+        for v in &self.vertices {
+            let p = v.position;
+            lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let height = hi.y - lo.y;
+        if !(0.15..=5.).contains(&height) || (hi - lo).length() > 10. {
+            return Err("Dimensions du personnage hors limites".into());
+        }
+        Ok(((hi + lo) * 0.5, 1. / height))
+    }
+
+    pub(super) fn runtime_mesh(
+        &self,
+        palette: &[Mat4],
+        center: Vec3,
+        scale: f32,
+    ) -> Result<std::sync::Arc<extrem_engine::MeshData>> {
+        let vertices = self
+            .vertices
+            .iter()
+            .map(|vertex| {
+                let p = (vertex.posed(palette)? - center) * scale;
+                Ok(extrem_engine::MeshVertex {
+                    position: [p.x, p.y, p.z],
+                    color: [0.83, 0.83, 0.83],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(extrem_engine::MeshData::new(
+            vertices,
+            self.indices.clone(),
+        )?)
+    }
+}
+
+impl Vertex {
+    fn posed(&self, palette: &[Mat4]) -> Result<Vec3> {
+        let mut p = Vec3::ZERO;
+        for (idx, w) in self.joints.iter().zip(self.weights) {
+            let matrix = palette.get(usize::from(*idx)).ok_or(INVALID)?;
+            p += matrix.transform_point3(self.position) * w;
+        }
+        if [p.x, p.y, p.z]
+            .iter()
+            .any(|c| !c.is_finite() || c.abs() > 10_000.)
+        {
+            return Err(INVALID.into());
+        }
+        Ok(p)
+    }
+}
+
+impl Mesh {
     pub(super) fn posed(&self, palette: &[Mat4]) -> Result<Vec<[Vec3; 3]>> {
         let mut triangles = Vec::with_capacity(self.triangles.len());
         for tri in &self.triangles {
             let mut points = [Vec3::ZERO; 3];
             for (p, vertex) in points.iter_mut().zip(tri) {
-                for (idx, w) in vertex.joints.iter().zip(vertex.weights) {
-                    let matrix = palette.get(usize::from(*idx)).ok_or(INVALID)?;
-                    *p += matrix.transform_point3(vertex.position) * w;
-                }
-                if [p.x, p.y, p.z]
-                    .iter()
-                    .any(|c| !c.is_finite() || c.abs() > 10_000.)
-                {
-                    return Err(INVALID.into());
-                }
+                *p = vertex.posed(palette)?;
             }
             triangles.push(points);
         }

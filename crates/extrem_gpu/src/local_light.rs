@@ -96,7 +96,7 @@ pub struct LocalLight {
     pub range: f32,
     pub color: LightColor,
     pub power: LightPower,
-    /// Reserved tile of a local shadow atlas. Not sampled yet.
+    /// Use the only active shadow view, slot 0, on a spotlight.
     pub shadow: Option<u16>,
 }
 
@@ -141,8 +141,10 @@ impl LocalLight {
         match self.kind {
             LocalLightKind::Point => {}
             LocalLightKind::Spot { axis, inner, outer } => {
+                let norm = length(axis);
                 if !finite3(axis)
-                    || length(axis) < 1e-6
+                    || !norm.is_finite()
+                    || norm < 1e-6
                     || !(inner >= 0.0 && inner < outer && outer <= PI / 2.0)
                 {
                     return Err(MeshError::InvalidLight);
@@ -171,6 +173,13 @@ impl LocalLight {
                     return Err(MeshError::InvalidLight);
                 }
             }
+        }
+        if self.shadow.is_some()
+            && (self.shadow != Some(0)
+                || self.range < 0.05
+                || !matches!(self.kind, LocalLightKind::Spot { outer, .. } if (0.01..=1.45).contains(&outer)))
+        {
+            return Err(MeshError::InvalidLight);
         }
         Ok(())
     }
@@ -267,6 +276,9 @@ impl LocalLights {
         let [near, far] = self.depth;
         let valid_depth = near > 0.0 && near.is_finite() && far > near * 1.01 && far.is_finite();
         if !(crate::sky::EV100_RANGE.contains(&self.ev100) && valid_depth) {
+            return Err(MeshError::InvalidLight);
+        }
+        if self.lights.iter().filter(|l| l.shadow.is_some()).count() > 1 {
             return Err(MeshError::InvalidLight);
         }
         self.lights.iter().try_for_each(LocalLight::validate)

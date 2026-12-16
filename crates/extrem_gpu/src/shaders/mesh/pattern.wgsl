@@ -194,7 +194,8 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let wave=sin(uv.x*10.0+sin(uv.y*8.0))+cos(uv.y*12.0+cos(uv.x*6.0));
         return FinishSample(vec3f(0.78+0.14*wave+0.3*smoothstep(1.6,2.0,wave)),vec2f(0),0.0);
     }
-    return FinishSample(textureSampleLevel(albedo_map,albedo_sampler,uv,0.0).rgb,vec2f(0),0.0);
+    let art=atlas_uv(uv,mode,surface_atlas.legacy.xy,textureDimensions(albedo_map));
+    return FinishSample(textureSampleLevel(albedo_map,albedo_sampler,art,0.0).rgb,vec2f(0),0.0);
 }
 
 fn safe_unit(v:vec3f)->vec3f{

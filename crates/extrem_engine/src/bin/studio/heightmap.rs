@@ -135,6 +135,6 @@ pub(super) fn import(studio: &mut Studio, world: &mut World) -> Result<bool> {
             .get_mut::<Transform>(id)
             .expect("validated tile transform") = pose;
     }
-    studio.editor.clear_history();
+    studio.clear_history(world);
     Ok(true)
 }

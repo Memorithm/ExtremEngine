@@ -413,11 +413,14 @@ pub(crate) struct CascadeMaps {
     /// Extent and row pitch, in values, of `contact`; zero when unallocated.
     pub contact_layout: (u32, u32, u32),
     pub last: Option<CascadeFrame>,
+    spot_view: Option<wgpu::TextureView>,
+    pub spot_uniform: wgpu::Buffer,
+    spot_caster: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
 }
 
 fn depth_array(device: &wgpu::Device, side: u32, layers: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Sun shadow cascades"),
+        label: Some("Sun and spot shadow layers"),
         size: wgpu::Extent3d {
             width: side,
             height: side,
@@ -492,7 +495,94 @@ impl CascadeMaps {
             contact: contact_buffer(device, 16),
             contact_layout: (0, 0, 0),
             last: None,
+            spot_view: None,
+            spot_uniform: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Spot shadow projection"),
+                size: 80,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            spot_caster: None,
         }
+    }
+
+    /// Allocate the one bounded spotlight layer only when requested.
+    pub fn configure_spot(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &wgpu::Buffer,
+        enabled: bool,
+    ) -> bool {
+        if enabled == self.spot_caster.is_some() {
+            return false;
+        }
+        self.spot_caster = enabled.then(|| {
+            let pipeline = caster_pipeline(device);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Spot shadow caster"),
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: frame.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: self.spot_uniform.as_entire_binding(),
+                    },
+                ],
+            });
+            (pipeline, bind)
+        });
+        self.allocate_layers(device, self.settings);
+        true
+    }
+
+    pub fn spot_layer(&self) -> u32 {
+        self.settings.map_or(0, |s| s.count)
+    }
+
+    fn allocate_layers(&mut self, device: &wgpu::Device, settings: Option<ShadowCascades>) {
+        // The directions share one sampled texture binding. Distinct render
+        // attachment views prevent their draws from overwriting one another.
+        let spot = self.spot_caster.is_some();
+        let cascades = settings.map_or(0, |s| s.count);
+        let side = settings.map_or(if spot { 1024 } else { 1 }, |s| s.resolution);
+        let texture = depth_array(device, side, (cascades + u32::from(spot)).max(2));
+        let (array, mut layers) = views(&texture, cascades + u32::from(spot));
+        self.array = array;
+        self.spot_view = if spot { layers.pop() } else { None };
+        self.layers = layers;
+    }
+
+    pub fn encode_spot(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        instances: &wgpu::Buffer,
+        draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) {
+        let (Some((pipeline, bind)), Some(view)) = (&self.spot_caster, &self.spot_view) else {
+            return;
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Spot shadow depth"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.set_vertex_buffer(1, instances.slice(..));
+        draw(&mut pass);
     }
 
     /// Allocates (or releases) the cascade layers and the caster pipeline.
@@ -504,20 +594,7 @@ impl CascadeMaps {
     ) {
         let layout = |s: &ShadowCascades| (s.count, s.resolution);
         if settings.as_ref().map(layout) != self.settings.as_ref().map(layout) {
-            match &settings {
-                Some(s) => {
-                    let layers = s.count.max(2);
-                    let texture = depth_array(device, s.resolution, layers);
-                    let (array, views) = views(&texture, s.count);
-                    self.array = array;
-                    self.layers = views;
-                }
-                None => {
-                    let texture = depth_array(device, 1, 2);
-                    self.array = views(&texture, 2).0;
-                    self.layers.clear();
-                }
-            }
+            self.allocate_layers(device, settings);
         }
         if settings.is_some() && self.pipeline.is_none() {
             let pipeline = caster_pipeline(device);

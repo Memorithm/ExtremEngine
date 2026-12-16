@@ -7,7 +7,6 @@ mod radiosity;
 pub(crate) mod scans;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
 pub enum SurfacePattern {
     Plain,
     Wood,
@@ -18,6 +17,48 @@ pub enum SurfacePattern {
     Pool,
     Sky,
     Foliage,
+    Procedural(u8),
+}
+
+pub const PROCEDURAL_SLOTS: usize = 8;
+pub const PROCEDURAL_EDGE: u32 = 128;
+
+#[derive(Clone)]
+pub struct ProceduralMaps {
+    pub albedo: Arc<TextureData>,
+    /// Linear tangent normal XY, roughness and metallic.
+    pub detail: Arc<TextureData>,
+}
+
+impl SurfacePattern {
+    fn code(self) -> f32 {
+        match self {
+            Self::Plain => 0.,
+            Self::Wood => 1.,
+            Self::Tile => 2.,
+            Self::Stone => 3.,
+            Self::Water => 4.,
+            Self::Image => 5.,
+            Self::Pool => 6.,
+            Self::Sky => 7.,
+            Self::Foliage => 8.,
+            Self::Procedural(index) => 9. + f32::from(index),
+        }
+    }
+}
+
+impl ProceduralMaps {
+    fn validate(&self) -> Result<(), MeshError> {
+        if self.albedo.color_space() != TextureColorSpace::Srgb
+            || self.detail.color_space() != TextureColorSpace::Linear
+            || [&self.albedo, &self.detail]
+                .iter()
+                .any(|map| map.width() != PROCEDURAL_EDGE || map.height() != PROCEDURAL_EDGE)
+        {
+            return Err(MeshError::InvalidColor);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -33,6 +74,7 @@ impl PbrMaterial {
         if !(0.08..=1.0).contains(&self.roughness)
             || !(0.0..=1.0).contains(&self.metallic)
             || !(0.1..=12.0).contains(&self.repeat)
+            || matches!(self.pattern, SurfacePattern::Procedural(slot) if usize::from(slot) >= PROCEDURAL_SLOTS)
         {
             return Err(MeshError::InvalidColor);
         }
@@ -43,9 +85,187 @@ impl PbrMaterial {
             self.repeat,
             self.roughness,
             self.metallic,
-            self.pattern as u8 as f32,
+            self.pattern.code(),
         ]
     }
+}
+
+const TILE: u32 = PROCEDURAL_EDGE + 2;
+
+#[derive(Clone, Copy)]
+struct Atlas<'a> {
+    legacy: Option<&'a TextureData>,
+    lanes: &'a [Option<ProceduralMaps>; PROCEDURAL_SLOTS],
+}
+
+impl Atlas<'_> {
+    fn legacy_size(self) -> [u32; 2] {
+        self.legacy
+            .map_or([1; 2], |map| [map.width(), map.height()])
+    }
+
+    fn extent(self) -> Result<[u32; 2], MeshError> {
+        let [w, h] = self.legacy_size();
+        if self.lanes.iter().all(Option::is_none) {
+            return Ok([w, h]);
+        }
+        let width = w.checked_add(2).ok_or(MeshError::InvalidColor)?;
+        let height = h.checked_add(2 + TILE).ok_or(MeshError::InvalidColor)?;
+        Ok([width.max(TILE * PROCEDURAL_SLOTS as u32), height])
+    }
+
+    fn create(self, device: &wgpu::Device, queue: &wgpu::Queue, detail: bool) -> wgpu::TextureView {
+        let [width, height] = self.extent().expect("checked texture dimensions");
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Surface material atlas"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if detail
+                || self
+                    .legacy
+                    .is_some_and(|map| map.color_space() == TextureColorSpace::Linear)
+            {
+                wgpu::TextureFormat::Rgba8Unorm
+            } else {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            },
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let write = |x, y, width, height, bytes: &[u8]| {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * width),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+        let [w, h] = self.legacy_size();
+        let fallback = if detail { [128, 128, 255, 0] } else { [255; 4] };
+        let legacy = self.legacy.map_or(fallback.as_slice(), TextureData::rgba8);
+        if self.lanes.iter().all(Option::is_none) {
+            write(0, 0, w, h, legacy);
+        } else {
+            // A wrapped one-texel border preserves the old linear Repeat sampler
+            // and keeps filtering out of adjacent materials at every seam.
+            write(0, 0, w + 2, h + 2, &wrapped_border(legacy, w, h));
+            for (index, slot) in self.lanes.iter().enumerate() {
+                let neutral;
+                let rgba = match slot {
+                    Some(slot) if detail => slot.detail.rgba8(),
+                    Some(slot) => slot.albedo.rgba8(),
+                    None => {
+                        neutral = fallback.repeat((PROCEDURAL_EDGE * PROCEDURAL_EDGE) as usize);
+                        &neutral
+                    }
+                };
+                write(
+                    index as u32 * TILE,
+                    h + 2,
+                    TILE,
+                    TILE,
+                    &wrapped_border(rgba, PROCEDURAL_EDGE, PROCEDURAL_EDGE),
+                );
+            }
+        }
+        texture.create_view(&Default::default())
+    }
+}
+
+fn wrapped_border(bytes: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let mut tile = Vec::with_capacity(((w + 2) * (h + 2) * 4) as usize);
+    for row in 0..h + 2 {
+        let y = (row + h - 1) % h;
+        let source = &bytes[(4 * y * w) as usize..(4 * (y + 1) * w) as usize];
+        tile.extend_from_slice(&source[source.len() - 4..]);
+        tile.extend_from_slice(source);
+        tile.extend_from_slice(&source[..4]);
+    }
+    tile
+}
+
+fn atlas_bindings(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: Option<&TextureData>,
+    detail: Option<&TextureData>,
+    lanes: &[Option<ProceduralMaps>; PROCEDURAL_SLOTS],
+) -> (wgpu::TextureView, wgpu::TextureView, wgpu::Buffer) {
+    use wgpu::util::DeviceExt;
+    let albedo = Atlas {
+        legacy: source,
+        lanes,
+    };
+    let relief = Atlas {
+        legacy: detail,
+        lanes,
+    };
+    let [aw, ah] = albedo.legacy_size();
+    let [rw, rh] = relief.legacy_size();
+    let bytes: Vec<u8> = [
+        aw,
+        ah,
+        rw,
+        rh,
+        u32::from(lanes.iter().any(Option::is_some)),
+        0,
+        0,
+        0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let layout = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Surface atlas dimensions"),
+        contents: &bytes,
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    (
+        albedo.create(device, queue, false),
+        relief.create(device, queue, true),
+        layout,
+    )
+}
+
+pub(crate) fn validate_atlas(
+    device: &wgpu::Device,
+    source: Option<&TextureData>,
+    detail: Option<&TextureData>,
+    lanes: &[Option<ProceduralMaps>; PROCEDURAL_SLOTS],
+) -> Result<(), MeshError> {
+    if source.is_some_and(|map| map.color_space() == TextureColorSpace::Linear)
+        && lanes.iter().any(Option::is_some)
+    {
+        return Err(MeshError::InvalidColor);
+    }
+    for map in lanes.iter().flatten() {
+        map.validate()?;
+    }
+    let limit = device.limits().max_texture_dimension_2d;
+    for legacy in [source, detail] {
+        let [w, h] = (Atlas { legacy, lanes }).extent()?;
+        crate::mesh_data::validate_extent(w, h, limit)?;
+    }
+    Ok(())
 }
 
 fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -131,6 +351,7 @@ pub(crate) struct Maps {
     pub detail: Option<Arc<TextureData>>,
     pub water: wgpu::Texture,
     pub source: Option<Arc<TextureData>>,
+    pub procedural: [Option<ProceduralMaps>; PROCEDURAL_SLOTS],
     pub shadows: bool,
 }
 impl Maps {
@@ -142,6 +363,32 @@ impl Maps {
         cascades: &crate::cascades::CascadeMaps,
     ) {
         self.group = self.parts.bind(device, pipeline, cascades);
+    }
+
+    pub fn set_procedural(
+        &mut self,
+        context: &crate::GpuContext,
+        maps: &[Option<ProceduralMaps>; PROCEDURAL_SLOTS],
+        pipeline: &wgpu::RenderPipeline,
+        cascades: &crate::cascades::CascadeMaps,
+    ) -> Result<(), MeshError> {
+        let device = context.device();
+        validate_atlas(device, self.source.as_deref(), self.detail.as_deref(), maps)?;
+        let scope = crate::mesh_safety::GpuScopes::new(device);
+        let mut parts = self.parts.clone();
+        (parts.albedo, parts.relief, parts.atlas_layout) = atlas_bindings(
+            device,
+            context.queue(),
+            self.source.as_deref(),
+            self.detail.as_deref(),
+            maps,
+        );
+        let group = parts.bind(device, pipeline, cascades);
+        scope.check()?;
+        self.parts = parts;
+        self.group = group;
+        self.procedural = maps.clone();
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -157,6 +404,7 @@ impl Maps {
         source: Option<Arc<TextureData>>,
         detail: Option<Arc<TextureData>>,
         shadows: bool,
+        procedural: [Option<ProceduralMaps>; PROCEDURAL_SLOTS],
         cascades: &crate::cascades::CascadeMaps,
     ) -> Self {
         let side = if shadows { 1536 } else { 1 };
@@ -194,71 +442,13 @@ impl Maps {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let (width, height, rgba, space) = source
-            .as_ref()
-            .map_or((1, 1, &[255u8; 4][..], TextureColorSpace::Linear), |t| {
-                (t.width(), t.height(), t.rgba8(), t.color_space())
-            });
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let image = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Surface albedo"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: match space {
-                TextureColorSpace::Linear => wgpu::TextureFormat::Rgba8Unorm,
-                TextureColorSpace::Srgb => wgpu::TextureFormat::Rgba8UnormSrgb,
-            },
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            image.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * width),
-                rows_per_image: Some(height),
-            },
-            size,
+        let (view, relief_view, atlas_layout) = atlas_bindings(
+            device,
+            queue,
+            source.as_deref(),
+            detail.as_deref(),
+            &procedural,
         );
-        let (w, h, bytes) = detail
-            .as_ref()
-            .map_or((1, 1, &[128u8, 128, 255, 255][..]), |t| {
-                (t.width(), t.height(), t.rgba8())
-            });
-        let extent = wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        };
-        let relief = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Linear normal XY and roughness"),
-            size: extent,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            relief.as_image_copy(),
-            bytes,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * w),
-                rows_per_image: Some(h),
-            },
-            extent,
-        );
-        let relief_view = relief.create_view(&Default::default());
-        let view = image.create_view(&Default::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
@@ -284,6 +474,7 @@ impl Maps {
         let water_view = water.create_view(&Default::default());
         let transport = radiosity::Transport::new(device, inputs.0, &depth, &flux, side);
         let parts = Parts {
+            atlas_layout,
             measured: inputs.1.clone(),
             transport: transport.view.clone(),
             flux: flux.clone(),
@@ -307,13 +498,16 @@ impl Maps {
             group,
             water,
             source,
+            procedural,
             shadows,
         }
     }
 }
 
 /// Resources of the shared material bind group, kept to rebuild it.
+#[derive(Clone)]
 struct Parts {
+    atlas_layout: wgpu::Buffer,
     measured: wgpu::TextureView,
     transport: wgpu::TextureView,
     flux: wgpu::TextureView,
@@ -357,7 +551,37 @@ impl Parts {
                 entry(13, TextureView(&cascades.array)),
                 entry(14, Sampler(&cascades.compare)),
                 entry(15, cascades.contact.as_entire_binding()),
+                entry(16, cascades.spot_uniform.as_entire_binding()),
+                entry(17, self.atlas_layout.as_entire_binding()),
             ],
         })
+    }
+}
+
+#[cfg(test)]
+mod atlas_tests {
+    use super::*;
+
+    #[test]
+    fn procedural_atlas_gutters_repeat_both_axes_without_adjacent_materials() {
+        let rgba = [[11; 4], [22; 4], [33; 4], [44; 4]];
+        let bordered = wrapped_border(rgba.as_flattened(), 2, 2);
+        let check: Vec<_> = bordered.chunks_exact(4).map(|p| p[0]).collect();
+        assert_eq!(
+            check,
+            [
+                44, 33, 44, 33, 22, 11, 22, 11, 44, 33, 44, 33, 22, 11, 22, 11
+            ]
+        );
+        let neutral = std::array::from_fn(|_| None);
+        assert_eq!(
+            Atlas {
+                legacy: None,
+                lanes: &neutral
+            }
+            .extent()
+            .unwrap(),
+            [1, 1]
+        );
     }
 }

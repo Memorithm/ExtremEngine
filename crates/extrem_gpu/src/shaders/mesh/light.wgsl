@@ -245,3 +245,22 @@ fn cascade_visibility(point:vec3f,nl:f32)->f32{
     }
     return lit*contact;
 }
+
+struct SurfaceAtlas {
+    legacy: vec4u,
+    options: vec4u,
+};
+@group(1) @binding(17) var<uniform> surface_atlas: SurfaceAtlas;
+
+// Material tiles have a wrapped one-pixel border. Keep the hardware's
+// original linear filtering without crossing neighboring atlas tiles.
+fn atlas_uv(uv: vec2f, mode: f32, legacy: vec2u, dims: vec2u) -> vec2f {
+    if surface_atlas.options.x==0u {
+        return uv;
+    }
+    if mode>=9.0 && mode<=16.0 {
+        let origin=vec2f((mode-9.0)*130.0, f32(legacy.y)+2.0);
+        return (origin+vec2f(1.0)+fract(uv)*128.0)/vec2f(dims);
+    }
+    return (vec2f(1.0)+fract(uv)*vec2f(legacy))/vec2f(dims);
+}

@@ -30,7 +30,9 @@ pub use local_light::{
     MAX_LIGHTS_PER_CLUSTER, MAX_LOCAL_LIGHTS,
 };
 mod light_clusters;
-pub use surface_light::{PbrMaterial, SurfacePattern};
+pub use surface_light::{
+    PROCEDURAL_EDGE, PROCEDURAL_SLOTS, PbrMaterial, ProceduralMaps, SurfacePattern,
+};
 mod cascades;
 pub use cascades::{CascadeFrame, ContactShadows, MAX_SHADOW_CASCADES, ShadowCascades};
 mod shadow_atlas;

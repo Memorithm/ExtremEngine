@@ -55,6 +55,19 @@ pub(crate) const GEOMETRY: &str = concat!(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn native_forward_and_caster_shader_validates() {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(super::FORWARD)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::FORWARD)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::FORWARD)));
+    }
+
+    #[test]
     fn geometry_module_extends_the_forward_source_verbatim() {
         assert!(super::GEOMETRY.starts_with(super::FORWARD));
         for entry in ["fn vs_main(", "fn fs_main(", "fn vs_sun(", "fn fs_sun("] {

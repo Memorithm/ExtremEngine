@@ -11,6 +11,8 @@ use crate::{RenderGraph, RenderGraphError, RenderPassId};
 pub enum FramePass {
     /// Local lights binned into the main camera's view clusters.
     LightClusters,
+    /// Depth seen from one opt-in spotlight.
+    SpotShadow,
     /// Depth and reflected flux seen from the directional light.
     SunShadow,
     /// One diffuse bounce gathered from the sun flux.
@@ -31,8 +33,9 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 9] = [
+    pub const ALL: [FramePass; 10] = [
         FramePass::LightClusters,
+        FramePass::SpotShadow,
         FramePass::SunShadow,
         FramePass::LightTransport,
         FramePass::PoolReflection,
@@ -48,6 +51,7 @@ impl FramePass {
         match self {
             FramePass::LightClusters => "light clusters",
             FramePass::SunShadow => "sun shadow",
+            FramePass::SpotShadow => "spot shadow",
             FramePass::LightTransport => "light transport",
             FramePass::PoolReflection => "pool reflection",
             FramePass::SubmergedSurfaces => "submerged surfaces",
@@ -62,13 +66,21 @@ impl FramePass {
     pub fn reads(self) -> &'static [FrameResource] {
         use FrameResource as R;
         match self {
-            FramePass::LightClusters | FramePass::SunShadow | FramePass::GeometryPrepass => &[],
+            FramePass::LightClusters
+            | FramePass::SpotShadow
+            | FramePass::SunShadow
+            | FramePass::GeometryPrepass => &[],
             FramePass::LightTransport => &[R::SunDepth, R::SunFlux],
-            FramePass::PoolReflection | FramePass::SubmergedSurfaces => {
-                &[R::LightClusters, R::SunDepth, R::SunFlux, R::Bounce]
-            }
+            FramePass::PoolReflection | FramePass::SubmergedSurfaces => &[
+                R::LightClusters,
+                R::SpotDepth,
+                R::SunDepth,
+                R::SunFlux,
+                R::Bounce,
+            ],
             FramePass::Opaque => &[
                 R::LightClusters,
+                R::SpotDepth,
                 R::SunDepth,
                 R::SunFlux,
                 R::Bounce,
@@ -85,6 +97,7 @@ impl FramePass {
         use FrameResource as R;
         match self {
             FramePass::LightClusters => &[R::LightClusters],
+            FramePass::SpotShadow => &[R::SpotDepth],
             FramePass::SunShadow => &[R::SunDepth, R::SunFlux],
             FramePass::LightTransport => &[R::Bounce],
             FramePass::PoolReflection => &[R::Reflection],
@@ -101,6 +114,7 @@ impl FramePass {
 pub enum FrameResource {
     /// Per-cluster local light lists of the main camera.
     LightClusters,
+    SpotDepth,
     SunDepth,
     SunFlux,
     Bounce,
@@ -121,6 +135,7 @@ pub struct FramePassRequest {
     /// Bins local lights into view clusters before any shaded pass.
     pub light_clusters: bool,
     pub sun_shadow: bool,
+    pub spot_shadow: bool,
     /// Ignored without `sun_shadow`, which produces its input.
     pub light_transport: bool,
     pub pool_reflection: bool,
@@ -166,6 +181,7 @@ impl FramePassPlan {
         let enabled = |pass: FramePass| match pass {
             FramePass::LightClusters => request.light_clusters,
             FramePass::SunShadow => request.sun_shadow,
+            FramePass::SpotShadow => request.spot_shadow,
             FramePass::LightTransport => request.sun_shadow && request.light_transport,
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
@@ -249,6 +265,7 @@ mod tests {
         let all = FramePassRequest {
             light_clusters: true,
             sun_shadow: true,
+            spot_shadow: true,
             light_transport: true,
             pool_reflection: true,
             submerged_surfaces: true,
@@ -287,6 +304,7 @@ mod tests {
         let all = FramePassRequest {
             light_clusters: true,
             sun_shadow: true,
+            spot_shadow: true,
             light_transport: true,
             pool_reflection: true,
             submerged_surfaces: true,

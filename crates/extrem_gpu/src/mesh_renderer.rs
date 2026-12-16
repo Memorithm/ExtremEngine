@@ -378,6 +378,7 @@ impl MeshRenderer {
             None,
             None,
             false,
+            std::array::from_fn(|_| None),
             &cascades,
         );
         let optics = pool::Optics::new(device, &pipeline, scene_format, &clusters);
@@ -672,6 +673,12 @@ impl MeshRenderer {
             )?;
         }
         let scope = GpuScopes::new(device);
+        crate::surface_light::validate_atlas(
+            device,
+            source.as_deref(),
+            detail.as_deref(),
+            &self.maps.procedural,
+        )?;
         let maps = crate::surface_light::Maps::create(
             device,
             self.context.queue(),
@@ -680,10 +687,35 @@ impl MeshRenderer {
             source,
             detail,
             shadows,
+            self.maps.procedural.clone(),
             &self.cascades,
         );
         scope.check()?;
         self.maps = maps;
+        Ok(())
+    }
+
+    /// Update the reusable material texture arrays only when their inputs change.
+    pub fn set_procedural_materials(
+        &mut self,
+        maps: &[Option<crate::ProceduralMaps>; crate::PROCEDURAL_SLOTS],
+    ) -> Result<(), MeshError> {
+        let same = self
+            .maps
+            .procedural
+            .iter()
+            .zip(maps)
+            .all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(&a.albedo, &b.albedo) && Arc::ptr_eq(&a.detail, &b.detail)
+                }
+                (None, None) => true,
+                _ => false,
+            });
+        if !same {
+            self.maps
+                .set_procedural(&self.context, maps, &self.pipeline, &self.cascades)?;
+        }
         Ok(())
     }
 
@@ -1115,7 +1147,29 @@ impl MeshRenderer {
         let reflected = level
             .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
             .map(|h| reflection::reflect(camera, h));
-        if shadows || reflected.is_some() || bed.is_some() {
+        let spot_matrix = self
+            .local
+            .as_ref()
+            .and_then(|lights| lights.lights.iter().find(|l| l.shadow == Some(0)))
+            .map(|light| {
+                let crate::LocalLightKind::Spot { axis, outer, .. } = light.kind else {
+                    return Err(MeshError::InvalidLight);
+                };
+                let len = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let request = crate::LocalShadowRequest {
+                    id: 0,
+                    kind: crate::LocalShadowKind::Spot {
+                        direction: axis.map(|x| x / len),
+                        outer,
+                    },
+                    position: light.position,
+                    range: light.range,
+                    importance: 1.0,
+                };
+                Ok(crate::shadow_atlas::matrices(&request)?[0])
+            })
+            .transpose()?;
+        if shadows || spot_matrix.is_some() || reflected.is_some() || bed.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
@@ -1128,7 +1182,7 @@ impl MeshRenderer {
                     }
                 }
             }
-            if shadows {
+            if shadows || spot_matrix.is_some() {
                 kept_indices
                     .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
             }
@@ -1391,6 +1445,24 @@ impl MeshRenderer {
         let contact = cascade_frame.is_some()
             && self.geometry.is_some()
             && self.cascades.settings.is_some_and(|s| s.contact.is_some());
+        if self.cascades.configure_spot(
+            self.context.device(),
+            &self.frame_uniforms,
+            spot_matrix.is_some(),
+        ) {
+            self.maps
+                .rebind(self.context.device(), &self.pipeline, &self.cascades);
+        }
+        if let Some(matrix) = spot_matrix {
+            let mut bytes = [0u8; 80];
+            for (dst, v) in bytes[..64].chunks_exact_mut(4).zip(matrix) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            bytes[64..68].copy_from_slice(&self.cascades.spot_layer().to_le_bytes());
+            self.context
+                .queue()
+                .write_buffer(&self.cascades.spot_uniform, 0, &bytes);
+        }
         if self.cascades.ensure_contact(
             self.context.device(),
             contact.then_some((self.width, self.height)),
@@ -1441,6 +1513,7 @@ impl MeshRenderer {
         let request = FramePassRequest {
             light_clusters: self.clusters.needs_binning(),
             sun_shadow: shadows,
+            spot_shadow: spot_matrix.is_some(),
             light_transport: self.bounce,
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
@@ -1457,6 +1530,24 @@ impl MeshRenderer {
         for &pass in plan.passes() {
             match pass {
                 FramePass::LightClusters => self.clusters.encode(&mut encoder),
+                FramePass::SpotShadow => {
+                    self.cascades
+                        .encode_spot(&mut encoder, &self.instances, |pass| {
+                            visit_consecutive_batches(&slots, |slot, instances| {
+                                let mesh = &self.cached[slot];
+                                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                                pass.set_index_buffer(
+                                    mesh.index.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                pass.draw_indexed(
+                                    0..mesh.source.indices().len() as u32,
+                                    0,
+                                    instances,
+                                );
+                            });
+                        });
+                }
                 FramePass::SunShadow => {
                     self.encode_sun(&mut encoder, &slots);
                     if let Some(frame) = &cascade_frame {
