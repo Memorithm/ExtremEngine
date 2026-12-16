@@ -1305,13 +1305,13 @@ impl MeshRenderer {
                 .collect();
             geometry.upload(self.context.queue(), &camera, &previous);
         }
-        if let Some(imported) = &self.imported {
-            let history = self
-                .geometry
-                .as_ref()
-                .and_then(|g| g.history)
-                .unwrap_or(camera);
-            imported.prepare(self.context.queue(), &history);
+        let history = self
+            .geometry
+            .as_ref()
+            .and_then(|g| g.history)
+            .unwrap_or(camera);
+        if let Some(imported) = &mut self.imported {
+            imported.prepare(self.context.queue(), &history, camera_position);
         }
         let mut encoder =
             self.context
@@ -1399,12 +1399,13 @@ impl MeshRenderer {
                     }
                 }
                 FramePass::Opaque => {
+                    let color = scene_view
+                        .as_ref()
+                        .or(self.objective.as_ref().map(|o| &o.eye))
+                        .unwrap_or(&view);
                     let view = SceneView {
                         label: "ExtremEngine lit opaque meshes",
-                        color: scene_view
-                            .as_ref()
-                            .or(self.objective.as_ref().map(|o| &o.eye))
-                            .unwrap_or(&view),
+                        color,
                         depth: &depth_view,
                         uniforms: &self.frame_bind,
                         groups: [
@@ -1415,6 +1416,22 @@ impl MeshRenderer {
                         camera: SceneCamera::Main,
                     };
                     encoded_draw_calls = self.encode_scene(&mut encoder, view, layers);
+                    // Every intermediate and offscreen target is sampleable; a presented frame
+                    // only where the surface allows it.
+                    let sampleable = surface_texture.is_none()
+                        || scene_view.is_some()
+                        || self.objective.is_some()
+                        || self.surface.as_ref().is_some_and(|s| s.is_sampleable());
+                    if let Some(imported) = self.imported.as_mut().filter(|i| i.has_transparent()) {
+                        encoded_draw_calls += imported.encode_transparent(
+                            &self.context,
+                            &mut encoder,
+                            color,
+                            &depth_view,
+                            sampleable.then_some(color),
+                            (self.width, self.height),
+                        );
+                    }
                 }
                 FramePass::Lens => {
                     if let Some(develop) = &mut self.develop {
@@ -1803,10 +1820,9 @@ fn target(
     if readable {
         usage |= wgpu::TextureUsages::COPY_SRC;
     }
-    // Intermediate colour is sampled by the lens. Depth may also be copied out.
-    if !readable || format == DEPTH_FORMAT {
-        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-    }
+    // Intermediate colour is sampled by the lens, readable colour by the transparent pass
+    // capture, and depth may be copied out.
+    usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ExtremEngine bounded mesh target"),
         size: wgpu::Extent3d {
