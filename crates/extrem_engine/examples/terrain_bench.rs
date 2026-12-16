@@ -144,6 +144,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
     });
 
+    edited
+        .apply_brush([500.0, 500.0], &brush, BrushOp::Raise)
+        .expect("brush");
+    let stats = renderer.sync(&mut ecs, &edited, camera)?;
+    println!(
+        "# after_dab_rebuilt={} of {} patches",
+        stats.rebuilt, stats.patches
+    );
+
     let region = terrain.region(RegionCoord::new(1, 1)).expect("region");
     let blob = region.to_bytes();
     println!("# region_blob_bytes={}", blob.len());
