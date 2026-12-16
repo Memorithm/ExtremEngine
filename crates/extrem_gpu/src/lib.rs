@@ -82,3 +82,8 @@ pub use pbr_gpu::{
 };
 mod imported;
 pub use imported::{ImportedDraw, MAX_IMPORTED_DRAWS};
+mod heightmap;
+pub use heightmap::{
+    HeightmapLayer, HeightmapPatch, HeightmapTile, MAX_HEIGHTMAP_PATCH_CELLS,
+    MAX_HEIGHTMAP_PATCHES, MAX_HEIGHTMAP_TEXTURE_SIDE, MAX_HEIGHTMAP_TILES,
+};

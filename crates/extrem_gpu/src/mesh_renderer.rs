@@ -109,6 +109,7 @@ pub struct MeshRenderer {
     particles: Option<crate::weather::Layer>,
     geometry: Option<crate::geometry::Geometry>,
     imported: Option<crate::imported::Imported>,
+    heightmap: Option<crate::heightmap::Heightmap>,
     plan: Option<FramePassPlan>,
     sky: crate::sky::gpu::SkyTables,
     physical: Option<crate::PhysicalSky>,
@@ -436,6 +437,7 @@ impl MeshRenderer {
             particles: None,
             geometry: None,
             imported: None,
+            heightmap: None,
             plan: None,
             sky,
             physical: None,
@@ -955,6 +957,38 @@ impl MeshRenderer {
         }
         if let Some(imported) = &mut self.imported {
             imported.set_draws(self.context.device(), self.context.queue(), draws)?;
+        }
+        Ok(())
+    }
+
+    /// Opt-in heightmap terrain drawn in every following frame, after the regular and
+    /// imported draws of the main opaque pass, and into the geometry prepass when it is
+    /// enabled. `None` or a layer without patches stops drawing it; GPU resources are created
+    /// on first use only, so renderers that never call this keep their exact frames. Tiles stay
+    /// resident while a later layer still references the same `Arc`.
+    pub fn set_heightmap(
+        &mut self,
+        layer: Option<&crate::HeightmapLayer>,
+    ) -> Result<(), MeshError> {
+        let empty = crate::HeightmapLayer::default();
+        let layer = match layer {
+            Some(layer) => layer,
+            None if self.heightmap.is_none() => return Ok(()),
+            None => &empty,
+        };
+        layer.validate()?;
+        if self.heightmap.is_none() {
+            if layer.patches.is_empty() {
+                return Ok(());
+            }
+            self.heightmap = Some(crate::heightmap::Heightmap::new(
+                self.context.device(),
+                &self.frame_uniforms,
+                self.scene_format,
+            )?);
+        }
+        if let Some(heightmap) = &mut self.heightmap {
+            heightmap.set_layer(self.context.device(), self.context.queue(), layer)?;
         }
         Ok(())
     }
@@ -1500,6 +1534,14 @@ impl MeshRenderer {
         if let Some(imported) = &mut self.imported {
             imported.prepare(self.context.queue(), &history, camera_position);
         }
+        if let Some(heightmap) = &self.heightmap {
+            let history = self
+                .geometry
+                .as_ref()
+                .and_then(|g| g.history)
+                .unwrap_or(camera);
+            heightmap.prepare(self.context.queue(), &history);
+        }
         let mut encoder =
             self.context
                 .device()
@@ -1621,6 +1663,9 @@ impl MeshRenderer {
                                 });
                                 if let Some(imported) = &self.imported {
                                     imported.draw_geometry(pass);
+                                }
+                                if let Some(heightmap) = &self.heightmap {
+                                    heightmap.draw_geometry(pass);
                                 }
                             },
                         );
@@ -1842,6 +1887,9 @@ impl MeshRenderer {
         let mut calls = calls;
         if let Some(imported) = self.imported.as_ref().filter(|i| main && !i.is_empty()) {
             calls += imported.draw_forward(&mut pass);
+        }
+        if let Some(heightmap) = self.heightmap.as_ref().filter(|h| main && !h.is_empty()) {
+            calls += heightmap.draw_forward(&mut pass);
         }
         if let Some(arcs) = self
             .arcs
