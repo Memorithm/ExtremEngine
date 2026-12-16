@@ -137,6 +137,49 @@ impl RgbaImage {
         Ok(out)
     }
 
+    /// Internal constructor for buffers whose size is known to be right.
+    pub(crate) fn from_parts(width: u32, height: u32, pixels: Vec<u8>) -> Self {
+        debug_assert_eq!(pixels.len(), width as usize * height as usize * 4);
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// Bilinear resampling to exactly `width` by `height` pixels.
+    pub fn resized(&self, width: u32, height: u32) -> Self {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height) == (self.width, self.height) {
+            return self.clone();
+        }
+        let mut pixels = Vec::with_capacity(width as usize * height as usize * 4);
+        let sx = self.width as f32 / width as f32;
+        let sy = self.height as f32 / height as f32;
+        for y in 0..height {
+            let fy = ((y as f32 + 0.5) * sy - 0.5).clamp(0.0, (self.height - 1) as f32);
+            let (y0, ty) = (fy.floor() as u32, fy.fract());
+            let y1 = (y0 + 1).min(self.height - 1);
+            for x in 0..width {
+                let fx = ((x as f32 + 0.5) * sx - 0.5).clamp(0.0, (self.width - 1) as f32);
+                let (x0, tx) = (fx.floor() as u32, fx.fract());
+                let x1 = (x0 + 1).min(self.width - 1);
+                let [a, b, c, d] =
+                    [(x0, y0), (x1, y0), (x0, y1), (x1, y1)].map(|(x, y)| self.pixel(x, y));
+                for ch in 0..4 {
+                    let top = f32::from(a[ch]) * (1.0 - tx) + f32::from(b[ch]) * tx;
+                    let bottom = f32::from(c[ch]) * (1.0 - tx) + f32::from(d[ch]) * tx;
+                    pixels.push((top * (1.0 - ty) + bottom * ty).round() as u8);
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     /// Area-averaged downscale so that neither side exceeds `max_side`.
     pub fn downscaled(&self, max_side: u32) -> Self {
         let max_side = max_side.max(1);
@@ -195,6 +238,18 @@ mod tests {
     #[test]
     fn garbage_is_rejected() {
         assert!(RgbaImage::decode_png(b"not a png").is_err());
+    }
+
+    #[test]
+    fn resize_keeps_flat_colours_and_size() {
+        let image = RgbaImage::filled(7, 3, [10, 200, 30, 255]).unwrap();
+        let big = image.resized(20, 9);
+        assert_eq!((big.width(), big.height()), (20, 9));
+        assert!(
+            big.pixels()
+                .chunks_exact(4)
+                .all(|p| p == [10, 200, 30, 255])
+        );
     }
 
     #[test]

@@ -59,6 +59,17 @@ impl SkinnedMesh {
         (min, max)
     }
 
+    /// Copy vertex `index` and return the copy's index.
+    pub(crate) fn duplicate_vertex(&mut self, index: u32) -> u32 {
+        let i = index as usize;
+        self.positions.push(self.positions[i]);
+        self.normals.push(self.normals[i]);
+        self.uvs.push(self.uvs[i]);
+        self.joints.push(self.joints[i]);
+        self.weights.push(self.weights[i]);
+        (self.positions.len() - 1) as u32
+    }
+
     pub(crate) fn push_vertex(&mut self, position: Vec3, influences: &[(JointId, f32)]) -> u32 {
         // Merge repeated joints, then keep the four strongest.
         let mut merged: Vec<(JointId, f32)> = Vec::with_capacity(influences.len());
@@ -283,6 +294,22 @@ fn emit_tube(mesh: &mut SkinnedMesh, n: usize, rings: &[Ring], reference: Vec3, 
     }
 }
 
+/// Centre depth and half-depth at height `y`: from the side view when one
+/// was measured and plausible, otherwise the front-view estimate.
+fn side_depth(m: &BodyMeasurements, y: f32, z: f32, half_depth: f32) -> (f32, f32) {
+    match m.depth.as_ref().and_then(|d| d.at(y)) {
+        Some((front, back)) => {
+            let measured = (front - back) * 0.5;
+            if measured > half_depth * 0.3 && measured < half_depth * 2.5 {
+                ((front + back) * 0.5, measured)
+            } else {
+                (z, half_depth)
+            }
+        }
+        None => (z, half_depth),
+    }
+}
+
 /// Joints named `prefix0`, `prefix1`... in order, as long as they exist.
 fn prefixed(rig: &CharacterRig, prefix: &str) -> Vec<String> {
     (0..)
@@ -369,10 +396,11 @@ pub fn build_body_mesh(
         .map(|i| {
             let y = lerp(y0, y1, i as f32 / 14.0);
             let half = profile(&width, y);
+            let (z, depth) = side_depth(m, y, -0.008 * h, half * profile(&depth_ratio, y));
             Ring {
-                center: Vec3::new(0.0, y, -0.008 * h),
+                center: Vec3::new(0.0, y, z),
                 radius_ref: half,
-                radius_cross: half * profile(&depth_ratio, y),
+                radius_cross: depth,
             }
         })
         .collect();
@@ -388,11 +416,18 @@ pub fn build_body_mesh(
         Vec3::new(0.0, m.shoulder_y - 0.01 * h, -0.008 * h),
         Vec3::new(0.0, m.neck_y + 0.025 * h, 0.0),
     ];
-    tb.tube(
-        &rings_along(&neck, &[(neck_r * 1.1, neck_r), (neck_r, neck_r)], 4),
-        Vec3::X,
-        neck_chain,
-    );
+    let neck_rings: Vec<Ring> = rings_along(&neck, &[(neck_r * 1.1, neck_r), (neck_r, neck_r)], 4)
+        .into_iter()
+        .map(|ring| {
+            let (z, depth) = side_depth(m, ring.center.y, ring.center.z, ring.radius_cross);
+            Ring {
+                center: Vec3::new(ring.center.x, ring.center.y, z),
+                radius_cross: depth,
+                ..ring
+            }
+        })
+        .collect();
+    tb.tube(&neck_rings, Vec3::X, neck_chain);
     let head_rx = m.head_half_width;
     let head_ry = (m.head_top_y - m.neck_y) * 0.55;
     let head_rz = m.head_half_width * 1.12;
@@ -401,10 +436,12 @@ pub fn build_body_mesh(
         .map(|i| {
             let phi = std::f32::consts::PI * (0.04 + 0.92 * i as f32 / 12.0);
             let s = phi.sin();
+            let center = head_c + Vec3::Y * (-head_ry * phi.cos());
+            let (z, depth) = side_depth(m, center.y, center.z, head_rz * s);
             Ring {
-                center: head_c + Vec3::Y * (-head_ry * phi.cos()),
+                center: Vec3::new(center.x, center.y, z),
                 radius_ref: head_rx * s,
-                radius_cross: head_rz * s,
+                radius_cross: depth,
             }
         })
         .collect();

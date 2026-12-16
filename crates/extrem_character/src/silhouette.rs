@@ -71,6 +71,8 @@ pub struct BodyMeasurements {
     pub left: LimbPoints,
     /// Joint targets of the character's right limbs, in the image plane.
     pub right: LimbPoints,
+    /// Front and back of the body by height, from a side view when given.
+    pub depth: Option<crate::views::DepthProfile>,
 }
 
 /// Arm and leg joint targets of one side, in world units.
@@ -589,5 +591,6 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
         calf_radius: calf.clamp(0.025, 0.06) * height,
         left: limb_points(0, 1.0),
         right: limb_points(1, -1.0),
+        depth: None,
     })
 }
