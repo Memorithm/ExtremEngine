@@ -859,7 +859,7 @@ impl Session {
             }
             self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
             self.jump |= input.keys.just_pressed(KeyCode::Space)
-                && !self.physical.as_ref().is_some_and(|p| p.driver.is_some());
+                && self.physical.as_ref().is_none_or(|p| p.driver.is_none());
             self.accumulator += dt.clamp(0., 0.1);
             let mut n = 0;
             while self.accumulator >= STEP && n < 12 {
