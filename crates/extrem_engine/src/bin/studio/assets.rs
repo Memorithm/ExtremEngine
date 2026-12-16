@@ -444,9 +444,7 @@ mod native_material_tests {
             ]
         });
         let mut bytes = serde_json::to_vec(&doc).unwrap();
-        while bytes.len() % 4 != 0 {
-            bytes.push(b' ');
-        }
+        bytes.resize(bytes.len().next_multiple_of(4), b' ');
         let mut glb = b"glTF".to_vec();
         for integer in [2, (28 + bytes.len() + 36) as u32, bytes.len() as u32] {
             glb.extend_from_slice(&integer.to_le_bytes());
