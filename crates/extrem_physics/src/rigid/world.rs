@@ -1,8 +1,10 @@
 //! Rigid-body world: storage, broad phase, contact solver, sleeping and queries.
 
 use super::RigidError;
-use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
-use super::collide::{ContactManifold, collide_shapes};
+use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionQuality, MotionType};
+use super::collide::{
+    ContactManifold, cast_convex, collide_shapes, convex_overlap, for_each_convex,
+};
 use super::joint::{Constraint, ConstraintId, ConstraintSettings, Motor, Pose, Row, SolverBody};
 use super::math::{Aabb, Mat3, integrate_rotation, orthonormal_basis};
 use super::shape::{Placed, Shape};
@@ -123,7 +125,50 @@ pub struct Contact {
     /// Sub-shapes involved: compound child of A in bits 48..64, compound child of B in bits
     /// 32..48, triangle index of a mesh or height field in bits 0..32.
     pub sub_shapes: u64,
+    /// One of the bodies is a sensor: the contact was reported but not resolved.
+    pub is_sensor: bool,
     pub manifold: ContactManifold,
+}
+
+/// Change in the touching state of a body pair during the last step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactEventKind {
+    Added,
+    Persisted,
+    Removed,
+}
+
+/// Contact event between two bodies, reported once per pair whatever its sub-shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactEvent {
+    pub kind: ContactEventKind,
+    pub body_a: BodyId,
+    pub body_b: BodyId,
+    pub is_sensor: bool,
+}
+
+/// Penetration of a query shape into a body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeContact {
+    pub body: BodyId,
+    /// Unit normal from the body towards the query shape.
+    pub normal: Vec3,
+    pub depth: f32,
+    /// Deepest point on the body's surface.
+    pub point: Vec3,
+}
+
+/// First hit of a swept shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeCastHit {
+    pub body: BodyId,
+    /// Fraction of the displacement travelled before the impact.
+    pub fraction: f32,
+    /// Contact point on the body that was hit.
+    pub point: Vec3,
+    /// Surface normal of the body that was hit, towards the moving shape.
+    pub normal: Vec3,
+    pub user_data: u64,
 }
 
 type PairKey = (BodyId, BodyId, u64);
@@ -230,6 +275,8 @@ pub struct RigidWorld {
     stats: StepStats,
     joints: Vec<ConstraintSlot>,
     free_joints: Vec<u32>,
+    touching: BTreeMap<(BodyId, BodyId), bool>,
+    events: Vec<ContactEvent>,
 }
 
 impl RigidWorld {
@@ -571,6 +618,230 @@ impl RigidWorld {
         Ok(())
     }
 
+    /// Contact events of the last step, ordered by body pair.
+    pub fn contact_events(&self) -> &[ContactEvent] {
+        &self.events
+    }
+
+    /// Every hit of the ray, nearest first (one per body).
+    pub fn cast_ray_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        layer_mask: u32,
+    ) -> Vec<RayHit> {
+        let dir = direction.normalized();
+        if !origin.is_finite()
+            || dir == Vec3::ZERO
+            || !max_distance.is_finite()
+            || max_distance <= 0.0
+        {
+            return Vec::new();
+        }
+        let ray = dir * max_distance;
+        let mut hits = Vec::new();
+        for body in self.bodies().filter(|b| b.layer.bit() & layer_mask != 0) {
+            let rot = Mat3::from_quat(body.rotation);
+            if body
+                .shape
+                .world_aabb(body.position, &rot)
+                .ray_entry(origin, ray, 1.0)
+                .is_none()
+            {
+                continue;
+            }
+            let rt = rot.transpose();
+            if let Some((t, n)) = body
+                .shape
+                .cast_ray(rt.mul_vec(origin - body.position), rt.mul_vec(ray))
+            {
+                hits.push(RayHit {
+                    body: body.id,
+                    fraction: t,
+                    distance: t * max_distance,
+                    point: origin + ray * t,
+                    normal: rot.mul_vec(n),
+                    user_data: body.user_data,
+                });
+            }
+        }
+        hits.sort_by(|a, b| a.fraction.total_cmp(&b.fraction).then(a.body.cmp(&b.body)));
+        hits
+    }
+
+    /// First body hit by `shape` (convex or compound) moved from its pose by `displacement`.
+    /// Bodies already overlapping at the start are reported at fraction `0`.
+    pub fn cast_shape(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        displacement: Vec3,
+        layer_mask: u32,
+        ignore: Option<BodyId>,
+    ) -> Result<Option<ShapeCastHit>, RigidError> {
+        self.cast_shape_filtered(shape, position, rotation, displacement, &|body| {
+            Some(body.id) != ignore && body.layer.bit() & layer_mask != 0
+        })
+    }
+
+    /// [`Self::cast_shape`] against the bodies accepted by `filter`.
+    pub fn cast_shape_filtered(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        displacement: Vec3,
+        filter: &dyn Fn(&Body) -> bool,
+    ) -> Result<Option<ShapeCastHit>, RigidError> {
+        shape.validate()?;
+        if !shape.can_be_dynamic()
+            || !position.is_finite()
+            || !rotation.is_finite()
+            || !displacement.is_finite()
+        {
+            return Err(RigidError::InvalidShape);
+        }
+        let rotation = rotation.normalized();
+        let mut best: Option<ShapeCastHit> = None;
+        let moving = Placed::new(shape, position, rotation);
+        let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
+        collect_pieces(&moving, &mut pieces);
+        for body in self.bodies() {
+            if !filter(body) {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            for (piece, p, q) in &pieces {
+                let piece_box = piece
+                    .world_aabb(*p, &Mat3::from_quat(*q))
+                    .swept(displacement);
+                for_each_convex(&target, &piece_box.expanded(1.0e-3), &mut |convex, face| {
+                    if let Some((t, point, normal)) =
+                        cast_convex(piece, *p, *q, displacement, convex, face)
+                    {
+                        let better = best.is_none_or(|b| {
+                            t < b.fraction || (t == b.fraction && body.id < b.body)
+                        });
+                        if better {
+                            best = Some(ShapeCastHit {
+                                body: body.id,
+                                fraction: t,
+                                point,
+                                normal,
+                                user_data: body.user_data,
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        Ok(best)
+    }
+
+    /// Penetrating contacts between `shape` (convex or compound) and the bodies accepted by
+    /// `filter`, one per body with its deepest point. Normals point from the body towards
+    /// the shape.
+    pub fn collide_shape(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        filter: &dyn Fn(&Body) -> bool,
+    ) -> Result<Vec<ShapeContact>, RigidError> {
+        shape.validate()?;
+        if !shape.can_be_dynamic() || !position.is_finite() || !rotation.is_finite() {
+            return Err(RigidError::InvalidShape);
+        }
+        let probe = Placed::new(shape, position, rotation.normalized());
+        let mut out = Vec::new();
+        for body in self.bodies() {
+            if !filter(body) {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            let mut found = Vec::new();
+            collide_shapes(&probe, &target, 0.0, &mut found);
+            let mut best: Option<ShapeContact> = None;
+            for (_, m) in &found {
+                for p in &m.points {
+                    if p.depth > 0.0 && best.is_none_or(|b| p.depth > b.depth) {
+                        best = Some(ShapeContact {
+                            body: body.id,
+                            normal: m.normal * -1.0,
+                            depth: p.depth,
+                            point: p.position_b,
+                        });
+                    }
+                }
+            }
+            out.extend(best);
+        }
+        Ok(out)
+    }
+
+    /// Bodies overlapping `shape` (convex or compound) at the given pose.
+    pub fn overlap_shape(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        layer_mask: u32,
+    ) -> Result<Vec<BodyId>, RigidError> {
+        shape.validate()?;
+        if !shape.can_be_dynamic() || !position.is_finite() || !rotation.is_finite() {
+            return Err(RigidError::InvalidShape);
+        }
+        let probe = Placed::new(shape, position, rotation.normalized());
+        let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
+        collect_pieces(&probe, &mut pieces);
+        let mut out = Vec::new();
+        for body in self.bodies() {
+            if body.layer.bit() & layer_mask == 0 {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            let mut hit = false;
+            for (piece, p, q) in &pieces {
+                let placed = Placed::new(piece, *p, *q);
+                for_each_convex(&target, &placed.aabb(), &mut |convex, _| {
+                    hit = hit || convex_overlap(&placed, convex);
+                });
+            }
+            if hit {
+                out.push(body.id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bodies whose solid volume contains `point`. Triangle geometry has no volume and is
+    /// never reported.
+    pub fn bodies_at_point(&self, point: Vec3, layer_mask: u32) -> Vec<BodyId> {
+        if !point.is_finite() {
+            return Vec::new();
+        }
+        let probe_shape = Shape::Sphere { radius: 0.0 };
+        let probe = Placed::new(&probe_shape, point, Quat::IDENTITY);
+        let region = Aabb::new(point, point);
+        let mut out = Vec::new();
+        for body in self.bodies() {
+            if body.layer.bit() & layer_mask == 0 || !body.shape.can_be_dynamic() {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            let mut inside = false;
+            for_each_convex(&target, &region, &mut |convex, _| {
+                inside = inside || convex_overlap(&probe, convex);
+            });
+            if inside {
+                out.push(body.id);
+            }
+        }
+        out
+    }
+
     /// Closest hit of the ray `origin + direction * t`, `t` in `[0, max_distance]`, against
     /// bodies whose layer bit is set in `layer_mask`. `direction` need not be normalised.
     pub fn cast_ray(
@@ -871,7 +1142,13 @@ impl RigidWorld {
         self.wake_jointed_bodies();
         self.integrate_velocities(dt);
         let pairs = self.broad_phase(dt);
-        let manifolds = self.narrow_phase(&pairs);
+        let (manifolds, sensor_manifolds): (Vec<_>, Vec<_>) = self
+            .narrow_phase(&pairs)
+            .into_iter()
+            .partition(|((a, b, _), _)| {
+                !(self.body(*a).is_some_and(|x| x.is_sensor)
+                    || self.body(*b).is_some_and(|x| x.is_sensor))
+            });
 
         let mut solver_bodies: Vec<SolverBody> = self
             .slots
@@ -957,10 +1234,20 @@ impl RigidWorld {
             );
         }
 
-        // Integrate positions of moving bodies.
-        for (slot, sb) in self.slots.iter().zip(solver_bodies.iter_mut()) {
+        // Integrate positions of moving bodies; fast swept bodies stop at their first impact.
+        let swept = self.sweep_fast_bodies(&solver_bodies, dt);
+        for (i, (slot, sb)) in self.slots.iter().zip(solver_bodies.iter_mut()).enumerate() {
             if slot.body.as_ref().is_some_and(|b| b.is_active()) {
-                sb.com += sb.v * dt;
+                match swept.iter().find(|s| s.0 == i) {
+                    Some(&(_, fraction, normal)) => {
+                        sb.com += sb.v * (dt * fraction);
+                        let vn = sb.v.dot(normal);
+                        if vn < 0.0 {
+                            sb.v -= normal * vn;
+                        }
+                    }
+                    None => sb.com += sb.v * dt,
+                }
                 sb.rotation = integrate_rotation(sb.rotation, sb.w, dt);
             }
         }
@@ -1011,17 +1298,140 @@ impl RigidWorld {
                 }
             }
         }
-        self.contacts = manifolds
+        let mut contacts: Vec<Contact> = manifolds
             .into_iter()
             .map(|((a, b, sub_shapes), manifold)| Contact {
                 body_a: a,
                 body_b: b,
                 sub_shapes,
+                is_sensor: false,
                 manifold,
             })
             .collect();
+        contacts.extend(
+            sensor_manifolds
+                .into_iter()
+                .map(|((a, b, sub_shapes), manifold)| Contact {
+                    body_a: a,
+                    body_b: b,
+                    sub_shapes,
+                    is_sensor: true,
+                    manifold,
+                }),
+        );
+        contacts.sort_by_key(|c| (c.body_a, c.body_b, c.sub_shapes));
+        self.contacts = contacts;
+        self.update_events();
         self.stats = stats;
         Ok(stats)
+    }
+
+    /// Sweeps linear-cast bodies whose move this step exceeds half their inner radius. Returns
+    /// `(slot, allowed fraction, surface normal)` for those that would hit something.
+    fn sweep_fast_bodies(&self, bodies: &[SolverBody], dt: f32) -> Vec<(usize, f32, Vec3)> {
+        let jointed = self.jointed_pairs();
+        let mut out = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(b) = slot.body.as_ref() else {
+                continue;
+            };
+            if !b.is_dynamic()
+                || b.sleeping
+                || b.is_sensor
+                || b.motion_quality != MotionQuality::LinearCast
+            {
+                continue;
+            }
+            let displacement = bodies[i].v * dt;
+            let travel = displacement.length();
+            if travel <= 0.5 * b.shape.inner_radius() {
+                continue;
+            }
+            let mut best: Option<(f32, Vec3)> = None;
+            let moving = Placed::new(&b.shape, b.position, b.rotation);
+            let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
+            collect_pieces(&moving, &mut pieces);
+            for (j, other_slot) in self.slots.iter().enumerate() {
+                let Some(o) = other_slot.body.as_ref() else {
+                    continue;
+                };
+                if i == j
+                    || o.is_sensor
+                    || !self.layers.collides(b.layer, o.layer)
+                    || jointed.contains(&(i.min(j), i.max(j)))
+                {
+                    continue;
+                }
+                let target = Placed::new(&o.shape, o.position, o.rotation);
+                for (piece, p, q) in &pieces {
+                    let region = piece
+                        .world_aabb(*p, &Mat3::from_quat(*q))
+                        .swept(displacement);
+                    for_each_convex(&target, &region, &mut |convex, face| {
+                        if let Some((t, _, normal)) =
+                            cast_convex(piece, *p, *q, displacement, convex, face)
+                        {
+                            // Already touching: the contact solver handles it.
+                            if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+                                best = Some((t, normal));
+                            }
+                        }
+                    });
+                }
+            }
+            if let Some((t, normal)) = best {
+                let backoff = (self.settings.speculative_distance * 0.5) / travel;
+                out.push((i, (t - backoff).max(0.0), normal));
+            }
+        }
+        out
+    }
+
+    /// Compares touching pairs with the previous step. Pairs involving a body that fell
+    /// asleep keep their state silently.
+    fn update_events(&mut self) {
+        let mut now: BTreeMap<(BodyId, BodyId), bool> = BTreeMap::new();
+        for c in &self.contacts {
+            let touching = c.manifold.points.iter().any(|p| p.depth >= 0.0);
+            if touching {
+                let entry = now.entry((c.body_a, c.body_b)).or_insert(c.is_sensor);
+                *entry |= c.is_sensor;
+            }
+        }
+        let mut events = Vec::new();
+        for (&(a, b), &sensor) in &now {
+            let kind = if self.touching.contains_key(&(a, b)) {
+                ContactEventKind::Persisted
+            } else {
+                ContactEventKind::Added
+            };
+            events.push(ContactEvent {
+                kind,
+                body_a: a,
+                body_b: b,
+                is_sensor: sensor,
+            });
+        }
+        for (&(a, b), &sensor) in &self.touching {
+            if now.contains_key(&(a, b)) {
+                continue;
+            }
+            let asleep = |id: BodyId| self.body(id).is_some_and(|x| x.sleeping);
+            let alive = self.body(a).is_some() && self.body(b).is_some();
+            if alive && (asleep(a) || asleep(b)) {
+                now.insert((a, b), sensor);
+                continue;
+            }
+            events.push(ContactEvent {
+                kind: ContactEventKind::Removed,
+                body_a: a,
+                body_b: b,
+                is_sensor: sensor,
+            });
+        }
+        events.sort_by_key(|e| (e.body_a, e.body_b));
+        self.touching = now;
+        self.events = events;
     }
 
     fn integrate_velocities(&mut self, dt: f32) {
@@ -1387,5 +1797,19 @@ fn solve_position(bodies: &mut [SolverBody], c: &SolverContact, s: &WorldSetting
         let b = &mut bodies[c.b];
         b.com += impulse * b.inv_mass;
         b.rotation = integrate_rotation(b.rotation, b.inv_inertia.mul_vec(r_b.cross(impulse)), 1.0);
+    }
+}
+
+/// Convex pieces of a placed shape: the shape itself or the children of a compound, with
+/// their world poses.
+fn collect_pieces(placed: &Placed<'_>, out: &mut Vec<(Shape, Vec3, Quat)>) {
+    match placed.shape {
+        Shape::Compound(c) => {
+            for child in c.children() {
+                let p = placed.child(&child.shape, child.position, child.rotation);
+                out.push((child.shape.clone(), p.position, p.quat));
+            }
+        }
+        shape => out.push((shape.clone(), placed.position, placed.quat)),
     }
 }

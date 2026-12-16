@@ -53,3 +53,17 @@ fails on any mismatch: GPU against CPU shading for 72 layered surfaces, the GPU 
 against `GltfMaterial::sample` (transforms, mirrored wrap, second UV set), every uploaded mip level
 against the CPU chain, and pixel controls on a rendered row of spheres. The mesh qualification
 workflow runs it on a software Vulkan adapter and keeps the image.
+
+## In the frame
+
+`MeshRenderer::set_imported_draws(&[ImportedDraw])` places imported primitives (a
+`TexturedGeometry`, a `GltfMaterial` and a model matrix) in every following frame. They are drawn
+after the regular draws of the main opaque pass, depth-tested against them, and written to the
+normal/roughness, base colour/metalness and motion planes when the geometry prepass is enabled.
+Meshes and materials stay resident while later lists reference the same `Arc`s. An empty list
+removes them, and a frame without imported draws is pixel-identical to one rendered before they
+were ever set.
+
+Current limits, stated plainly: imported surfaces are lit by the frame sun and a hemispherical fill
+that matches the regular ambient (no environment probes yet), they neither cast nor receive sun
+shadows, they are not frustum-culled, and blended materials are drawn opaque.

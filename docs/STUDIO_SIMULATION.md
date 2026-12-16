@@ -272,3 +272,16 @@ Le plan des lames puis celui du tronc utilisent [Wood 092 et Bark 016](../crates
 L'illumination globale diffuse est approchée dans la projection de la lumière directionnelle. Un premier échange entre surfaces est stocké à 384 × 384. La caméra et son reflet réutilisent cette carte pour un second rebond. Le calcul exige les ombres et la commande de rebond activées. Il est limité aux surfaces visibles depuis cette projection et à des voisinages locaux. Un test de profondeur au milieu de chaque trajet réduit les fuites de lumière.
 
 La combustion transporte les gaz sur 67 392 cellules. Deux sous-pas et une dérive tangentielle le long des gradients thermiques accompagnent le changement de maille. Le champ de fumée et de condensat contient 491 520 cellules. Le rendu utilise jusqu'à 144 échantillons pour la flamme, 104 pour les fumées et cinq sondes supplémentaires vers la lumière pour leur auto-ombrage. Ces limites de calcul ne constituent pas une mesure de cadence ou de précision physique.
+
+### Prévisualiser une routine de PNJ
+
+Déposez deux objets avec la souris, sur un sol fixe. Dans l’inspecteur, faites
+défiler le rôle du premier jusqu’à **PNJ**, et celui du second jusqu’à **But PNJ**.
+Placez le pied des deux objets à hauteur du sol, puis lancez **Jouer** (F5).
+Le PNJ rejoint le but, effectue sa routine et ne déplace pas les objets du
+projet. Enregistrez le projet pour conserver les positions et les rôles.
+
+Cette prévisualisation accepte un but visible et jusqu’à 32 PNJ. Elle construit
+la navigation avec les colliders fixes du mode Jouer ; les objets mobiles et
+l’eau ne deviennent pas des surfaces de navigation. Un but ou un départ sans
+chemin empêche de lancer la prévisualisation au lieu de téléporter le PNJ.

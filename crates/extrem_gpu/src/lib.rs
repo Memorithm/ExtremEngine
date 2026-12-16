@@ -69,3 +69,5 @@ pub use pbr_gpu::{
     material_bind_group_layout, material_shader_source, pack_material_uniform, sampler_descriptor,
     upload_material_texture,
 };
+mod imported;
+pub use imported::{ImportedDraw, MAX_IMPORTED_DRAWS};
