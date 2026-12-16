@@ -1,0 +1,58 @@
+//! Mesh shader sources, kept as separate WGSL modules and assembled in a
+//! fixed order. WGSL has no include directive, so modules are concatenated;
+//! later modules may use any declaration of an earlier one.
+//!
+//! | Module | Contents |
+//! | --- | --- |
+//! | `frame` | Frame uniforms, shared bindings and the vertex interface |
+//! | `vertex` | Water displacement, foliage wind, burn front and `vs_main` |
+//! | `light` | Material bindings, sun shadow map, diffuse bounce, visibility |
+//! | `pattern` | Procedural surface finishes and relief |
+//! | `sky` | Sky, celestial bodies, distant landscape and output encoding |
+//! | `fire` | Fire light, flames, smoke, gas and discharges |
+//! | `water` | Pool reflection, transmission, ice and rain |
+//! | `surface` | Weathering and the shaded surface model |
+//! | `forward` | Forward fragment entry point `fs_main` |
+//! | `gbuffer` | Geometry prepass entry points, appended only to its own module |
+
+/// Forward shading source, used by the opaque, reflection and submerged
+/// passes and by the sun shadow pass.
+pub(crate) const FORWARD: &str = concat!(
+    include_str!("shaders/mesh/frame.wgsl"),
+    include_str!("shaders/mesh/vertex.wgsl"),
+    include_str!("shaders/mesh/light.wgsl"),
+    include_str!("shaders/mesh/pattern.wgsl"),
+    include_str!("shaders/mesh/sky.wgsl"),
+    include_str!("shaders/mesh/fire.wgsl"),
+    include_str!("shaders/mesh/water.wgsl"),
+    include_str!("shaders/mesh/surface.wgsl"),
+    include_str!("shaders/mesh/forward.wgsl"),
+);
+
+/// Geometry prepass source. The forward source is reused unchanged so both
+/// modules share every helper; only the prepass entry points are added.
+pub(crate) const GEOMETRY: &str = concat!(
+    include_str!("shaders/mesh/frame.wgsl"),
+    include_str!("shaders/mesh/vertex.wgsl"),
+    include_str!("shaders/mesh/light.wgsl"),
+    include_str!("shaders/mesh/pattern.wgsl"),
+    include_str!("shaders/mesh/sky.wgsl"),
+    include_str!("shaders/mesh/fire.wgsl"),
+    include_str!("shaders/mesh/water.wgsl"),
+    include_str!("shaders/mesh/surface.wgsl"),
+    include_str!("shaders/mesh/forward.wgsl"),
+    include_str!("shaders/mesh/gbuffer.wgsl"),
+);
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn geometry_module_extends_the_forward_source_verbatim() {
+        assert!(super::GEOMETRY.starts_with(super::FORWARD));
+        for entry in ["fn vs_main(", "fn fs_main(", "fn vs_sun(", "fn fs_sun("] {
+            assert_eq!(super::FORWARD.matches(entry).count(), 1, "{entry}");
+        }
+        assert!(!super::FORWARD.contains("fn fs_geometry("));
+        assert!(super::GEOMETRY.contains("fn fs_geometry("));
+    }
+}
