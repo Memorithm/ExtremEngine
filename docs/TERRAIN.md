@@ -41,8 +41,18 @@ qui masquent les fissures entre niveaux de détail.
 `TerrainRenderer` maintient une entité `MeshInstance` par patch sélectionné :
 le terrain passe donc par l'extraction de maillages et le pipeline GPU
 existants (éclairage, matériaux, ombres, chaîne HDR). Un patch n'est
-reconstruit que si la sélection change ou si une région dont il lit les sommets
-(y compris la marge d'un pas pour les normales) change de révision.
+reconstruit que si la sélection change ou si une modification atteint les
+sommets qu'il lit (y compris la marge d'un pas pour les normales).
+
+Le terrain tient pour cela un journal borné des rectangles de sommets modifiés
+(`Terrain::revision`, `Terrain::changes_since`). Les modifications successives
+d'une même région fusionnent tant que le rectangle obtenu reste petit
+(1 024 sommets) ou que le nouveau rectangle couvre déjà l'ancien. Le rendu
+compare d'abord les révisions des régions lues, puis, si elles ont changé,
+cherche une intersection entre la zone lue par le patch et les rectangles
+modifiés depuis sa dernière synchronisation. Si le journal ne remonte plus
+assez loin (plus de 1 024 entrées), tous les patches des régions modifiées
+sont reconstruits, comme avant.
 
 ### Déplacement par carte de hauteurs sur GPU
 
@@ -85,23 +95,29 @@ chauffe, 21 mesures par cas ; le banc imprime chaque mesure, la médiane et le
 p95 au rang le plus proche (avec 21 mesures, le p95 est la 20e valeur triée).
 Ce banc mesure le CPU uniquement : il n'inclut ni l'envoi au GPU ni le rendu.
 
-Résultats au commit `0d9f574ad8869771096fab5a9cf83c31c1460b78`, `rustc 1.97.0`,
+Résultats au commit `cb2815e146270059de37fe15c70b62a657a6a7a1`, `rustc 1.97.0`,
 conteneur Linux à 4 cœurs virtuels (Intel Xeon 2,30 GHz), build release :
 
 | Cas | Médiane | p95 |
 |-----|---------|-----|
-| `select_patches` | 0,58 ms | 0,62 ms |
-| `patch_mesh_32_stride1` | 0,097 ms | 0,131 ms |
-| `patch_mesh_32_stride4` | 0,110 ms | 0,135 ms |
-| `renderer_sync_cold` | 21,0 ms | 22,0 ms |
-| `renderer_sync_warm` | 0,57 ms | 0,60 ms |
-| `brush_dab_r6` | 0,006 ms | 0,006 ms |
-| `renderer_sync_after_dab` | 6,6 ms | 6,7 ms |
-| `region_encode_256` (786 460 octets) | 0,94 ms | 1,04 ms |
-| `region_decode_256` | 1,02 ms | 1,09 ms |
-| `region_heightfield_256` | 2,77 ms | 2,83 ms |
+| `select_patches` | 0,73 ms | 0,75 ms |
+| `patch_mesh_32_stride1` | 0,098 ms | 0,111 ms |
+| `patch_mesh_32_stride4` | 0,108 ms | 0,133 ms |
+| `renderer_sync_cold` | 22,8 ms | 25,2 ms |
+| `renderer_sync_warm` | 0,76 ms | 0,79 ms |
+| `brush_dab_r6` | 0,007 ms | 0,007 ms |
+| `renderer_sync_after_dab` | 1,02 ms | 1,14 ms |
+| `region_encode_256` (786 460 octets) | 0,97 ms | 1,11 ms |
+| `region_decode_256` | 1,01 ms | 1,03 ms |
+| `region_heightfield_256` | 2,85 ms | 3,02 ms |
 
 Ces chiffres valent pour cet environnement et ce commit ; ils ne décrivent pas
-un matériel de joueur. Après un coup de pinceau, tous les patches de la région
-modifiée sont reconstruits : un suivi des rectangles modifiés réduirait encore
-ce coût.
+un matériel de joueur. Après un coup de pinceau de rayon 6 au centre d'un
+patch, le banc reconstruit 2 patches sur 160 (ligne `after_dab_rebuilt`). Au
+commit `0d9f574ad8869771096fab5a9cf83c31c1460b78`, qui reconstruisait tous
+les patches des régions modifiées, `renderer_sync_after_dab` valait 6,6 ms
+(médiane) dans un conteneur de même type, lors d'une autre session. Les écarts
+de 25 à 35 % sur `select_patches` et `renderer_sync_warm` entre les deux séries
+ne sont pas expliqués : ce commit ne touche pas à la sélection et n'ajoute
+qu'un appel à `changes_since` par synchronisation ; une comparaison des deux
+commits dans une même session reste à faire.
