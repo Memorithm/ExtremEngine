@@ -49,3 +49,9 @@ pub use pbr_material::{
 pub mod brdf;
 mod gltf_material;
 pub use gltf_material::{MAX_DECODED_IMAGE_BYTES, MAX_IMAGES};
+mod pbr_gpu;
+pub use pbr_gpu::{
+    GpuMaterial, MATERIAL_UNIFORM_BYTES, PbrLutTexture, SLOTS as MATERIAL_SLOTS,
+    material_bind_group_layout, material_shader_source, pack_material_uniform, sampler_descriptor,
+    upload_material_texture,
+};

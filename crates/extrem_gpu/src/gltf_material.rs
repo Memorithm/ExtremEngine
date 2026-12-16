@@ -539,11 +539,11 @@ mod tests {
 
     fn glb(json: &Value, bin: &[u8]) -> Vec<u8> {
         let mut j = json.to_string().into_bytes();
-        while j.len() % 4 != 0 {
+        while !j.len().is_multiple_of(4) {
             j.push(b' ');
         }
         let mut b = bin.to_vec();
-        while b.len() % 4 != 0 {
+        while !b.len().is_multiple_of(4) {
             b.push(0);
         }
         let total = 12 + 8 + j.len() + 8 + b.len();
