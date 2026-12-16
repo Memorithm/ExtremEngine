@@ -103,6 +103,9 @@ pub struct MeshRenderer {
     particles: Option<crate::weather::Layer>,
     geometry: Option<crate::geometry::Geometry>,
     plan: Option<FramePassPlan>,
+    sky: crate::sky::gpu::SkyTables,
+    physical: Option<crate::PhysicalSky>,
+    sky_tables: Option<std::sync::Arc<crate::sky::reference::Tables>>,
 }
 
 impl MeshRenderer {
@@ -298,11 +301,12 @@ impl MeshRenderer {
             }],
         });
         let scans = crate::surface_light::scans::upload(device, context.queue())?;
+        let sky = crate::sky::gpu::SkyTables::new(device);
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
             &pipeline,
-            (&frame_uniforms, &scans),
+            (&frame_uniforms, &scans, &sky),
             None,
             None,
             false,
@@ -357,6 +361,9 @@ impl MeshRenderer {
             particles: None,
             geometry: None,
             plan: None,
+            sky,
+            physical: None,
+            sky_tables: None,
         })
     }
 
@@ -391,6 +398,32 @@ impl MeshRenderer {
             .unwrap_or([0.; 24]);
         Ok(())
     }
+    /// Opt-in physical sky and aerial perspective. While set, the sky,
+    /// reflections and surface lighting use pre-exposed photometric values
+    /// derived from it, and the frame light's direction, colour, intensity
+    /// and ambient are replaced; its specular intensity is kept. None
+    /// restores the authored sky and the caller's light unchanged.
+    pub fn set_physical_sky(&mut self, sky: Option<crate::PhysicalSky>) -> Result<(), MeshError> {
+        if let Some(s) = &sky {
+            s.validate()?;
+            if self.sky_tables.as_ref().is_none_or(|t| t.model != s.model) {
+                self.sky_tables = Some(std::sync::Arc::new(crate::sky::reference::Tables::coarse(
+                    &s.model,
+                )));
+            }
+        } else {
+            self.sky.disable(self.context.queue());
+        }
+        self.physical = sky;
+        Ok(())
+    }
+
+    /// Photometric state used by the latest physical frame at this eye height.
+    pub fn physical_sky_state(&self, eye_y: f32) -> Option<crate::SkyState> {
+        let (sky, tables) = (self.physical.as_ref()?, self.sky_tables.as_ref()?);
+        sky.evaluate_with(tables, eye_y).ok()
+    }
+
     /// Set after atmosphere. Negative values advance a freezing front,
     /// positive values control nucleation. Zero disables both effects.
     pub fn set_water_phase(&mut self, phase: f32) -> Result<(), MeshError> {
@@ -546,7 +579,7 @@ impl MeshRenderer {
             device,
             self.context.queue(),
             &self.pipeline,
-            (&self.frame_uniforms, &self.scans),
+            (&self.frame_uniforms, &self.scans, &self.sky),
             source,
             detail,
             shadows,
@@ -862,6 +895,21 @@ impl MeshRenderer {
         }
         let camera = shifted(camera, self.sensor_offset);
         validate_lit_frame(&camera, light, draws)?;
+        let light = match (&self.physical, &self.sky_tables) {
+            (Some(sky), Some(tables)) => {
+                let state = sky.evaluate_with(tables, camera_position[1])?;
+                let device = self.context.device();
+                let scope = GpuScopes::new(device);
+                self.sky.update(
+                    device,
+                    self.context.queue(),
+                    state.uniforms(sky, camera_position[1]),
+                );
+                scope.check()?;
+                state.light(sky, light)
+            }
+            _ => light,
+        };
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();

@@ -14,7 +14,7 @@ See [render output selection](RENDER_OUTPUTS.md) for depth readback and display 
 - `extrem_app`: startup/fixed/update/post-update/render stages and bounded fixed-step accumulation.
 - `extrem_input`: platform-neutral keyboard/mouse state.
 - `extrem_window`: `winit` host that feeds native events into `Input` before frame callbacks.
-- `extrem_gpu`: WGPU context, presentable surface management and a validation-triangle presenter.
+- `extrem_gpu`: WGPU context, presentable surface management and a validation-triangle presenter; opt-in physical atmosphere tables and photometric exposure (see [CIEL_PHYSIQUE.md](CIEL_PHYSIQUE.md)).
 - `extrem_render`: backend-neutral render commands, null/CPU backends and persistent render graph.
 - `extrem_animation`: validated skeleton/clip/pose primitives, CPU LBS palette generation and EEFP/VPAE research interfaces.
 - `extrem_voxel`: editable voxel terrain (chunked storage, deterministic generators, blocky and smooth meshers, editing, ray queries, fail-closed block persistence, viewer-driven streaming); see [VOXEL.md](VOXEL.md).

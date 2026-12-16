@@ -1,14 +1,14 @@
 //! Required pixel qualification of the pass plan and the geometry prepass.
 //!
-//! For three scenes of increasing coverage (legacy lighting; materials with
-//! shadows, bounce and foliage; weather with pool reflection, submerged view,
+//! For four scenes of increasing coverage (legacy lighting; materials with
+//! shadows, bounce and foliage; physical sky and aerial perspective; weather with pool reflection, submerged view,
 //! particles, lens and annotations) the shaded image and the depth readback
 //! must be bit-identical with and without the geometry prepass. The prepass
 //! planes are then checked against analytic normals, base colours,
 //! roughness and object/camera motion. A missing adapter is an error.
 use extrem_gpu::{
     FramePass, GeometryPlane, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, OverlayRect,
-    Particle, ParticleKind, PbrMaterial, SurfacePattern, Weather,
+    Particle, ParticleKind, PbrMaterial, PhysicalSky, SurfacePattern, Weather,
 };
 use std::sync::Arc;
 
@@ -217,6 +217,30 @@ fn scenes() -> Vec<Scene> {
             expected: &[
                 FramePass::SunShadow,
                 FramePass::LightTransport,
+                FramePass::GeometryPrepass,
+                FramePass::Opaque,
+            ],
+        },
+        Scene {
+            name: "physical-sky",
+            setup: |r| {
+                r.set_surface_maps(None, true)?;
+                r.set_physical_sky(Some(PhysicalSky::earth([0.48, 0.6, 0.64])))
+            },
+            camera: camera([0., 1.2, 1.], 0.05),
+            eye: [0., 1.2, 1.],
+            draws: vec![
+                draw(&floor, ground, [0.8, 0.8, 0.8, 1.], 0.),
+                draw(&cube, translation(-0.9, -0.5, -4.), [0.8, 0.6, 0.4, 1.], 0.),
+                draw(&cube, translation(0.9, -0.5, -8.), [0.6, 0.6, 0.7, 1.], 0.),
+            ],
+            materials: vec![
+                material(SurfacePattern::Stone, 0.8, 0.),
+                material(SurfacePattern::Wood, 0.55, 0.),
+                material(SurfacePattern::Plain, 0.3, 0.5),
+            ],
+            expected: &[
+                FramePass::SunShadow,
                 FramePass::GeometryPrepass,
                 FramePass::Opaque,
             ],

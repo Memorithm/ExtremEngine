@@ -120,7 +120,11 @@ impl Maps {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         pipeline: &wgpu::RenderPipeline,
-        inputs: (&wgpu::Buffer, &wgpu::TextureView),
+        inputs: (
+            &wgpu::Buffer,
+            &wgpu::TextureView,
+            &crate::sky::gpu::SkyTables,
+        ),
         source: Option<Arc<TextureData>>,
         detail: Option<Arc<TextureData>>,
         shadows: bool,
@@ -284,6 +288,22 @@ impl Maps {
                 wgpu::BindGroupEntry {
                     binding: 2,
                     resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&inputs.2.view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&inputs.2.aerial),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: inputs.2.uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: wgpu::BindingResource::Sampler(&inputs.2.sampler),
                 },
             ],
         });

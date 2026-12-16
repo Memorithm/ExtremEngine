@@ -1,5 +1,7 @@
 //! GPU context/surface authority and native indexed world-mesh rendering.
 mod atmosphere;
+pub mod sky;
+pub use sky::{AtmosphereModel, Exposure, PhysicalSky, SkyState};
 mod wear;
 pub use atmosphere::Atmosphere;
 pub use wear::{ContactKind, SurfaceContact, SurfaceMark};

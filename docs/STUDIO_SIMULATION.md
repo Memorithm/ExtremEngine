@@ -89,7 +89,7 @@ La qualification hors écran compare le même instant avec et sans reflets des a
 
 ## Ciel et saisons
 
-Avec `--climat`, F5 lance la terrasse à 17 h au printemps. Les autres scènes gardent leur éclairage initial jusqu’à activation dans **Climat**. Le bouton ouvre ou referme le panneau de droite. **Climat actif** coupe le modèle et restaure le vent, les précipitations et la lumière de base. Les réglages sont temporaires. Un clic sur un réglage céleste réactive le modèle.
+Avec `--climat`, F5 lance la terrasse à 17 h au printemps. Les autres scènes gardent leur éclairage initial jusqu’à activation dans **Climat**. Le bouton ouvre ou referme le panneau de droite. **Climat** (allumé) coupe le modèle et restaure le vent, les précipitations et la lumière de base. Les réglages sont temporaires. Un clic sur un réglage céleste réactive le modèle.
 
 - **Horloge** avance de six secondes fictives à chaque pas de 1/120 s. Une journée dure deux minutes de simulation. **Cycle** change de saison à chaque minuit automatique, soit huit minutes pour une année. Les boutons horaires déplacent l’heure sans changer la saison. **P** suspend simultanément météo et physique.
 - **Brume** règle le brouillard par paliers de 20 %. **Rayons** module la diffusion de la lumière directe dans ce brouillard. Le rendu échantillonne la densité et les ombres sur 12 points par rayon, ou 24 en cyclone. Une seule lumière directionnelle représente alternativement soleil et lune.
