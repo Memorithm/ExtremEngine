@@ -60,7 +60,7 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
    parallaxe.
 7. **Ombres de production.** Cascades stables (alignement sur les texels,
    mélange entre cascades), pénombre variable, atlas d'ombres pour les lumières
-   locales, ombres de contact écran.
+   locales, ombres de contact écran. *Livré, voir [OMBRES.md](OMBRES.md).*
 8. **Lumières multiples par grappes.** Lumières ponctuelles, spots et
    surfaciques, unités photométriques (lux, candela, EV100) reliées à
    l'exposition.

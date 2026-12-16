@@ -6,7 +6,7 @@
 //! | --- | --- |
 //! | `frame` | Frame uniforms, shared bindings and the vertex interface |
 //! | `vertex` | Water displacement, foliage wind, burn front and `vs_main` |
-//! | `light` | Material bindings, sun shadow map, diffuse bounce, visibility |
+//! | `light` | Material bindings, sun shadow map and cascades, diffuse bounce, visibility |
 //! | `pattern` | Procedural surface finishes and relief |
 //! | `sky` | Sky, celestial bodies, distant landscape and output encoding |
 //! | `fire` | Fire light, flames, smoke, gas and discharges |

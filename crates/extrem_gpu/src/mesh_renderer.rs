@@ -84,6 +84,7 @@ pub struct MeshRenderer {
     sun_pipeline: wgpu::RenderPipeline,
     sun_bind: wgpu::BindGroup,
     maps: crate::surface_light::Maps,
+    cascades: crate::cascades::CascadeMaps,
     scans: wgpu::TextureView,
     mirror: reflection::Mirror,
     optics: pool::Optics,
@@ -365,6 +366,7 @@ impl MeshRenderer {
         });
         let scans = crate::surface_light::scans::upload(device, context.queue())?;
         let sky = crate::sky::gpu::SkyTables::new(device);
+        let cascades = crate::cascades::CascadeMaps::disabled(device);
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
@@ -373,6 +375,7 @@ impl MeshRenderer {
             None,
             None,
             false,
+            &cascades,
         );
         let optics = pool::Optics::new(device, &pipeline, scene_format);
         let mirror = reflection::Mirror::new(device, &pipeline, scene_format);
@@ -404,6 +407,7 @@ impl MeshRenderer {
             sun_pipeline,
             sun_bind,
             maps,
+            cascades,
             scans,
             mirror,
             optics,
@@ -648,6 +652,7 @@ impl MeshRenderer {
             source,
             detail,
             shadows,
+            &self.cascades,
         );
         scope.check()?;
         self.maps = maps;
@@ -831,6 +836,45 @@ impl MeshRenderer {
             )?);
         }
         Ok(())
+    }
+
+    /// Opt in to cascaded sun shadows (see [`crate::ShadowCascades`]). They
+    /// take effect only while the surface maps enable shadows and the frame
+    /// has materials; `None` restores the scene-fitted sun map alone, with
+    /// images identical to a renderer that never enabled cascades.
+    pub fn set_shadow_cascades(
+        &mut self,
+        settings: Option<crate::ShadowCascades>,
+    ) -> Result<(), MeshError> {
+        if let Some(s) = &settings {
+            s.validate()?;
+            let limit = self.context.device().limits().max_texture_array_layers;
+            if s.count > limit {
+                return Err(MeshError::InvalidLight);
+            }
+        }
+        if settings == self.cascades.settings {
+            return Ok(());
+        }
+        let device = self.context.device();
+        let scope = GpuScopes::new(device);
+        self.cascades
+            .configure(device, &self.frame_uniforms, settings);
+        if settings.is_none() {
+            self.cascades.ensure_contact(device, None);
+        }
+        self.maps.rebind(device, &self.pipeline, &self.cascades);
+        self.context.queue().write_buffer(
+            &self.cascades.uniforms,
+            0,
+            &[0u8; crate::cascades::UNIFORM_BYTES],
+        );
+        scope.check()
+    }
+
+    /// Cascades fitted by the last submitted frame, if any were rendered.
+    pub fn last_shadow_cascades(&self) -> Option<crate::CascadeFrame> {
+        self.cascades.last
     }
 
     /// Forgets the previous camera, so the next frame reports only object
@@ -1041,6 +1085,15 @@ impl MeshRenderer {
             crate::surface_light::projection(draws, materials, light.direction_to_light)?
         } else {
             IDENTITY
+        };
+        let cascade_frame = match (&self.cascades.settings, shadows) {
+            (Some(settings), true) => crate::cascades::fit(
+                settings,
+                &camera,
+                camera_position,
+                &crate::surface_light::light_frame(draws, materials, light.direction_to_light)?,
+            ),
+            _ => None,
         };
         let mut seen = HashSet::new();
         let mut bytes = 0usize;
@@ -1273,6 +1326,30 @@ impl MeshRenderer {
                 .queue()
                 .write_buffer(&self.instances, 0, &self.instance_bytes);
         }
+        let contact = cascade_frame.is_some()
+            && self.geometry.is_some()
+            && self.cascades.settings.is_some_and(|s| s.contact.is_some());
+        if self.cascades.ensure_contact(
+            self.context.device(),
+            contact.then_some((self.width, self.height)),
+        ) {
+            self.maps
+                .rebind(self.context.device(), &self.pipeline, &self.cascades);
+        }
+        let (_, _, pitch) = self.cascades.contact_layout;
+        let cascade_bytes = crate::cascades::uniform_bytes(
+            self.cascades.settings.as_ref(),
+            cascade_frame.as_ref(),
+            camera_position,
+            (self.width, self.height, pitch, contact),
+        );
+        self.context
+            .queue()
+            .write_buffer(&self.cascades.uniforms, 0, &cascade_bytes);
+        if let Some(frame) = &cascade_frame {
+            self.cascades.write_casters(self.context.queue(), frame);
+        }
+        self.cascades.last = cascade_frame;
         if let Some(geometry) = &mut self.geometry {
             geometry.ensure_planes(self.context.device(), self.width, self.height)?;
             let previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
@@ -1308,7 +1385,27 @@ impl MeshRenderer {
         let mut encoded_draw_calls = 0;
         for &pass in plan.passes() {
             match pass {
-                FramePass::SunShadow => self.encode_sun(&mut encoder, &slots),
+                FramePass::SunShadow => {
+                    self.encode_sun(&mut encoder, &slots);
+                    if let Some(frame) = &cascade_frame {
+                        self.cascades
+                            .encode(&mut encoder, frame.count, &self.instances, |pass| {
+                                visit_consecutive_batches(&slots, |slot, instances| {
+                                    let mesh = &self.cached[slot];
+                                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                                    pass.set_index_buffer(
+                                        mesh.index.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    pass.draw_indexed(
+                                        0..mesh.source.indices().len() as u32,
+                                        0,
+                                        instances,
+                                    );
+                                });
+                            });
+                    }
+                }
                 FramePass::LightTransport => self.maps.transport.gather(&mut encoder),
                 FramePass::PoolReflection => {
                     if let Some(t) = mirror {
@@ -1361,6 +1458,30 @@ impl MeshRenderer {
                                 });
                             },
                         );
+                        if let (true, Some(planes)) = (contact, geometry.planes()) {
+                            let (width, height, pitch) = self.cascades.contact_layout;
+                            encoder.copy_texture_to_buffer(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &planes.depth,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::DepthOnly,
+                                },
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: &self.cascades.contact,
+                                    layout: wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(pitch * 4),
+                                        rows_per_image: Some(height),
+                                    },
+                                },
+                                wgpu::Extent3d {
+                                    width,
+                                    height,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
                     }
                 }
                 FramePass::Opaque => {

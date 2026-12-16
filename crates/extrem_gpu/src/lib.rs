@@ -25,6 +25,13 @@ mod weather;
 pub use weather::{Particle, ParticleKind, Weather};
 mod surface_light;
 pub use surface_light::{PbrMaterial, SurfacePattern};
+mod cascades;
+pub use cascades::{CascadeFrame, ContactShadows, MAX_SHADOW_CASCADES, ShadowCascades};
+mod shadow_atlas;
+pub use shadow_atlas::{
+    AtlasTile, CUBE_FACES, LocalShadow, LocalShadowKind, LocalShadowRequest, ShadowAtlas,
+    ShadowView,
+};
 mod geometry;
 mod mesh_renderer;
 mod mesh_shader;
