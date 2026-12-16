@@ -90,6 +90,24 @@ fn run() -> Result<(), String> {
     let mut renderer =
         MeshRenderer::headless_developed(SIZE, SIZE, fixed(0.0)).map_err(|e| e.to_string())?;
     println!("adapter: {}", renderer.adapter_description());
+    // Development must still execute after the geometry-only prepass, without
+    // changing the developed image or consuming its linear scene attachment.
+    let developed = lamp_frame(&mut renderer)?;
+    renderer
+        .set_geometry_buffers(true)
+        .map_err(|e| e.to_string())?;
+    if lamp_frame(&mut renderer)? != developed
+        || !renderer
+            .read_geometry(extrem_gpu::GeometryPlane::Depth)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .any(|depth| *depth < 1.0)
+    {
+        return Err("geometry prepass changed the developed frame or produced no depth".into());
+    }
+    renderer
+        .set_geometry_buffers(false)
+        .map_err(|e| e.to_string())?;
 
     // 1. Manual exposure reproduces the CPU display reference on every pixel.
     for (stops, rgb) in [(0.0, [0.2, 0.5, 0.8]), (2.0, [0.05, 0.02, 0.4])] {

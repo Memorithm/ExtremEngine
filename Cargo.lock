@@ -570,6 +570,7 @@ name = "extrem_gpu"
 version = "0.1.0"
 dependencies = [
  "extrem_reference",
+ "extrem_render",
  "jpeg-decoder",
  "pollster",
  "serde_json",

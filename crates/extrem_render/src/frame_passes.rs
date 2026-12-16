@@ -1,0 +1,306 @@
+//! Backend-neutral pass plan for one lit mesh frame.
+//!
+//! A frame is described as a fixed catalogue of passes, each declaring the
+//! frame resources it reads and writes. Dependencies are derived from those
+//! declarations and ordered by [`RenderGraph`], so a backend only encodes the
+//! passes it is handed, in the order it is handed them.
+use crate::{RenderGraph, RenderGraphError, RenderPassId};
+
+/// One stage of a lit mesh frame, in canonical catalogue order.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FramePass {
+    /// Depth and reflected flux seen from the directional light.
+    SunShadow,
+    /// One diffuse bounce gathered from the sun flux.
+    LightTransport,
+    /// Scene seen from the camera mirrored about a horizontal pool.
+    PoolReflection,
+    /// Surfaces below a horizontal pool seen from above its bed.
+    SubmergedSurfaces,
+    /// Main-camera depth, normals, base colour and screen motion.
+    GeometryPrepass,
+    /// Main-camera shaded opaque meshes and their layered effects.
+    Opaque,
+    /// Photographic development of the shaded scene (focus, exposure).
+    Lens,
+    /// Diagnostic annotations drawn after the lens, kept sharp.
+    Annotations,
+}
+
+impl FramePass {
+    /// Every pass in canonical order.
+    pub const ALL: [FramePass; 8] = [
+        FramePass::SunShadow,
+        FramePass::LightTransport,
+        FramePass::PoolReflection,
+        FramePass::SubmergedSurfaces,
+        FramePass::GeometryPrepass,
+        FramePass::Opaque,
+        FramePass::Lens,
+        FramePass::Annotations,
+    ];
+
+    /// Stable label for diagnostics.
+    pub fn name(self) -> &'static str {
+        match self {
+            FramePass::SunShadow => "sun shadow",
+            FramePass::LightTransport => "light transport",
+            FramePass::PoolReflection => "pool reflection",
+            FramePass::SubmergedSurfaces => "submerged surfaces",
+            FramePass::GeometryPrepass => "geometry prepass",
+            FramePass::Opaque => "opaque",
+            FramePass::Lens => "lens",
+            FramePass::Annotations => "annotations",
+        }
+    }
+
+    /// Frame resources sampled or loaded by this pass.
+    pub fn reads(self) -> &'static [FrameResource] {
+        use FrameResource as R;
+        match self {
+            FramePass::SunShadow | FramePass::GeometryPrepass => &[],
+            FramePass::LightTransport => &[R::SunDepth, R::SunFlux],
+            FramePass::PoolReflection | FramePass::SubmergedSurfaces => {
+                &[R::SunDepth, R::SunFlux, R::Bounce]
+            }
+            FramePass::Opaque => &[
+                R::SunDepth,
+                R::SunFlux,
+                R::Bounce,
+                R::Reflection,
+                R::Submerged,
+            ],
+            FramePass::Lens => &[R::SceneColor, R::SceneDepth],
+            FramePass::Annotations => &[R::Output],
+        }
+    }
+
+    /// Frame resources produced by this pass.
+    pub fn writes(self) -> &'static [FrameResource] {
+        use FrameResource as R;
+        match self {
+            FramePass::SunShadow => &[R::SunDepth, R::SunFlux],
+            FramePass::LightTransport => &[R::Bounce],
+            FramePass::PoolReflection => &[R::Reflection],
+            FramePass::SubmergedSurfaces => &[R::Submerged],
+            FramePass::GeometryPrepass => &[R::GeometryBuffer],
+            FramePass::Opaque => &[R::SceneColor, R::SceneDepth],
+            FramePass::Lens | FramePass::Annotations => &[R::Output],
+        }
+    }
+}
+
+/// Named frame resources exchanged between passes.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum FrameResource {
+    SunDepth,
+    SunFlux,
+    Bounce,
+    Reflection,
+    Submerged,
+    /// Prepass depth, normal, base colour and motion planes.
+    GeometryBuffer,
+    /// Shaded main view. Without a lens it is also the presented output.
+    SceneColor,
+    SceneDepth,
+    /// Developed image after the lens.
+    Output,
+}
+
+/// Which optional passes a frame needs. `Default` is a single opaque pass.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct FramePassRequest {
+    pub sun_shadow: bool,
+    /// Ignored without `sun_shadow`, which produces its input.
+    pub light_transport: bool,
+    pub pool_reflection: bool,
+    pub submerged_surfaces: bool,
+    /// Keeps the geometry buffer as an observable frame product.
+    pub geometry_prepass: bool,
+    pub lens: bool,
+    /// A separate pass only after a lens. Without a lens, annotations
+    /// belong to the end of the opaque pass.
+    pub annotations: bool,
+}
+
+/// Ordered passes of one frame, derived from a [`FramePassRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FramePassPlan {
+    request: FramePassRequest,
+    passes: Vec<FramePass>,
+}
+
+impl FramePassPlan {
+    /// Builds the dependency graph and keeps the passes needed by the
+    /// presented output and, when requested, by the geometry buffer.
+    ///
+    /// # Errors
+    /// Only an internally inconsistent catalogue can fail; the error is the
+    /// graph's own cycle or missing-pass report.
+    ///
+    /// # Examples
+    /// ```
+    /// use extrem_render::{FramePass, FramePassPlan, FramePassRequest};
+    /// let plan = FramePassPlan::new(FramePassRequest {
+    ///     sun_shadow: true,
+    ///     geometry_prepass: true,
+    ///     ..FramePassRequest::default()
+    /// })?;
+    /// assert_eq!(
+    ///     plan.passes(),
+    ///     [FramePass::SunShadow, FramePass::GeometryPrepass, FramePass::Opaque]
+    /// );
+    /// # Ok::<(), extrem_render::RenderGraphError>(())
+    /// ```
+    pub fn new(request: FramePassRequest) -> Result<Self, RenderGraphError> {
+        let enabled = |pass: FramePass| match pass {
+            FramePass::SunShadow => request.sun_shadow,
+            FramePass::LightTransport => request.sun_shadow && request.light_transport,
+            FramePass::PoolReflection => request.pool_reflection,
+            FramePass::SubmergedSurfaces => request.submerged_surfaces,
+            FramePass::GeometryPrepass => request.geometry_prepass,
+            FramePass::Opaque => true,
+            FramePass::Lens => request.lens,
+            FramePass::Annotations => request.lens && request.annotations,
+        };
+        let mut graph = RenderGraph::new();
+        let mut nodes: Vec<(FramePass, RenderPassId)> = Vec::new();
+        for pass in FramePass::ALL.into_iter().filter(|&pass| enabled(pass)) {
+            let id = graph.add_pass(pass.name());
+            // Each read depends on the latest earlier writer of that resource.
+            for resource in pass.reads() {
+                if let Some(&(_, writer)) = nodes
+                    .iter()
+                    .rev()
+                    .find(|(earlier, _)| earlier.writes().contains(resource))
+                {
+                    graph.add_dependency(id, writer)?;
+                }
+            }
+            nodes.push((pass, id));
+        }
+        let mut roots = Vec::new();
+        // The last writer of the presented image is the frame's output.
+        let presented = if request.lens {
+            FrameResource::Output
+        } else {
+            FrameResource::SceneColor
+        };
+        if let Some(&(_, id)) = nodes
+            .iter()
+            .rev()
+            .find(|(pass, _)| pass.writes().contains(&presented))
+        {
+            roots.push(id);
+        }
+        if let Some(&(_, id)) = nodes
+            .iter()
+            .find(|(pass, _)| *pass == FramePass::GeometryPrepass)
+        {
+            roots.push(id);
+        }
+        let order = graph.required_passes(&roots)?;
+        let passes = order
+            .into_iter()
+            .filter_map(|id| nodes.iter().find(|(_, node)| *node == id).map(|n| n.0))
+            .collect();
+        Ok(Self { request, passes })
+    }
+
+    pub fn request(&self) -> FramePassRequest {
+        self.request
+    }
+
+    pub fn passes(&self) -> &[FramePass] {
+        &self.passes
+    }
+
+    pub fn contains(&self, pass: FramePass) -> bool {
+        self.passes.contains(&pass)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FramePass as P, FramePassPlan, FramePassRequest};
+
+    fn plan(request: FramePassRequest) -> Vec<P> {
+        FramePassPlan::new(request).expect("plan").passes().to_vec()
+    }
+
+    #[test]
+    fn default_frame_is_a_single_opaque_pass() {
+        assert_eq!(plan(FramePassRequest::default()), [P::Opaque]);
+    }
+
+    #[test]
+    fn full_frame_keeps_the_established_encoding_order() {
+        let all = FramePassRequest {
+            sun_shadow: true,
+            light_transport: true,
+            pool_reflection: true,
+            submerged_surfaces: true,
+            geometry_prepass: true,
+            lens: true,
+            annotations: true,
+        };
+        assert_eq!(plan(all), P::ALL);
+    }
+
+    #[test]
+    fn transport_requires_the_shadow_that_feeds_it() {
+        let request = FramePassRequest {
+            light_transport: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(plan(request), [P::Opaque]);
+    }
+
+    #[test]
+    fn annotations_are_a_pass_only_after_a_lens() {
+        let overlay = FramePassRequest {
+            annotations: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(plan(overlay), [P::Opaque]);
+        let lens = FramePassRequest {
+            lens: true,
+            ..overlay
+        };
+        assert_eq!(plan(lens), [P::Opaque, P::Lens, P::Annotations]);
+    }
+
+    #[test]
+    fn every_read_follows_its_writer() {
+        let all = FramePassRequest {
+            sun_shadow: true,
+            light_transport: true,
+            pool_reflection: true,
+            submerged_surfaces: true,
+            geometry_prepass: true,
+            lens: true,
+            annotations: true,
+        };
+        let order = plan(all);
+        for (index, pass) in order.iter().enumerate() {
+            for resource in pass.reads() {
+                if let Some(writer) = order.iter().position(|p| p.writes().contains(resource)) {
+                    assert!(writer < index, "{pass:?} reads {resource:?} too early");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepass_is_kept_as_an_independent_product() {
+        let request = FramePassRequest {
+            geometry_prepass: true,
+            pool_reflection: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(
+            plan(request),
+            [P::PoolReflection, P::GeometryPrepass, P::Opaque]
+        );
+    }
+}
