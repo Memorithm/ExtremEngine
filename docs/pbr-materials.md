@@ -64,6 +64,42 @@ Meshes and materials stay resident while later lists reference the same `Arc`s. 
 removes them, and a frame without imported draws is pixel-identical to one rendered before they
 were ever set.
 
-Current limits, stated plainly: imported surfaces are lit by the frame sun and a hemispherical fill
-that matches the regular ambient (no environment probes yet), they neither cast nor receive sun
-shadows, they are not frustum-culled, and blended materials are drawn opaque.
+## Transparency
+
+Materials with `AlphaMode::Mask` stay in the opaque pass and discard fragments below the cutoff.
+Materials with `AlphaMode::Blend` or a transmission factor above zero leave the opaque pass and the
+geometry prepass (the planes keep what is behind them) and are drawn in a transparent pass right
+after the opaque one:
+
+- Draws are sorted back to front by the distance from the eye to the centre of their world bounds,
+  so the image does not depend on the order of the draw list. Ordering is per draw, not per
+  triangle: interpenetrating transparent surfaces can still show order errors.
+- The pass tests depth against the opaque scene without writing it and blends with premultiplied
+  alpha. Single-sided materials keep only their front faces there.
+- Before the pass, the finished opaque colour is captured into a texture of the frame size. A
+  transmissive surface follows the refracted view ray a short fixed distance into the surface,
+  projects that point to the screen and samples the capture there, widened by a 9-tap disc that
+  grows with roughness. The sample replaces the ambient term behind the surface, so transmitted
+  light is tinted by the base colour through the layered model. Index of refraction 1 bends
+  nothing.
+- The capture is taken from offscreen, developed and objective targets, and from a presented
+  surface only when the platform allows sampling it. Otherwise transmission falls back to letting
+  the destination through by its transmittance, without bending.
+
+Screen-space refraction only sees what is on screen and in front of nothing else: content hidden
+behind other opaque surfaces or outside the frame is clamped to the frame edge, and one
+transparent surface does not refract another. In frames stored with the display tone curve the
+captured colour is decoded only through the storage transfer, so refraction there is approximate;
+developed (linear) frames are exact.
+
+The qualification example checks that the blended frame is identical for both list orders, that
+the nearer blended sphere dominates the overlap while the farther one still shows, that a glass
+sphere moves part of the backdrop at index of refraction 1.5 and none at 1 while keeping its
+light, that the geometry planes are untouched behind it, and that removing the transparent draw
+restores the opaque frame exactly.
+
+## Limits
+
+Imported surfaces are lit by the frame sun and a hemispherical fill that matches the regular
+ambient (no environment probes yet), they neither cast nor receive sun shadows, and they are not
+frustum-culled.

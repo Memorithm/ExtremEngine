@@ -241,8 +241,11 @@ impl SurfaceTarget {
                 .ok_or_else(|| GpuError::SurfaceCapabilities("no present mode".to_owned()))?
         };
 
+        // Sampling lets transparent surfaces refract the opaque frame; it is optional.
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | (capabilities.usages & wgpu::TextureUsages::TEXTURE_BINDING);
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage,
             format,
             width: width.max(1),
             height: height.max(1),
@@ -267,6 +270,13 @@ impl SurfaceTarget {
         self.config.height = height;
         self.surface.configure(device, &self.config);
         true
+    }
+
+    /// Whether presented frames can be sampled by a following pass.
+    pub fn is_sampleable(&self) -> bool {
+        self.config
+            .usage
+            .contains(wgpu::TextureUsages::TEXTURE_BINDING)
     }
 
     pub fn reconfigure(&self, device: &wgpu::Device) {
