@@ -1,6 +1,7 @@
 //! Deterministic rigid-body dynamics.
 //!
-//! Bodies carry convex shapes (sphere, rounded box, capsule, convex hull). Each step runs a
+//! Bodies carry convex shapes (sphere, rounded box, capsule, convex hull), compounds of them,
+//! or static triangle geometry (triangles, indexed meshes, height fields). Each step runs a
 //! sorted-sweep broad phase, a distance / expanding-polytope narrow phase that builds clipped
 //! contact manifolds of up to four points, a warm-started sequential-impulse velocity solver
 //! with friction and restitution, a position correction pass, then island-based sleeping.
@@ -9,15 +10,20 @@
 
 mod body;
 mod collide;
+mod heightfield;
 mod math;
+mod mesh;
 mod shape;
 mod world;
 
 pub use body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
 pub use collide::{ContactManifold, ContactPoint};
+pub use heightfield::HeightField;
 pub use math::{Aabb, Mat3};
+pub use mesh::TriangleMesh;
 pub use shape::{
-    ConvexHull, DEFAULT_BOX_CONVEX_RADIUS, HullFace, MAX_HULL_POINTS, MassProperties, Shape,
+    Compound, CompoundChild, ConvexHull, DEFAULT_BOX_CONVEX_RADIUS, HullFace,
+    MAX_COMPOUND_CHILDREN, MAX_HULL_POINTS, MassProperties, Shape,
 };
 pub use world::{CollisionLayers, Contact, RayHit, RigidWorld, StepStats, WorldSettings};
 
@@ -60,3 +66,5 @@ impl std::error::Error for RigidError {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_terrain;

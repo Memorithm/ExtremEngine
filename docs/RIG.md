@@ -1,0 +1,82 @@
+# Rigs articulés (`extrem_animation::rig`)
+
+Ce module décrit les squelettes de tous les personnages : bipèdes, quadrupèdes, créatures à pattes multiples, corps sans membres et rigs libres. Il fournit un format d'échange, ses contrôles et des articulations contraintes. Tout producteur de personnages (fichier écrit à la main, gabarit procédural, générateur de personnage à partir d'une image) livre un `RigDefinition`. Le moteur le valide avec `Rig::from_definition`.
+
+## Format `extrem.rig`, version 1
+
+Le format se sérialise en JSON ou en RON via serde. Voici un exemple minimal :
+
+```json
+{
+  "format": "extrem.rig",
+  "version": 1,
+  "name": "stick",
+  "archetype": "custom",
+  "joints": [
+    { "name": "a",
+      "bind": { "translation": {"x":0,"y":0,"z":0},
+                "rotation": {"x":0,"y":0,"z":0,"w":1},
+                "scale": {"x":1,"y":1,"z":1} } },
+    { "name": "b", "parent": "a",
+      "bind": { "translation": {"x":0,"y":1,"z":0},
+                "rotation": {"x":0,"y":0,"z":0,"w":1},
+                "scale": {"x":1,"y":1,"z":1} },
+      "limit": { "kind": "hinge", "axis": {"x":1,"y":0,"z":0}, "min": 0, "max": 2.5 },
+      "role": { "part": "shin", "side": "left" },
+      "mirror": null }
+  ],
+  "chains": [ { "name": "leg.L", "joints": ["a", "b"] } ]
+}
+```
+
+| Champ | Rôle |
+|---|---|
+| `name` | Nom unique, 1 à 128 octets, sans espace ni caractère de contrôle. |
+| `parent` | Nom du parent. Une seule articulation n'en a pas : la racine. |
+| `bind` | Transformation de repos relative au parent. L'échelle doit être strictement positive. |
+| `limit` | `free` (par défaut), `fixed`, `hinge` (charnière) ou `ball_socket` (rotule). |
+| `role` | Rôle anatomique facultatif : `part`, `side` (`center`, `left`, `right`), `limb`, `segment`. |
+| `mirror` | Articulation symétrique facultative. |
+| `chains` | Suites nommées où chaque articulation est l'enfant de la précédente (bras, jambe, queue). |
+
+Les articulations peuvent être listées dans n'importe quel ordre. Le rig validé les range parents d'abord, en gardant l'ordre de la liste entre frères. `Rig::definition()` renvoie cette forme normalisée, prête à être réécrite.
+
+Conventions : +Y vers le haut, le personnage regarde vers +Z, son côté gauche est en +X. Les gabarits suffixent les noms par `.L` et `.R`.
+
+### Refus
+
+La validation refuse sans rien corriger : format ou version inconnus, rig vide, plus de 1024 articulations, nom invalide ou dupliqué, parent inconnu, deux racines, cycle, transformation non finie ou échelle nulle, limite invalide (axe nul, axes parallèles, intervalle inversé, angle hors de [-π, π]), miroir inconnu, chaîne inconnue ou discontinue. Chaque erreur nomme l'articulation ou la chaîne fautive.
+
+## Articulations contraintes
+
+Une limite s'exprime dans le repère de repos de l'articulation. La rotation locale `r` est comparée à la rotation de repos `b` : `delta = b⁻¹ · r`. Le delta est décomposé en torsion autour de l'axe de l'os puis en balancement perpendiculaire (`delta = balancement · torsion`).
+
+- **Charnière** (`hinge`) : un seul degré de liberté autour de `axis`, entre `min` et `max` radians. Tout mouvement hors de l'axe est retiré.
+- **Rotule** (`ball_socket`) : cône elliptique de balancement et torsion bornée. `twist_axis` suit l'os. `swing_axis` donne le premier demi-axe du cône (`swing_limit_1`). Le second (`swing_limit_2`) est porté par `twist_axis × swing_axis`. La torsion peut être asymétrique (`twist_min`, `twist_max`). Hors du cône, le balancement est ramené radialement sur l'ellipse. Un demi-axe nul bloque cette direction.
+- **Fixe** (`fixed`) : l'articulation garde sa rotation de repos.
+
+`Rig::constrain(&mut pose)` applique toutes les limites et renvoie le nombre d'articulations déplacées. `Rig::admits(&pose, tolérance)` vérifie une pose sans la modifier. La contrainte est idempotente : une seconde application ne déplace rien.
+
+## Gabarits paramétriques
+
+`rig::templates` construit des rigs complets avec rôles, miroirs, chaînes et limites anatomiques :
+
+| Gabarit | Contenu par défaut |
+|---|---|
+| `humanoid` | 72 articulations : bassin, 3 vertèbres, thorax, 2 cervicales, tête ; mâchoire, langue, yeux, paupières, sourcils, commissures ; clavicules, bras, avant-bras, mains, articulations de torsion ; 5 doigts à 3 phalanges par main ; cuisses, tibias, pieds, orteils. Taille, nombre de vertèbres et de cervicales, doigts, visage et torsions sont réglables. |
+| `quadruped` | Colonne, cou, tête, mâchoire, oreilles, yeux ; pattes avant (omoplate, bras, avant-bras, poignet, doigts) et arrière (cuisse, tibia, métatarse, doigts) ; queue articulée. Hauteur au garrot, longueur du corps et nombre de segments réglables. |
+| `multiped` | Corps segmenté avec 1 à 32 paires de pattes à 4 segments, mâchoire et 0 à 2 paires d'antennes. |
+| `serpentine` | Corps sans membres de 2 à 256 segments avec tête et mâchoire (serpent, anguille, tentacule). |
+
+`RigBuilder` permet de composer un rig sur mesure avec les mêmes outils : `joint`, `pair` (côté gauche décrit une fois, côté droit obtenu par symétrie) et `chain_pair`.
+
+## Feuille de route
+
+1. **Format de rig, rotules contraintes et gabarits** (ce module).
+2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip.
+3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs.
+4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques.
+5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU, import des peaux et animations glTF.
+6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage.
+7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.
+8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.

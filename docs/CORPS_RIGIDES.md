@@ -33,17 +33,41 @@ sol) reste en place tant que le pont ECS de l'étape 8 n'est pas livré.
 - **Déterminisme :** un seul fil, ordre fixe (stockage, paires triées, cache
   ordonné). Deux mondes identiques donnent des états identiques au bit près.
 
-Limites connues : pas encore de formes concaves ni de terrain, pas de
-détection continue (un corps très rapide et fin peut traverser), phase large
-quadratique dans le pire cas, enveloppes convexes limitées à 64 points.
+## Étape 2 : terrains et formes statiques (livrée)
+
+- **Triangle, maillage indexé :** les sommets identiques sont soudés, une
+  hiérarchie de boîtes (feuilles de quatre triangles, coupe médiane sur l'axe le
+  plus long) sert aux requêtes de contact et aux rayons. Les triangles sont
+  à sens unique : contacts et rayons seulement côté face avant (sens
+  trigonométrique vu de l'extérieur).
+- **Champ de hauteurs :** grille régulière `columns x rows`, échantillon
+  `(x, z)` en `(x * spacing, h, z * spacing)`, index `z * columns + x`,
+  diagonale de `(x, z)` à `(x + 1, z + 1)`, un drapeau de trou par quad. Une
+  région rectangulaire se réécrit sur place (`update_height_field`) et réveille
+  les corps posés dessus. Les rayons parcourent la grille cellule par cellule.
+- **Arêtes actives :** une arête entre deux faces presque coplanaires (moins
+  de 5°) ou formant un creux est inactive. Un contact situé à l'intérieur d'une
+  face ou seulement sur des arêtes inactives prend la normale de la face, ce
+  qui évite les accrocs en glissant d'un triangle à l'autre.
+- **Formes composées :** enfants convexes placés dans l'espace du corps,
+  masse et inertie combinées (théorème de transport).
+- **Échange de forme :** `set_shape` remplace la forme d'un corps statique ou
+  cinématique en gardant sa poignée, pour reconstruire un bloc de terrain.
+- Chaque contact porte une clé de sous-forme stable (enfant de composé, index
+  de triangle) qui sert au démarrage à chaud.
+
+Raccord avec les terrains, sans dépendance de `extrem_physics` vers eux : une
+tuile de terrain heightmap se convertit en `HeightField` posé à l'origine de la
+tuile ; un bloc de terrain voxel devient un corps statique `Shape::mesh`
+(positions et indices du bloc) remplacé par `set_shape` quand le bloc change.
+
+Limites connues : maillages et champs de hauteurs réservés aux corps statiques
+ou cinématiques, pas de détection continue, phase large quadratique dans le
+pire cas, enveloppes convexes limitées à 64 points, pas de mise à l'échelle des
+formes.
 
 ## Étapes suivantes
 
-2. **Terrains et formes statiques :** maillage triangulaire avec hiérarchie de
-   boîtes, champ de hauteurs (triangulation et trous alignés sur le crate de
-   terrain), formes composées, forme voxel par blocs, arêtes actives pour
-   éviter les accrocs sur les arêtes internes. Hiérarchie de boîtes dynamique
-   pour la phase large.
 3. **Contraintes :** fixe, point, distance, charnière, glissière, cône,
    rotule swing-twist, six degrés de liberté, engrenage, poulie, chemin ;
    limites, ressorts et moteurs ; rupture.
@@ -59,9 +83,10 @@ quadratique dans le pire cas, enveloppes convexes limitées à 64 points.
    roue, suspension, moteur, boîte, différentiels), chenillés et motos.
 7. **Corps mous :** masses-ressorts avec contraintes d'arête, de volume et de
    flexion, collisions contre les corps rigides.
-8. **Échelle et intégration :** résolution parallèle des îlots en gardant le
-   déterminisme, sauvegarde et restauration d'état, pont ECS remplaçant le pas
-   historique, intégration au Studio.
+8. **Échelle et intégration :** hiérarchie de boîtes dynamique pour la phase
+   large, formes mises à l'échelle, résolution parallèle des îlots en gardant
+   le déterminisme, sauvegarde et restauration d'état, pont ECS remplaçant le
+   pas historique, intégration au Studio.
 
 ## Contrôles
 

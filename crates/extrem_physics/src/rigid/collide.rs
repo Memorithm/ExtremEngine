@@ -1,8 +1,9 @@
 //! Narrow phase: distance query, penetration depth and contact manifolds between convex shapes.
 
 use super::math::{neg, orthonormal_basis};
-use super::shape::Placed;
-use extrem_math::Vec3;
+use super::mesh::triangle_normal;
+use super::shape::{Placed, Shape};
+use extrem_math::{Quat, Vec3};
 
 const GJK_MAX_ITERATIONS: usize = 64;
 const EPA_MAX_ITERATIONS: usize = 64;
@@ -663,4 +664,147 @@ fn reduce_points(points: Vec<ContactPoint>, normal: Vec3) -> Vec<ContactPoint> {
         chosen.push(points[i3]);
     }
     chosen
+}
+
+/// Contact manifolds between two placed shapes of any kind. Each manifold carries a key that
+/// identifies the sub-shapes involved (compound children, triangle index), stable across steps.
+pub(crate) fn collide_shapes(
+    a: &Placed<'_>,
+    b: &Placed<'_>,
+    margin: f32,
+    out: &mut Vec<(u64, ContactManifold)>,
+) {
+    collide_recursive(a, b, margin, 0, out);
+}
+
+fn collide_recursive(
+    a: &Placed<'_>,
+    b: &Placed<'_>,
+    margin: f32,
+    key: u64,
+    out: &mut Vec<(u64, ContactManifold)>,
+) {
+    if !a.aabb().expanded(margin).overlaps(&b.aabb()) {
+        return;
+    }
+    let concave = |s: &Shape| matches!(s, Shape::Mesh(_) | Shape::HeightField(_));
+    if let Shape::Compound(c) = a.shape {
+        for (i, child) in c.children().iter().enumerate() {
+            let pa = a.child(&child.shape, child.position, child.rotation);
+            collide_recursive(&pa, b, margin, key | ((i as u64) << 48), out);
+        }
+    } else if let Shape::Compound(c) = b.shape {
+        for (i, child) in c.children().iter().enumerate() {
+            let pb = b.child(&child.shape, child.position, child.rotation);
+            collide_recursive(a, &pb, margin, key | ((i as u64) << 32), out);
+        }
+    } else if concave(b.shape) && a.shape.is_convex() {
+        collide_triangles(a, b, margin, key, false, out);
+    } else if concave(a.shape) && b.shape.is_convex() {
+        collide_triangles(b, a, margin, key, true, out);
+    } else if a.shape.is_convex() && b.shape.is_convex() {
+        if let Some(m) = collide(a, b, margin) {
+            out.push((key, m));
+        }
+    }
+}
+
+/// Barycentric weights of `p` projected on triangle `t`.
+fn barycentric(p: Vec3, t: &[Vec3; 3]) -> [f32; 3] {
+    let v0 = t[1] - t[0];
+    let v1 = t[2] - t[0];
+    let v2 = p - t[0];
+    let d00 = v0.dot(v0);
+    let d01 = v0.dot(v1);
+    let d11 = v1.dot(v1);
+    let d20 = v2.dot(v0);
+    let d21 = v2.dot(v1);
+    let denom = d00 * d11 - d01 * d01;
+    if denom.abs() <= 1.0e-20 {
+        return [1.0 / 3.0; 3];
+    }
+    let v = (d11 * d20 - d01 * d21) / denom;
+    let w = (d00 * d21 - d01 * d20) / denom;
+    [1.0 - v - w, v, w]
+}
+
+/// Whether a contact at `p` on a triangle should use the face normal: it lies inside the face
+/// or only on flat (inactive) edges.
+fn on_inactive_feature(p: Vec3, t: &[Vec3; 3], active: u8) -> bool {
+    const EPS: f32 = 1.0e-3;
+    let w = barycentric(p, t);
+    // Edge e joins v[e] and v[(e + 1) % 3] and is opposite vertex (e + 2) % 3.
+    let on_edge = [w[2] <= EPS, w[0] <= EPS, w[1] <= EPS];
+    let touched: Vec<usize> = (0..3).filter(|&e| on_edge[e]).collect();
+    if touched.is_empty() {
+        // Inside the face: only the face normal is meaningful.
+        return true;
+    }
+    touched.iter().all(|&e| active & (1 << e) == 0)
+}
+
+fn collide_triangles(
+    convex: &Placed<'_>,
+    concave: &Placed<'_>,
+    margin: f32,
+    key: u64,
+    flipped: bool,
+    out: &mut Vec<(u64, ContactManifold)>,
+) {
+    let rel_rot = concave.rotation.transpose().mul_mat(&convex.rotation);
+    let rel_pos = concave.to_local_point(convex.position);
+    let query = convex.shape.world_aabb(rel_pos, &rel_rot).expanded(margin);
+    let mut triangles = Vec::new();
+    match concave.shape {
+        Shape::Mesh(m) => m.query(&query, &mut triangles),
+        Shape::HeightField(h) => h.query(&query, &mut triangles),
+        _ => return,
+    }
+    for index in triangles {
+        let (local, active) = match concave.shape {
+            Shape::Mesh(m) => (m.triangle(index), m.active_edges(index)),
+            Shape::HeightField(h) => (h.triangle(index), h.active_edges(index)),
+            _ => return,
+        };
+        let world = local.map(|p| concave.to_world_point(p));
+        let face = triangle_normal(&world);
+        if face == Vec3::ZERO {
+            continue;
+        }
+        let centroid = (world[0] + world[1] + world[2]) / 3.0;
+        let tri_shape = Shape::Triangle {
+            vertices: world.map(|p| p - centroid),
+        };
+        let placed = Placed::new(&tri_shape, centroid, Quat::IDENTITY);
+        let Some(mut m) = collide(convex, &placed, margin) else {
+            continue;
+        };
+        // Normal points from the convex shape towards the triangle: front faces push back.
+        let into_face = neg(face);
+        if m.normal.dot(into_face) <= 0.0 {
+            continue;
+        }
+        if m.normal.dot(into_face) < 1.0 - 1.0e-4 {
+            let deepest = m.points.iter().copied().fold(m.points[0], |best, p| {
+                if p.depth > best.depth { p } else { best }
+            });
+            if on_inactive_feature(deepest.position_b, &world, active) {
+                m.normal = into_face;
+                for p in m.points.iter_mut() {
+                    p.depth = (p.position_a - p.position_b).dot(into_face);
+                }
+                m.points.retain(|p| p.depth >= -margin);
+                if m.points.is_empty() {
+                    continue;
+                }
+            }
+        }
+        if flipped {
+            m.normal = neg(m.normal);
+            for p in m.points.iter_mut() {
+                std::mem::swap(&mut p.position_a, &mut p.position_b);
+            }
+        }
+        out.push((key | index as u64, m));
+    }
 }
