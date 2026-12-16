@@ -21,7 +21,7 @@ Les dépendances se déduisent des lectures et écritures déclarées, l'ordre v
 
 ## Shader maillé en modules (`extrem_gpu`)
 
-`mesh.wgsl` est découpé dans `crates/extrem_gpu/src/shaders/mesh/` : `frame`, `vertex`, `light`, `pattern`, `sky`, `fire`, `water`, `surface`, `forward`. `mesh_shader::FORWARD` les concatène dans cet ordre ; le source obtenu est identique octet pour octet à l'ancien fichier. Le module de la prépasse (`mesh_shader::GEOMETRY`) reprend ce source tel quel et ajoute `gbuffer.wgsl`.
+`mesh.wgsl` est découpé dans `crates/extrem_gpu/src/shaders/mesh/` : `frame`, `vertex`, `light`, `pattern`, `sky`, `fire`, `water`, `surface`, `forward`. `mesh_shader::FORWARD` les concatène dans cet ordre, suivis de `sky/common.wgsl` et `sky/sample.wgsl` ; le source obtenu est identique octet pour octet à l'ancien assemblage. Le module de la prépasse (`mesh_shader::GEOMETRY`) reprend ce source tel quel et ajoute `gbuffer.wgsl`.
 
 ## Prépasse géométrie et G-buffer (opt-in)
 
@@ -40,5 +40,5 @@ Les passes ombrées ne lisent pas ces plans et gardent leur propre profondeur ef
 
 ## Preuves
 
-- `cargo run -p extrem_gpu --example geometry_prepass -- <dossier>` (requis dans la qualification maillée) : trois scènes (éclairage historique ; matériaux, ombres, rebond et feuillage ; météo, reflet, fond du bassin, particules, objectif et annotations) donnent une image et une profondeur identiques bit à bit avec et sans prépasse, avec les passes attendues ; la profondeur de prépasse égale celle de la vue ombrée ; normale, rugosité, couleur de base, mouvement d'objet et de caméra, remise à zéro de l'historique sont vérifiés analytiquement.
+- `cargo run -p extrem_gpu --example geometry_prepass -- <dossier>` (requis dans la qualification maillée) : quatre scènes (éclairage historique ; matériaux, ombres, rebond et feuillage ; ciel physique et perspective aérienne ; météo, reflet, fond du bassin, particules, objectif et annotations) donnent une image et une profondeur identiques bit à bit avec et sans prépasse, avec les passes attendues ; la profondeur de prépasse égale celle de la vue ombrée ; normale, rugosité, couleur de base, mouvement d'objet et de caméra, remise à zéro de l'historique sont vérifiés analytiquement.
 - Avant/après le découpage, sur le même adaptateur logiciel, les 36 images produites par `mesh_qualification`, `mesh_scene`, `relay` et `studio --headless` ont le même SHA-256, sauf `studio.versions.ppm` dont seule l'heure affichée des versions diffère.
