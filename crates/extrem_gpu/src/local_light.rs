@@ -116,7 +116,8 @@ impl LocalLight {
     /// Rejects non-finite values, degenerate shapes and out-of-contract power.
     pub fn validate(&self) -> Result<(), MeshError> {
         let finite3 = |v: [f32; 3]| v.iter().all(|c| c.is_finite());
-        if !finite3(self.position) || !(self.range > 0.0 && self.range <= MAX_RANGE) {
+        let valid_range = self.range > 0.0 && self.range <= MAX_RANGE;
+        if !(finite3(self.position) && valid_range) {
             return Err(MeshError::InvalidLight);
         }
         match self.color {
@@ -264,9 +265,8 @@ impl LocalLights {
             return Err(MeshError::Capacity);
         }
         let [near, far] = self.depth;
-        if !crate::sky::EV100_RANGE.contains(&self.ev100)
-            || !(near > 0.0 && near.is_finite() && far > near * 1.01 && far.is_finite())
-        {
+        let valid_depth = near > 0.0 && near.is_finite() && far > near * 1.01 && far.is_finite();
+        if !(crate::sky::EV100_RANGE.contains(&self.ev100) && valid_depth) {
             return Err(MeshError::InvalidLight);
         }
         self.lights.iter().try_for_each(LocalLight::validate)
