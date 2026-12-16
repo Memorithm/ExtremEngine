@@ -204,6 +204,7 @@ struct Mover {
 }
 
 /// Moves routine-driven characters through a crowd on one navigation mesh.
+#[derive(Clone)]
 pub struct NpcMovers<'a, Actor> {
     crowd: Crowd<'a>,
     places: BTreeMap<u16, [f32; 3]>,
@@ -216,8 +217,13 @@ pub struct NpcMovers<'a, Actor> {
 
 impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
     pub fn new(mesh: &'a NavMesh, max_actors: usize) -> Self {
+        Self::with_query(NavMeshQuery::new(mesh, 4096), max_actors)
+    }
+
+    /// Builds a crowd from an already indexed borrowed or shared mesh.
+    pub fn with_query(query: NavMeshQuery<'a>, max_actors: usize) -> Self {
         Self {
-            crowd: Crowd::new(NavMeshQuery::new(mesh, 4096), max_actors),
+            crowd: Crowd::new(query, max_actors),
             places: BTreeMap::new(),
             movers: BTreeMap::new(),
             arrival_radius: 0.5,

@@ -134,6 +134,10 @@ impl Ui {
                 MINT,
             );
         }
+        if s.npc_fault {
+            self.glass([17., 108., 265., 31.]);
+            self.text(28., 115., "PNJ : SIMULATION ARRÊTÉE", AMBER);
+        }
         let tone = if s.paused { AMBER } else { MINT };
         let bones = s.bone_lines(world, size);
         for &(a, b) in &bones {
