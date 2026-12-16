@@ -208,3 +208,4 @@ La feature optionnelle `elastic-quality` consomme des crates ElasticXxx sous `Po
 - `docs/RENDER_PLAN_CACHE.md`
 - `docs/MESH_RENDERING.md`
 - `docs/SECURITY.md`
+- `docs/TERRAIN.md`

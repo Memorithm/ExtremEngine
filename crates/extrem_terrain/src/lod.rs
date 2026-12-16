@@ -240,6 +240,11 @@ impl Terrain {
         }
         let root_stride = size / cells;
         let spacing = self.config().vertex_spacing();
+        // Height ranges are scanned once per region, not once per patch.
+        let ranges: std::collections::HashMap<RegionCoord, (f32, f32)> = self
+            .regions()
+            .map(|region| (region.coord(), region.height_range()))
+            .collect();
 
         let mut leaves: Vec<TerrainPatch> = Vec::new();
         let mut heap = BinaryHeap::new();
@@ -257,7 +262,7 @@ impl Terrain {
             };
             count += 1;
             heap.push(Candidate {
-                priority: self.split_priority(&patch, camera, spacing, settings),
+                priority: split_priority(&patch, camera, spacing, settings, &ranges),
                 patch,
             });
         }
@@ -274,38 +279,13 @@ impl Terrain {
             count += 3;
             for child in patch.children() {
                 heap.push(Candidate {
-                    priority: self.split_priority(&child, camera, spacing, settings),
+                    priority: split_priority(&child, camera, spacing, settings, &ranges),
                     patch: child,
                 });
             }
         }
         leaves.sort_by(|a, b| b.stride.cmp(&a.stride).then_with(|| a.cmp(b)));
         Ok(leaves)
-    }
-
-    /// Greater than one when the patch is close enough to be split.
-    fn split_priority(
-        &self,
-        patch: &TerrainPatch,
-        camera: Vec3,
-        spacing: f32,
-        settings: &LodSettings,
-    ) -> f32 {
-        let (min, max) = patch.world_rect(spacing);
-        let (low, high) = self
-            .region(patch.region)
-            .map_or((0.0, 0.0), |region| region.height_range());
-        let dx = (min[0] - camera.x).max(camera.x - max[0]).max(0.0);
-        let dz = (min[1] - camera.z).max(camera.z - max[1]).max(0.0);
-        let dy = (low - camera.y).max(camera.y - high).max(0.0);
-        let distance = (dx * dx + dy * dy + dz * dz).sqrt();
-        let size = max[0] - min[0];
-        let threshold = settings.detail_distance * size;
-        if distance <= f32::EPSILON {
-            f32::MAX
-        } else {
-            threshold / distance
-        }
     }
 
     /// Builds the renderable mesh of one patch.
@@ -365,7 +345,7 @@ impl Terrain {
                 let [Some(p00), Some(p10), Some(p01), Some(p11)] = corners else {
                     continue;
                 };
-                if self.coarse_quad(qx, qz, stride).is_none() {
+                if self.block_has_hole(qx, qz, stride) {
                     continue;
                 }
                 solid[j * cells + i] = true;
@@ -403,6 +383,30 @@ impl Terrain {
         Ok(mesh)
     }
 
+    /// Whether any vertex of the `step x step` block at `(qx, qz)` is a
+    /// hole. Reads the region's control slice directly when the block lies
+    /// in one region (always the case for stride-aligned patches).
+    fn block_has_hole(&self, qx: i64, qz: i64, step: i64) -> bool {
+        let Some((coord, x, z)) = self.config().locate_vertex(qx, qz) else {
+            return true;
+        };
+        let size = i64::from(self.config().region_size());
+        let Some(region) = self.region(coord) else {
+            return true;
+        };
+        if i64::from(x) + step > size || i64::from(z) + step > size {
+            return self.coarse_quad(qx, qz, step).is_none();
+        }
+        let control = region.control();
+        let row = size as usize;
+        (0..step as usize).any(|dz| {
+            let start = (z as usize + dz) * row + x as usize;
+            control[start..start + step as usize]
+                .iter()
+                .any(|word| word.is_hole())
+        })
+    }
+
     fn strided_normal(&self, gx: i64, gz: i64, stride: i64, center: f32) -> Vec3 {
         let sample = |x: i64, z: i64| self.vertex_height(x, z).unwrap_or(center);
         let dx = sample(gx + stride, gz) - sample(gx - stride, gz);
@@ -426,4 +430,27 @@ fn add_skirt(mesh: &mut PatchMesh, a: u32, b: u32, depth: f32) {
     }
     mesh.indices
         .extend_from_slice(&[a, b, base + 1, a, base + 1, base]);
+}
+
+/// Greater than one when the patch is close enough to be split.
+fn split_priority(
+    patch: &TerrainPatch,
+    camera: Vec3,
+    spacing: f32,
+    settings: &LodSettings,
+    ranges: &std::collections::HashMap<RegionCoord, (f32, f32)>,
+) -> f32 {
+    let (min, max) = patch.world_rect(spacing);
+    let (low, high) = ranges.get(&patch.region).copied().unwrap_or((0.0, 0.0));
+    let dx = (min[0] - camera.x).max(camera.x - max[0]).max(0.0);
+    let dz = (min[1] - camera.z).max(camera.z - max[1]).max(0.0);
+    let dy = (low - camera.y).max(camera.y - high).max(0.0);
+    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+    let size = max[0] - min[0];
+    let threshold = settings.detail_distance * size;
+    if distance <= f32::EPSILON {
+        f32::MAX
+    } else {
+        threshold / distance
+    }
 }
