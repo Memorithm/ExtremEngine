@@ -541,6 +541,7 @@ dependencies = [
 name = "extrem_gpu"
 version = "0.1.0"
 dependencies = [
+ "extrem_reference",
  "jpeg-decoder",
  "pollster",
  "serde_json",
@@ -571,6 +572,13 @@ dependencies = [
  "extrem_kernels",
  "extrem_math",
  "extrem_scene",
+]
+
+[[package]]
+name = "extrem_reference"
+version = "0.1.0"
+dependencies = [
+ "extrem_math",
 ]
 
 [[package]]
