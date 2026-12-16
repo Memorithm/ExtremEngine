@@ -142,11 +142,9 @@ impl LocalLight {
             LocalLightKind::Point => {}
             LocalLightKind::Spot { axis, inner, outer } => {
                 let norm = length(axis);
-                if !finite3(axis)
-                    || !norm.is_finite()
-                    || norm < 1e-6
-                    || !(inner >= 0.0 && inner < outer && outer <= PI / 2.0)
-                {
+                let valid_axis = finite3(axis) && norm.is_finite() && norm >= 1e-6;
+                let valid_cone = inner >= 0.0 && inner < outer && outer <= PI / 2.0;
+                if !(valid_axis && valid_cone) {
                     return Err(MeshError::InvalidLight);
                 }
             }
