@@ -531,6 +531,7 @@ dependencies = [
  "extrem_physics",
  "extrem_render",
  "extrem_scene",
+ "extrem_voxel",
  "extrem_web",
  "extrem_window",
  "ron",

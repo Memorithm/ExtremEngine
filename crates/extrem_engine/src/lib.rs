@@ -12,6 +12,8 @@ mod extraction;
 pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms, select_camera};
 mod game;
 pub mod npc;
+pub mod voxel_physics;
+pub use extrem_voxel as voxel;
 pub use game::{GameWindow, run_mesh_game};
 mod mesh;
 pub use mesh::{
