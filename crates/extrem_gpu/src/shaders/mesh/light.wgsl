@@ -86,6 +86,12 @@ fn bounce_light(point:vec3f,n:vec3f)->vec3f{
 
 fn visibility(point: vec3f, nl: f32) -> f32 {
     if frame.options.x == 0.0 || nl <= 0.0 { return 1.0; }
+    if cascades.eye.w > 0.0 { return cascade_visibility(point, nl); }
+    return fitted_visibility(point, nl);
+}
+
+// Scene-fitted sun map, also used beyond the last cascade.
+fn fitted_visibility(point: vec3f, nl: f32) -> f32 {
     let pos = frame.sun * vec4f(point,1);
     let uv = pos.xy * vec2f(0.5,-0.5) + vec2f(0.5);
     let extent = vec2i(textureDimensions(shadow_map));
@@ -104,4 +110,138 @@ fn visibility(point: vec3f, nl: f32) -> f32 {
         total+=select(0.0,1.0,pos.z<=textureLoad(shadow_map,at,0)+bias);
     }
     return total/12.0;
+}
+
+// Cascaded sun shadows (opt-in). eye.w is the cascade count, 0 when off.
+struct Cascades {
+    matrices:array<mat4x4f,4>,
+    splits:vec4f, // far view depth of each cascade
+    texel:vec4f, // world size of one texel
+    eye:vec4f, // eye, count
+    forward:vec4f, // unit view direction, cross-fade fraction
+    params:vec4f, // tan(light angular radius), depth span, resolution, penumbra reach
+    contact:vec4f, // length, thickness, steps, enabled
+    screen:vec4f, // width, height, row pitch of contact_depth
+}
+@group(1) @binding(12) var<uniform> cascades:Cascades;
+@group(1) @binding(13) var cascade_map:texture_depth_2d_array;
+@group(1) @binding(14) var cascade_compare:sampler_comparison;
+@group(1) @binding(15) var<storage,read> contact_depth:array<f32>;
+@group(0) @binding(15) var<uniform> caster:mat4x4f;
+
+@vertex
+fn vs_cascade(@location(0) position:vec3f,@location(1) color:vec3f,@location(2) normal:vec3f,
+          @location(3) a:vec4f,@location(4) b:vec4f,
+          @location(5) c:vec4f,@location(6) d:vec4f,
+          @location(7) tint:vec4f,@location(8) surface:vec4f)->SunVertex{
+    if surface.y==0.0 || surface.w==6.0 || surface.w==7.0{
+        return SunVertex(vec4f(0,0,2,1),vec3f(0),vec3f(0,1,0),0.0,0.0);
+    }
+    var world=mat4x4f(a,b,c,d)*vec4f(position,1);
+    if surface.w==8.0{world+=vec4f(wind_at(world.xyz,position.y,length(b.xyz)),0);}
+    return SunVertex(caster*world,vec3f(0),vec3f(0,1,0),world.y,select(0.,consumed(d.xyz,position,color),surface.w==8.));
+}
+@fragment
+fn fs_cascade(f:SunVertex){
+    if f.burn>2.8 {discard;}
+}
+
+const POISSON=array<vec2f,16>(
+    vec2f(-0.942,-0.399),vec2f(0.946,-0.769),vec2f(-0.094,-0.929),vec2f(0.345,0.294),
+    vec2f(-0.916,0.458),vec2f(-0.815,-0.879),vec2f(-0.383,0.277),vec2f(0.975,0.756),
+    vec2f(0.443,-0.975),vec2f(0.537,-0.474),vec2f(-0.265,-0.419),vec2f(0.792,0.191),
+    vec2f(-0.242,0.997),vec2f(-0.814,0.914),vec2f(0.200,0.786),vec2f(0.144,-0.141)
+);
+
+// Per-pixel rotation that decorrelates neighbouring filter patterns.
+fn shadow_rotation(point:vec3f)->mat2x2f{
+    let clip=frame.view_projection*vec4f(point,1);
+    let pixel=floor((clip.xy/max(clip.w,1e-6)*vec2f(0.5,-0.5)+0.5)*cascades.screen.xy);
+    let angle=6.2831853*fract(52.9829189*fract(dot(pixel,vec2f(0.06711056,0.00583715))));
+    let cs=vec2f(cos(angle),sin(angle));
+    return mat2x2f(cs.x,cs.y,-cs.y,cs.x);
+}
+
+// Percentage-closer soft shadow in one cascade. The blocker search covers the
+// area from which the light disc can be hidden within the penumbra reach.
+fn cascade_sample(i:i32,point:vec3f,nl:f32,spin:mat2x2f)->f32{
+    let pos=cascades.matrices[i]*vec4f(point,1);
+    let uv=pos.xy*vec2f(0.5,-0.5)+0.5;
+    let texel=cascades.texel[i];
+    let span=cascades.params.y;
+    let res=cascades.params.z;
+    let slope=min(sqrt(max(1.0-nl*nl,0.0))/max(nl,0.05),8.0);
+    let z=pos.z-texel*(1.0+1.5*slope)/span;
+    let tangent=cascades.params.x;
+    let search=clamp(tangent*cascades.params.w/texel,1.5,24.0)/res;
+    var blockers=0.0;
+    var found=0.0;
+    let dims=vec2f(res);
+    for(var k=0;k<16;k++){
+        let at=clamp(vec2i((uv+spin*POISSON[k]*search)*dims),vec2i(0),vec2i(dims)-1);
+        let d=textureLoad(cascade_map,at,i,0);
+        if d<z {blockers+=d;found+=1.0;}
+    }
+    if found==0.0 {return 1.0;}
+    let distance=(z-blockers/found)*span;
+    let radius=clamp(2.0*tangent*distance/texel,1.0,24.0)/res;
+    var lit=0.0;
+    for(var k=0;k<16;k++){
+        lit+=textureSampleCompareLevel(cascade_map,cascade_compare,uv+spin*POISSON[k]*radius,i,z);
+    }
+    return lit/16.0;
+}
+
+// March towards the sun through the prepass depth of the main camera.
+fn contact_visibility(point:vec3f)->f32{
+    if cascades.contact.w==0.0 || frame.options.w!=0.0 {return 1.0;}
+    let l=normalize(frame.light_direction_intensity.xyz);
+    let steps=i32(cascades.contact.z);
+    let size=cascades.screen.xy;
+    let pitch=u32(cascades.screen.z);
+    let length=cascades.contact.x;
+    let thickness=cascades.contact.y;
+    let jitter=fract(52.9829189*fract(dot(floor(point.xz*977.0),vec2f(0.06711056,0.00583715))));
+    for(var s=1;s<=steps;s++){
+        let p=point+l*length*(f32(s)-jitter)/f32(steps);
+        let clip=frame.view_projection*vec4f(p,1);
+        if clip.w<=0.0 {break;}
+        let ndc=clip.xyz/clip.w;
+        let uv=ndc.xy*vec2f(0.5,-0.5)+0.5;
+        if any(uv<vec2f(0)) || any(uv>=vec2f(1)) {break;}
+        let px=vec2u(uv*size);
+        let scene=contact_depth[px.y*pitch+px.x];
+        // Depth step for the thickness behind the scene surface, locally linear.
+        let toward=normalize(p-cascades.eye.xyz);
+        let q=frame.view_projection*vec4f(p-toward*thickness,1);
+        let window=ndc.z-q.z/max(q.w,1e-6);
+        let ahead=ndc.z-scene;
+        if ahead>window*0.02 && ahead<window {
+            let edge=min(min(uv.x,1.0-uv.x),min(uv.y,1.0-uv.y));
+            return 1.0-smoothstep(0.0,0.05,edge)*(1.0-f32(s)/f32(steps+1));
+        }
+    }
+    return 1.0;
+}
+
+fn cascade_visibility(point:vec3f,nl:f32)->f32{
+    let depth=dot(point-cascades.eye.xyz,cascades.forward.xyz);
+    let count=i32(cascades.eye.w);
+    let contact=contact_visibility(point);
+    if depth>=cascades.splits[count-1] {return fitted_visibility(point,nl)*contact;}
+    var i=0;
+    for(;i<count-1;i++){
+        if depth<cascades.splits[i] {break;}
+    }
+    let spin=shadow_rotation(point);
+    var lit=cascade_sample(i,point,nl,spin);
+    var start=0.0;
+    if i>0 {start=cascades.splits[i-1];}
+    let band=cascades.forward.w*(cascades.splits[i]-start);
+    let fade=select(0.0,smoothstep(cascades.splits[i]-band,cascades.splits[i],depth),band>0.0);
+    if fade>0.0 {
+        let next=select(fitted_visibility(point,nl),cascade_sample(min(i+1,3),point,nl,spin),i+1<count);
+        lit=mix(lit,next,fade);
+    }
+    return lit*contact;
 }

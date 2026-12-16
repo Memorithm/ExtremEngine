@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added opt-in cascaded sun shadows with texel-snapped, rotation-stable cascades, cross-fading, a variable penumbra from the light size, screen-space contact shadows from the geometry prepass, and a shadow atlas planner for local lights (`MeshRenderer::set_shadow_cascades`, `ShadowAtlas`, docs/OMBRES.md).
 - Added an opt-in physical sky: transmittance, multiple-scattering, sky-view and aerial-perspective tables built on the GPU and checked against a CPU reference, a photometric sun and EV100 exposure (`MeshRenderer::set_physical_sky`, Studio **Physique**).
 
 ## 0.1.0 - initial engine kernel

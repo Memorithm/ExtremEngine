@@ -24,7 +24,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
         with:
           toolchain: stable
-      - uses: EmbarkStudios/cargo-deny-action@9c67a826e39827395bfa619cd85cb2aaeb43cfaa # main
+      - name: Dependency audit (cargo-deny 0.20.2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Same release binary and options as the previous containerized audit.
+          work="$(mktemp -d)"
+          trap 'rm -rf -- "$work"' EXIT
+          release=cargo-deny-0.20.2-x86_64-unknown-linux-musl
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location \
+            --retry 2 --max-time 120 \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/$release.tar.gz" \
+            -o "$work/$release.tar.gz"
+          (
+            cd "$work"
+            printf '%s  %s\n' 9f12ed4c49936e09b48bf862b595cde2fe64fcbd9d74dfacac6131ca824c8d5f "$release.tar.gz" |
+              sha256sum --check --strict -
+          )
+          tar -xOzf "$work/$release.tar.gz" "$release/cargo-deny" > "$work/cargo-deny"
+          chmod 0700 "$work/cargo-deny"
+          "$work/cargo-deny" --log-level warn --manifest-path ./Cargo.toml --all-features check
       - name: Bounded Advisory Waiver
         run: bash scripts/check-advisory-waivers.sh
       - name: Formatting Check
