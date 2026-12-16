@@ -100,6 +100,8 @@ rgb_out = clamp(base_rgb * (ambient + light_rgb * (diffuse + specular)), 0, 1)
 
 ## Remaining product work
 
+Linear radiance with photographic development (metering, adaptation, glow, display curve) is available as an opt-in renderer mode; see [RENDU_HDR.md](RENDU_HDR.md).
+
 Textures/samplers, UV0, consecutive instancing, conservative frustum AABB culling, optional Blinn-Phong specular and fail-closed static GLB import (`extrem_gpu::import_static_glb`) are implemented. Next priorities are broader batching/sorting with an explicit order contract, embedded/base-color texture import from GLB, and hardware profiling. IBL, multiple lights, cascaded shadows, transparency, skinning, Meshopt/Draco/KTX2, LOD/DRS and render-graph-driven GPU pass execution remain separate increments. Each should preserve the explicit resource/error contracts and add executed evidence before performance claims.
 
 

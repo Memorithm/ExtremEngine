@@ -31,5 +31,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let illumination = vec3<f32>(frame.light_color_ambient.w)
         + frame.light_color_ambient.xyz * diffuse
         + frame.light_color_ambient.xyz * specular;
+    if frame.options.y == 2.0 {
+        return encode_target(vec4<f32>(input.color.rgb * illumination, 1.0));
+    }
     return vec4<f32>(clamp(input.color.rgb * illumination, vec3<f32>(0.0), vec3<f32>(1.0)), input.color.a);
 }

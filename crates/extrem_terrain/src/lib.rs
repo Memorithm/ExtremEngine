@@ -22,8 +22,11 @@
 //! navigation input therefore agree exactly with each other.
 
 pub mod brush;
+pub mod collision;
 pub mod control;
 pub mod geometry;
+pub mod instancer;
+pub mod lod;
 pub mod region;
 
 use std::collections::BTreeMap;
@@ -33,8 +36,11 @@ use extrem_math::Vec3;
 use serde::{Deserialize, Serialize};
 
 pub use brush::{Brush, BrushOp, EditRecord, Falloff};
+pub use collision::HeightfieldTile;
 pub use control::{ControlFields, ControlWord, MAX_TEXTURE_ID};
 pub use geometry::{GeometryFilter, GeometryRequest, TerrainGeometry, TriangleFlags};
+pub use instancer::{InstanceCell, InstanceLayer, InstanceTransform, Instancer, ScatterSettings};
+pub use lod::{LodSettings, PatchMesh, TerrainPalette, TerrainPatch};
 pub use region::{DEFAULT_COLOR, Region, RegionCoord, VertexColor};
 
 /// Region sizes accepted by [`TerrainConfig::new`]: powers of two in this
@@ -78,6 +84,7 @@ pub enum TerrainError {
         found: usize,
     },
     InvalidLodStep(u32),
+    InvalidLodSettings,
     GeometryTooLarge,
 }
 
@@ -121,6 +128,10 @@ impl fmt::Display for TerrainError {
             Self::InvalidLodStep(step) => write!(
                 f,
                 "lod step {step} must be a power of two no larger than the region size"
+            ),
+            Self::InvalidLodSettings => write!(
+                f,
+                "lod patch size must be a power of two in 4..=region size and the patch budget must cover every region"
             ),
             Self::GeometryTooLarge => write!(
                 f,
@@ -260,10 +271,20 @@ pub struct TerrainDocument {
 }
 
 /// Sparse heightfield terrain made of equally sized regions.
-#[derive(Clone, Debug, Default, PartialEq)]
+///
+/// Equality compares configuration and stored data only, not revisions.
+#[derive(Clone, Debug, Default)]
 pub struct Terrain {
     config: TerrainConfig,
     regions: BTreeMap<RegionCoord, Region>,
+    revisions: BTreeMap<RegionCoord, u64>,
+    next_revision: u64,
+}
+
+impl PartialEq for Terrain {
+    fn eq(&self, other: &Self) -> bool {
+        self.config == other.config && self.regions == other.regions
+    }
 }
 
 impl Terrain {
@@ -271,7 +292,21 @@ impl Terrain {
         Self {
             config,
             regions: BTreeMap::new(),
+            revisions: BTreeMap::new(),
+            next_revision: 0,
         }
+    }
+
+    /// Change counter of a region. It increases whenever the region is
+    /// allocated, replaced or mutably accessed, so caches (render meshes,
+    /// colliders, navigation tiles) can rebuild only what changed.
+    pub fn region_revision(&self, coord: RegionCoord) -> Option<u64> {
+        self.revisions.get(&coord).copied()
+    }
+
+    fn touch(&mut self, coord: RegionCoord) {
+        self.next_revision += 1;
+        self.revisions.insert(coord, self.next_revision);
     }
 
     pub fn config(&self) -> &TerrainConfig {
@@ -295,6 +330,7 @@ impl Terrain {
             return Err(TerrainError::RegionLimitReached);
         }
         let size = self.config.region_size;
+        self.touch(coord);
         Ok(self
             .regions
             .entry(coord)
@@ -307,10 +343,12 @@ impl Terrain {
         if !self.regions.contains_key(&region.coord()) && self.regions.len() >= MAX_REGIONS {
             return Err(TerrainError::RegionLimitReached);
         }
+        self.touch(region.coord());
         Ok(self.regions.insert(region.coord(), region))
     }
 
     pub fn remove_region(&mut self, coord: RegionCoord) -> Option<Region> {
+        self.revisions.remove(&coord);
         self.regions.remove(&coord)
     }
 
@@ -437,6 +475,10 @@ impl Terrain {
             .config
             .locate_vertex(gx, gz)
             .ok_or(TerrainError::CoordinateOutOfRange)?;
+        if !self.regions.contains_key(&coord) {
+            return Err(TerrainError::MissingRegion(coord));
+        }
+        self.touch(coord);
         let region = self
             .regions
             .get_mut(&coord)
