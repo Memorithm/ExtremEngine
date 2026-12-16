@@ -66,15 +66,56 @@ ou cinématiques, pas de détection continue, phase large quadratique dans le
 pire cas, enveloppes convexes limitées à 64 points, pas de mise à l'échelle des
 formes.
 
+## Étape 3 : contraintes (livrée)
+
+- **Types :** fixe, point (rotule), distance (corde ou tige, bornes min/max),
+  charnière, glissière, cône, swing-twist (cône de balancement et limites de
+  torsion). Points et axes se donnent en coordonnées monde à la création ; un
+  corps peut être attaché au monde (`body_b = None`).
+- **Limites, moteurs, ressorts :** limites d'angle (charnière, torsion) ou de
+  course (glissière) ; moteurs en vitesse ou en position avec force ou couple
+  maximal ; ressort (fréquence, amortissement) sur la distance et sur les
+  moteurs en position.
+- **Solveur :** lignes de contrainte résolues dans la même boucle que les
+  contacts, avec démarrage à chaud. Le point d'ancrage et le verrou de rotation
+  sont résolus en bloc 3x3, ce qui garde une chaîne ou un pendule rigide même
+  avec un bras de levier long. Correction de position non linéaire bornée.
+  Les limites sont spéculatives : la vitesse d'approche est autorisée jusqu'à
+  la butée.
+- **Rupture :** un seuil d'impulsion par pas casse la contrainte.
+- **Interaction :** deux corps reliés ne collisionnent plus entre eux (sauf
+  `collide_connected`) ; les contraintes relient les îlots de sommeil et
+  réveillent un corps endormi relié à un corps en mouvement. Retirer un corps
+  retire ses contraintes.
+- **Conventions :** valeurs mesurées et cibles des moteurs décrivent le
+  mouvement du second corps par rapport au premier, ou du corps par rapport au
+  monde quand il est attaché au monde.
+
+## Étape 4 : requêtes, continu, capteurs et événements (livrée)
+
+- **Requêtes :** `cast_shape` (balayage d'une forme convexe ou composée,
+  premier impact par avancée prudente, normale et point de contact),
+  `overlap_shape`, `bodies_at_point` (volumes solides seulement), `cast_ray`
+  et `cast_ray_all` (tous les impacts triés). Filtre par masque de couches et
+  corps ignoré.
+- **Détection continue :** `MotionQuality::LinearCast` balaie le déplacement
+  du pas quand il dépasse la moitié du rayon intérieur de la forme ; le corps
+  s'arrête au premier impact (moins une petite marge) et perd sa vitesse
+  d'approche, puis les contacts prennent le relais au pas suivant. Les corps
+  `Discrete` gardent le coût minimal.
+- **Capteurs :** un corps `is_sensor` détecte les chevauchements, apparaît
+  dans les contacts et les événements, mais n'est jamais résolu.
+- **Événements de contact :** `contact_events` donne, une fois par paire de
+  corps et par pas, `Added`, `Persisted` ou `Removed`. Une paire dont un corps
+  s'endort reste silencieuse jusqu'à son réveil.
+
 ## Étapes suivantes
 
-3. **Contraintes :** fixe, point, distance, charnière, glissière, cône,
-   rotule swing-twist, six degrés de liberté, engrenage, poulie, chemin ;
-   limites, ressorts et moteurs ; rupture.
-4. **Requêtes et continu :** lancer de forme, chevauchement, point inclus,
-   collecteurs de résultats ; qualité de mouvement « linéaire » pour la
-   détection continue ; capteurs ; écouteurs de contact (ajout, persistance,
-   retrait) et modification des contacts.
+
+3b. **Contraintes avancées :** six degrés de liberté, engrenage, poulie,
+   crémaillère, chemin ; moteurs de swing-twist pour les ragdolls.
+
+
 5. **Personnage :** contrôleur virtuel (glissement, marches, pentes maximales,
    plateformes mobiles) et contrôleur rigide, à brancher sur les PNJ et la
    navigation.
@@ -86,7 +127,8 @@ formes.
 8. **Échelle et intégration :** hiérarchie de boîtes dynamique pour la phase
    large, formes mises à l'échelle, résolution parallèle des îlots en gardant
    le déterminisme, sauvegarde et restauration d'état, pont ECS remplaçant le
-   pas historique, intégration au Studio.
+   pas historique, intégration au Studio, modification des contacts par
+   rappel (matériaux par sous-forme, plateformes à sens unique).
 
 ## Contrôles
 

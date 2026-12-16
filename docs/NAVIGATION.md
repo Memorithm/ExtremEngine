@@ -3,11 +3,10 @@
 `extrem_nav` construit, pour un profil de personnage, le maillage des sols
 sur lesquels il peut marcher. Le décideur des personnages
 ([NPC_RUNTIME.md](NPC_RUNTIME.md)) choisit une destination ; la navigation
-fournira le chemin puis le déplacement. Les quatre premiers lots couvrent la
+fournit le chemin puis le déplacement. Les cinq premiers lots couvrent la
 génération du maillage, ses trois partitions, le marquage des zones, le
-maillage de détail qui suit le relief et les requêtes : recherche de chemin,
-lancer de rayon et déplacement contraint. Le pilotage de groupes viendra
-ensuite.
+maillage de détail qui suit le relief, les requêtes (recherche de chemin,
+lancer de rayon, déplacement contraint) et le pilotage de groupes.
 
 ## Génération du maillage
 
@@ -116,6 +115,34 @@ surfaces. Un coût est au moins 1, pour que l'heuristique de distance reste
 admissible. Les égalités sont départagées par indice de polygone, et les
 résultats sont reproductibles.
 
+## Groupes
+
+`Crowd::new(query, max_agents)` déplace des personnages sur le maillage. Chaque
+agent a un rayon, une hauteur, une vitesse et une accélération maximales, et
+l'un des 16 filtres de la foule. `request_move_target` calcule son couloir de
+polygones. `Crowd::update(dt)` avance ensuite tous les agents d'un pas :
+
+1. chaque agent retient au plus six voisins dans `collision_query_range` et
+   les murs proches, relus quand il s'est assez déplacé ;
+2. il calcule les prochains coins du couloir et coupe par un lancer de rayon
+   quand le coin suivant est visible ;
+3. il vise ces coins, anticipe les virages et ralentit dans les deux derniers
+   rayons ;
+4. il s'écarte de ses voisins (séparation, atténuée près du but pour ne pas
+   l'empêcher d'arriver) ;
+5. l'évitement échantillonne des vitesses autour de la vitesse voulue, en
+   anneaux affinés, et pénalise celles qui mènent à un contact avec un voisin
+   ou un mur dans l'horizon donné ;
+6. la vitesse change d'au plus `max_acceleration × dt`, puis quatre passes
+   séparent les agents qui se chevauchent ;
+7. le déplacement glisse sur le maillage, le couloir suit la position et la
+   hauteur se cale sur le maillage de détail.
+
+Un but hors d'atteinte donne l'état `Partial` : l'agent va au bout du couloir
+partiel. `reset_move_target` l'arrête. Les erreurs sont typées : paramètres
+invalides, point hors maillage, foule pleine, agent ou filtre inconnu, pas de
+temps non fini ou négatif. Le calcul est séquentiel et reproductible.
+
 ## Contrats
 
 - **Entrées refusées avant allocation :** configuration non finie ou hors
@@ -144,6 +171,7 @@ résultats sont reproductibles.
 ```sh
 cargo test --locked -p extrem_nav
 cargo run --locked -p extrem_nav --example navmesh_courtyard
+cargo run --locked -p extrem_nav --example crowd_crossing
 ```
 
 Les scénarios s'exécutent une fois par partition. Ils construisent des scènes
@@ -171,8 +199,19 @@ aléatoires. Sur 12 scènes encombrées, chaque chemin lissé est échantillonn�
 tous les 10 cm. Il reste sur le maillage et n'est jamais plus long que la
 ligne des milieux d'arêtes. L'exemple décrit une cour avec
 escalier, passerelle, rampe infranchissable et caisses, et compare les trois
-partitions. Aucune mesure de
-performance n'est revendiquée.
+partitions.
+
+Les tests de groupes vérifient qu'un agent contourne un mur sans quitter le
+maillage ni dépasser sa vitesse et son accélération. Deux agents qui se
+croisent dans un couloir arrivent tous deux avec l'évitement et restent à au
+moins 95 % de deux rayons l'un de l'autre. Seize agents rejoignent un même but en se chevauchant de moins de
+25 cm. Deux files de six agents échangent leurs places et chacun s'arrête à
+moins de 30 cm de son but. Les tests couvrent aussi la reproductibilité des
+trajectoires, le but inaccessible et les erreurs. Dans l'exemple
+`crowd_crossing`, deux groupes de huit traversent une place autour d'une
+fontaine : les seize arrivent en 17,7 s et deux agents ne passent jamais à
+moins de 0,80 m, soit deux rayons. Aucune mesure de performance n'est
+revendiquée.
 
 ## Étapes suivantes
 
@@ -181,9 +220,9 @@ performance n'est revendiquée.
 2. ~~Maillage de détail.~~ Livré.
 3. ~~Requêtes.~~ Livré. Reste à ajouter la recherche fractionnée sur
    plusieurs images.
-4. **Groupes de personnages** : couloir de chemin mis à jour en continu,
-   évitement local par vitesses, séparation et arrivée, et liens hors maillage
-   (sauts, échelles).
+4. ~~Groupes de personnages.~~ Livré. Restent les liens hors maillage
+   (sauts, échelles) et la recherche de voisins par grille pour les grandes
+   foules.
 5. **Tuiles et obstacles dynamiques** : maillage découpé en tuiles
    reconstruites séparément, obstacles cylindriques ou boîtes ajoutés en cours
    de partie et sérialisation.

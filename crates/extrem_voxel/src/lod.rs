@@ -170,6 +170,10 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
         self
     }
 
+    pub fn library(&self) -> &BlockyLibrary {
+        &self.library
+    }
+
     pub fn settings(&self) -> &LodSettings {
         &self.settings
     }

@@ -5,14 +5,15 @@ use crate::mesh_data::{
 };
 use crate::mesh_safety::GpuScopes;
 use crate::{GpuContext, SurfaceFrame, SurfaceFrameStatus, SurfaceTarget};
+use extrem_render::{FramePass, FramePassPlan, FramePassRequest};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const INSTANCE_STRIDE: usize = 96;
+pub(crate) const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+pub(crate) const INSTANCE_STRIDE: usize = 96;
 const COLUMN_OFFSET: usize = 400 + crate::wear::WEAR_BYTES;
 const STORM_OFFSET: usize = COLUMN_OFFSET + 16 * 16;
 const BARK_OFFSET: usize = STORM_OFFSET + 1056;
@@ -103,6 +104,9 @@ pub struct MeshRenderer {
     overlay: Option<crate::overlay::Overlay>,
     weather: Option<crate::Weather>,
     particles: Option<crate::weather::Layer>,
+    geometry: Option<crate::geometry::Geometry>,
+    imported: Option<crate::imported::Imported>,
+    plan: Option<FramePassPlan>,
     sky: crate::sky::gpu::SkyTables,
     physical: Option<crate::PhysicalSky>,
     sky_tables: Option<std::sync::Arc<crate::sky::reference::Tables>>,
@@ -246,11 +250,7 @@ impl MeshRenderer {
         let scope = GpuScopes::new(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ExtremEngine lit indexed mesh shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
-                include_str!("mesh.wgsl"),
-                include_str!("sky/common.wgsl"),
-                include_str!("sky/sample.wgsl")
-            ))),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::mesh_shader::FORWARD)),
         });
         let vertices = wgpu::vertex_attr_array![
             0 => Float32x3,
@@ -425,6 +425,9 @@ impl MeshRenderer {
             overlay: None,
             weather: None,
             particles: None,
+            geometry: None,
+            imported: None,
+            plan: None,
             sky,
             physical: None,
             sky_tables: None,
@@ -816,6 +819,60 @@ impl MeshRenderer {
         Ok(())
     }
 
+    /// Opt in to the geometry prepass. Its planes (see [`crate::GeometryPlane`])
+    /// are written for the main camera only, before and independently of the
+    /// shaded passes, which neither read them nor change when they are enabled.
+    /// Disabling releases the planes and the motion history.
+    pub fn set_geometry_buffers(&mut self, enabled: bool) -> Result<(), MeshError> {
+        if !enabled {
+            self.geometry = None;
+        } else if self.geometry.is_none() {
+            self.geometry = Some(crate::geometry::Geometry::new(
+                self.context.device(),
+                &self.frame_uniforms,
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Imported glTF surfaces drawn in every following frame, after the regular draws of the
+    /// main opaque pass, and into the geometry prepass when it is enabled. Meshes and materials
+    /// stay resident while a later list still references the same `Arc`s; models at the same
+    /// index in the previous list provide motion. An empty slice removes every imported draw.
+    pub fn set_imported_draws(&mut self, draws: &[crate::ImportedDraw]) -> Result<(), MeshError> {
+        if draws.is_empty() && self.imported.is_none() {
+            return Ok(());
+        }
+        if self.imported.is_none() {
+            self.imported = Some(crate::imported::Imported::new(
+                self.context.device(),
+                self.context.queue(),
+                &self.frame_uniforms,
+                self.scene_format,
+            )?);
+        }
+        if let Some(imported) = &mut self.imported {
+            imported.set_draws(self.context.device(), self.context.queue(), draws)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the previous camera, so the next frame reports only object
+    /// motion. Use after a camera cut. Resizing also clears the history.
+    pub fn reset_motion_history(&mut self) {
+        if let Some(geometry) = &mut self.geometry {
+            geometry.history = None;
+        }
+    }
+
+    /// Passes encoded by the last submitted frame, in execution order.
+    pub fn last_frame_passes(&self) -> &[FramePass] {
+        match (&self.plan, self.has_frame) {
+            (Some(plan), true) => plan.passes(),
+            _ => &[],
+        }
+    }
+
     /// Describes the adapter actually selected, including backend and device type.
     pub fn adapter_description(&self) -> String {
         format!("{:?}", self.context.adapter().get_info())
@@ -890,8 +947,29 @@ impl MeshRenderer {
         draws: &[MeshDraw],
         materials: &[Option<crate::PbrMaterial>],
     ) -> Result<MeshFrameReport, MeshError> {
+        self.render_with_motion(camera, camera_position, light, draws, materials, &[])
+    }
+
+    /// Like [`Self::render_materials`], with each draw's model matrix of the
+    /// previous frame for the geometry prepass motion plane. An empty slice
+    /// treats every draw as static. Shaded output does not depend on it.
+    pub fn render_with_motion(
+        &mut self,
+        camera: Option<[f32; 16]>,
+        camera_position: [f32; 3],
+        light: MeshLight,
+        draws: &[MeshDraw],
+        materials: &[Option<crate::PbrMaterial>],
+        previous_models: &[[f32; 16]],
+    ) -> Result<MeshFrameReport, MeshError> {
         if !materials.is_empty() && materials.len() != draws.len() {
             return Err(MeshError::InvalidColor);
+        }
+        if !previous_models.is_empty() && previous_models.len() != draws.len() {
+            return Err(MeshError::InvalidMatrix);
+        }
+        for model in previous_models {
+            crate::mesh_data::validate_matrix(model)?;
         }
         for mat in materials.iter().flatten() {
             mat.validate()?;
@@ -1219,157 +1297,143 @@ impl MeshRenderer {
                 .queue()
                 .write_buffer(&self.instances, 0, &self.instance_bytes);
         }
+        if let Some(geometry) = &mut self.geometry {
+            geometry.ensure_planes(self.context.device(), self.width, self.height)?;
+            let previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
+                .iter()
+                .map(|&i| previous_models.get(i).copied().unwrap_or(draws[i].model))
+                .collect();
+            geometry.upload(self.context.queue(), &camera, &previous);
+        }
+        if let Some(imported) = &self.imported {
+            let history = self
+                .geometry
+                .as_ref()
+                .and_then(|g| g.history)
+                .unwrap_or(camera);
+            imported.prepare(self.context.queue(), &history);
+        }
         let mut encoder =
             self.context
                 .device()
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("ExtremEngine lit mesh frame"),
                 });
-        if shadows {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("Directional shadow map"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.maps.flux,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.maps.depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.sun_pipeline);
-            pass.set_bind_group(0, &self.sun_bind, &[]);
-            pass.set_vertex_buffer(1, self.instances.slice(..));
-            visit_consecutive_batches(&slots, |slot, instances| {
-                let mesh = &self.cached[slot];
-                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
-            });
-        }
-        if shadows && self.bounce {
-            self.maps.transport.gather(&mut encoder);
-        }
-        let mut encoded_draw_calls = 0;
         // The two auxiliary cameras use disjoint placeholder textures so no
         // attachment can ever be sampled in the pass producing it.
         let mirror = self.mirror.current.as_ref().filter(|_| reflected.is_some());
         let bottom = self.optics.current.as_ref().filter(|_| bed.is_some());
-        let passes = [
-            mirror.map(|t| ("Pool reflection", &t.view, &t.depth, &self.mirror.bind)),
-            bottom.map(|t| ("Submerged surfaces", &t.color, &t.depth, &self.optics.bind)),
-            Some((
-                "ExtremEngine lit opaque meshes",
-                scene_view
-                    .as_ref()
-                    .or(self.objective.as_ref().map(|o| &o.eye))
-                    .unwrap_or(&view),
-                &depth_view,
-                &self.frame_bind,
-            )),
-        ];
-        for (index, entry) in passes.into_iter().enumerate() {
-            let Some((label, color, depth, uniforms)) = entry else {
-                continue;
-            };
-            let main = index == 2;
-            let (group, bed_group, draw_slots) = if main {
-                (
-                    &mirror.unwrap_or(&self.mirror.blank).group,
-                    &bottom.unwrap_or(&self.optics.blank).group,
-                    &slots[..kept.len()],
-                )
-            } else {
-                (
-                    &self.mirror.blank.group,
-                    &self.optics.blank.group,
-                    &slots[..],
-                )
-            };
-            let attachments = [Some(wgpu::RenderPassColorAttachment {
-                view: color,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(self.clear),
-                    store: wgpu::StoreOp::Store,
-                },
-            })];
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some(label),
-                color_attachments: &attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, uniforms, &[]);
-            pass.set_bind_group(2, group, &[]);
-            pass.set_bind_group(3, bed_group, &[]);
-            pass.set_bind_group(1, &self.maps.group, &[]);
-            pass.set_vertex_buffer(1, self.instances.slice(..));
-            let calls = visit_consecutive_batches(draw_slots, |slot, instances| {
-                let mesh = &self.cached[slot];
-                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
-                pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
-            });
-            if let Some(arcs) = self
-                .arcs
-                .as_ref()
-                .filter(|_| index != 1 && self.weather.is_some() && medium.is_none())
-            {
-                arcs.draw(&mut pass, !main);
-            }
-            if !main {
-                continue;
-            }
-            encoded_draw_calls = calls;
-            if let Some(layer) = self
-                .particles
-                .as_ref()
-                .filter(|_| self.weather.is_some() && medium.is_none())
-            {
-                layer.draw(&mut pass)
-            }
-            if let (None, None, Some(layer)) = (&self.objective, &self.develop, &self.overlay) {
-                layer.draw(&mut pass);
+        let request = FramePassRequest {
+            sun_shadow: shadows,
+            light_transport: self.bounce,
+            pool_reflection: mirror.is_some(),
+            submerged_surfaces: bottom.is_some(),
+            geometry_prepass: self.geometry.is_some(),
+            lens: self.objective.is_some() || self.develop.is_some(),
+            annotations: self.overlay.is_some(),
+        };
+        let plan = match self.plan.take() {
+            Some(plan) if plan.request() == request => plan,
+            _ => FramePassPlan::new(request).map_err(|error| MeshError::Gpu(error.to_string()))?,
+        };
+        let layers = self.weather.is_some() && medium.is_none();
+        let mut encoded_draw_calls = 0;
+        for &pass in plan.passes() {
+            match pass {
+                FramePass::SunShadow => self.encode_sun(&mut encoder, &slots),
+                FramePass::LightTransport => self.maps.transport.gather(&mut encoder),
+                FramePass::PoolReflection => {
+                    if let Some(t) = mirror {
+                        let view = SceneView {
+                            label: "Pool reflection",
+                            color: &t.view,
+                            depth: &t.depth,
+                            uniforms: &self.mirror.bind,
+                            groups: [&self.mirror.blank.group, &self.optics.blank.group],
+                            slots: &slots,
+                            camera: SceneCamera::Reflection,
+                        };
+                        self.encode_scene(&mut encoder, view, layers);
+                    }
+                }
+                FramePass::SubmergedSurfaces => {
+                    if let Some(t) = bottom {
+                        let view = SceneView {
+                            label: "Submerged surfaces",
+                            color: &t.color,
+                            depth: &t.depth,
+                            uniforms: &self.optics.bind,
+                            groups: [&self.mirror.blank.group, &self.optics.blank.group],
+                            slots: &slots,
+                            camera: SceneCamera::Submerged,
+                        };
+                        self.encode_scene(&mut encoder, view, layers);
+                    }
+                }
+                FramePass::GeometryPrepass => {
+                    if let Some(geometry) = &self.geometry {
+                        geometry.encode(
+                            self.context.device(),
+                            &mut encoder,
+                            &self.maps.water,
+                            &self.instances,
+                            |pass| {
+                                visit_consecutive_batches(&slots[..kept.len()], |slot, range| {
+                                    let mesh = &self.cached[slot];
+                                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                                    pass.set_index_buffer(
+                                        mesh.index.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    pass.draw_indexed(
+                                        0..mesh.source.indices().len() as u32,
+                                        0,
+                                        range,
+                                    );
+                                });
+                                if let Some(imported) = &self.imported {
+                                    imported.draw_geometry(pass);
+                                }
+                            },
+                        );
+                    }
+                }
+                FramePass::Opaque => {
+                    let view = SceneView {
+                        label: "ExtremEngine lit opaque meshes",
+                        color: scene_view
+                            .as_ref()
+                            .or(self.objective.as_ref().map(|o| &o.eye))
+                            .unwrap_or(&view),
+                        depth: &depth_view,
+                        uniforms: &self.frame_bind,
+                        groups: [
+                            &mirror.unwrap_or(&self.mirror.blank).group,
+                            &bottom.unwrap_or(&self.optics.blank).group,
+                        ],
+                        slots: &slots[..kept.len()],
+                        camera: SceneCamera::Main,
+                    };
+                    encoded_draw_calls = self.encode_scene(&mut encoder, view, layers);
+                }
+                FramePass::Lens => {
+                    if let Some(develop) = &mut self.develop {
+                        let output = self.objective.as_ref().map_or(&view, |o| &o.eye);
+                        develop.record(self.context.queue(), &mut encoder, output)?;
+                    }
+                    if let Some(o) = &self.objective {
+                        o.develop(&mut encoder, &view);
+                    }
+                }
+                // Keep diagnostics sharp and out of the optical neighbourhood.
+                FramePass::Annotations => {
+                    if let Some(layer) = &self.overlay {
+                        annotate(&mut encoder, &view, &depth_view, layer);
+                    }
+                }
             }
         }
-        if let Some(develop) = &mut self.develop {
-            let output = self.objective.as_ref().map_or(&view, |o| &o.eye);
-            develop.record(self.context.queue(), &mut encoder, output)?;
-            if let (None, Some(layer)) = (&self.objective, &self.overlay) {
-                annotate(&mut encoder, &view, &depth_view, layer);
-            }
-        }
-        if let Some(o) = &self.objective {
-            o.develop(&mut encoder, &view);
-            // Keep diagnostics sharp and out of the optical neighbourhood.
-            if let Some(layer) = &self.overlay {
-                annotate(&mut encoder, &view, &depth_view, layer);
-            }
-        }
+        self.plan = Some(plan);
         self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
             self.cached.clear();
@@ -1389,6 +1453,9 @@ impl MeshRenderer {
                 }
             }
         }
+        if let Some(geometry) = &mut self.geometry {
+            geometry.history = Some(camera);
+        }
         self.has_frame = true;
         Ok(MeshFrameReport {
             submitted: true,
@@ -1400,6 +1467,108 @@ impl MeshRenderer {
             uploaded_meshes: uploaded,
             resident_geometry_bytes: bytes,
         })
+    }
+
+    fn encode_sun(&self, encoder: &mut wgpu::CommandEncoder, slots: &[usize]) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Directional shadow map"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.maps.flux,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &self.maps.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.sun_pipeline);
+        pass.set_bind_group(0, &self.sun_bind, &[]);
+        pass.set_vertex_buffer(1, self.instances.slice(..));
+        visit_consecutive_batches(slots, |slot, instances| {
+            let mesh = &self.cached[slot];
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
+        });
+    }
+
+    /// Encodes one forward-shaded camera view and returns its mesh draw calls.
+    /// `layers` enables lightning arcs and weather particles for this frame.
+    fn encode_scene(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: SceneView<'_>,
+        layers: bool,
+    ) -> usize {
+        let attachments = [Some(wgpu::RenderPassColorAttachment {
+            view: view.color,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Clear(self.clear),
+                store: wgpu::StoreOp::Store,
+            },
+        })];
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(view.label),
+            color_attachments: &attachments,
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: view.depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, view.uniforms, &[]);
+        pass.set_bind_group(2, view.groups[0], &[]);
+        pass.set_bind_group(3, view.groups[1], &[]);
+        pass.set_bind_group(1, &self.maps.group, &[]);
+        pass.set_vertex_buffer(1, self.instances.slice(..));
+        let calls = visit_consecutive_batches(view.slots, |slot, instances| {
+            let mesh = &self.cached[slot];
+            pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+            pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
+        });
+        let main = view.camera == SceneCamera::Main;
+        let mut calls = calls;
+        if let Some(imported) = self.imported.as_ref().filter(|i| main && !i.is_empty()) {
+            calls += imported.draw_forward(&mut pass);
+        }
+        if let Some(arcs) = self
+            .arcs
+            .as_ref()
+            .filter(|_| view.camera != SceneCamera::Submerged && layers)
+        {
+            arcs.draw(&mut pass, !main);
+        }
+        if main {
+            if let Some(layer) = self.particles.as_ref().filter(|_| layers) {
+                layer.draw(&mut pass)
+            }
+            if let (None, None, Some(layer)) = (&self.objective, &self.develop, &self.overlay) {
+                layer.draw(&mut pass);
+            }
+        }
+        calls
     }
 
     /// Reads the last submitted offscreen RGBA8 image with padded GPU rows removed.
@@ -1427,6 +1596,42 @@ impl MeshRenderer {
         Ok(pixels)
     }
 
+    /// Reads one plane of the last submitted geometry prepass in top-to-bottom
+    /// row order, as `f32` values (see [`crate::GeometryPlane`] for channel
+    /// counts). Base colour is returned in `[0, 1]`. Works for surface and
+    /// offscreen renderers alike; fails without a submitted prepass.
+    pub fn read_geometry(&self, plane: crate::GeometryPlane) -> Result<Vec<f32>, MeshError> {
+        let planes = self
+            .geometry
+            .as_ref()
+            .and_then(crate::geometry::Geometry::planes)
+            .filter(|p| self.has_frame && p.extent == (self.width, self.height))
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        let texture = planes.texture(plane);
+        let mut values = Vec::new();
+        let format = plane.format();
+        let aspect = if format == DEPTH_FORMAT {
+            wgpu::TextureAspect::DepthOnly
+        } else {
+            wgpu::TextureAspect::All
+        };
+        let texel = format.block_copy_size(Some(aspect)).unwrap_or(4);
+        self.read_texels(texture, aspect, texel, |row| match plane {
+            crate::GeometryPlane::Depth => values.extend(
+                row.chunks_exact(4)
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+            ),
+            crate::GeometryPlane::Albedo => {
+                values.extend(row.iter().map(|&b| f32::from(b) / 255.0));
+            }
+            crate::GeometryPlane::Normal | crate::GeometryPlane::Motion => values.extend(
+                row.chunks_exact(2)
+                    .map(|b| crate::geometry::half_to_f32(u16::from_le_bytes([b[0], b[1]]))),
+            ),
+        })?;
+        Ok(values)
+    }
+
     fn offscreen_frame(&self) -> Result<&wgpu::Texture, MeshError> {
         if !self.has_frame || self.width == 0 || self.height == 0 {
             return Err(MeshError::ReadbackUnavailable);
@@ -1434,14 +1639,24 @@ impl MeshRenderer {
         self.color.as_ref().ok_or(MeshError::ReadbackUnavailable)
     }
 
-    // Both supported planes have exactly four bytes per texel.
+    // Colour and depth planes have exactly four bytes per texel.
     fn read_rows(
         &self,
         texture: &wgpu::Texture,
         aspect: wgpu::TextureAspect,
+        consume: impl FnMut(&[u8]),
+    ) -> Result<(), MeshError> {
+        self.read_texels(texture, aspect, 4, consume)
+    }
+
+    fn read_texels(
+        &self,
+        texture: &wgpu::Texture,
+        aspect: wgpu::TextureAspect,
+        texel: u32,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), MeshError> {
-        let row = self.width.checked_mul(4).ok_or(MeshError::Capacity)?;
+        let row = self.width.checked_mul(texel).ok_or(MeshError::Capacity)?;
         let padded = row.div_ceil(256) * 256;
         let device = self.context.device();
         let scope = GpuScopes::new(device);
@@ -1502,6 +1717,25 @@ impl MeshRenderer {
         buffer.unmap();
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SceneCamera {
+    Reflection,
+    Submerged,
+    Main,
+}
+
+/// Targets and bindings of one forward-shaded camera view.
+struct SceneView<'a> {
+    label: &'static str,
+    color: &'a wgpu::TextureView,
+    depth: &'a wgpu::TextureView,
+    uniforms: &'a wgpu::BindGroup,
+    /// Reflection (group 2) and pool bed (group 3) inputs.
+    groups: [&'a wgpu::BindGroup; 2],
+    slots: &'a [usize],
+    camera: SceneCamera,
 }
 
 /// Visits maximal consecutive runs with the same uploaded mesh slot.

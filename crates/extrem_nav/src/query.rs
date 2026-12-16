@@ -974,6 +974,42 @@ impl<'a> NavMeshQuery<'a> {
         })
     }
 
+    /// Wall edges of the polygons reachable from `start` within `radius`
+    /// of `center`, nearest first, at most `max` of them. A wall is an edge
+    /// without a neighbour passing `filter`.
+    pub fn wall_segments(
+        &self,
+        start: PolyRef,
+        center: [f32; 3],
+        radius: f32,
+        filter: &QueryFilter,
+        max: usize,
+    ) -> Vec<([f32; 3], [f32; 3])> {
+        let radius_sq = radius * radius;
+        let mut walls: Vec<(f32, usize, [f32; 3], [f32; 3])> = Vec::new();
+        for node in self.dijkstra(start, center, radius, filter) {
+            let poly = &self.mesh.polygons()[node.poly as usize];
+            let n = poly.vertices.len();
+            for e in 0..n {
+                if poly.neighbors[e].is_some_and(|nb| filter.passes(self.area(nb))) {
+                    continue;
+                }
+                let a = self.mesh.vertices()[poly.vertices[e] as usize];
+                let b = self.mesh.vertices()[poly.vertices[(e + 1) % n] as usize];
+                let (d, _) = dist_pt_seg_2d(center, a, b);
+                if d <= radius_sq {
+                    walls.push((d, walls.len(), a, b));
+                }
+            }
+        }
+        walls.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        walls
+            .into_iter()
+            .take(max)
+            .map(|(_, _, a, b)| (a, b))
+            .collect()
+    }
+
     /// Uniformly distributed point over the polygons passing `filter`.
     /// `random` must return values in `[0, 1)`; the caller owns the seed.
     pub fn find_random_point(

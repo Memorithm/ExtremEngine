@@ -3,7 +3,9 @@ use extrem_math::{Mat4, Vec3};
 use std::fmt;
 use std::sync::Arc;
 
+mod frame_passes;
 mod preparation;
+pub use frame_passes::{FramePass, FramePassPlan, FramePassRequest, FrameResource};
 pub use preparation::{RenderPlanPreparation, RenderPlanPreparationStats};
 
 #[derive(Clone, Copy, Debug, PartialEq)]

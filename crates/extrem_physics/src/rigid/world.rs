@@ -1,8 +1,11 @@
 //! Rigid-body world: storage, broad phase, contact solver, sleeping and queries.
 
 use super::RigidError;
-use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
-use super::collide::{ContactManifold, collide_shapes};
+use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionQuality, MotionType};
+use super::collide::{
+    ContactManifold, cast_convex, collide_shapes, convex_overlap, for_each_convex,
+};
+use super::joint::{Constraint, ConstraintId, ConstraintSettings, Motor, Pose, Row, SolverBody};
 use super::math::{Aabb, Mat3, integrate_rotation, orthonormal_basis};
 use super::shape::{Placed, Shape};
 use extrem_math::{Quat, Vec3};
@@ -122,7 +125,39 @@ pub struct Contact {
     /// Sub-shapes involved: compound child of A in bits 48..64, compound child of B in bits
     /// 32..48, triangle index of a mesh or height field in bits 0..32.
     pub sub_shapes: u64,
+    /// One of the bodies is a sensor: the contact was reported but not resolved.
+    pub is_sensor: bool,
     pub manifold: ContactManifold,
+}
+
+/// Change in the touching state of a body pair during the last step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactEventKind {
+    Added,
+    Persisted,
+    Removed,
+}
+
+/// Contact event between two bodies, reported once per pair whatever its sub-shapes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContactEvent {
+    pub kind: ContactEventKind,
+    pub body_a: BodyId,
+    pub body_b: BodyId,
+    pub is_sensor: bool,
+}
+
+/// First hit of a swept shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeCastHit {
+    pub body: BodyId,
+    /// Fraction of the displacement travelled before the impact.
+    pub fraction: f32,
+    /// Contact point on the body that was hit.
+    pub point: Vec3,
+    /// Surface normal of the body that was hit, towards the moving shape.
+    pub normal: Vec3,
+    pub user_data: u64,
 }
 
 type PairKey = (BodyId, BodyId, u64);
@@ -162,14 +197,35 @@ struct CachedPoint {
     tangent_impulse: [f32; 2],
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SolverBody {
-    v: Vec3,
-    w: Vec3,
-    com: Vec3,
-    rotation: Quat,
-    inv_mass: f32,
-    inv_inertia: Mat3,
+#[derive(Clone, Debug)]
+struct ConstraintSlot {
+    generation: u32,
+    constraint: Option<Constraint>,
+}
+
+/// Rows of one constraint for the current step.
+struct PreparedJoint {
+    index: usize,
+    a: Option<usize>,
+    b: Option<usize>,
+    rows: Vec<Row>,
+}
+
+fn with_pair(
+    bodies: &mut [SolverBody],
+    a: Option<usize>,
+    b: Option<usize>,
+    f: impl FnOnce(&mut SolverBody, &mut SolverBody),
+) {
+    let mut sa = a.map_or(SolverBody::WORLD, |i| bodies[i]);
+    let mut sb = b.map_or(SolverBody::WORLD, |i| bodies[i]);
+    f(&mut sa, &mut sb);
+    if let Some(i) = a {
+        bodies[i] = sa;
+    }
+    if let Some(i) = b {
+        bodies[i] = sb;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,6 +262,10 @@ pub struct RigidWorld {
     cache: BTreeMap<PairKey, Vec<CachedPoint>>,
     contacts: Vec<Contact>,
     stats: StepStats,
+    joints: Vec<ConstraintSlot>,
+    free_joints: Vec<u32>,
+    touching: BTreeMap<(BodyId, BodyId), bool>,
+    events: Vec<ContactEvent>,
 }
 
 impl RigidWorld {
@@ -271,6 +331,15 @@ impl RigidWorld {
         let body = slot.body.take()?;
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(id.index);
+        // Constraints on the removed body go with it.
+        let attached: Vec<ConstraintId> = self
+            .constraints()
+            .filter(|c| c.settings.body_a == id || c.settings.body_b == Some(id))
+            .map(|c| c.id)
+            .collect();
+        for c in attached {
+            self.remove_constraint(c);
+        }
         // Wake whatever rested on the removed body.
         self.forget_contacts(id, &[region]);
         Some(body)
@@ -538,6 +607,175 @@ impl RigidWorld {
         Ok(())
     }
 
+    /// Contact events of the last step, ordered by body pair.
+    pub fn contact_events(&self) -> &[ContactEvent] {
+        &self.events
+    }
+
+    /// Every hit of the ray, nearest first (one per body).
+    pub fn cast_ray_all(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        layer_mask: u32,
+    ) -> Vec<RayHit> {
+        let dir = direction.normalized();
+        if !origin.is_finite()
+            || dir == Vec3::ZERO
+            || !max_distance.is_finite()
+            || max_distance <= 0.0
+        {
+            return Vec::new();
+        }
+        let ray = dir * max_distance;
+        let mut hits = Vec::new();
+        for body in self.bodies().filter(|b| b.layer.bit() & layer_mask != 0) {
+            let rot = Mat3::from_quat(body.rotation);
+            if body
+                .shape
+                .world_aabb(body.position, &rot)
+                .ray_entry(origin, ray, 1.0)
+                .is_none()
+            {
+                continue;
+            }
+            let rt = rot.transpose();
+            if let Some((t, n)) = body
+                .shape
+                .cast_ray(rt.mul_vec(origin - body.position), rt.mul_vec(ray))
+            {
+                hits.push(RayHit {
+                    body: body.id,
+                    fraction: t,
+                    distance: t * max_distance,
+                    point: origin + ray * t,
+                    normal: rot.mul_vec(n),
+                    user_data: body.user_data,
+                });
+            }
+        }
+        hits.sort_by(|a, b| a.fraction.total_cmp(&b.fraction).then(a.body.cmp(&b.body)));
+        hits
+    }
+
+    /// First body hit by `shape` (convex or compound) moved from its pose by `displacement`.
+    /// Bodies already overlapping at the start are reported at fraction `0`.
+    pub fn cast_shape(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        displacement: Vec3,
+        layer_mask: u32,
+        ignore: Option<BodyId>,
+    ) -> Result<Option<ShapeCastHit>, RigidError> {
+        shape.validate()?;
+        if !shape.can_be_dynamic()
+            || !position.is_finite()
+            || !rotation.is_finite()
+            || !displacement.is_finite()
+        {
+            return Err(RigidError::InvalidShape);
+        }
+        let rotation = rotation.normalized();
+        let mut best: Option<ShapeCastHit> = None;
+        let moving = Placed::new(shape, position, rotation);
+        let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
+        collect_pieces(&moving, &mut pieces);
+        for body in self.bodies() {
+            if Some(body.id) == ignore || body.layer.bit() & layer_mask == 0 {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            for (piece, p, q) in &pieces {
+                let piece_box = piece
+                    .world_aabb(*p, &Mat3::from_quat(*q))
+                    .swept(displacement);
+                for_each_convex(&target, &piece_box.expanded(1.0e-3), &mut |convex, face| {
+                    if let Some((t, point, normal)) =
+                        cast_convex(piece, *p, *q, displacement, convex, face)
+                    {
+                        let better = best.is_none_or(|b| {
+                            t < b.fraction || (t == b.fraction && body.id < b.body)
+                        });
+                        if better {
+                            best = Some(ShapeCastHit {
+                                body: body.id,
+                                fraction: t,
+                                point,
+                                normal,
+                                user_data: body.user_data,
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        Ok(best)
+    }
+
+    /// Bodies overlapping `shape` (convex or compound) at the given pose.
+    pub fn overlap_shape(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        layer_mask: u32,
+    ) -> Result<Vec<BodyId>, RigidError> {
+        shape.validate()?;
+        if !shape.can_be_dynamic() || !position.is_finite() || !rotation.is_finite() {
+            return Err(RigidError::InvalidShape);
+        }
+        let probe = Placed::new(shape, position, rotation.normalized());
+        let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
+        collect_pieces(&probe, &mut pieces);
+        let mut out = Vec::new();
+        for body in self.bodies() {
+            if body.layer.bit() & layer_mask == 0 {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            let mut hit = false;
+            for (piece, p, q) in &pieces {
+                let placed = Placed::new(piece, *p, *q);
+                for_each_convex(&target, &placed.aabb(), &mut |convex, _| {
+                    hit = hit || convex_overlap(&placed, convex);
+                });
+            }
+            if hit {
+                out.push(body.id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Bodies whose solid volume contains `point`. Triangle geometry has no volume and is
+    /// never reported.
+    pub fn bodies_at_point(&self, point: Vec3, layer_mask: u32) -> Vec<BodyId> {
+        if !point.is_finite() {
+            return Vec::new();
+        }
+        let probe_shape = Shape::Sphere { radius: 0.0 };
+        let probe = Placed::new(&probe_shape, point, Quat::IDENTITY);
+        let region = Aabb::new(point, point);
+        let mut out = Vec::new();
+        for body in self.bodies() {
+            if body.layer.bit() & layer_mask == 0 || !body.shape.can_be_dynamic() {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            let mut inside = false;
+            for_each_convex(&target, &region, &mut |convex, _| {
+                inside = inside || convex_overlap(&probe, convex);
+            });
+            if inside {
+                out.push(body.id);
+            }
+        }
+        out
+    }
+
     /// Closest hit of the ray `origin + direction * t`, `t` in `[0, max_distance]`, against
     /// bodies whose layer bit is set in `layer_mask`. `direction` need not be normalised.
     pub fn cast_ray(
@@ -592,15 +830,259 @@ impl RigidWorld {
         best
     }
 
+    /// Adds a constraint and wakes its bodies. Points and axes are read in world space from the
+    /// bodies' current poses.
+    pub fn add_constraint(
+        &mut self,
+        settings: ConstraintSettings,
+    ) -> Result<ConstraintId, RigidError> {
+        let a = self.body(settings.body_a).ok_or(RigidError::UnknownBody)?;
+        let pose_a = Pose {
+            com: a.center_of_mass(),
+            rotation: a.rotation,
+        };
+        let (pose_b, b_dynamic) = match settings.body_b {
+            Some(id) => {
+                if id == settings.body_a {
+                    return Err(RigidError::InvalidConstraint);
+                }
+                let b = self.body(id).ok_or(RigidError::UnknownBody)?;
+                (
+                    Pose {
+                        com: b.center_of_mass(),
+                        rotation: b.rotation,
+                    },
+                    b.is_dynamic(),
+                )
+            }
+            None => (
+                Pose {
+                    com: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                },
+                false,
+            ),
+        };
+        if !a.is_dynamic() && !b_dynamic {
+            return Err(RigidError::InvalidConstraint);
+        }
+        let (index, generation) = match self.free_joints.pop() {
+            Some(index) => (index, self.joints[index as usize].generation),
+            None => {
+                let index =
+                    u32::try_from(self.joints.len()).map_err(|_| RigidError::TooManyBodies)?;
+                self.joints.push(ConstraintSlot {
+                    generation: 0,
+                    constraint: None,
+                });
+                (index, 0)
+            }
+        };
+        let id = ConstraintId { index, generation };
+        match Constraint::new(id, settings, pose_a, pose_b) {
+            Ok(c) => {
+                self.joints[index as usize].constraint = Some(c);
+                self.activate(settings.body_a);
+                if let Some(b) = settings.body_b {
+                    self.activate(b);
+                }
+                Ok(id)
+            }
+            Err(e) => {
+                self.free_joints.push(index);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn remove_constraint(&mut self, id: ConstraintId) -> Option<Constraint> {
+        let slot = self.joints.get_mut(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let c = slot.constraint.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free_joints.push(id.index);
+        self.activate(c.settings.body_a);
+        if let Some(b) = c.settings.body_b {
+            self.activate(b);
+        }
+        Some(c)
+    }
+
+    pub fn constraint(&self, id: ConstraintId) -> Option<&Constraint> {
+        self.joints
+            .get(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.constraint.as_ref())
+    }
+
+    fn constraint_mut(&mut self, id: ConstraintId) -> Option<&mut Constraint> {
+        self.joints
+            .get_mut(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.constraint.as_mut())
+    }
+
+    /// Constraints in storage order.
+    pub fn constraints(&self) -> impl Iterator<Item = &Constraint> {
+        self.joints.iter().filter_map(|s| s.constraint.as_ref())
+    }
+
+    pub fn set_constraint_enabled(
+        &mut self,
+        id: ConstraintId,
+        enabled: bool,
+    ) -> Result<(), RigidError> {
+        let c = self
+            .constraint_mut(id)
+            .ok_or(RigidError::UnknownConstraint)?;
+        c.enabled = enabled;
+        c.impulses = Default::default();
+        let (a, b) = (c.settings.body_a, c.settings.body_b);
+        self.activate(a);
+        if let Some(b) = b {
+            self.activate(b);
+        }
+        Ok(())
+    }
+
+    /// Replaces the motor of a hinge or slider.
+    pub fn set_motor(&mut self, id: ConstraintId, motor: Motor) -> Result<(), RigidError> {
+        let c = self
+            .constraint_mut(id)
+            .ok_or(RigidError::UnknownConstraint)?;
+        let mut settings = c.settings;
+        match &mut settings.kind {
+            super::joint::ConstraintKind::Hinge { motor: m, .. }
+            | super::joint::ConstraintKind::Slider { motor: m, .. } => *m = motor,
+            _ => return Err(RigidError::InvalidConstraint),
+        }
+        // Validate through the constructor rules with the current frames kept.
+        let probe = Constraint::new(
+            c.id,
+            settings,
+            Pose {
+                com: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+            },
+            Pose {
+                com: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+            },
+        );
+        probe?;
+        c.settings = settings;
+        let (a, b) = (c.settings.body_a, c.settings.body_b);
+        self.activate(a);
+        if let Some(b) = b {
+            self.activate(b);
+        }
+        Ok(())
+    }
+
+    /// Current hinge angle (rad), slider position (m) or distance (m) of a constraint.
+    pub fn constraint_value(&self, id: ConstraintId) -> Option<f32> {
+        let c = self.constraint(id)?;
+        let pose = |id: Option<BodyId>| match id {
+            Some(id) => self.solver_pose(Some(id)),
+            None => Some(SolverBody::WORLD),
+        };
+        let (a, b) = (pose(c.inner_a)?, pose(c.inner_b)?);
+        c.measure(&a, &b)
+    }
+
+    fn solver_pose(&self, id: Option<BodyId>) -> Option<SolverBody> {
+        let b = self.body(id?)?;
+        Some(SolverBody {
+            com: b.center_of_mass(),
+            rotation: b.rotation,
+            ..SolverBody::WORLD
+        })
+    }
+
+    fn slot_of(&self, id: BodyId) -> Option<usize> {
+        self.body(id).map(|_| id.index as usize)
+    }
+
+    /// Wakes sleeping bodies held by a constraint to a moving body.
+    fn wake_jointed_bodies(&mut self) {
+        let mut wake = Vec::new();
+        for c in self.constraints().filter(|c| c.is_active()) {
+            let Some(b_id) = c.settings.body_b else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (self.body(c.settings.body_a), self.body(b_id)) else {
+                continue;
+            };
+            if a.sleeping && b.is_active() && b.motion_type != MotionType::Static {
+                wake.push(a.id);
+            }
+            if b.sleeping && a.is_active() && a.motion_type != MotionType::Static {
+                wake.push(b.id);
+            }
+        }
+        for id in wake {
+            self.activate(id);
+        }
+    }
+
+    /// Slot pairs that must not collide because a constraint joins them.
+    fn jointed_pairs(&self) -> std::collections::BTreeSet<(usize, usize)> {
+        self.constraints()
+            .filter(|c| c.is_active() && !c.settings.collide_connected)
+            .filter_map(|c| {
+                let a = self.slot_of(c.settings.body_a)?;
+                let b = self.slot_of(c.settings.body_b?)?;
+                Some((a.min(b), a.max(b)))
+            })
+            .collect()
+    }
+
+    fn prepare_joints(&self, bodies: &[SolverBody], dt: f32) -> Vec<PreparedJoint> {
+        let mut out = Vec::new();
+        for (index, slot) in self.joints.iter().enumerate() {
+            let Some(c) = slot.constraint.as_ref().filter(|c| c.is_active()) else {
+                continue;
+            };
+            let slot = |id: Option<BodyId>| match id {
+                Some(id) => self.slot_of(id).map(Some),
+                None => Some(None),
+            };
+            let (Some(a), Some(b)) = (slot(c.inner_a), slot(c.inner_b)) else {
+                continue;
+            };
+            let active = |i: Option<usize>| {
+                i.and_then(|i| self.slots[i].body.as_ref())
+                    .is_some_and(|b| b.is_active())
+            };
+            if !active(a) && !active(b) {
+                continue;
+            }
+            let sa = a.map_or(SolverBody::WORLD, |i| bodies[i]);
+            let sb = b.map_or(SolverBody::WORLD, |i| bodies[i]);
+            let rows = c.rows(&sa, &sb, dt);
+            out.push(PreparedJoint { index, a, b, rows });
+        }
+        out
+    }
+
     /// Advances the simulation by `dt` seconds.
     pub fn step(&mut self, dt: f32) -> Result<StepStats, RigidError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(RigidError::InvalidTimeStep);
         }
         let settings = self.settings;
+        self.wake_jointed_bodies();
         self.integrate_velocities(dt);
         let pairs = self.broad_phase(dt);
-        let manifolds = self.narrow_phase(&pairs);
+        let (manifolds, sensor_manifolds): (Vec<_>, Vec<_>) = self
+            .narrow_phase(&pairs)
+            .into_iter()
+            .partition(|((a, b, _), _)| {
+                !(self.body(*a).is_some_and(|x| x.is_sensor)
+                    || self.body(*b).is_some_and(|x| x.is_sensor))
+            });
 
         let mut solver_bodies: Vec<SolverBody> = self
             .slots
@@ -634,7 +1116,15 @@ impl RigidWorld {
             .collect();
 
         let mut constraints = self.build_constraints(&manifolds, &solver_bodies, dt);
+        let joints = self.prepare_joints(&solver_bodies, dt);
         if settings.warm_starting {
+            for j in &joints {
+                if let Some(c) = self.joints[j.index].constraint.as_ref() {
+                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
+                        c.warm_start(&j.rows, a, b)
+                    });
+                }
+            }
             for c in &constraints {
                 for p in &c.points {
                     let impulse = c.normal * p.normal_impulse
@@ -645,8 +1135,20 @@ impl RigidWorld {
             }
         }
         for _ in 0..settings.velocity_iterations {
+            for j in &joints {
+                if let Some(c) = self.joints[j.index].constraint.as_mut() {
+                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
+                        c.solve_velocity(&j.rows, a, b)
+                    });
+                }
+            }
             for c in constraints.iter_mut() {
                 solve_velocity(&mut solver_bodies, c);
+            }
+        }
+        for j in &joints {
+            if let Some(c) = self.joints[j.index].constraint.as_mut() {
+                c.finish_step(&j.rows);
             }
         }
 
@@ -666,14 +1168,37 @@ impl RigidWorld {
             );
         }
 
-        // Integrate positions of moving bodies.
-        for (slot, sb) in self.slots.iter().zip(solver_bodies.iter_mut()) {
+        // Integrate positions of moving bodies; fast swept bodies stop at their first impact.
+        let swept = self.sweep_fast_bodies(&solver_bodies, dt);
+        for (i, (slot, sb)) in self.slots.iter().zip(solver_bodies.iter_mut()).enumerate() {
             if slot.body.as_ref().is_some_and(|b| b.is_active()) {
-                sb.com += sb.v * dt;
+                match swept.iter().find(|s| s.0 == i) {
+                    Some(&(_, fraction, normal)) => {
+                        sb.com += sb.v * (dt * fraction);
+                        let vn = sb.v.dot(normal);
+                        if vn < 0.0 {
+                            sb.v -= normal * vn;
+                        }
+                    }
+                    None => sb.com += sb.v * dt,
+                }
                 sb.rotation = integrate_rotation(sb.rotation, sb.w, dt);
             }
         }
         for _ in 0..settings.position_iterations {
+            for j in &joints {
+                if let Some(c) = self.joints[j.index].constraint.as_ref() {
+                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
+                        c.solve_position(
+                            a,
+                            b,
+                            dt,
+                            settings.baumgarte,
+                            settings.max_penetration_correction,
+                        )
+                    });
+                }
+            }
             for c in &constraints {
                 solve_position(&mut solver_bodies, c, &settings);
             }
@@ -690,6 +1215,7 @@ impl RigidWorld {
         }
 
         self.update_sleep(&constraints, dt);
+
         self.cache = cache;
         let mut stats = StepStats {
             broad_pairs: pairs.len(),
@@ -706,17 +1232,140 @@ impl RigidWorld {
                 }
             }
         }
-        self.contacts = manifolds
+        let mut contacts: Vec<Contact> = manifolds
             .into_iter()
             .map(|((a, b, sub_shapes), manifold)| Contact {
                 body_a: a,
                 body_b: b,
                 sub_shapes,
+                is_sensor: false,
                 manifold,
             })
             .collect();
+        contacts.extend(
+            sensor_manifolds
+                .into_iter()
+                .map(|((a, b, sub_shapes), manifold)| Contact {
+                    body_a: a,
+                    body_b: b,
+                    sub_shapes,
+                    is_sensor: true,
+                    manifold,
+                }),
+        );
+        contacts.sort_by_key(|c| (c.body_a, c.body_b, c.sub_shapes));
+        self.contacts = contacts;
+        self.update_events();
         self.stats = stats;
         Ok(stats)
+    }
+
+    /// Sweeps linear-cast bodies whose move this step exceeds half their inner radius. Returns
+    /// `(slot, allowed fraction, surface normal)` for those that would hit something.
+    fn sweep_fast_bodies(&self, bodies: &[SolverBody], dt: f32) -> Vec<(usize, f32, Vec3)> {
+        let jointed = self.jointed_pairs();
+        let mut out = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            let Some(b) = slot.body.as_ref() else {
+                continue;
+            };
+            if !b.is_dynamic()
+                || b.sleeping
+                || b.is_sensor
+                || b.motion_quality != MotionQuality::LinearCast
+            {
+                continue;
+            }
+            let displacement = bodies[i].v * dt;
+            let travel = displacement.length();
+            if travel <= 0.5 * b.shape.inner_radius() {
+                continue;
+            }
+            let mut best: Option<(f32, Vec3)> = None;
+            let moving = Placed::new(&b.shape, b.position, b.rotation);
+            let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
+            collect_pieces(&moving, &mut pieces);
+            for (j, other_slot) in self.slots.iter().enumerate() {
+                let Some(o) = other_slot.body.as_ref() else {
+                    continue;
+                };
+                if i == j
+                    || o.is_sensor
+                    || !self.layers.collides(b.layer, o.layer)
+                    || jointed.contains(&(i.min(j), i.max(j)))
+                {
+                    continue;
+                }
+                let target = Placed::new(&o.shape, o.position, o.rotation);
+                for (piece, p, q) in &pieces {
+                    let region = piece
+                        .world_aabb(*p, &Mat3::from_quat(*q))
+                        .swept(displacement);
+                    for_each_convex(&target, &region, &mut |convex, face| {
+                        if let Some((t, _, normal)) =
+                            cast_convex(piece, *p, *q, displacement, convex, face)
+                        {
+                            // Already touching: the contact solver handles it.
+                            if t > 0.0 && best.is_none_or(|(bt, _)| t < bt) {
+                                best = Some((t, normal));
+                            }
+                        }
+                    });
+                }
+            }
+            if let Some((t, normal)) = best {
+                let backoff = (self.settings.speculative_distance * 0.5) / travel;
+                out.push((i, (t - backoff).max(0.0), normal));
+            }
+        }
+        out
+    }
+
+    /// Compares touching pairs with the previous step. Pairs involving a body that fell
+    /// asleep keep their state silently.
+    fn update_events(&mut self) {
+        let mut now: BTreeMap<(BodyId, BodyId), bool> = BTreeMap::new();
+        for c in &self.contacts {
+            let touching = c.manifold.points.iter().any(|p| p.depth >= 0.0);
+            if touching {
+                let entry = now.entry((c.body_a, c.body_b)).or_insert(c.is_sensor);
+                *entry |= c.is_sensor;
+            }
+        }
+        let mut events = Vec::new();
+        for (&(a, b), &sensor) in &now {
+            let kind = if self.touching.contains_key(&(a, b)) {
+                ContactEventKind::Persisted
+            } else {
+                ContactEventKind::Added
+            };
+            events.push(ContactEvent {
+                kind,
+                body_a: a,
+                body_b: b,
+                is_sensor: sensor,
+            });
+        }
+        for (&(a, b), &sensor) in &self.touching {
+            if now.contains_key(&(a, b)) {
+                continue;
+            }
+            let asleep = |id: BodyId| self.body(id).is_some_and(|x| x.sleeping);
+            let alive = self.body(a).is_some() && self.body(b).is_some();
+            if alive && (asleep(a) || asleep(b)) {
+                now.insert((a, b), sensor);
+                continue;
+            }
+            events.push(ContactEvent {
+                kind: ContactEventKind::Removed,
+                body_a: a,
+                body_b: b,
+                is_sensor: sensor,
+            });
+        }
+        events.sort_by_key(|e| (e.body_a, e.body_b));
+        self.touching = now;
+        self.events = events;
     }
 
     fn integrate_velocities(&mut self, dt: f32) {
@@ -764,6 +1413,7 @@ impl RigidWorld {
             entries.push((i, aabb));
         }
         entries.sort_by(|x, y| x.1.min.x.total_cmp(&y.1.min.x).then(x.0.cmp(&y.0)));
+        let jointed = self.jointed_pairs();
         let mut pairs = Vec::new();
         for i in 0..entries.len() {
             let (si, ai) = entries[i];
@@ -786,7 +1436,10 @@ impl RigidWorld {
                 if !self.layers.collides(a.layer, b.layer) {
                     continue;
                 }
-                pairs.push((si.min(sj), si.max(sj)));
+                let pair = (si.min(sj), si.max(sj));
+                if !jointed.contains(&pair) {
+                    pairs.push(pair);
+                }
             }
         }
         pairs.sort_unstable();
@@ -950,9 +1603,18 @@ impl RigidWorld {
         }
         let dynamic =
             |slots: &[Slot], i: usize| slots[i].body.as_ref().is_some_and(|b| b.is_dynamic());
-        for c in constraints {
-            if dynamic(&self.slots, c.a) && dynamic(&self.slots, c.b) {
-                let (ra, rb) = (find(&mut parent, c.a), find(&mut parent, c.b));
+        let mut links: Vec<(usize, usize)> = constraints.iter().map(|c| (c.a, c.b)).collect();
+        for c in self.constraints().filter(|c| c.is_active()) {
+            if let (Some(a), Some(b)) = (
+                self.slot_of(c.settings.body_a),
+                c.settings.body_b.and_then(|b| self.slot_of(b)),
+            ) {
+                links.push((a, b));
+            }
+        }
+        for (a, b) in links {
+            if dynamic(&self.slots, a) && dynamic(&self.slots, b) {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
                 if ra != rb {
                     parent[ra.max(rb)] = ra.min(rb);
                 }
@@ -1069,5 +1731,19 @@ fn solve_position(bodies: &mut [SolverBody], c: &SolverContact, s: &WorldSetting
         let b = &mut bodies[c.b];
         b.com += impulse * b.inv_mass;
         b.rotation = integrate_rotation(b.rotation, b.inv_inertia.mul_vec(r_b.cross(impulse)), 1.0);
+    }
+}
+
+/// Convex pieces of a placed shape: the shape itself or the children of a compound, with
+/// their world poses.
+fn collect_pieces(placed: &Placed<'_>, out: &mut Vec<(Shape, Vec3, Quat)>) {
+    match placed.shape {
+        Shape::Compound(c) => {
+            for child in c.children() {
+                let p = placed.child(&child.shape, child.position, child.rotation);
+                out.push((child.shape.clone(), p.position, p.quat));
+            }
+        }
+        shape => out.push((shape.clone(), placed.position, placed.quat)),
     }
 }
