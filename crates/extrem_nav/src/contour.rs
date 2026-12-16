@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::NULL_AREA;
-use crate::compact::CompactHeightfield;
+use crate::compact::{CompactHeightfield, FIRST_BORDER_REGION};
 use crate::geom::{intersect, left, left_on, same_xz};
 
 pub(crate) const REGION_MASK: i32 = 0xffff;
@@ -38,7 +38,7 @@ pub(crate) fn build_contours(
         for x in 0..chf.width {
             for i in chf.column(x, z) {
                 let reg = chf.spans[i].reg;
-                if reg == 0 {
+                if reg == 0 || reg >= FIRST_BORDER_REGION {
                     continue;
                 }
                 let mut same = 0u8;
@@ -65,7 +65,7 @@ pub(crate) fn build_contours(
                     continue;
                 }
                 let reg = chf.spans[i].reg;
-                if reg == 0 || chf.areas[i] == NULL_AREA {
+                if reg == 0 || reg >= FIRST_BORDER_REGION || chf.areas[i] == NULL_AREA {
                     continue;
                 }
                 let raw = walk_contour(chf, x, z, i, &mut flags);

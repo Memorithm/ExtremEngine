@@ -35,12 +35,14 @@ mod heightfield;
 mod polymesh;
 mod query;
 mod region;
+mod tiles;
 
 use std::fmt;
 
 use compact::CompactHeightfield;
 pub use crowd::{
-    Agent, AgentId, AgentParams, AvoidanceParams, Crowd, CrowdError, MAX_NEIGHBORS, MoveState,
+    Agent, AgentId, AgentParams, AvoidanceParams, Crowd, CrowdError, DetachedCrowd, MAX_NEIGHBORS,
+    MoveState,
 };
 pub use detail::DETAIL_EDGE_BOUNDARY;
 use detail::{DetailParams, DetailSubmesh};
@@ -48,6 +50,7 @@ use heightfield::{Heightfield, SPAN_MAX};
 pub use query::{
     Corner, CornerKind, NavMeshQuery, PolyPath, PolyRef, QueryFilter, RaycastHit, WallHit,
 };
+pub use tiles::{Obstacle, ObstacleId, TileSettings, TiledNavMesh};
 
 /// Area id of surfaces nobody can walk on.
 pub const NULL_AREA: u8 = 0;
@@ -472,6 +475,17 @@ pub struct NavDetail<'a> {
 }
 
 impl NavMesh {
+    pub(crate) fn empty(bounds_min: [f32; 3], bounds_max: [f32; 3]) -> Self {
+        Self {
+            vertices: Vec::new(),
+            polygons: Vec::new(),
+            bounds_min,
+            bounds_max,
+            detail: Vec::new(),
+            report: NavMeshBuildReport::default(),
+        }
+    }
+
     pub fn vertices(&self) -> &[[f32; 3]] {
         &self.vertices
     }
@@ -566,10 +580,6 @@ pub fn build_nav_mesh(
         return Err(NavMeshError::HeightRangeTooLarge);
     }
 
-    let walkable_height = config.walkable_height();
-    let walkable_climb = config.walkable_climb();
-    let walkable_cos = config.agent_max_slope_degrees.to_radians().cos();
-
     let mut hf = Heightfield::new(
         width,
         depth,
@@ -578,52 +588,11 @@ pub fn build_nav_mesh(
         config.cell_size,
         config.cell_height,
     );
-    for (t, tri) in input.indices.chunks_exact(3).enumerate() {
-        let v = [
-            input.vertices[tri[0] as usize],
-            input.vertices[tri[1] as usize],
-            input.vertices[tri[2] as usize],
-        ];
-        let requested = input.areas.map_or(WALKABLE_AREA, |areas| areas[t]);
-        let area = if is_walkable_slope(v, walkable_cos) {
-            requested
-        } else {
-            NULL_AREA
-        };
-        hf.rasterize_triangle(v, area, walkable_climb);
-    }
-    hf.filter_low_hanging_obstacles(walkable_climb);
-    hf.filter_ledges(walkable_height, walkable_climb);
-    hf.filter_low_height_spans(walkable_height);
-
-    let mut chf = CompactHeightfield::build(&hf, walkable_height, walkable_climb)?;
-    chf.erode(config.walkable_radius());
-    if config.median_area_filter {
-        chf.median_filter_areas();
-    }
-    for volume in input.volumes {
-        chf.mark_volume(volume);
-    }
-    let walkable_spans = chf.walkable_span_count();
-    let regions = region::build_regions(
-        &mut chf,
-        config.partition,
-        config.min_region_area,
-        config.merge_region_area,
-    )?;
-
-    let max_edge = (config.max_edge_length / config.cell_size) as i32;
-    let contours = contour::build_contours(&chf, config.max_simplification_error, max_edge);
-    let raw = polymesh::build_poly_mesh(&contours.contours, config.max_verts_per_polygon);
-    let detail = detail::build_detail(
-        &chf,
-        &raw,
-        &DetailParams {
-            sample_distance: config.detail_sample_distance,
-            sample_max_error: config.detail_sample_max_error,
-            height_search_radius: (config.max_simplification_error.ceil() as i32).max(1),
-        },
-    );
+    let chf = voxelize(&mut hf, input.vertices, input.indices, input.areas, config)?;
+    let stage = polygonize(chf, config, input.volumes, None)?;
+    let detail = build_detail_for(&stage.chf, &stage.mesh, config);
+    let (raw, contours, regions) = (stage.mesh, stage.contours, stage.regions);
+    let walkable_spans = stage.walkable_spans;
     let detail_vertices = detail.iter().map(|d| d.vertices.len()).sum();
     let detail_triangles = detail.iter().map(|d| d.triangles.len()).sum();
 
@@ -670,6 +639,117 @@ pub fn build_nav_mesh(
         detail,
         report,
     })
+}
+
+/// Rasterizes the triangles into `hf`, applies the span filters and returns
+/// the eroded compact heightfield.
+pub(crate) fn voxelize(
+    hf: &mut Heightfield,
+    vertices: &[[f32; 3]],
+    indices: &[u32],
+    areas: Option<&[u8]>,
+    config: &NavMeshConfig,
+) -> Result<CompactHeightfield, NavMeshError> {
+    let walkable_height = config.walkable_height();
+    let walkable_climb = config.walkable_climb();
+    let walkable_cos = config.agent_max_slope_degrees.to_radians().cos();
+    for (t, tri) in indices.chunks_exact(3).enumerate() {
+        let v = [
+            vertices[tri[0] as usize],
+            vertices[tri[1] as usize],
+            vertices[tri[2] as usize],
+        ];
+        let requested = areas.map_or(WALKABLE_AREA, |areas| areas[t]);
+        let area = if is_walkable_slope(v, walkable_cos) {
+            requested
+        } else {
+            NULL_AREA
+        };
+        hf.rasterize_triangle(v, area, walkable_climb);
+    }
+    hf.filter_low_hanging_obstacles(walkable_climb);
+    hf.filter_ledges(walkable_height, walkable_climb);
+    hf.filter_low_height_spans(walkable_height);
+
+    let mut chf = CompactHeightfield::build(hf, walkable_height, walkable_climb)?;
+    chf.erode(config.walkable_radius());
+    if config.median_area_filter {
+        chf.median_filter_areas();
+    }
+    Ok(chf)
+}
+
+/// Polygons of one compact heightfield, with the intermediate counts.
+pub(crate) struct Polygonized {
+    pub chf: CompactHeightfield,
+    pub mesh: polymesh::RawPolyMesh,
+    pub contours: contour::ContourSet,
+    pub regions: u16,
+    pub walkable_spans: usize,
+}
+
+/// Marks the volumes, partitions the floor and builds the polygons. With
+/// `interior = Some((min, max))`, only cells with `min <= x, z < max` produce
+/// polygons; the cells around them only shape regions and outlines.
+pub(crate) fn polygonize(
+    mut chf: CompactHeightfield,
+    config: &NavMeshConfig,
+    volumes: &[AreaVolume],
+    interior: Option<(usize, usize)>,
+) -> Result<Polygonized, NavMeshError> {
+    for volume in volumes {
+        chf.mark_volume(volume);
+    }
+    let walkable_spans = chf.walkable_span_count();
+    // Around a tile, the border is left out of the partition, so regions
+    // stay inside the tile, then labelled so that outlines stop on its sides.
+    let border = interior.map(|(lo, hi)| (chf.outside(lo, hi), chf.areas.clone()));
+    let keep = border.as_ref().map(|(outside, _)| {
+        let keep = chf.touching(outside);
+        for (area, &out) in chf.areas.iter_mut().zip(outside) {
+            if out {
+                *area = NULL_AREA;
+            }
+        }
+        keep
+    });
+    let regions = region::build_regions(
+        &mut chf,
+        config.partition,
+        config.min_region_area,
+        config.merge_region_area,
+        keep.as_deref(),
+    )?;
+    if let (Some((outside, areas)), Some((lo, hi))) = (border, interior) {
+        chf.areas = areas;
+        chf.mark_border(&outside, lo, hi);
+    }
+    let max_edge = (config.max_edge_length / config.cell_size) as i32;
+    let contours = contour::build_contours(&chf, config.max_simplification_error, max_edge);
+    let mesh = polymesh::build_poly_mesh(&contours.contours, config.max_verts_per_polygon);
+    Ok(Polygonized {
+        chf,
+        mesh,
+        contours,
+        regions,
+        walkable_spans,
+    })
+}
+
+pub(crate) fn build_detail_for(
+    chf: &CompactHeightfield,
+    mesh: &polymesh::RawPolyMesh,
+    config: &NavMeshConfig,
+) -> Vec<DetailSubmesh> {
+    detail::build_detail(
+        chf,
+        mesh,
+        &DetailParams {
+            sample_distance: config.detail_sample_distance,
+            sample_max_error: config.detail_sample_max_error,
+            height_search_radius: (config.max_simplification_error.ceil() as i32).max(1),
+        },
+    )
 }
 
 fn is_walkable_slope(v: [[f32; 3]; 3], walkable_cos: f32) -> bool {

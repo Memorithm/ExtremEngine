@@ -22,7 +22,7 @@ use crate::compact::CompactHeightfield;
 use crate::{NULL_AREA, NavMeshError, Partition};
 
 /// Region ids stay below this value.
-const MAX_REGION_ID: u32 = u16::MAX as u32 - 1;
+const MAX_REGION_ID: u32 = crate::compact::FIRST_BORDER_REGION as u32 - 1;
 const NULL_NEIGHBOR: u16 = u16::MAX;
 /// Expansion rounds per watershed level before seeding new regions.
 const EXPAND_ITERATIONS: usize = 8;
@@ -33,19 +33,31 @@ pub(crate) fn build_regions(
     partition: Partition,
     min_region_area: u32,
     merge_region_area: u32,
+    keep: Option<&[bool]>,
 ) -> Result<u16, NavMeshError> {
     let (mut regions, next_id) = match partition {
         Partition::Watershed => watershed(chf)?,
         Partition::Monotone | Partition::Layers => monotone_sweep(chf)?,
     };
+    // Regions holding a span flagged by `keep` are never dropped as too
+    // small: they continue beyond the area being partitioned.
+    let mut kept = vec![false; next_id as usize];
+    if let Some(keep) = keep {
+        for (&r, &k) in regions.iter().zip(keep) {
+            if k && r != 0 {
+                kept[usize::from(r)] = true;
+            }
+        }
+    }
     let count = match partition {
-        Partition::Layers => merge_layers(chf, &mut regions, next_id, min_region_area),
+        Partition::Layers => merge_layers(chf, &mut regions, next_id, min_region_area, &kept),
         _ => merge_and_filter(
             chf,
             &mut regions,
             next_id,
             min_region_area,
             merge_region_area,
+            &kept,
         ),
     };
     for (span, region) in chf.spans.iter_mut().zip(regions) {
@@ -503,6 +515,7 @@ fn merge_and_filter(
     next_id: u32,
     min_area: u32,
     merge_area: u32,
+    kept: &[bool],
 ) -> u16 {
     let count = next_id as usize;
     let mut info = gather_regions(chf, regions, count);
@@ -528,7 +541,7 @@ fn merge_and_filter(
                 stack.push(n);
             }
         }
-        if total < min_area {
+        if total < min_area && !trace.iter().any(|&r| kept[r]) {
             for r in trace {
                 info[r].span_count = 0;
                 info[r].id = 0;
@@ -616,7 +629,13 @@ fn compress_ids(info: &mut [RegionInfo], regions: &mut [u16]) -> u16 {
 }
 
 /// Joins monotone regions into layers that never stack on one column.
-fn merge_layers(chf: &CompactHeightfield, regions: &mut [u16], next_id: u32, min_area: u32) -> u16 {
+fn merge_layers(
+    chf: &CompactHeightfield,
+    regions: &mut [u16],
+    next_id: u32,
+    min_area: u32,
+    kept: &[bool],
+) -> u16 {
     let count = next_id as usize;
     let mut info: Vec<RegionInfo> = vec![RegionInfo::default(); count];
     let mut column_regions = Vec::new();
@@ -681,8 +700,15 @@ fn merge_layers(chf: &CompactHeightfield, regions: &mut [u16], next_id: u32, min
         layer_id += 1;
     }
 
+    let kept_layers: Vec<u16> = (1..count)
+        .filter(|&i| kept[i])
+        .map(|i| info[i].id)
+        .collect();
     for i in 1..count {
-        if info[i].span_count > 0 && info[i].span_count < min_area {
+        if info[i].span_count > 0
+            && info[i].span_count < min_area
+            && !kept_layers.contains(&info[i].id)
+        {
             let small = info[i].id;
             for reg in info.iter_mut() {
                 if reg.id == small {
