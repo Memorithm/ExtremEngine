@@ -83,7 +83,7 @@ pub struct TerrainRenderStats {
     pub despawned: usize,
 }
 
-type Dependencies = [Option<u64>; 9];
+type Dependencies = Vec<(RegionCoord, Option<u64>)>;
 
 struct CachedPatch {
     dependencies: Dependencies,
@@ -123,7 +123,7 @@ impl TerrainRenderer {
     /// example after changing the palette.
     pub fn invalidate(&mut self) {
         for cached in self.cache.values_mut() {
-            cached.dependencies = [Some(u64::MAX); 9];
+            cached.dependencies.clear();
         }
     }
 
@@ -163,7 +163,7 @@ impl TerrainRenderer {
         }
 
         for patch in patches {
-            let dependencies = dependencies(terrain, patch.region);
+            let dependencies = dependencies(terrain, &patch);
             let fresh = self
                 .cache
                 .get(&patch)
@@ -286,14 +286,23 @@ impl TerrainRenderer {
     }
 }
 
-/// Revisions of the patch's region and its eight neighbours.
-fn dependencies(terrain: &Terrain, region: RegionCoord) -> Dependencies {
-    let mut out = [None; 9];
-    let mut k = 0;
-    for dz in -1..=1 {
-        for dx in -1..=1 {
-            out[k] = terrain.region_revision(RegionCoord::new(region.x + dx, region.z + dz));
-            k += 1;
+/// Revisions of every region whose vertices the patch mesh reads: the patch
+/// itself, its far edge and the one-stride margin used for normals.
+fn dependencies(terrain: &Terrain, patch: &TerrainPatch) -> Dependencies {
+    let size = i64::from(terrain.config().region_size());
+    let stride = i64::from(patch.stride);
+    let (x0, z0) = (patch.origin.0 - stride, patch.origin.1 - stride);
+    let (x1, z1) = (
+        patch.origin.0 + patch.span() + stride,
+        patch.origin.1 + patch.span() + stride,
+    );
+    let mut out = Vec::with_capacity(4);
+    for rz in z0.div_euclid(size)..=z1.div_euclid(size) {
+        for rx in x0.div_euclid(size)..=x1.div_euclid(size) {
+            if let (Ok(x), Ok(z)) = (i32::try_from(rx), i32::try_from(rz)) {
+                let coord = RegionCoord::new(x, z);
+                out.push((coord, terrain.region_revision(coord)));
+            }
         }
     }
     out
@@ -530,9 +539,10 @@ mod tests {
             .apply_brush([10.0, 10.0], &brush, BrushOp::Raise)
             .unwrap();
         let edited = renderer.sync(&mut world, &terrain, camera).unwrap();
-        // Region (0, 0) changed: its patches and those of its neighbour
-        // (1, 0), which reads its border, are rebuilt.
-        assert_eq!(edited.rebuilt, edited.patches);
+        // Region (0, 0) changed: its patches and the patches of region
+        // (1, 0) whose margin reaches into it are rebuilt; the rest of
+        // region (1, 0) is reused.
+        assert!(edited.rebuilt > 0 && edited.rebuilt < edited.patches);
         assert_eq!(world.component_count::<TerrainPatchTag>(), edited.patches);
     }
 
