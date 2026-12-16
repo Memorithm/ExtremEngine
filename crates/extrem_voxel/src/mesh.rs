@@ -59,6 +59,27 @@ impl VoxelMesh {
             .sum()
     }
 
+    /// Positions and triangles for a collision shape, keeping only triangles whose three
+    /// vertices come from voxel types accepted by `keep` (for instance collidable block
+    /// models). Positions stay block-local.
+    pub fn collision_triangles(
+        &self,
+        keep: impl Fn(u16) -> bool,
+    ) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        for surface in self.surfaces.values() {
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&surface.positions);
+            for tri in surface.indices.chunks_exact(3) {
+                if tri.iter().all(|&i| keep(surface.voxel_types[i as usize])) {
+                    triangles.push([tri[0] + base, tri[1] + base, tri[2] + base]);
+                }
+            }
+        }
+        (positions, triangles)
+    }
+
     /// Appends every triangle, translated by `offset`, to a soup.
     pub fn append_to(&self, offset: [f32; 3], soup: &mut TriangleSoup) {
         for surface in self.surfaces.values() {
