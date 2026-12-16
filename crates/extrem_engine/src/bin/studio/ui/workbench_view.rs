@@ -1,18 +1,23 @@
 use super::*;
 use crate::workbench::{Command as C, Field, Item, Menu, Panel};
 
-const TABS: [(Menu, &str, f32, f32); 5] = [
+const TABS: [(Menu, &str, f32, f32); 7] = [
     (Menu::File, "Fichier", 47., 89.),
     (Menu::Edit, "Édition", 141., 87.),
     (Menu::View, "Affichage", 233., 113.),
     (Menu::Play, "Simulation", 351., 126.),
     (Menu::Help, "Aide", 482., 68.),
+    (Menu::World, "Monde", 555., 88.),
+    (Menu::Characters, "Personnages", 648., 132.),
 ];
 
 impl Ui {
     pub(crate) fn workbench(&mut self, studio: &Studio, size: Vec3, panel: Panel) {
         use Action::Workbench as Work;
-        if matches!(panel, Panel::Preferences(_) | Panel::Help) {
+        if matches!(
+            panel,
+            Panel::Preferences(_) | Panel::Help | Panel::CharacterHelp
+        ) {
             let scrim = [0., 0., size.x, size.y];
             self.rect(scrim, 0x080d16);
             self.rects.last_mut().unwrap().rgba[3] = 220;
@@ -72,6 +77,39 @@ impl Ui {
                         Work(C::Apply),
                         true,
                     );
+                }
+                Panel::CharacterHelp => {
+                    self.text(x + 24., y + 23., "Personnage 3D depuis des images", INK);
+                    for (i, hint) in [
+                        "Ouvrez un projet et placez les PNG dans son dossier Assets.",
+                        "Personnage-face.png : corps entier sur fond uni (requis).",
+                        "Personnage-profil.png : silhouette tournée à droite.",
+                        "Personnage-dos.png : même posture, vue de dos.",
+                        "Profil et dos sont facultatifs. Maximum 768 × 768.",
+                        "GLB et squelette exportés dans Assets/Personnages.",
+                        "L’export ne crée pas encore un PNJ animé dans la scène.",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        self.text(x + 26., y + 57. + i as f32 * 27., hint, DIM);
+                    }
+                    self.button(
+                        [x + 24., y + 274., 112., 37.],
+                        "Fermer",
+                        Work(C::Close),
+                        false,
+                    );
+                    if studio.project.is_some() {
+                        self.button(
+                            [x + 357., y + 274., 176., 37.],
+                            "Lancer l’export",
+                            Work(C::Invoke(Item::CharacterExport)),
+                            true,
+                        );
+                    } else {
+                        self.text(x + 200., y + 285., "Ouvrez d’abord un projet nommé.", DIM);
+                    }
                 }
                 Panel::Help => {
                     self.text(x + 24., y + 23., "Repères d'Extrem Studio", INK);
@@ -198,6 +236,29 @@ impl Ui {
                 ("Disposition standard", C::Invoke(Item::Standard), true),
             ],
             Menu::Play => &[("Jouer   F5", C::Invoke(Item::Play), true)],
+            Menu::World => &[
+                ("Projets et générateurs…", C::Invoke(Item::Projects), true),
+                ("Actualiser les modèles 3D", C::Invoke(Item::Assets), true),
+                ("Peindre les surfaces", C::Invoke(Item::Paint), true),
+                ("Inspecteur du soleil", C::Invoke(Item::Lighting), true),
+            ],
+            Menu::Characters => &[
+                (
+                    "Exporter un personnage depuis des PNG",
+                    C::CharacterHelp,
+                    true,
+                ),
+                (
+                    "Transformer la sélection en PNJ",
+                    C::Invoke(Item::CharacterRole),
+                    studio.editor.selection.is_some(),
+                ),
+                (
+                    "Définir la sélection comme objectif PNJ",
+                    C::Invoke(Item::CharacterGoal),
+                    studio.editor.selection.is_some(),
+                ),
+            ],
             Menu::Help => &[("Prise en main", C::Help, true)],
         };
         let height = entries.len() as f32 * 33. + 12.;
@@ -221,6 +282,50 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::workbench::Preferences;
+
+    #[test]
+    fn character_menu_opens_help_and_world_commands_route() -> Result<()> {
+        let mut world = World::new();
+        let scene = model::pavilion(&mut world)?;
+        let studio = Studio::install(&mut world, scene, PathBuf::new())?;
+        let mut ui = Ui::new();
+        let mut router = crate::workbench::Workbench::default();
+        let size = Vec3::new(1180., 730., 1.);
+        ui.workbench(&studio, size, Panel::Closed);
+        let tab = ui.hit(Vec3::new(660., 10., 0.));
+        assert_eq!(tab, Some(Action::Workbench(C::Menu(Menu::Characters))));
+        assert!(router.route(tab, false, studio.view_preferences()).captured);
+        ui.workbench(&studio, size, router.panel);
+        let export = ui.hit(Vec3::new(663., 42., 0.));
+        assert_eq!(export, Some(Action::Workbench(C::CharacterHelp)));
+        assert!(
+            router
+                .route(export, false, studio.view_preferences())
+                .action
+                .is_none()
+        );
+        assert_eq!(router.panel, Panel::CharacterHelp);
+        let allowed = router.route(
+            Some(Action::Workbench(C::Invoke(Item::CharacterExport))),
+            false,
+            studio.view_preferences(),
+        );
+        assert_eq!(allowed.action, Some(Action::CharacterExport));
+        router.route(
+            Some(Action::Workbench(C::Menu(Menu::World))),
+            false,
+            studio.view_preferences(),
+        );
+        ui.workbench(&studio, size, router.panel);
+        let lighting = ui.hit(Vec3::new(566., 141., 0.));
+        assert_eq!(
+            router
+                .route(lighting, false, studio.view_preferences())
+                .action,
+            Some(Action::Inspector(true))
+        );
+        Ok(())
+    }
 
     #[test]
     fn layout_hides_panels_without_leaving_invisible_hits() -> Result<()> {

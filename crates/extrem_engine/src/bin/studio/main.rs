@@ -1,6 +1,7 @@
 //! Native volume editor. Scene roots are the only authored objects.
 mod assets;
 mod camera;
+mod character_export;
 mod depth;
 mod forecast;
 mod landforms;
@@ -48,6 +49,8 @@ enum Action {
     Projects(projects::Command),
     Inspector(bool),
     CycleRole,
+    MarkNpc(bool),
+    CharacterExport,
     Play,
     Pause,
     Stop,
@@ -339,24 +342,32 @@ impl Studio {
                     self.status = "Rien à rétablir".into()
                 }
             }
-            CycleRole => {
+            CycleRole | MarkNpc(_) => {
                 let entity = self.editor.selection.ok_or("sélectionnez un objet")?;
-                let value = match w.get::<BodyRole>(entity).unwrap() {
-                    BodyRole::Fixed => BodyRole::Heavy,
-                    BodyRole::Heavy => BodyRole::Floating,
-                    BodyRole::Floating => BodyRole::Hearth,
-                    BodyRole::Hearth => BodyRole::Start,
-                    BodyRole::Start => BodyRole::Goal,
-                    BodyRole::Goal => BodyRole::Decoration,
-                    BodyRole::Decoration => BodyRole::Npc,
-                    BodyRole::Npc => BodyRole::NpcGoal,
-                    BodyRole::NpcGoal => BodyRole::Fixed,
+                let current = w
+                    .get::<BodyRole>(entity)
+                    .ok_or("Objet sans rôle physique")?;
+                let value = match (a, current) {
+                    (MarkNpc(false), _) => BodyRole::Npc,
+                    (MarkNpc(true), _) => BodyRole::NpcGoal,
+                    (_, BodyRole::Fixed) => BodyRole::Heavy,
+                    (_, BodyRole::Heavy) => BodyRole::Floating,
+                    (_, BodyRole::Floating) => BodyRole::Hearth,
+                    (_, BodyRole::Hearth) => BodyRole::Start,
+                    (_, BodyRole::Start) => BodyRole::Goal,
+                    (_, BodyRole::Goal) => BodyRole::Decoration,
+                    (_, BodyRole::Decoration) => BodyRole::Npc,
+                    (_, BodyRole::Npc) => BodyRole::NpcGoal,
+                    (_, BodyRole::NpcGoal) => BodyRole::Fixed,
                 };
                 self.editor
                     .apply(w, EditorCommand::SetBodyRole { entity, value })?;
                 self.status = "Physique   /   Cliquez sur Jouer pour tester".into();
             }
-            Inspector(shading) => self.shading = shading,
+            Inspector(shading) => {
+                self.shading = shading;
+                self.hide_inspector = false;
+            }
             Tune(field, d) => self.tune(w, field, d)?,
             Shelf => self.shelf = !self.shelf,
             ScenePanel => self.hide_scene = !self.hide_scene,
@@ -641,6 +652,7 @@ struct App {
     ui: ui::Ui,
     workbench: workbench::Workbench,
     materials: Option<material_editor::Editor>,
+    character_export: Option<character_export::Job>,
     extent: (u32, u32),
     cursor: (f32, f32),
     last_frame: std::time::Instant,
@@ -675,6 +687,7 @@ impl App {
             ui: ui::Ui::new(),
             workbench: workbench::Workbench::default(),
             materials: None,
+            character_export: None,
             extent: (0, 0),
             cursor: (0.0, 0.0),
             last_frame: std::time::Instant::now(),
@@ -699,6 +712,18 @@ impl App {
         self.advance(width, height, input, dt)
     }
     fn advance(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
+        let completed = self
+            .character_export
+            .as_ref()
+            .and_then(character_export::Job::poll);
+        let changed = completed.is_some();
+        if let Some(result) = completed {
+            self.character_export = None;
+            self.studio.status = match result {
+                Ok(name) => format!("Personnage exporté : Assets/Personnages/{name}"),
+                Err(error) => format!("Export personnage refusé : {error}"),
+            };
+        }
         let moving = self.projects.browser.is_none()
             && self.workbench.panel == workbench::Panel::Closed
             && self.materials.is_none()
@@ -713,7 +738,8 @@ impl App {
             self.studio.orbit.travel(input, dt)
         }
         // The GPU retains the last UI batch. Only rebuild it for input or layout changes.
-        if moving
+        if changed
+            || moving
             || self.projects.browser.is_some()
             || self.session.is_some()
             || input.keys.just_pressed(KeyCode::F5)
@@ -952,6 +978,24 @@ impl App {
             gpu.set_weather(Some(weather), &run.climate.field, &run.climate.sprites)?;
             gpu.set_overlay(&self.ui.rects)?;
             return Ok(());
+        }
+        if click == Some(Action::CharacterExport) {
+            click = None;
+            self.studio.status = if self.character_export.is_some() {
+                "Un export de personnage est déjà en cours".into()
+            } else if self.studio.project.is_none() {
+                "Ouvrez un projet ; ajoutez Assets/Personnage-face.png".into()
+            } else {
+                match self.studio.check_access(Action::Load).and_then(|_| {
+                    character_export::Job::start(self.studio.dir.with_file_name("Assets"))
+                }) {
+                    Ok(job) => {
+                        self.character_export = Some(job);
+                        "Export du personnage en cours…".into()
+                    }
+                    Err(error) => format!("Export personnage refusé : {error}"),
+                }
+            };
         }
         let edit_input = if start || stop || project_input {
             Ok(())

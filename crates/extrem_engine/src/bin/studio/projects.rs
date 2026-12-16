@@ -367,6 +367,8 @@ impl Studio {
 }
 
 struct Scratch(PathBuf);
+pub(super) use catalog::plain as plain_project_entry;
+
 impl Scratch {
     fn new() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!(
