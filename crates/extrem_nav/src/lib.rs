@@ -32,6 +32,7 @@ mod detail;
 mod geom;
 mod heightfield;
 mod polymesh;
+mod query;
 mod region;
 
 use std::fmt;
@@ -40,6 +41,9 @@ use compact::CompactHeightfield;
 pub use detail::DETAIL_EDGE_BOUNDARY;
 use detail::{DetailParams, DetailSubmesh};
 use heightfield::{Heightfield, SPAN_MAX};
+pub use query::{
+    Corner, CornerKind, NavMeshQuery, PolyPath, PolyRef, QueryFilter, RaycastHit, WallHit,
+};
 
 /// Area id of surfaces nobody can walk on.
 pub const NULL_AREA: u8 = 0;

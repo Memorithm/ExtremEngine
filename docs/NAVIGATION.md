@@ -3,10 +3,11 @@
 `extrem_nav` construit, pour un profil de personnage, le maillage des sols
 sur lesquels il peut marcher. Le décideur des personnages
 ([NPC_RUNTIME.md](NPC_RUNTIME.md)) choisit une destination ; la navigation
-fournira le chemin puis le déplacement. Les trois premiers lots couvrent la
-génération du maillage, ses trois partitions, le marquage des zones et le
-maillage de détail qui suit le relief. La
-recherche de chemin et le pilotage de groupes viendront ensuite.
+fournira le chemin puis le déplacement. Les quatre premiers lots couvrent la
+génération du maillage, ses trois partitions, le marquage des zones, le
+maillage de détail qui suit le relief et les requêtes : recherche de chemin,
+lancer de rayon et déplacement contraint. Le pilotage de groupes viendra
+ensuite.
 
 ## Génération du maillage
 
@@ -84,6 +85,37 @@ liste, les triangles praticables reçoivent `WALKABLE_AREA`. Quand deux surfaces
 se rejoignent à moins d'une hauteur de marche, l'identifiant le plus élevé
 l'emporte. Il sert donc aussi de priorité.
 
+## Requêtes
+
+`NavMeshQuery::new(&nav, max_nodes)` indexe les polygones sur une grille et
+répond aux requêtes suivantes. `max_nodes` borne le nombre de polygones visités
+par une recherche.
+
+- `find_nearest_polygon` et `query_polygons` cherchent dans une boîte autour
+  d'un point. `closest_point_on_polygon` et `polygon_height` utilisent le
+  maillage de détail.
+- `find_path` lance un A* sur l'adjacence des polygones, avec la distance
+  entre milieux d'arêtes multipliée par le coût de la surface traversée. Si le
+  but est hors d'atteinte ou si le budget de nœuds est épuisé, le couloir
+  s'arrête au polygone exploré le plus proche du but. `complete` et
+  `out_of_nodes` le signalent.
+- `find_straight_path` tend un fil à travers les arêtes partagées du couloir
+  (entonnoir). Il rend les coins de départ, de virage et d'arrivée avec leur
+  polygone.
+- `raycast` suit un segment de polygone en polygone. Il rend la fraction
+  parcourue avant le mur, la normale du mur et les polygones traversés.
+- `move_along_surface` déplace un point vers une cible sans quitter le
+  maillage et glisse le long des murs. `find_distance_to_wall` donne le mur le
+  plus proche dans un rayon. `find_polygons_around_circle` liste les polygones
+  atteignables dans un cercle, du plus proche au plus lointain.
+- `find_random_point` tire un point uniformément sur la surface. L'appelant
+  fournit le générateur, donc la graine.
+
+`QueryFilter` règle un coût par identifiant de surface et peut exclure des
+surfaces. Un coût est au moins 1, pour que l'heuristique de distance reste
+admissible. Les égalités sont départagées par indice de polygone, et les
+résultats sont reproductibles.
+
 ## Contrats
 
 - **Entrées refusées avant allocation :** configuration non finie ou hors
@@ -127,7 +159,17 @@ rattachement du trou autour d'un pilier, la fusion des régions, l'ordre des
 volumes, le filtre médian et le refus des volumes dégénérés. Sur une colline
 de 1,5 m, l'écart maximal mesuré entre `height_at` et la surface exacte passe
 de 1,4 m avec les seuls polygones à 0,26 m avec le détail. Le test vérifie
-aussi que les triangles de détail couvrent exactement chaque polygone. L'exemple décrit une cour avec
+aussi que les triangles de détail couvrent exactement chaque polygone.
+
+Les tests de requêtes couvrent la ligne droite en terrain libre, le
+contournement d'un mur par son extrémité (longueur attendue à 2,5 m près), le
+lancer de rayon arrêté au mur avec sa normale et le glissement le long d'un
+mur. Ils couvrent aussi la distance au mur, le détour imposé par un coût ou
+une exclusion de surface, le couloir partiel vers un but inaccessible, le
+budget de nœuds, l'escalier vers une terrasse et l'uniformité des points
+aléatoires. Sur 12 scènes encombrées, chaque chemin lissé est échantillonné
+tous les 10 cm. Il reste sur le maillage et n'est jamais plus long que la
+ligne des milieux d'arêtes. L'exemple décrit une cour avec
 escalier, passerelle, rampe infranchissable et caisses, et compare les trois
 partitions. Aucune mesure de
 performance n'est revendiquée.
@@ -137,10 +179,8 @@ performance n'est revendiquée.
 1. ~~Partition par bassins de distance et par couches, contours avec trous,
    volumes de zones et filtre médian.~~ Livré.
 2. ~~Maillage de détail.~~ Livré.
-3. **Requêtes** : polygone le plus proche, recherche de chemin A* sur les
-   polygones avec coûts par surface et filtres d'inclusion ou d'exclusion,
-   lissage par entonnoir, lancer de rayon sur le maillage, déplacement
-   contraint le long de la surface et points aléatoires.
+3. ~~Requêtes.~~ Livré. Reste à ajouter la recherche fractionnée sur
+   plusieurs images.
 4. **Groupes de personnages** : couloir de chemin mis à jour en continu,
    évitement local par vitesses, séparation et arrivée, et liens hors maillage
    (sauts, échelles).

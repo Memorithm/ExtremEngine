@@ -1,10 +1,13 @@
 //! Builds the navigation mesh of a small courtyard and prints what each
 //! stage kept: a floor, a stair to a terrace, a footbridge over a passage,
-//! a ramp too steep to climb and a few crates.
+//! a ramp too steep to climb and a few crates. It then plans a walk from
+//! the gate to the terrace.
 //!
 //! `cargo run -p extrem_nav --example navmesh_courtyard`
 
-use extrem_nav::{NavMeshConfig, Partition, TriangleMesh, build_nav_mesh};
+use extrem_nav::{
+    NavMeshConfig, NavMeshQuery, Partition, QueryFilter, TriangleMesh, build_nav_mesh,
+};
 
 #[derive(Default)]
 struct Level {
@@ -92,6 +95,37 @@ fn main() {
             report.polygons,
             report.detail_triangles,
             nav.total_area_xz()
+        );
+        let query = NavMeshQuery::new(&nav, 4096);
+        let filter = QueryFilter::default();
+        let extents = [1.0, 2.0, 1.0];
+        let (Some((start, a)), Some((end, b))) = (
+            query.find_nearest_polygon([2.0, 0.0, 28.0], extents, &filter),
+            query.find_nearest_polygon([24.0, 2.0, 7.0], extents, &filter),
+        ) else {
+            println!("  gate or terrace not on the mesh");
+            continue;
+        };
+        let path = query
+            .find_path(start, end, a, b, &filter)
+            .expect("valid polygons");
+        let corners = query
+            .find_straight_path(a, b, &path.polygons)
+            .expect("corridor");
+        let walk: Vec<String> = corners
+            .iter()
+            .map(|c| {
+                format!(
+                    "({:.1}, {:.1}, {:.1})",
+                    c.position[0], c.position[1], c.position[2]
+                )
+            })
+            .collect();
+        println!(
+            "  gate → terrace: {} polygons, complete: {}, corners {}",
+            path.polygons.len(),
+            path.complete,
+            walk.join(" → ")
         );
     }
 }
