@@ -311,7 +311,7 @@ fn merge_polygons(polys: &mut Vec<Vec<u32>>, verts: &[[i32; 3]], max_verts: usiz
     }
 }
 
-fn build_adjacency(polygons: &mut [RawPolygon]) {
+pub(crate) fn build_adjacency(polygons: &mut [RawPolygon]) {
     let mut edges: BTreeMap<(u32, u32), Vec<(u32, usize)>> = BTreeMap::new();
     for (p, poly) in polygons.iter().enumerate() {
         let n = poly.vertices.len();

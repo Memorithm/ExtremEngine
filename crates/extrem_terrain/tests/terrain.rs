@@ -404,3 +404,41 @@ fn documents_round_trip_and_fail_closed() {
         Err(TerrainError::MapLengthMismatch { .. })
     ));
 }
+
+#[test]
+fn change_log_reports_rectangles_touched_since_a_revision() {
+    use extrem_terrain::VertexRect;
+    let mut terrain = Terrain::new(TerrainConfig::new(64, 1.0).unwrap());
+    terrain.add_region(RegionCoord::new(0, 0)).unwrap();
+    let after_alloc = terrain.revision();
+    assert_eq!(
+        terrain.changes_since(0).unwrap(),
+        vec![VertexRect::new((0, 0), (63, 63))]
+    );
+    assert!(terrain.changes_since(after_alloc).unwrap().is_empty());
+
+    terrain.set_vertex_height(10, 12, 1.0).unwrap();
+    terrain.set_vertex_height(14, 11, 1.0).unwrap();
+    assert_eq!(
+        terrain.changes_since(after_alloc).unwrap(),
+        vec![VertexRect::new((10, 11), (14, 12))]
+    );
+
+    let before_remove = terrain.revision();
+    terrain.remove_region(RegionCoord::new(0, 0));
+    assert_eq!(
+        terrain.changes_since(before_remove).unwrap(),
+        vec![VertexRect::new((0, 0), (63, 63))]
+    );
+}
+
+#[test]
+fn change_log_overflow_asks_for_a_full_rebuild() {
+    let mut terrain = Terrain::new(TerrainConfig::new(64, 1.0).unwrap());
+    for x in 0..1100 {
+        terrain.add_region(RegionCoord::new(x, 0)).unwrap();
+    }
+    assert!(terrain.changes_since(0).is_none());
+    let recent = terrain.revision() - 1;
+    assert_eq!(terrain.changes_since(recent).unwrap().len(), 1);
+}

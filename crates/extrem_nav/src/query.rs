@@ -253,6 +253,11 @@ fn point_in_polygon(p: [f32; 3], verts: &[[f32; 3]]) -> bool {
 }
 
 impl<'a> NavMeshQuery<'a> {
+    /// Node budget of one path search.
+    pub fn max_nodes(&self) -> usize {
+        self.max_nodes
+    }
+
     /// Indexes `mesh`. `max_nodes` bounds the polygons a single search may
     /// visit (at least 1).
     pub fn new(mesh: &'a NavMesh, max_nodes: usize) -> Self {

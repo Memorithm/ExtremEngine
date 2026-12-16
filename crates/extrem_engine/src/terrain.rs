@@ -11,8 +11,10 @@
 //! budget.
 //!
 //! Patch meshes are cached and rebuilt only when the camera changes the
-//! selection or when a region they read (their own or a neighbour, for
-//! border vertices and normals) changes revision.
+//! selection or when an edit reaches the vertices they read (their own,
+//! their far edge and the one-stride margin used for normals). Region
+//! revisions are the first, cheap check; the terrain's change log then
+//! narrows a changed region down to the rectangles a brush touched.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -23,7 +25,7 @@ use extrem_gpu::{MeshData, MeshError, MeshVertex};
 use extrem_math::{Quat, Transform, Vec3};
 use extrem_terrain::{
     InstanceCell, InstanceLayer, Instancer, LodSettings, RegionCoord, Terrain, TerrainError,
-    TerrainPalette, TerrainPatch,
+    TerrainPalette, TerrainPatch, VertexRect,
 };
 
 use crate::MeshInstance;
@@ -100,6 +102,9 @@ pub struct TerrainRenderer {
     /// Shininess given to terrain instances.
     pub shininess: f32,
     cache: HashMap<TerrainPatch, CachedPatch>,
+    /// Terrain revision at the end of the last successful sync; `None`
+    /// forces a full dependency check.
+    synced_revision: Option<u64>,
 }
 
 impl Default for TerrainRenderer {
@@ -116,6 +121,7 @@ impl TerrainRenderer {
             skirt_depth: 2.0,
             shininess: 0.0,
             cache: HashMap::new(),
+            synced_revision: None,
         }
     }
 
@@ -125,6 +131,7 @@ impl TerrainRenderer {
         for cached in self.cache.values_mut() {
             cached.dependencies.clear();
         }
+        self.synced_revision = None;
     }
 
     /// Updates patch entities for a camera at `camera`.
@@ -162,12 +169,29 @@ impl TerrainRenderer {
             }
         }
 
+        // Vertex rectangles edited since the last sync. A patch whose
+        // regions changed is still fresh when none of them reaches the
+        // vertices its mesh reads.
+        let changes = self
+            .synced_revision
+            .and_then(|revision| terrain.changes_since(revision));
+
         for patch in patches {
             let dependencies = dependencies(terrain, &patch);
-            let fresh = self
-                .cache
-                .get(&patch)
-                .is_some_and(|cached| cached.dependencies == dependencies);
+            let fresh = match self.cache.get_mut(&patch) {
+                Some(cached) if cached.dependencies == dependencies => true,
+                Some(cached) if !cached.dependencies.is_empty() => {
+                    let untouched = changes.as_ref().is_some_and(|changes| {
+                        let read = read_rect(&patch);
+                        !changes.iter().any(|rect| rect.intersects(&read))
+                    });
+                    if untouched {
+                        cached.dependencies = dependencies.clone();
+                    }
+                    untouched
+                }
+                _ => false,
+            };
             if !fresh {
                 let mesh = self.build_mesh(terrain, &patch)?;
                 stats.rebuilt += 1;
@@ -200,6 +224,7 @@ impl TerrainRenderer {
                 stats.drawn += 1;
             }
         }
+        self.synced_revision = Some(terrain.revision());
         Ok(stats)
     }
 
@@ -286,16 +311,24 @@ impl TerrainRenderer {
     }
 }
 
-/// Revisions of every region whose vertices the patch mesh reads: the patch
-/// itself, its far edge and the one-stride margin used for normals.
+/// Vertices the patch mesh reads: the patch itself, its far edge and the
+/// one-stride margin used for normals.
+fn read_rect(patch: &TerrainPatch) -> VertexRect {
+    let stride = i64::from(patch.stride);
+    VertexRect::new(
+        (patch.origin.0 - stride, patch.origin.1 - stride),
+        (
+            patch.origin.0 + patch.span() + stride,
+            patch.origin.1 + patch.span() + stride,
+        ),
+    )
+}
+
+/// Revisions of every region overlapped by [`read_rect`].
 fn dependencies(terrain: &Terrain, patch: &TerrainPatch) -> Dependencies {
     let size = i64::from(terrain.config().region_size());
-    let stride = i64::from(patch.stride);
-    let (x0, z0) = (patch.origin.0 - stride, patch.origin.1 - stride);
-    let (x1, z1) = (
-        patch.origin.0 + patch.span() + stride,
-        patch.origin.1 + patch.span() + stride,
-    );
+    let read = read_rect(patch);
+    let ((x0, z0), (x1, z1)) = (read.min, read.max);
     let mut out = Vec::with_capacity(4);
     for rz in z0.div_euclid(size)..=z1.div_euclid(size) {
         for rx in x0.div_euclid(size)..=x1.div_euclid(size) {
@@ -544,6 +577,67 @@ mod tests {
         // region (1, 0) is reused.
         assert!(edited.rebuilt > 0 && edited.rebuilt < edited.patches);
         assert_eq!(world.component_count::<TerrainPatchTag>(), edited.patches);
+    }
+
+    #[test]
+    fn brush_edits_rebuild_only_patches_reading_the_touched_vertices() {
+        let mut terrain = terrain();
+        let mut world = World::new();
+        let mut renderer = TerrainRenderer::new(settings(), TerrainPalette::default());
+        let camera = Vec3::new(32.0, 5.0, 32.0);
+        renderer.sync(&mut world, &terrain, camera).unwrap();
+
+        let brush = Brush {
+            radius: 2.0,
+            ..Brush::default()
+        };
+        let before = terrain.revision();
+        terrain
+            .apply_brush([24.0, 24.0], &brush, BrushOp::Raise)
+            .unwrap();
+        let touched = terrain.changes_since(before).unwrap();
+        let expected = renderer
+            .cache
+            .keys()
+            .filter(|patch| {
+                let read = read_rect(patch);
+                touched.iter().any(|rect| rect.intersects(&read))
+            })
+            .count();
+        let edited = renderer.sync(&mut world, &terrain, camera).unwrap();
+        assert_eq!(edited.rebuilt, expected);
+        // A small dab in the middle of region (0, 0) leaves most of its
+        // patches alone.
+        let region_patches = renderer
+            .cache
+            .keys()
+            .filter(|patch| patch.region == RegionCoord::new(0, 0))
+            .count();
+        assert!(edited.rebuilt < region_patches, "{edited:?}");
+
+        // Meshes match a renderer that rebuilt everything.
+        let mut fresh = TerrainRenderer::new(settings(), TerrainPalette::default());
+        let mut fresh_world = World::new();
+        fresh.sync(&mut fresh_world, &terrain, camera).unwrap();
+        for (patch, cached) in &renderer.cache {
+            let other = &fresh.cache[patch];
+            assert_eq!(
+                cached
+                    .mesh
+                    .as_ref()
+                    .map(|mesh| (mesh.vertices().to_vec(), mesh.normals().to_vec())),
+                other
+                    .mesh
+                    .as_ref()
+                    .map(|mesh| (mesh.vertices().to_vec(), mesh.normals().to_vec())),
+                "{patch:?}"
+            );
+        }
+
+        // Invalidation still rebuilds every patch.
+        renderer.invalidate();
+        let all = renderer.sync(&mut world, &terrain, camera).unwrap();
+        assert_eq!(all.rebuilt, all.patches);
     }
 
     #[test]

@@ -111,6 +111,8 @@ pub struct MeshRenderer {
     sky: crate::sky::gpu::SkyTables,
     physical: Option<crate::PhysicalSky>,
     sky_tables: Option<std::sync::Arc<crate::sky::reference::Tables>>,
+    clusters: crate::light_clusters::Clusters,
+    local: Option<crate::LocalLights>,
 }
 
 impl MeshRenderer {
@@ -349,13 +351,11 @@ impl MeshRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let clusters = crate::light_clusters::Clusters::new(device);
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ExtremEngine mesh frame binding"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_uniforms.as_entire_binding(),
-            }],
+            entries: &crate::light_clusters::frame_group(&frame_uniforms, &clusters),
         });
         let sun_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Sun uniforms"),
@@ -378,8 +378,8 @@ impl MeshRenderer {
             false,
             &cascades,
         );
-        let optics = pool::Optics::new(device, &pipeline, scene_format);
-        let mirror = reflection::Mirror::new(device, &pipeline, scene_format);
+        let optics = pool::Optics::new(device, &pipeline, scene_format, &clusters);
+        let mirror = reflection::Mirror::new(device, &pipeline, scene_format, &clusters);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: (MAX_FRAME_DRAWS * INSTANCE_STRIDE) as u64,
@@ -435,7 +435,29 @@ impl MeshRenderer {
             sky,
             physical: None,
             sky_tables: None,
+            clusters,
+            local: None,
         })
+    }
+
+    /// Opt-in photometric local lights, binned into view clusters each frame.
+    /// `None` or an empty set leaves every shaded pixel unchanged.
+    pub fn set_local_lights(
+        &mut self,
+        lights: Option<crate::LocalLights>,
+    ) -> Result<(), MeshError> {
+        if let Some(lights) = &lights {
+            lights.validate()?;
+        }
+        self.local = lights.filter(|l| !l.lights.is_empty());
+        Ok(())
+    }
+
+    /// Per-cluster light counts and lists of the last binning pass, for
+    /// qualification against [`crate::local_light::bin_reference`].
+    pub fn read_light_clusters(&self) -> Result<(Vec<u32>, Vec<Vec<u32>>), MeshError> {
+        self.clusters
+            .read(self.context.device(), self.context.queue())
     }
 
     /// Optional shared albedo and shadow target. Unchanged settings reuse GPU resources.
@@ -1028,6 +1050,7 @@ impl MeshRenderer {
         }
         let camera = shifted(camera, self.sensor_offset);
         validate_lit_frame(&camera, light, draws)?;
+        let mut sky_exposure = None;
         let light = match (&self.physical, &self.sky_tables) {
             (Some(sky), Some(tables)) => {
                 let state = sky.evaluate_with(tables, camera_position[1])?;
@@ -1039,6 +1062,7 @@ impl MeshRenderer {
                     state.uniforms(sky, camera_position[1]),
                 );
                 scope.check()?;
+                sky_exposure = Some(state.exposure);
                 state.light(sky, light)
             }
             _ => light,
@@ -1315,6 +1339,16 @@ impl MeshRenderer {
         self.context
             .queue()
             .write_buffer(&self.frame_uniforms, 0, &frame_bytes);
+        let local_exposure = self
+            .local
+            .as_ref()
+            .map_or(1.0, |l| crate::local_light::exposure(l, sky_exposure));
+        self.clusters.upload(
+            self.context.queue(),
+            self.local.as_ref(),
+            camera,
+            local_exposure,
+        );
         if let Some(vp) = reflected {
             self.mirror.prepare(
                 self.context.device(),
@@ -1382,13 +1416,13 @@ impl MeshRenderer {
                 .collect();
             geometry.upload(self.context.queue(), &camera, &previous);
         }
-        if let Some(imported) = &self.imported {
-            let history = self
-                .geometry
-                .as_ref()
-                .and_then(|g| g.history)
-                .unwrap_or(camera);
-            imported.prepare(self.context.queue(), &history);
+        let history = self
+            .geometry
+            .as_ref()
+            .and_then(|g| g.history)
+            .unwrap_or(camera);
+        if let Some(imported) = &mut self.imported {
+            imported.prepare(self.context.queue(), &history, camera_position);
         }
         let mut encoder =
             self.context
@@ -1401,6 +1435,7 @@ impl MeshRenderer {
         let mirror = self.mirror.current.as_ref().filter(|_| reflected.is_some());
         let bottom = self.optics.current.as_ref().filter(|_| bed.is_some());
         let request = FramePassRequest {
+            light_clusters: self.clusters.needs_binning(),
             sun_shadow: shadows,
             light_transport: self.bounce,
             pool_reflection: mirror.is_some(),
@@ -1417,6 +1452,7 @@ impl MeshRenderer {
         let mut encoded_draw_calls = 0;
         for &pass in plan.passes() {
             match pass {
+                FramePass::LightClusters => self.clusters.encode(&mut encoder),
                 FramePass::SunShadow => {
                     self.encode_sun(&mut encoder, &slots);
                     if let Some(frame) = &cascade_frame {
@@ -1520,12 +1556,13 @@ impl MeshRenderer {
                     }
                 }
                 FramePass::Opaque => {
+                    let color = scene_view
+                        .as_ref()
+                        .or(self.objective.as_ref().map(|o| &o.eye))
+                        .unwrap_or(&view);
                     let view = SceneView {
                         label: "ExtremEngine lit opaque meshes",
-                        color: scene_view
-                            .as_ref()
-                            .or(self.objective.as_ref().map(|o| &o.eye))
-                            .unwrap_or(&view),
+                        color,
                         depth: &depth_view,
                         uniforms: &self.frame_bind,
                         groups: [
@@ -1536,6 +1573,22 @@ impl MeshRenderer {
                         camera: SceneCamera::Main,
                     };
                     encoded_draw_calls = self.encode_scene(&mut encoder, view, layers);
+                    // Every intermediate and offscreen target is sampleable; a presented frame
+                    // only where the surface allows it.
+                    let sampleable = surface_texture.is_none()
+                        || scene_view.is_some()
+                        || self.objective.is_some()
+                        || self.surface.as_ref().is_some_and(|s| s.is_sampleable());
+                    if let Some(imported) = self.imported.as_mut().filter(|i| i.has_transparent()) {
+                        encoded_draw_calls += imported.encode_transparent(
+                            &self.context,
+                            &mut encoder,
+                            color,
+                            &depth_view,
+                            sampleable.then_some(color),
+                            (self.width, self.height),
+                        );
+                    }
                 }
                 FramePass::Lens => {
                     if let Some(develop) = &mut self.develop {
@@ -1924,10 +1977,9 @@ fn target(
     if readable {
         usage |= wgpu::TextureUsages::COPY_SRC;
     }
-    // Intermediate colour is sampled by the lens. Depth may also be copied out.
-    if !readable || format == DEPTH_FORMAT {
-        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-    }
+    // Intermediate colour is sampled by the lens, readable colour by the transparent pass
+    // capture, and depth may be copied out.
+    usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ExtremEngine bounded mesh target"),
         size: wgpu::Extent3d {
