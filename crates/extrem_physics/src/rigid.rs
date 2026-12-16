@@ -4,13 +4,15 @@
 //! or static triangle geometry (triangles, indexed meshes, height fields). Each step runs a
 //! sorted-sweep broad phase, a distance / expanding-polytope narrow phase that builds clipped
 //! contact manifolds of up to four points, a warm-started sequential-impulse velocity solver
-//! with friction and restitution, a position correction pass, then island-based sleeping.
+//! with friction and restitution that also drives the constraints (joints, limits, motors,
+//! springs), a position correction pass, then island-based sleeping.
 //! Everything runs in a fixed order on one thread, so a replay is bit-identical.
 //! The staged plan for the remaining capabilities is in `docs/CORPS_RIGIDES.md`.
 
 mod body;
 mod collide;
 mod heightfield;
+mod joint;
 mod math;
 mod mesh;
 mod shape;
@@ -19,6 +21,9 @@ mod world;
 pub use body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
 pub use collide::{ContactManifold, ContactPoint};
 pub use heightfield::HeightField;
+pub use joint::{
+    Constraint, ConstraintId, ConstraintKind, ConstraintSettings, Motor, MotorMode, Spring,
+};
 pub use math::{Aabb, Mat3};
 pub use mesh::TriangleMesh;
 pub use shape::{
@@ -39,6 +44,8 @@ pub enum RigidError {
     InvalidSettings,
     InvalidTimeStep,
     UnknownBody,
+    UnknownConstraint,
+    InvalidConstraint,
     WrongMotionType,
     TooManyBodies,
 }
@@ -55,6 +62,10 @@ impl fmt::Display for RigidError {
             Self::InvalidSettings => "world settings are out of range",
             Self::InvalidTimeStep => "time step must be finite and positive",
             Self::UnknownBody => "body handle does not refer to a live body",
+            Self::UnknownConstraint => "constraint handle does not refer to a live constraint",
+            Self::InvalidConstraint => {
+                "constraint bodies, anchors, axes, limits or motor are invalid"
+            }
             Self::WrongMotionType => "operation does not apply to this motion type",
             Self::TooManyBodies => "body storage is full",
         };
@@ -66,5 +77,7 @@ impl std::error::Error for RigidError {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_joints;
 #[cfg(test)]
 mod tests_terrain;

@@ -66,11 +66,37 @@ ou cinématiques, pas de détection continue, phase large quadratique dans le
 pire cas, enveloppes convexes limitées à 64 points, pas de mise à l'échelle des
 formes.
 
+## Étape 3 : contraintes (livrée)
+
+- **Types :** fixe, point (rotule), distance (corde ou tige, bornes min/max),
+  charnière, glissière, cône, swing-twist (cône de balancement et limites de
+  torsion). Points et axes se donnent en coordonnées monde à la création ; un
+  corps peut être attaché au monde (`body_b = None`).
+- **Limites, moteurs, ressorts :** limites d'angle (charnière, torsion) ou de
+  course (glissière) ; moteurs en vitesse ou en position avec force ou couple
+  maximal ; ressort (fréquence, amortissement) sur la distance et sur les
+  moteurs en position.
+- **Solveur :** lignes de contrainte résolues dans la même boucle que les
+  contacts, avec démarrage à chaud. Le point d'ancrage et le verrou de rotation
+  sont résolus en bloc 3x3, ce qui garde une chaîne ou un pendule rigide même
+  avec un bras de levier long. Correction de position non linéaire bornée.
+  Les limites sont spéculatives : la vitesse d'approche est autorisée jusqu'à
+  la butée.
+- **Rupture :** un seuil d'impulsion par pas casse la contrainte.
+- **Interaction :** deux corps reliés ne collisionnent plus entre eux (sauf
+  `collide_connected`) ; les contraintes relient les îlots de sommeil et
+  réveillent un corps endormi relié à un corps en mouvement. Retirer un corps
+  retire ses contraintes.
+- **Conventions :** valeurs mesurées et cibles des moteurs décrivent le
+  mouvement du second corps par rapport au premier, ou du corps par rapport au
+  monde quand il est attaché au monde.
+
 ## Étapes suivantes
 
-3. **Contraintes :** fixe, point, distance, charnière, glissière, cône,
-   rotule swing-twist, six degrés de liberté, engrenage, poulie, chemin ;
-   limites, ressorts et moteurs ; rupture.
+3b. **Contraintes avancées :** six degrés de liberté, engrenage, poulie,
+   crémaillère, chemin ; moteurs de swing-twist pour les ragdolls.
+
+
 4. **Requêtes et continu :** lancer de forme, chevauchement, point inclus,
    collecteurs de résultats ; qualité de mouvement « linéaire » pour la
    détection continue ; capteurs ; écouteurs de contact (ajout, persistance,
