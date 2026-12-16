@@ -18,6 +18,7 @@ members = [
     "crates/extrem_window",
     "crates/extrem_animation",
     "crates/extrem_web",
+    "crates/extrem_reference",
     "crates/extrem_voxel",
     "crates/extrem_nav",
     "crates/extrem_terrain",
