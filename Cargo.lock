@@ -512,6 +512,7 @@ dependencies = [
  "extrem_ecs",
  "extrem_math",
  "extrem_scene",
+ "extrem_terrain",
 ]
 
 [[package]]
@@ -531,6 +532,7 @@ dependencies = [
  "extrem_physics",
  "extrem_render",
  "extrem_scene",
+ "extrem_terrain",
  "extrem_web",
  "extrem_window",
  "ron",

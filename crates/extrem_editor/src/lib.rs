@@ -1,3 +1,7 @@
+pub mod terrain;
+
+pub use terrain::{TerrainEditError, TerrainEditor, TerrainEditorLimits, TerrainTool};
+
 use extrem_ecs::{Entity, World, WorldError};
 use extrem_math::{Transform, Vec3};
 use extrem_scene::{
