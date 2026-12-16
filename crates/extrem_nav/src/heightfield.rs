@@ -288,10 +288,8 @@ fn divide_poly(input: &Poly, offset: f32, axis: usize) -> (Poly, Poly) {
         let in_b = d[i] >= 0.0;
         if in_a != in_b {
             let s = d[j] / (d[j] - d[i]);
-            let mut p = [0.0; 3];
-            for a in 0..3 {
-                p[a] = verts[j][a] + (verts[i][a] - verts[j][a]) * s;
-            }
+            let p: [f32; 3] =
+                std::array::from_fn(|a| verts[j][a] + (verts[i][a] - verts[j][a]) * s);
             push(&mut below, p);
             push(&mut above, p);
             if d[i] > 0.0 {
