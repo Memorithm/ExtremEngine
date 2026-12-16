@@ -14,11 +14,13 @@ mod game;
 pub mod npc;
 pub use game::{GameWindow, run_mesh_game};
 mod terrain;
+mod terrain_physics;
 pub use extrem_terrain as terrain_data;
 pub use terrain::{
     InstanceRenderStats, InstanceRenderer, TerrainInstanceTag, TerrainPatchTag, TerrainRenderError,
     TerrainRenderStats, TerrainRenderer,
 };
+pub use terrain_physics::{TerrainColliderError, TerrainColliderStats, TerrainColliders};
 mod mesh;
 pub use mesh::{
     DirectionalLight, MeshData, MeshError, MeshExtractionStats, MeshExtractor, MeshFrameReport,
