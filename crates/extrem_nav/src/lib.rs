@@ -14,16 +14,21 @@
 //! 6. trace and simplify each region outline, bridging holes into the
 //!    outline around them;
 //! 7. triangulate outlines and merge triangles into convex polygons with
-//!    shared-edge adjacency.
+//!    shared-edge adjacency;
+//! 8. sample the floor inside each polygon and triangulate it so that
+//!    [`NavMesh::height_at`] follows the relief within
+//!    `detail_sample_max_error`.
 //!
 //! Space is Y-up. Triangles face up when `(b − a) × (c − a)` points to +Y,
 //! which is the counter-clockwise front-face convention of the engine meshes.
-//! Polygon heights are those of the voxel floor, within one `cell_height`.
+//! Polygon and detail heights are those of the voxel floor, within one
+//! `cell_height`.
 //! Everything is computed on the calling thread with ordered containers: the
 //! same input and configuration produce the same mesh.
 
 mod compact;
 mod contour;
+mod detail;
 mod geom;
 mod heightfield;
 mod polymesh;
@@ -32,6 +37,8 @@ mod region;
 use std::fmt;
 
 use compact::CompactHeightfield;
+pub use detail::DETAIL_EDGE_BOUNDARY;
+use detail::{DetailParams, DetailSubmesh};
 use heightfield::{Heightfield, SPAN_MAX};
 
 /// Area id of surfaces nobody can walk on.
@@ -72,6 +79,11 @@ pub struct NavMeshConfig {
     pub max_simplification_error: f32,
     /// Vertex limit of merged polygons, from 3 to [`MAX_VERTS_PER_POLYGON`].
     pub max_verts_per_polygon: usize,
+    /// Spacing of the floor height samples used for the detail triangles;
+    /// `0.0` keeps the polygon outlines only.
+    pub detail_sample_distance: f32,
+    /// Largest height gap between the detail triangles and the sampled floor.
+    pub detail_sample_max_error: f32,
 }
 
 impl Default for NavMeshConfig {
@@ -90,6 +102,8 @@ impl Default for NavMeshConfig {
             max_edge_length: 12.0,
             max_simplification_error: 1.3,
             max_verts_per_polygon: 6,
+            detail_sample_distance: 1.8,
+            detail_sample_max_error: 0.2,
         }
     }
 }
@@ -117,6 +131,8 @@ impl NavMeshConfig {
         non_negative(self.agent_max_climb, "agent_max_climb")?;
         non_negative(self.max_edge_length, "max_edge_length")?;
         non_negative(self.max_simplification_error, "max_simplification_error")?;
+        non_negative(self.detail_sample_distance, "detail_sample_distance")?;
+        non_negative(self.detail_sample_max_error, "detail_sample_max_error")?;
         if !(self.agent_max_slope_degrees.is_finite()
             && (0.0..90.0).contains(&self.agent_max_slope_degrees))
         {
@@ -412,6 +428,9 @@ pub struct NavMeshBuildReport {
     /// Outlines whose triangulation stopped before covering them.
     pub triangulation_failures: usize,
     pub polygons: usize,
+    /// Detail vertices over all polygons, polygon vertices included.
+    pub detail_vertices: usize,
+    pub detail_triangles: usize,
 }
 
 /// A convex navigation polygon. Edge `i` runs from `vertices[i]` to
@@ -430,7 +449,18 @@ pub struct NavMesh {
     polygons: Vec<NavPolygon>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
+    detail: Vec<DetailSubmesh>,
     report: NavMeshBuildReport,
+}
+
+/// Detail triangles of one polygon. Indices below the polygon's vertex
+/// count are its own vertices, in order; the rest are added floor samples.
+#[derive(Clone, Copy, Debug)]
+pub struct NavDetail<'a> {
+    pub vertices: &'a [[f32; 3]],
+    /// Three local vertex indices, then boundary flags: bit `2k` is
+    /// [`DETAIL_EDGE_BOUNDARY`] for edge `k` (from vertex `k` to `k + 1`).
+    pub triangles: &'a [[u8; 4]],
 }
 
 impl NavMesh {
@@ -462,6 +492,33 @@ impl NavMesh {
             twice += a[0] * b[2] - b[0] * a[2];
         }
         twice.abs() * 0.5
+    }
+
+    /// Detail triangles of polygon `index`.
+    pub fn detail(&self, index: usize) -> NavDetail<'_> {
+        let d = &self.detail[index];
+        NavDetail {
+            vertices: &d.vertices,
+            triangles: &d.triangles,
+        }
+    }
+
+    /// Floor height of polygon `index` under `(x, z)`, from its detail
+    /// triangles, or `None` when the point is outside the polygon.
+    pub fn height_at(&self, index: usize, x: f32, z: f32) -> Option<f32> {
+        let d = &self.detail[index];
+        d.triangles.iter().find_map(|t| {
+            let [a, b, c] = [0, 1, 2].map(|k| d.vertices[usize::from(t[k])]);
+            let det = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2]);
+            if det.abs() <= f32::EPSILON {
+                return None;
+            }
+            let u = ((b[2] - c[2]) * (x - c[0]) + (c[0] - b[0]) * (z - c[2])) / det;
+            let v = ((c[2] - a[2]) * (x - c[0]) + (a[0] - c[0]) * (z - c[2])) / det;
+            let w = 1.0 - u - v;
+            const EPS: f32 = 1e-4;
+            (u >= -EPS && v >= -EPS && w >= -EPS).then(|| u * a[1] + v * b[1] + w * c[1])
+        })
     }
 
     /// Total walkable area projected on the XZ plane.
@@ -550,6 +607,17 @@ pub fn build_nav_mesh(
     let max_edge = (config.max_edge_length / config.cell_size) as i32;
     let contours = contour::build_contours(&chf, config.max_simplification_error, max_edge);
     let raw = polymesh::build_poly_mesh(&contours.contours, config.max_verts_per_polygon);
+    let detail = detail::build_detail(
+        &chf,
+        &raw,
+        &DetailParams {
+            sample_distance: config.detail_sample_distance,
+            sample_max_error: config.detail_sample_max_error,
+            height_search_radius: (config.max_simplification_error.ceil() as i32).max(1),
+        },
+    );
+    let detail_vertices = detail.iter().map(|d| d.vertices.len()).sum();
+    let detail_triangles = detail.iter().map(|d| d.triangles.len()).sum();
 
     let vertices = raw
         .vertices
@@ -583,12 +651,15 @@ pub fn build_nav_mesh(
         skipped_contours: contours.skipped,
         triangulation_failures: raw.triangulation_failures,
         polygons: polygons.len(),
+        detail_vertices,
+        detail_triangles,
     };
     Ok(NavMesh {
         vertices,
         polygons,
         bounds_min: bmin,
         bounds_max: bmax,
+        detail,
         report,
     })
 }

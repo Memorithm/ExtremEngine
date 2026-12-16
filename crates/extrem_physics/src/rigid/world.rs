@@ -2,9 +2,9 @@
 
 use super::RigidError;
 use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
-use super::collide::{ContactManifold, collide};
+use super::collide::{ContactManifold, collide_shapes};
 use super::math::{Aabb, Mat3, integrate_rotation, orthonormal_basis};
-use super::shape::Placed;
+use super::shape::{Placed, Shape};
 use extrem_math::{Quat, Vec3};
 use std::collections::BTreeMap;
 
@@ -119,8 +119,13 @@ impl CollisionLayers {
 pub struct Contact {
     pub body_a: BodyId,
     pub body_b: BodyId,
+    /// Sub-shapes involved: compound child of A in bits 48..64, compound child of B in bits
+    /// 32..48, triangle index of a mesh or height field in bits 0..32.
+    pub sub_shapes: u64,
     pub manifold: ContactManifold,
 }
+
+type PairKey = (BodyId, BodyId, u64);
 
 /// Closest ray hit.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -198,7 +203,7 @@ pub struct RigidWorld {
     layers: CollisionLayers,
     slots: Vec<Slot>,
     free: Vec<u32>,
-    cache: BTreeMap<(BodyId, BodyId), Vec<CachedPoint>>,
+    cache: BTreeMap<PairKey, Vec<CachedPoint>>,
     contacts: Vec<Contact>,
     stats: StepStats,
 }
@@ -261,31 +266,13 @@ impl RigidWorld {
     }
 
     pub fn remove_body(&mut self, id: BodyId) -> Option<Body> {
-        let slot = self.slots.get_mut(id.index as usize)?;
-        if slot.generation != id.generation {
-            return None;
-        }
+        let region = self.region_of(id).ok()?;
+        let slot = &mut self.slots[id.index as usize];
         let body = slot.body.take()?;
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(id.index);
         // Wake whatever rested on the removed body.
-        let neighbours: Vec<BodyId> = self
-            .cache
-            .keys()
-            .filter_map(|&(a, b)| {
-                if a == id {
-                    Some(b)
-                } else if b == id {
-                    Some(a)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        self.cache.retain(|&(a, b), _| a != id && b != id);
-        for n in neighbours {
-            self.activate(n);
-        }
+        self.forget_contacts(id, &[region]);
         Some(body)
     }
 
@@ -354,6 +341,92 @@ impl RigidWorld {
         Ok(())
     }
 
+    /// Replaces the shape of a static or kinematic body, keeping its handle. Use it to
+    /// rebuild terrain pieces after an edit.
+    pub fn set_shape(&mut self, id: BodyId, shape: Shape) -> Result<(), RigidError> {
+        shape.validate()?;
+        let before = self.region_of(id)?;
+        let body = self.body_mut(id).ok_or(RigidError::UnknownBody)?;
+        if body.motion_type == MotionType::Dynamic {
+            return Err(RigidError::WrongMotionType);
+        }
+        body.shape = shape;
+        let after = self.region_of(id)?;
+        self.forget_contacts(id, &[before, after]);
+        Ok(())
+    }
+
+    /// Rewrites a rectangle of a height-field body in place (see [`crate::rigid::HeightField::update_region`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_height_field(
+        &mut self,
+        id: BodyId,
+        x0: u32,
+        z0: u32,
+        width: u32,
+        depth: u32,
+        heights: &[f32],
+        holes: Option<&[bool]>,
+    ) -> Result<(), RigidError> {
+        let before = self.region_of(id)?;
+        let body = self.body_mut(id).ok_or(RigidError::UnknownBody)?;
+        let Shape::HeightField(field) = &mut body.shape else {
+            return Err(RigidError::InvalidShape);
+        };
+        std::sync::Arc::make_mut(field).update_region(x0, z0, width, depth, heights, holes)?;
+        let after = self.region_of(id)?;
+        self.forget_contacts(id, &[before, after]);
+        Ok(())
+    }
+
+    fn margin_aabb(&self, body: &Body) -> Aabb {
+        body.shape
+            .world_aabb(body.position, &Mat3::from_quat(body.rotation))
+            .expanded(self.settings.speculative_distance)
+    }
+
+    fn region_of(&self, id: BodyId) -> Result<Aabb, RigidError> {
+        self.body(id)
+            .map(|b| self.margin_aabb(b))
+            .ok_or(RigidError::UnknownBody)
+    }
+
+    /// Drops cached contacts of a body and wakes the bodies it touched or that lie in
+    /// `regions` (sleeping bodies keep no contacts).
+    fn forget_contacts(&mut self, id: BodyId, regions: &[Aabb]) {
+        let mut sleepers = Vec::new();
+        for slot in &self.slots {
+            if let Some(b) = &slot.body {
+                if b.sleeping && b.id != id {
+                    let bounds = self.margin_aabb(b);
+                    if regions.iter().any(|r| r.overlaps(&bounds)) {
+                        sleepers.push(b.id);
+                    }
+                }
+            }
+        }
+        for s in sleepers {
+            self.activate(s);
+        }
+        let neighbours: Vec<BodyId> = self
+            .cache
+            .keys()
+            .filter_map(|&(a, b, _)| {
+                if a == id {
+                    Some(b)
+                } else if b == id {
+                    Some(a)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.cache.retain(|&(a, b, _), _| a != id && b != id);
+        for n in neighbours {
+            self.activate(n);
+        }
+    }
+
     /// Teleports a body. Contacts are rebuilt at the next step.
     pub fn set_transform(
         &mut self,
@@ -364,6 +437,7 @@ impl RigidWorld {
         if !position.is_finite() || !rotation.is_finite() || rotation.length_squared() <= 1.0e-12 {
             return Err(RigidError::InvalidTransform);
         }
+        let before = self.region_of(id)?;
         let body = self.body_mut(id).ok_or(RigidError::UnknownBody)?;
         body.position = position;
         body.rotation = rotation.normalized();
@@ -371,6 +445,8 @@ impl RigidWorld {
             body.sleeping = false;
             body.sleep_timer = 0.0;
         }
+        let after = self.region_of(id)?;
+        self.forget_contacts(id, &[before, after]);
         Ok(())
     }
 
@@ -632,9 +708,10 @@ impl RigidWorld {
         }
         self.contacts = manifolds
             .into_iter()
-            .map(|((a, b), manifold)| Contact {
+            .map(|((a, b, sub_shapes), manifold)| Contact {
                 body_a: a,
                 body_b: b,
+                sub_shapes,
                 manifold,
             })
             .collect();
@@ -716,10 +793,7 @@ impl RigidWorld {
         pairs
     }
 
-    fn narrow_phase(
-        &mut self,
-        pairs: &[(usize, usize)],
-    ) -> Vec<((BodyId, BodyId), ContactManifold)> {
+    fn narrow_phase(&mut self, pairs: &[(usize, usize)]) -> Vec<(PairKey, ContactManifold)> {
         let margin = self.settings.speculative_distance;
         let mut out = Vec::new();
         let mut wake: Vec<usize> = Vec::new();
@@ -729,9 +803,11 @@ impl RigidWorld {
             };
             let pa = Placed::new(&a.shape, a.position, a.rotation);
             let pb = Placed::new(&b.shape, b.position, b.rotation);
-            let Some(manifold) = collide(&pa, &pb, margin) else {
+            let mut found = Vec::new();
+            collide_shapes(&pa, &pb, margin, &mut found);
+            if found.is_empty() {
                 continue;
-            };
+            }
             let moving = |x: &Body| {
                 x.is_active()
                     && (x.is_dynamic()
@@ -744,7 +820,9 @@ impl RigidWorld {
             if b.sleeping && moving(a) {
                 wake.push(ib);
             }
-            out.push(((a.id, b.id), manifold, ia, ib));
+            for (sub, manifold) in found {
+                out.push(((a.id, b.id, sub), manifold, ia, ib));
+            }
         }
         for i in wake {
             if let Some(b) = self.slots[i].body.as_mut() {
@@ -763,14 +841,15 @@ impl RigidWorld {
 
     fn build_constraints(
         &self,
-        manifolds: &[((BodyId, BodyId), ContactManifold)],
+        manifolds: &[(PairKey, ContactManifold)],
         bodies: &[SolverBody],
         dt: f32,
     ) -> Vec<SolverContact> {
         let s = &self.settings;
         let match_sq = s.contact_match_distance * s.contact_match_distance;
         let mut out = Vec::with_capacity(manifolds.len());
-        for ((id_a, id_b), m) in manifolds {
+        for (key, m) in manifolds {
+            let (id_a, id_b, _) = key;
             let (ia, ib) = (id_a.index as usize, id_b.index as usize);
             let (Some(a), Some(b)) = (&self.slots[ia].body, &self.slots[ib].body) else {
                 continue;
@@ -780,7 +859,7 @@ impl RigidWorld {
             let (t1, t2) = orthonormal_basis(n);
             let friction = (a.friction * b.friction).sqrt();
             let restitution = a.restitution.max(b.restitution);
-            let cached = self.cache.get(&(*id_a, *id_b));
+            let cached = self.cache.get(key);
             let rot_a_t = Mat3::from_quat(ba.rotation).transpose();
             let rot_b_t = Mat3::from_quat(bb.rotation).transpose();
             let mut points = Vec::with_capacity(m.points.len());

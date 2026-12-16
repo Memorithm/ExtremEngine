@@ -3,8 +3,9 @@
 `extrem_nav` construit, pour un profil de personnage, le maillage des sols
 sur lesquels il peut marcher. Le décideur des personnages
 ([NPC_RUNTIME.md](NPC_RUNTIME.md)) choisit une destination ; la navigation
-fournira le chemin puis le déplacement. Les deux premiers lots couvrent la
-génération du maillage, ses trois partitions et le marquage des zones. La
+fournira le chemin puis le déplacement. Les trois premiers lots couvrent la
+génération du maillage, ses trois partitions, le marquage des zones et le
+maillage de détail qui suit le relief. La
 recherche de chemin et le pilotage de groupes viendront ensuite.
 
 ## Génération du maillage
@@ -20,7 +21,7 @@ for polygon in nav.polygons() {
 
 L'espace est orienté Y vers le haut. Un triangle regarde vers le haut quand
 `(b − a) × (c − a)` pointe vers +Y, comme les faces avant des maillages du
-moteur. Le calcul se déroule en sept étapes :
+moteur. Le calcul se déroule en huit étapes :
 
 1. **Voxelisation.** Chaque triangle est découpé colonne par colonne
    (`cell_size` à l'horizontale, `cell_height` à la verticale). Les intervalles
@@ -66,6 +67,16 @@ moteur. Le calcul se déroule en sept étapes :
 7. **Polygones.** Chaque contour est triangulé par découpe d'oreilles. Les
    triangles fusionnent ensuite en polygones convexes d'au plus
    `max_verts_per_polygon` sommets. Chaque arête indique le polygone voisin.
+8. **Détail.** Pour chaque polygone, les hauteurs du sol de sa région sont
+   relevées sur sa zone, puis étendues aux cellules voisines. Chaque arête est
+   échantillonnée tous les `detail_sample_distance` et ne garde que les points
+   où le sol s'écarte de plus de `detail_sample_max_error`. À l'intérieur, une
+   grille d'échantillons ajoute un par un les points où l'écart est le plus
+   grand, avec une triangulation de Delaunay refaite à chaque ajout, jusqu'à
+   passer sous l'erreur tolérée. `NavMesh::detail` donne ces triangles et
+   marque les arêtes situées sur le bord du polygone. `NavMesh::height_at`
+   donne la hauteur du sol sous un point. Une distance nulle garde les seuls
+   sommets du polygone.
 
 Les identifiants de surface (`TriangleMesh::areas`) suivent le sol jusqu'aux
 polygones. `NULL_AREA` rend un triangle solide sans le rendre praticable. Sans
@@ -87,7 +98,9 @@ l'emporte. Il sert donc aussi de priorité.
   rattachés et de polygones. Il compte aussi les trous non rattachés et les
   triangulations incomplètes. Les tests exigent zéro pour ces deux compteurs.
 - **Précision :** la hauteur des sommets est celle du sol voxelisé, à
-  `cell_height` près. Le tracé peut couper un angle arrondi par le rayon d'au
+  `cell_height` près. Entre les échantillons, le relief peut s'écarter un peu
+  plus que `detail_sample_max_error` des triangles de détail. Un sous-maillage
+  compte au plus 127 sommets et 255 triangles. Le tracé peut couper un angle arrondi par le rayon d'au
   plus `max_simplification_error` cellules.
 - **Volumes fermés :** la géométrie est traitée comme des surfaces. Le plancher
   intérieur d'une boîte fermée assez haute est donc praticable. Un
@@ -111,7 +124,10 @@ série de 24 scènes encombrées de boîtes aléatoires, avec graine fixe, véri
 que chaque polygone est convexe. Elle vérifie aussi que l'adjacence est
 symétrique et qu'aucun contour n'est perdu. Des tests dédiés couvrent le
 rattachement du trou autour d'un pilier, la fusion des régions, l'ordre des
-volumes, le filtre médian et le refus des volumes dégénérés. L'exemple décrit une cour avec
+volumes, le filtre médian et le refus des volumes dégénérés. Sur une colline
+de 1,5 m, l'écart maximal mesuré entre `height_at` et la surface exacte passe
+de 1,4 m avec les seuls polygones à 0,26 m avec le détail. Le test vérifie
+aussi que les triangles de détail couvrent exactement chaque polygone. L'exemple décrit une cour avec
 escalier, passerelle, rampe infranchissable et caisses, et compare les trois
 partitions. Aucune mesure de
 performance n'est revendiquée.
@@ -120,8 +136,7 @@ performance n'est revendiquée.
 
 1. ~~Partition par bassins de distance et par couches, contours avec trous,
    volumes de zones et filtre médian.~~ Livré.
-2. **Maillage de détail** : hauteurs échantillonnées à l'intérieur des
-   polygones, pour suivre le relief à `detail_sample_error` près.
+2. ~~Maillage de détail.~~ Livré.
 3. **Requêtes** : polygone le plus proche, recherche de chemin A* sur les
    polygones avec coûts par surface et filtres d'inclusion ou d'exclusion,
    lissage par entonnoir, lancer de rayon sur le maillage, déplacement

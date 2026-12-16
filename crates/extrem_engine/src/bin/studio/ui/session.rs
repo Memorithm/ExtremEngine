@@ -24,14 +24,16 @@ impl Ui {
         let f = s.climate.front();
         let m = a.clock.minutes();
         self.button(
-            [x, 97., 194., 30.],
-            if a.enabled {
-                "Climat actif"
-            } else {
-                "Activer le climat"
-            },
+            [x, 97., 94., 30.],
+            "Climat",
             Action::Sky(C::Enable),
             a.enabled,
+        );
+        self.button(
+            [x + 100., 97., 94., 30.],
+            "Physique",
+            Action::Sky(C::Physical),
+            a.enabled && a.physical,
         );
         for (i, (label, control, on)) in [
             ("Aube", C::SetHour(7), false),

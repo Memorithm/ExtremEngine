@@ -8,6 +8,7 @@ pub mod affine_skinning;
 pub mod biped;
 pub mod ik;
 pub mod layers;
+pub mod rig;
 pub mod skin;
 
 const QUATERNION_NORM_TOLERANCE: f32 = 1.0e-3;
@@ -26,7 +27,7 @@ pub struct Joint {
 }
 
 /// Errors produced during skeleton validation, animation clip creation, sampling, and blending.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnimationError {
     InvalidTransform,
     InvalidInverseBindMatrix,
