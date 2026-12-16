@@ -187,6 +187,7 @@ pub fn glow_levels(width: u32, height: u32) -> u32 {
 
 struct Targets {
     size: (u32, u32),
+    scene_texture: wgpu::Texture,
     scene: wgpu::TextureView,
     levels: Vec<wgpu::TextureView>,
     meter_groups: [wgpu::BindGroup; 2],
@@ -356,24 +357,28 @@ impl Development {
             .scene)
     }
 
+    /// Linear scene target of the current size, for radiance readback.
+    pub fn scene_texture(&self) -> Option<&wgpu::Texture> {
+        self.targets.as_ref().map(|t| &t.scene_texture)
+    }
+
     fn create_targets(&self, device: &wgpu::Device, width: u32, height: u32) -> Targets {
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let scene = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("Linear scene radiance"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: SCENE_FORMAT,
-                usage,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
+        let scene_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Linear scene radiance"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_FORMAT,
+            usage: usage | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let scene = scene_texture.create_view(&Default::default());
         let count = glow_levels(width, height);
         let glow = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Glow levels"),
@@ -478,6 +483,7 @@ impl Development {
         );
         Targets {
             size: (width, height),
+            scene_texture,
             scene,
             levels,
             meter_groups,

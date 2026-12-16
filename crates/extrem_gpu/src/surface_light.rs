@@ -124,6 +124,7 @@ impl Maps {
             &wgpu::Buffer,
             &wgpu::TextureView,
             &crate::sky::gpu::SkyTables,
+            &crate::ibl::gpu::IblResources,
         ),
         source: Option<Arc<TextureData>>,
         detail: Option<Arc<TextureData>>,
@@ -304,6 +305,18 @@ impl Maps {
                 wgpu::BindGroupEntry {
                     binding: 11,
                     resource: wgpu::BindingResource::Sampler(&inputs.2.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: inputs.3.uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: wgpu::BindingResource::TextureView(&inputs.3.cube),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::Sampler(&inputs.3.sampler),
                 },
             ],
         });
