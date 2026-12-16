@@ -6,9 +6,10 @@
 //!    background.
 //! 2. [`silhouette`] measures the body (heights of neck, shoulders, waist,
 //!    hips, crotch, knees; widths; arm reach and thickness; feet).
-//! 3. [`rig`] fits a 55-joint humanoid skeleton (spine, neck, head, eyes,
-//!    clavicles, arms, three-phalanx fingers, legs, feet and toes) with a
-//!    rotation constraint per joint.
+//! 3. [`rig`] fits the engine's standard humanoid rig (`extrem.rig` format,
+//!    72 joints: spine, neck, head and face, clavicles, arms with twist
+//!    joints, three phalanges per finger, legs, feet and toes) with an
+//!    anatomical limit, role and mirror for every joint.
 //! 4. [`mesh`] builds a closed body from elliptical tubes around the bones,
 //!    with smooth skin weights and texture coordinates projected on the image.
 //! 5. [`gltf`] writes a binary glTF file with the skeleton, the skin and the
@@ -23,7 +24,7 @@
 //! legs (long dresses, coats) falls back to average proportions. These limits
 //! are the subject of later steps, see the crate's `ROADMAP.md`.
 
-use extrem_animation::AnimationError;
+use extrem_animation::rig::RigError;
 use std::fmt;
 
 pub mod autoskin;
@@ -37,7 +38,7 @@ pub mod texture;
 
 pub use image::RgbaImage;
 pub use mesh::SkinnedMesh;
-pub use rig::{CharacterRig, JointConstraint, Side};
+pub use rig::{CharacterRig, Side};
 pub use segment::{Mask, SegmentOptions};
 pub use silhouette::BodyMeasurements;
 
@@ -50,7 +51,8 @@ pub enum CharacterError {
     NoForeground,
     SilhouetteTooSmall,
     InvalidOption(&'static str),
-    Skeleton(AnimationError),
+    Rig(RigError),
+    MissingJoint(String),
     InvalidMesh,
     Export(String),
 }
@@ -70,7 +72,8 @@ impl fmt::Display for CharacterError {
             Self::NoForeground => write!(f, "no character found in the image"),
             Self::SilhouetteTooSmall => write!(f, "the character is too small in the image"),
             Self::InvalidOption(message) => write!(f, "invalid option: {message}"),
-            Self::Skeleton(error) => write!(f, "skeleton error: {error}"),
+            Self::Rig(error) => write!(f, "rig error: {error}"),
+            Self::MissingJoint(name) => write!(f, "rig template lacks joint {name}"),
             Self::InvalidMesh => write!(f, "mesh buffers are inconsistent"),
             Self::Export(message) => write!(f, "export error: {message}"),
         }
@@ -115,6 +118,12 @@ impl Character {
     /// Binary glTF bytes for this character.
     pub fn to_glb(&self, name: &str) -> Result<Vec<u8>, CharacterError> {
         gltf::export_glb(&self.rig, &self.mesh, &self.texture, name)
+    }
+
+    /// The fitted rig in the `extrem.rig` exchange format, as JSON.
+    pub fn rig_json(&self) -> Result<String, CharacterError> {
+        serde_json::to_string_pretty(self.rig.definition())
+            .map_err(|e| CharacterError::Export(e.to_string()))
     }
 }
 

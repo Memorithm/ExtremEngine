@@ -15,14 +15,17 @@ keypoints, depth), never as a hard dependency.
 
 - Foreground extraction (transparent or uniform background).
 - Silhouette measurements with plausible-range clamping.
-- 55-joint rig: pelvis, 3 spine joints, 2 neck joints, head, 2 eyes,
-  clavicles, arms, 3 phalanges per finger, legs, feet, toes. Each joint has a
-  ball or hinge constraint.
+- The engine's standard humanoid rig (`extrem.rig`, 72 joints: spine, neck,
+  head and face, clavicles, arms with twist joints, 3 phalanges per finger,
+  legs, feet, toes) fitted to the measured landmarks. Limbs are rotated and
+  scaled as rigid copies so every anatomical limit, role, mirror and chain
+  stays valid; the fitted bind pose satisfies every limit.
 - Skinned body mesh with continuous weights across joints and texture
   coordinates projected on the source picture.
 - Distance-based automatic weights to bind any external mesh to the rig.
 - Binary glTF export (skeleton, skin, inverse bind matrices, embedded
-  texture, joint constraints in node extras).
+  texture, joint limits in node extras, full rig definition in scene extras)
+  and the rig alone as `extrem.rig` JSON.
 - Example: `cargo run -p extrem_character --example image_to_character -- in.png out.glb`.
 
 ## Known limits of step 1
@@ -40,8 +43,8 @@ keypoints, depth), never as a hard dependency.
    estimator) to place elbows, knees, wrists and the head precisely.
 2. Optional side or back picture for real depths and a true back texture.
 3. Mesh quality: welded single-surface body, subdivision, face detail.
-4. Twist joints and corrective blend shapes; hand-off to the skeletal
-   animation work (retargeting onto the 55-joint rig, constraint-aware IK).
+4. Corrective blend shapes and face geometry driven by the face joints;
+   retargeting of clips onto the fitted rig through anatomical roles.
 5. Optional learned reconstruction backend behind a feature flag, with the
    parametric fit kept as fail-closed fallback.
 6. Studio integration: drop an image, preview, export.

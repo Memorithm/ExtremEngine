@@ -1,10 +1,9 @@
 //! End-to-end checks on synthetic front-view figures with known proportions.
 
 use extrem_animation::JointId;
+use extrem_animation::rig::{JointLimit, Rig, RigDefinition};
 use extrem_animation::skin::{SkinVertex, deform};
-use extrem_character::{
-    CharacterOptions, JointConstraint, RgbaImage, autoskin, character_from_image,
-};
+use extrem_character::{CharacterOptions, RgbaImage, autoskin, character_from_image};
 use extrem_math::{Mat4, Quat, Transform, Vec3};
 
 const W: u32 = 600;
@@ -144,29 +143,39 @@ fn landmarks_match_drawn_proportions() {
 }
 
 #[test]
-fn rig_is_detailed_and_constrained() {
+fn rig_is_the_standard_humanoid_fitted_to_the_picture() {
     let c = character_from_image(&figure(true), &CharacterOptions::default()).unwrap();
-    assert_eq!(c.rig.skeleton.len(), 55);
-    assert_eq!(c.rig.constraints.len(), 55);
+    assert!(c.rig.len() >= 70, "only {} joints", c.rig.len());
     for name in [
         "pelvis",
         "head",
-        "eye_l",
-        "index_03_r",
-        "thumb_01_l",
-        "ball_r",
-        "calf_l",
+        "eye.L",
+        "index.2.R",
+        "thumb.0.L",
+        "toes.R",
+        "shin.L",
+        "forearm_twist.L",
     ] {
         assert!(c.rig.joint(name).is_some(), "missing {name}");
     }
-    let knee = c.rig.joint("calf_l").unwrap();
     assert!(matches!(
-        c.rig.constraints[knee.0],
-        JointConstraint::Hinge { .. }
+        c.rig.limit("shin.L"),
+        Some(JointLimit::Hinge { .. })
     ));
-    let hand = c.rig.position("hand_l").unwrap();
-    let elbow = c.rig.position("lowerarm_l").unwrap();
+    assert!(matches!(
+        c.rig.limit("upper_arm.R"),
+        Some(JointLimit::BallSocket { .. })
+    ));
+    let hand = c.rig.position("hand.L").unwrap();
+    let elbow = c.rig.position("forearm.L").unwrap();
     assert!(hand.x > elbow.x && elbow.x > 0.0);
+    let ankle = c.rig.position("foot.R").unwrap();
+    assert!(ankle.x < 0.0 && ankle.y < 0.1 * 1.75);
+    // The exchange format round-trips through validation unchanged.
+    let json = c.rig_json().unwrap();
+    let parsed: RigDefinition = serde_json::from_str(&json).unwrap();
+    let again = Rig::from_definition(parsed).unwrap();
+    assert_eq!(again.definition(), c.rig.definition());
 }
 
 #[test]
@@ -197,12 +206,12 @@ fn mesh_is_closed_outward_and_fully_weighted() {
 }
 
 fn palette(c: &extrem_character::Character, posed: &[(JointId, Quat)]) -> Vec<Mat4> {
-    let joints = c.rig.skeleton.joints();
+    let joints = c.rig.skeleton().joints();
     let mut world: Vec<Transform> = Vec::with_capacity(joints.len());
     for (index, joint) in joints.iter().enumerate() {
         let mut local = joint.bind_pose;
         if let Some((_, q)) = posed.iter().find(|(id, _)| id.0 == index) {
-            local.rotation = *q;
+            local.rotation = (local.rotation * *q).normalized();
         }
         let w = match joint.parent {
             Some(p) => Transform::combine(world[p.0], local),
@@ -241,10 +250,11 @@ fn bind_pose_is_rest_and_elbow_bends_only_the_forearm() {
     for (v, d) in vertices.iter().zip(&rest) {
         assert!((v.position - d.position).length() < 1e-4);
     }
-    let elbow = c.rig.joint("lowerarm_l").unwrap();
-    let JointConstraint::Hinge { axis, .. } = c.rig.constraints[elbow.0] else {
+    let elbow = c.rig.joint("forearm.L").unwrap();
+    let Some(JointLimit::Hinge { axis, .. }) = c.rig.limit("forearm.L") else {
         panic!("elbow must be a hinge");
     };
+    let axis = *axis;
     let bent = deform(
         &vertices,
         &palette(
@@ -253,8 +263,7 @@ fn bind_pose_is_rest_and_elbow_bends_only_the_forearm() {
         ),
     )
     .unwrap();
-    let elbow_x = c.rig.position("lowerarm_l").unwrap().x;
-    let hand_x = c.rig.position("hand_l").unwrap().x;
+    let hand_x = c.rig.position("hand.L").unwrap().x;
     let mut moved_hand = 0;
     for (v, d) in vertices.iter().zip(&bent) {
         let delta = (v.position - d.position).length();
@@ -265,7 +274,6 @@ fn bind_pose_is_rest_and_elbow_bends_only_the_forearm() {
             assert!(delta > 0.05, "hand did not follow the forearm");
             moved_hand += 1;
         }
-        let _ = elbow_x;
     }
     assert!(moved_hand > 100);
 }
@@ -289,8 +297,15 @@ fn glb_export_is_well_formed() {
         doc["buffers"][0]["byteLength"].as_u64().unwrap() as usize,
         bin_len
     );
-    assert_eq!(doc["skins"][0]["joints"].as_array().unwrap().len(), 55);
-    assert_eq!(doc["nodes"].as_array().unwrap().len(), 56);
+    assert_eq!(
+        doc["skins"][0]["joints"].as_array().unwrap().len(),
+        c.rig.len()
+    );
+    assert_eq!(doc["nodes"].as_array().unwrap().len(), c.rig.len() + 1);
+    assert_eq!(
+        doc["scenes"][0]["extras"]["extrem.rig"]["format"],
+        "extrem.rig"
+    );
     let vertices = c.mesh.vertex_count() as u64;
     let attributes = &doc["meshes"][0]["primitives"][0]["attributes"];
     for key in ["POSITION", "NORMAL", "TEXCOORD_0", "JOINTS_0", "WEIGHTS_0"] {
@@ -321,11 +336,11 @@ fn automatic_weights_bind_external_geometry() {
     for w in &weights {
         assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
     }
-    let foot = c.rig.position("foot_l").unwrap();
+    let foot = c.rig.position("foot.L").unwrap();
     let (j, w) = autoskin::bone_distance_weights(&c.rig, &[[foot.x, foot.y - 0.01, foot.z + 0.03]]);
     let dominant = j[0][(0..4).max_by(|a, b| w[0][*a].total_cmp(&w[0][*b])).unwrap()];
-    let name = &c.rig.skeleton.joints()[usize::from(dominant)].name;
-    assert!(name == "foot_l" || name == "calf_l", "dominant {name}");
+    let name = &c.rig.skeleton().joints()[usize::from(dominant)].name;
+    assert!(name == "foot.L" || name == "shin.L", "dominant {name}");
 }
 
 #[test]
@@ -335,4 +350,14 @@ fn png_input_runs_through_the_whole_pipeline() {
     let c = character_from_image(&image, &CharacterOptions::default()).unwrap();
     assert!(c.texture.width() <= 1024);
     assert!(!c.to_glb("from_png").unwrap().is_empty());
+}
+
+#[test]
+fn fitted_bind_pose_respects_every_joint_limit() {
+    for raised in [true, false] {
+        let c = character_from_image(&figure(raised), &CharacterOptions::default()).unwrap();
+        let mut pose = c.rig.rig.bind_pose();
+        assert!(c.rig.rig.admits(&pose, 1e-4).unwrap());
+        assert_eq!(c.rig.rig.constrain(&mut pose).unwrap(), 0);
+    }
 }

@@ -1,4 +1,5 @@
-//! Build a rigged character from a front-view PNG and save it as GLB.
+//! Build a rigged character from a front-view PNG and save it as GLB, with
+//! its rig in the `extrem.rig` format next to it (`output.rig.json`).
 //!
 //! ```text
 //! cargo run -p extrem_character --example image_to_character -- input.png output.glb [height_m]
@@ -35,13 +36,16 @@ fn main() -> ExitCode {
                 .to_string();
             let glb = character.to_glb(&name).map_err(|e| e.to_string())?;
             std::fs::write(&args[2], glb).map_err(|e| e.to_string())?;
+            let rig_path = std::path::Path::new(&args[2]).with_extension("rig.json");
+            let rig = character.rig_json().map_err(|e| e.to_string())?;
+            std::fs::write(rig_path, rig).map_err(|e| e.to_string())?;
             Ok(character)
         });
     match result {
         Ok(character) => {
             println!(
                 "{} joints, {} vertices, {} triangles",
-                character.rig.skeleton.len(),
+                character.rig.len(),
                 character.mesh.vertex_count(),
                 character.mesh.triangle_count()
             );

@@ -6,7 +6,7 @@
 //! weights are continuous across joints. Texture coordinates project every
 //! vertex onto the source image plane.
 
-use crate::rig::{CharacterRig, FINGERS, Side, arm_layout, finger_layout, foot_layout};
+use crate::rig::{CharacterRig, FINGERS, Side};
 use crate::silhouette::BodyMeasurements;
 use extrem_animation::JointId;
 use extrem_math::Vec3;
@@ -226,12 +226,11 @@ impl TubeBuilder<'_> {
     }
 }
 
-fn names(list: &[&str], side: Option<Side>) -> Vec<String> {
-    list.iter()
-        .map(|n| match side {
-            Some(s) => format!("{n}_{}", s.suffix()),
-            None => (*n).to_string(),
-        })
+/// Joints named `prefix0`, `prefix1`... in order, as long as they exist.
+fn prefixed(rig: &CharacterRig, prefix: &str) -> Vec<String> {
+    (0..)
+        .map(|i| format!("{prefix}{i}"))
+        .take_while(|n| rig.joint(n).is_some())
         .collect()
 }
 
@@ -282,6 +281,7 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
     };
     let h = m.height;
     let pos = |name: &str| rig.position(name).expect("rig joint");
+    let tip = |name: &str| rig.bone_tips[rig.joint(name).expect("rig joint").0];
 
     // Torso: elliptical sections from the crotch to the base of the neck.
     let width = [
@@ -298,11 +298,10 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
         (m.chest_y, 0.72),
         (m.shoulder_y, 0.5),
     ];
-    let torso_chain = Chain::new(
-        rig,
-        &names(&["pelvis", "spine_01", "spine_02", "spine_03"], None),
-        pos("neck_01"),
-    );
+    let mut torso_names = vec!["pelvis".to_string()];
+    torso_names.extend(prefixed(rig, "spine."));
+    torso_names.push("chest".into());
+    let torso_chain = Chain::new(rig, &torso_names, pos("neck.0"));
     let (y0, y1) = (width[0].0, width[width.len() - 1].0);
     let rings: Vec<Ring> = (0..=14)
         .map(|i| {
@@ -318,11 +317,10 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
     tb.tube(&rings, Vec3::X, &torso_chain);
 
     // Neck and head.
-    let neck_chain = Chain::new(
-        rig,
-        &names(&["spine_03", "neck_01", "neck_02", "head"], None),
-        rig.bone_tips[rig.joint("head").expect("head").0],
-    );
+    let mut neck_names = vec!["chest".to_string()];
+    neck_names.extend(prefixed(rig, "neck."));
+    neck_names.push("head".into());
+    let neck_chain = Chain::new(rig, &neck_names, tip("head"));
     let neck_r = m.neck_half_width;
     let neck = [
         Vec3::new(0.0, m.shoulder_y - 0.01 * h, -0.008 * h),
@@ -348,20 +346,32 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
             }
         })
         .collect();
-    let head_only = Chain::new(rig, &names(&["head"], None), m_top(m));
+    let head_only = Chain::new(rig, &["head".to_string()], tip("head"));
     tb.tube(&head_rings, Vec3::X, &head_only);
 
-    // Arms, hands and fingers.
+    // Arms with twist joints, palms and fingers.
     for side in Side::BOTH {
-        let (_, elbow, wrist, hand) = arm_layout(m, side);
-        let shoulder = pos(&format!("upperarm_{}", side.suffix()));
+        let n = |base: &str| side.name(base);
+        let shoulder = pos(&n("upper_arm"));
+        let elbow = pos(&n("forearm"));
+        let wrist = pos(&n("hand"));
+        let hand_id = rig.joint(&n("hand")).expect("hand");
+        let back = rig.world[hand_id.0].rotation.rotate_vec3(Vec3::Y);
         let r = m.arm_radius;
-        let arm_chain = Chain::new(
-            rig,
-            &names(&["clavicle", "upperarm", "lowerarm", "hand"], Some(side)),
-            wrist + hand.forward * hand.palm_length,
-        );
-        let start = shoulder - hand.forward * (0.6 * r);
+        let arm_names: Vec<String> = [
+            "clavicle",
+            "upper_arm",
+            "upper_arm_twist",
+            "forearm",
+            "forearm_twist",
+            "hand",
+        ]
+        .iter()
+        .map(|b| n(b))
+        .collect();
+        let arm_chain = Chain::new(rig, &arm_names, tip(&n("hand")));
+        let forward = (elbow - shoulder).normalized();
+        let start = shoulder - forward * (0.6 * r);
         tb.tube(
             &rings_along(
                 &[start, shoulder, elbow, wrist],
@@ -373,58 +383,58 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
                 ],
                 4,
             ),
-            hand.back,
+            back,
             &arm_chain,
         );
-        let palm_chain = Chain::new(
-            rig,
-            &names(&["lowerarm", "hand"], Some(side)),
-            wrist + hand.forward * hand.palm_length,
-        );
-        let palm_end = wrist + hand.forward * hand.palm_length;
-        let thickness = hand.palm_half_width * 0.35;
+
+        let index_base = pos(&n("index.0"));
+        let little_base = pos(&n("little.0"));
+        let knuckles = index_base.lerp(little_base, 0.5);
+        let palm_half = (index_base - little_base).length() * 0.5 + r * 0.25;
+        let palm_chain = Chain::new(rig, &[n("forearm_twist"), n("hand")], knuckles);
+        let thickness = palm_half * 0.35;
+        // The reference axis across the palm is the back of the hand.
         tb.tube(
             &rings_along(
-                &[wrist, palm_end],
-                &[
-                    (thickness, hand.palm_half_width * 0.8),
-                    (thickness * 0.8, hand.palm_half_width),
-                ],
+                &[wrist, knuckles],
+                &[(thickness, palm_half * 0.8), (thickness * 0.8, palm_half)],
                 3,
             ),
-            hand.back,
+            back,
             &palm_chain,
         );
-        for (finger, fname) in FINGERS.iter().enumerate() {
-            let (base, dir, length) = finger_layout(&hand, finger);
-            let joints: Vec<String> = (1..=3)
-                .map(|i| format!("{fname}_0{i}_{}", side.suffix()))
-                .collect();
-            let mut chain_names = vec![format!("hand_{}", side.suffix())];
+        for finger in FINGERS {
+            let joints: Vec<String> = (0..3).map(|i| n(&format!("{finger}.{i}"))).collect();
+            let mut chain_names = vec![n("hand")];
             chain_names.extend(joints.iter().cloned());
-            let tip = base + dir * length;
-            let chain = Chain::new(rig, &chain_names, tip);
-            let mut pts = vec![base - dir * (0.25 * length)];
-            pts.extend(joints.iter().map(|n| pos(n)));
-            pts.push(tip);
-            let fr = hand.finger_radius * if finger == 0 { 1.2 } else { 1.0 };
+            let tip_pos = tip(&joints[2]);
+            let chain = Chain::new(rig, &chain_names, tip_pos);
+            let base = pos(&joints[0]);
+            let first = pos(&joints[1]) - base;
+            let mut pts = vec![base - first * 0.3];
+            pts.extend(joints.iter().map(|j| pos(j)));
+            pts.push(tip_pos);
+            let fr = first.length() * if finger == "thumb" { 0.32 } else { 0.27 };
             let radii: Vec<(f32, f32)> = (0..pts.len())
                 .map(|i| {
                     let k = 1.0 - 0.25 * i as f32 / (pts.len() - 1) as f32;
                     (fr * k, fr * k)
                 })
                 .collect();
-            tb.tube(&rings_along(&pts, &radii, 2), hand.back, &chain);
+            tb.tube(&rings_along(&pts, &radii, 2), back, &chain);
         }
     }
 
     // Legs and feet.
     for side in Side::BOTH {
-        let (hip, ankle, ball, toe) = foot_layout(m, side);
-        let knee = pos(&format!("calf_{}", side.suffix()));
+        let n = |base: &str| side.name(base);
+        let hip = pos(&n("thigh"));
+        let knee = pos(&n("shin"));
+        let ankle = pos(&n("foot"));
+        let ball = pos(&n("toes"));
+        let toe = tip(&n("toes"));
         let (tr, cr) = (m.thigh_radius, m.calf_radius);
-        let mut leg_names = vec!["pelvis".to_string()];
-        leg_names.extend(names(&["thigh", "calf", "foot"], Some(side)));
+        let leg_names = vec!["pelvis".to_string(), n("thigh"), n("shin"), n("foot")];
         let leg_chain = Chain::new(rig, &leg_names, ball);
         let top = hip + Vec3::Y * (0.03 * h);
         let mid_calf = knee.lerp(ankle, 0.35);
@@ -443,13 +453,15 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
             Vec3::X,
             &leg_chain,
         );
-        let foot_chain = Chain::new(rig, &names(&["calf", "foot", "ball"], Some(side)), toe);
+        let foot_chain = Chain::new(rig, &[n("shin"), n("foot"), n("toes")], toe);
         let foot_w = cr * 0.95;
-        let heel = Vec3::new(ankle.x, 0.025 * h, -0.045 * h);
-        let arch = Vec3::new(ankle.x, 0.035 * h, ball.z * 0.45);
+        // Keep every section of the foot above the ground plane.
+        let lift = |p: Vec3, r: f32| Vec3::new(p.x, p.y.max(r), p.z);
+        let heel = lift(Vec3::new(ankle.x, 0.0, ankle.z - 0.045 * h), 0.025 * h);
+        let arch = lift(ankle.lerp(ball, 0.5), 0.035 * h);
         tb.tube(
             &rings_along(
-                &[heel, arch, ball, toe],
+                &[heel, arch, lift(ball, 0.02 * h), lift(toe, 0.012 * h)],
                 &[
                     (foot_w * 0.7, 0.025 * h),
                     (foot_w, 0.035 * h),
@@ -471,8 +483,4 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
         .collect();
     mesh.uvs = uvs;
     mesh
-}
-
-fn m_top(m: &BodyMeasurements) -> Vec3 {
-    Vec3::new(0.0, m.head_top_y, 0.0)
 }

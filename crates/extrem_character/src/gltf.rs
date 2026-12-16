@@ -1,6 +1,6 @@
 //! Binary glTF 2.0 (GLB) export of a skinned, textured character.
 
-use crate::rig::{CharacterRig, JointConstraint};
+use crate::rig::CharacterRig;
 use crate::{CharacterError, RgbaImage, SkinnedMesh};
 use serde_json::{Value, json};
 
@@ -53,18 +53,6 @@ fn f32_bytes<const N: usize>(items: &[[f32; N]]) -> Vec<u8> {
         .collect()
 }
 
-fn constraint_json(c: &JointConstraint) -> Value {
-    match *c {
-        JointConstraint::Ball {
-            max_swing,
-            max_twist,
-        } => json!({"kind": "ball", "maxSwing": max_swing, "maxTwist": max_twist}),
-        JointConstraint::Hinge { axis, min, max } => {
-            json!({"kind": "hinge", "axis": [axis.x, axis.y, axis.z], "min": min, "max": max})
-        }
-    }
-}
-
 /// Serialise `mesh`, bound to `rig`, with `texture` as its base colour.
 pub fn export_glb(
     rig: &CharacterRig,
@@ -83,7 +71,7 @@ pub fn export_glb(
     {
         return Err(CharacterError::InvalidMesh);
     }
-    let joint_count = rig.skeleton.len();
+    let joint_count = rig.len();
     if mesh
         .joints
         .iter()
@@ -116,7 +104,7 @@ pub fn export_glb(
     let v = bin.view(&index_bytes, Some(ELEMENT_ARRAY_BUFFER));
     let indices = bin.accessor(v, UNSIGNED_INT, mesh.indices.len(), "SCALAR");
     let ibm: Vec<[f32; 16]> = rig
-        .skeleton
+        .skeleton()
         .joints()
         .iter()
         .map(|j| j.inverse_bind_matrix.data)
@@ -126,24 +114,26 @@ pub fn export_glb(
     let png = texture.encode_png()?;
     let image_view = bin.view(&png, None);
 
+    let definition = rig.definition();
     let mut nodes: Vec<Value> = rig
-        .skeleton
+        .skeleton()
         .joints()
         .iter()
-        .zip(&rig.constraints)
-        .map(|(joint, constraint)| {
+        .zip(&definition.joints)
+        .map(|(joint, def)| {
             let t = joint.bind_pose.translation;
             let r = joint.bind_pose.rotation;
+            let limit = serde_json::to_value(def.limit).unwrap_or(Value::Null);
             json!({
                 "name": joint.name,
                 "translation": [t.x, t.y, t.z],
                 "rotation": [r.x, r.y, r.z, r.w],
-                "extras": {"constraint": constraint_json(constraint)},
+                "extras": {"limit": limit},
             })
         })
         .collect();
     let mut roots = Vec::new();
-    for (index, joint) in rig.skeleton.joints().iter().enumerate() {
+    for (index, joint) in rig.skeleton().joints().iter().enumerate() {
         match joint.parent {
             Some(parent) => {
                 let children = nodes[parent.0]
@@ -162,10 +152,12 @@ pub fn export_glb(
     nodes.push(json!({"name": name, "mesh": 0, "skin": 0}));
     roots.push(mesh_node);
 
+    let rig_value =
+        serde_json::to_value(definition).map_err(|e| CharacterError::Export(e.to_string()))?;
     let document = json!({
         "asset": {"version": "2.0", "generator": "ExtremEngine extrem_character"},
         "scene": 0,
-        "scenes": [{"name": name, "nodes": roots}],
+        "scenes": [{"name": name, "nodes": roots, "extras": {"extrem.rig": rig_value}}],
         "nodes": nodes,
         "meshes": [{
             "name": name,
