@@ -8,12 +8,13 @@ Une trame maillée éclairée n'est plus encodée comme une suite fixe d'appels 
 
 | Passe | Lit | Écrit |
 | --- | --- | --- |
+| `LightClusters` | — | listes de lumières locales par grappe (voir RENDU_LUMIERES.md) |
 | `SunShadow` | — | profondeur et flux solaires |
 | `LightTransport` | profondeur et flux solaires | rebond diffus |
-| `PoolReflection` | soleil, rebond | reflet du bassin |
-| `SubmergedSurfaces` | soleil, rebond | fond du bassin |
+| `PoolReflection` | grappes, soleil, rebond | reflet du bassin |
+| `SubmergedSurfaces` | grappes, soleil, rebond | fond du bassin |
 | `GeometryPrepass` | — | G-buffer |
-| `Opaque` | soleil, rebond, reflet, fond | couleur et profondeur de scène |
+| `Opaque` | grappes, soleil, rebond, reflet, fond | couleur et profondeur de scène |
 | `Lens` | couleur et profondeur de scène | image développée |
 | `Annotations` | image développée | image développée |
 

@@ -212,7 +212,8 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         }
         let ember=vec3f(1.49,.082,.003)*residual*damage*(1.36-.9*pores)*(1.-smoothstep(.21,.32,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));
-        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember);
+        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember
+            +local_radiance(input.world_position,n,v,albedo,0.8,0.0,false));
     }
     let finish=pattern(uv,footprint,mode,input.surface.z,input.color.rgb);
     var micro=clamp(input.surface.y+finish.rough_delta,0.08,1.0);
@@ -286,7 +287,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     }
     let ambient = (base*(1.0-metal)+f0*(1.05-0.45*rough))*sky*frame.light_color_ambient.w;
     let indirect=diffuse*bounce_light(input.world_position,n);
-    var rgb=direct+ambient+indirect;
+    var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
     if frame.options.z>0.0 {
         if wet>0.001 {
             let ray=reflect(-v,n);

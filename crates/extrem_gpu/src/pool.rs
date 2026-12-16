@@ -117,6 +117,7 @@ impl Optics {
         device: &wgpu::Device,
         pipeline: &wgpu::RenderPipeline,
         format: wgpu::TextureFormat,
+        clusters: &crate::light_clusters::Clusters,
     ) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Pool bed camera"),
@@ -127,10 +128,7 @@ impl Optics {
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Pool bed frame"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera.as_entire_binding(),
-            }],
+            entries: &crate::light_clusters::frame_group(&camera, clusters),
         });
         Self {
             camera,

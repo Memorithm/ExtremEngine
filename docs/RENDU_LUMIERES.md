@@ -1,0 +1,92 @@
+# Lumières locales photométriques par grappes
+
+`MeshRenderer::set_local_lights(Some(LocalLights))` ajoute jusqu'à
+`MAX_LOCAL_LIGHTS` (1024) lumières locales au soleil directionnel. Sans
+lumières (`None` ou liste vide), aucune passe n'est ajoutée et chaque pixel
+reste identique octet pour octet.
+
+## Types et unités
+
+| Genre (`LocalLightKind`) | Forme | Grandeur stockée | Depuis le flux Φ (lm) |
+| --- | --- | --- | --- |
+| `Point` | isotrope | intensité I (cd) | I = Φ / 4π |
+| `Spot { axis, inner, outer }` | cône, demi-angles en radians | intensité crête I (cd) | I = Φ / (2π (1 − cos θ_ext)) |
+| `Sphere { radius }` | sphère émettrice uniforme | intensité I (cd) | I = Φ / 4π |
+| `Rect { right, up, width, height }` | rectangle lambertien à une face, émet vers `right × up` | luminance L (cd/m²) | L = Φ / (π l h) |
+
+La puissance est donnée en lumens (`LightPower::Lumens`) ou directement en
+candelas dans la direction de crête (`LightPower::Candela`). La couleur est un
+triplet sRGB linéaire (`LightColor::Linear`) ou une température de couleur de
+corps noir de 1000 à 15000 K (`LightColor::Kelvin`) ; dans les deux cas elle
+est normalisée à une luminance unité, la couleur ne change donc jamais la
+puissance photométrique.
+
+L'éclairement reçu est en lux ; la luminance réfléchie (cd/m²) est multipliée
+par l'exposition photographique `1 / (1,2 · 2^EV100)`. Avec le ciel physique
+actif, l'exposition du ciel est utilisée : soleil, ciel et lampes partagent
+la même échelle. Sinon `LocalLights::ev100` la fixe.
+
+Chaque lumière a une portée finie `range` ; l'éclairement est multiplié par la
+fenêtre `(1 − (d / range)⁴)²`, qui vaut 1 à courte distance et s'annule à la
+portée.
+
+## Ombrage
+
+- Ponctuelle, spot, sphère : loi en inverse du carré et cosinus de Lambert,
+  atténuation du spot `t²` entre les cônes intérieur et extérieur. Une sphère
+  est exacte en diffus tant qu'elle est entièrement au-dessus de l'horizon du
+  récepteur ; le spéculaire utilise le point de la sphère le plus proche du
+  rayon réfléchi et élargit le lobe de `r / 2d` en conservant son énergie.
+- Rectangle : éclairement diffus exact par l'angle solide projeté du polygone
+  (bornes clampées à l'horizon) ; spéculaire approché par le point du
+  rectangle touché par le rayon réfléchi, lobe élargi de la même façon.
+- Surfaces à matériau (`PbrMaterial`) : GGX et Fresnel identiques à la
+  lumière solaire. Surfaces à couleur de sommet : réflecteur lambertien
+  `albédo / π · E`.
+
+Le champ `LocalLight::shadow` réserve l'indice de tuile de l'atlas d'ombres
+des lumières locales ; il n'est pas encore échantillonné.
+
+## Grappes
+
+La passe `LightClusters` (premier nœud du plan de passes) découpe le volume
+de vue de la caméra principale en 16 × 9 tuiles écran × 24 tranches de
+profondeur, exponentielles en profondeur de vue entre `LocalLights::depth`
+(0,1 à 200 m par défaut) ; linéaires en profondeur normalisée pour une
+caméra orthographique. Une invocation de calcul par grappe teste chaque
+lumière (sphère de portée contre la boîte englobante de la grappe, plus un
+test de cône pour les spots) et écrit jusqu'à 128 indices.
+
+À l'ombrage, le point est rattaché à sa grappe. Les points hors du volume en
+grappes (caméras du reflet et du fond du bassin, au-delà de la tranche
+lointaine) et les grappes saturées (plus de 128 lumières) testent toutes les
+lumières. Le résultat est donc indépendant du découpage : la qualification
+compare l'image en grappes avec une image où tous les points testent toutes
+les lumières, et exige l'égalité octet pour octet.
+
+`local_light::bin_reference` est la référence CPU de la passe de calcul ;
+`MeshRenderer::read_light_clusters` relit les listes GPU.
+
+Ressources : 80 o par lumière, 128 o d'uniformes, 13,8 Ko de comptes et
+1,77 Mo d'indices, alloués une fois par moteur de rendu. Ce sont des tailles
+calculées, pas des mesures.
+
+## Preuves
+
+`cargo run -p extrem_gpu --example clustered_lights -- <dossier>` (exécuté par
+le workflow mesh-qualification sur Vulkan logiciel) :
+
+1. Pour chaque genre de lumière, un plan gris lambertien est rendu, développé
+   en exposition manuelle, et chaque pixel est comparé à la référence CPU
+   photométrique `local_light::illuminance` : écart maximal 1/255.
+2. Une salle éclairée par 320 lumières (ponctuelles, spots, sphères,
+   rectangles, températures 1800 à 8800 K) : listes GPU identiques à la
+   référence CPU sur toutes les grappes.
+3. Image en grappes identique octet pour octet à l'image sans grappes.
+4. Retirer les lumières rend l'image initiale octet pour octet.
+
+Les tests unitaires de `local_light` vérifient la loi en inverse du carré, la
+concentration du spot, l'égalité sphère/point, l'éclairement du rectangle
+contre une intégration numérique (écart < 0,2 %), la luminance unité des
+couleurs, les rejets d'entrées invalides et la présence de toute lumière
+contributive dans la grappe de chaque point éclairé.
