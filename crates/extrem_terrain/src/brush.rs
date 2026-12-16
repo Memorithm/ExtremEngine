@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::{RegionCoord, Terrain, TerrainError, VertexColor, VertexData};
+use crate::{Region, RegionCoord, Terrain, TerrainError, VertexColor, VertexData};
 
 /// Largest brush radius, in vertices, accepted by [`Terrain::apply_brush`].
 pub const MAX_BRUSH_RADIUS_VERTICES: f32 = 2048.0;
@@ -85,17 +85,44 @@ pub enum BrushOp {
     SetAutomatic(bool),
 }
 
-/// Previous state of every vertex touched by one brush application.
+/// Previous state of every vertex touched by one or more brush
+/// applications.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct EditRecord {
     pub previous: Vec<(i64, i64, VertexData)>,
     /// Regions that the edit allocated and that [`Terrain::revert`] removes.
     pub allocated: Vec<RegionCoord>,
+    /// Whole regions that [`Terrain::revert`] puts back (used when undoing
+    /// an undo that removed allocated regions).
+    pub removed: Vec<Region>,
 }
 
 impl EditRecord {
     pub fn is_empty(&self) -> bool {
-        self.previous.is_empty() && self.allocated.is_empty()
+        self.previous.is_empty() && self.allocated.is_empty() && self.removed.is_empty()
+    }
+
+    /// Appends a later edit so both are reverted together, later first.
+    pub fn append(&mut self, mut later: EditRecord) {
+        self.previous.append(&mut later.previous);
+        self.allocated.append(&mut later.allocated);
+        self.removed.append(&mut later.removed);
+    }
+
+    /// Approximate heap footprint, for bounding undo history.
+    pub fn approx_bytes(&self) -> usize {
+        let vertex = std::mem::size_of::<(i64, i64, VertexData)>();
+        let regions: usize = self
+            .removed
+            .iter()
+            .map(|region| {
+                let count = (region.size() as usize).pow(2);
+                count * (4 + 4 + 4)
+            })
+            .sum();
+        self.previous.len() * vertex
+            + self.allocated.len() * std::mem::size_of::<RegionCoord>()
+            + regions
     }
 
     /// Regions whose data changed, for GPU upload or collision rebuild.
@@ -250,6 +277,10 @@ impl Terrain {
     /// Restores the state captured by an [`EditRecord`]. Records must be
     /// reverted in reverse order of application.
     pub fn revert(&mut self, record: &EditRecord) {
+        for region in &record.removed {
+            // Regions in a record were validated when captured.
+            let _ = self.insert_region(region.clone());
+        }
         for &(gx, gz, data) in record.previous.iter().rev() {
             // Vertices of allocated regions are discarded below anyway.
             let _ = self.set_vertex(gx, gz, data);
@@ -257,5 +288,34 @@ impl Terrain {
         for coord in &record.allocated {
             self.remove_region(*coord);
         }
+    }
+
+    /// Reverts a record and returns the record that re-applies it, so
+    /// editors can implement redo without replaying brush maths.
+    pub fn revert_with_inverse(&mut self, record: &EditRecord) -> EditRecord {
+        let allocated: BTreeSet<RegionCoord> = record.allocated.iter().copied().collect();
+        let mut inverse = EditRecord {
+            removed: allocated
+                .iter()
+                .filter_map(|coord| self.region(*coord).cloned())
+                .collect(),
+            allocated: record.removed.iter().map(Region::coord).collect(),
+            previous: Vec::new(),
+        };
+        let mut seen = BTreeSet::new();
+        for &(gx, gz, _) in &record.previous {
+            let in_allocated = self
+                .config()
+                .locate_vertex(gx, gz)
+                .is_some_and(|(coord, _, _)| allocated.contains(&coord));
+            if in_allocated || !seen.insert((gx, gz)) {
+                continue;
+            }
+            if let Some(current) = self.vertex(gx, gz) {
+                inverse.previous.push((gx, gz, current));
+            }
+        }
+        self.revert(record);
+        inverse
     }
 }

@@ -679,6 +679,10 @@ fn output_rgb(rgb:vec3f)->vec4f {
 // The mirror and pool-bed textures only need their storage transfer function.
 fn encode_target(layer:vec4f)->vec4f {
     var c=layer.rgb;
+    // Developed renderers keep finite linear radiance for the development pass.
+    if frame.options.y==2.0 {
+        return vec4f(min(select(vec3f(0),max(c,vec3f(0)),c==c),vec3f(65504)),1);
+    }
     if frame.options.z>0.0 && frame.options.w==0.0 {
         c=min(c,vec3f(256));
         let y=dot(c,vec3f(0.2126,0.7152,0.0722));
@@ -1668,5 +1672,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let illumination = vec3<f32>(frame.light_color_ambient.w)
         + frame.light_color_ambient.xyz * diffuse
         + frame.light_color_ambient.xyz * specular;
+    if frame.options.y == 2.0 {
+        return encode_target(vec4<f32>(input.color.rgb * illumination, 1.0));
+    }
     return vec4<f32>(clamp(input.color.rgb * illumination, vec3<f32>(0.0), vec3<f32>(1.0)), input.color.a);
 }

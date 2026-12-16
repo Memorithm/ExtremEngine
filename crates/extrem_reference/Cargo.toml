@@ -1,0 +1,13 @@
+[package]
+name = "extrem_reference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Deterministic CPU path-traced reference images and perceptual image comparison for ExtremEngine"
+
+[dependencies]
+extrem_math = { path = "../extrem_math" }
+
+[lints]
+workspace = true

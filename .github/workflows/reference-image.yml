@@ -1,0 +1,85 @@
+name: Reference Image
+
+on:
+  push:
+    branches: [main, "agent/**"]
+    paths:
+      - "crates/extrem_gpu/**"
+      - "crates/extrem_reference/**"
+      - "crates/extrem_math/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/reference-image.yml"
+  pull_request:
+    paths:
+      - "crates/extrem_gpu/**"
+      - "crates/extrem_reference/**"
+      - "crates/extrem_math/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/reference-image.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reference-image-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Path-traced reference and real-time distance
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0 # master
+        with:
+          toolchain: stable
+      - name: Reference contracts (furnace, determinism, hierarchy, metrics)
+        run: cargo test --release --locked -p extrem_reference
+      - name: Provide a software Vulkan implementation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mesa-vulkan-drivers
+      - name: Render, compare and gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p evidence "$RUNNER_TEMP/xdg"
+          chmod 700 "$RUNNER_TEMP/xdg"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/xdg"
+          {
+            git rev-parse HEAD
+            rustc --version --verbose
+            uname -a
+            nproc
+            dpkg-query -W mesa-vulkan-drivers
+          } > evidence/environment.txt
+          # Gates: reference noise, then a regression floor for the real-time
+          # image well below today's scores (see docs/IMAGE_REFERENCE.md).
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence --summary evidence/summary.md \
+            --max-noise 0.015 --min-ssim 0.80 --max-mean-delta-e 12 \
+            | tee evidence/scores.csv
+      - name: Publish scores
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f evidence/summary.md ]]; then
+            {
+              echo "### Distance du rendu temps réel à la référence"
+              echo
+              cat evidence/summary.md
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: reference-image-${{ github.run_id }}-${{ github.run_attempt }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
