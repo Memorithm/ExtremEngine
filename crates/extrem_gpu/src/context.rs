@@ -243,7 +243,8 @@ impl SurfaceTarget {
 
         // Sampling lets transparent surfaces refract the opaque frame; it is optional.
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT
-            | (capabilities.usages & wgpu::TextureUsages::TEXTURE_BINDING);
+            | (capabilities.usages
+                & (wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC));
         let config = wgpu::SurfaceConfiguration {
             usage,
             format,
@@ -277,6 +278,10 @@ impl SurfaceTarget {
         self.config
             .usage
             .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    }
+
+    pub(crate) fn is_copyable(&self) -> bool {
+        self.config.usage.contains(wgpu::TextureUsages::COPY_SRC)
     }
 
     pub fn reconfigure(&self, device: &wgpu::Device) {

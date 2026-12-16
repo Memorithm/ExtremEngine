@@ -1,4 +1,7 @@
-use super::{Action, BodyRole};
+use super::{
+    Action, BodyRole,
+    lighting::{LampKind, ShadowQuality},
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,6 +18,8 @@ pub(super) struct Preferences {
     pub grid: bool,
     pub snap: bool,
     pub shelf: bool,
+    #[serde(default)]
+    pub shadow_quality: ShadowQuality,
     #[serde(default)]
     pub hide_scene: bool,
     #[serde(default)]
@@ -34,18 +39,24 @@ impl Preferences {
             grid,
             snap,
             shelf,
+            shadow_quality: ShadowQuality::default(),
             hide_scene: false,
             hide_inspector: false,
         }
     }
 
     fn set(&mut self, field: Field) {
+        if field == Field::Shadows {
+            self.shadow_quality = self.shadow_quality.next();
+            return;
+        }
         let value = match field {
             Field::Grid => &mut self.grid,
             Field::Snap => &mut self.snap,
             Field::Shelf => &mut self.shelf,
             Field::Scene => &mut self.hide_scene,
             Field::Inspector => &mut self.hide_inspector,
+            Field::Shadows => unreachable!(),
         };
         *value = !*value;
     }
@@ -128,6 +139,8 @@ pub(super) enum Menu {
     Help,
     World,
     Characters,
+    Capture,
+    Ai,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,11 +167,25 @@ pub(super) enum Item {
     Assets,
     Paint,
     Lighting,
+    PlacePoint,
+    PlaceSpot,
+    PlaceRectangle,
     CharacterRole,
     CharacterGoal,
+    CharacterPatrol,
     CharacterExport,
+    RigPreview,
+    CaptureViewport,
+    AiPreview,
+    LocalModelPreview,
+    AiEditPreview,
+    CaptureClip,
     Vehicle,
     Ragdoll,
+    RaiseTerrain,
+    LowerTerrain,
+    ExportHeightmap,
+    ImportHeightmap,
 }
 
 impl Item {
@@ -186,10 +213,24 @@ impl Item {
             Self::Assets => Action::Refresh,
             Self::Paint => Action::PaintPointer,
             Self::Lighting => Action::Inspector(true),
+            Self::PlacePoint => Action::PlaceLight(LampKind::Point),
+            Self::PlaceSpot => Action::PlaceLight(LampKind::Spot),
+            Self::PlaceRectangle => Action::PlaceLight(LampKind::Rectangle),
             Self::CharacterRole => Action::MarkNpc(false),
             Self::CharacterGoal => Action::MarkNpc(true),
+            Self::CharacterPatrol => Action::MarkNpcPatrol,
             Self::CharacterExport => Action::CharacterExport,
+            Self::RigPreview => Action::RigPreviewOpen,
+            Self::CaptureViewport => Action::CaptureViewport,
+            Self::AiPreview => Action::AiPreview,
+            Self::LocalModelPreview => Action::LocalModelPreview,
+            Self::AiEditPreview => Action::AiEditPreview,
+            Self::CaptureClip => Action::CaptureClip,
             Self::Vehicle => Action::PlacePhysical(BodyRole::Vehicle),
+            Self::RaiseTerrain => Action::TerrainBrush(super::terrain::Brush::Raise),
+            Self::LowerTerrain => Action::TerrainBrush(super::terrain::Brush::Lower),
+            Self::ExportHeightmap => Action::ExportHeightmap,
+            Self::ImportHeightmap => Action::ImportHeightmap,
             Self::Ragdoll => Action::PlacePhysical(BodyRole::Ragdoll),
         }
     }
@@ -197,6 +238,7 @@ impl Item {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
+    Shadows,
     Grid,
     Snap,
     Shelf,
@@ -352,6 +394,9 @@ mod tests {
         let mut next = read(&path)?;
         next.set(Field::Scene);
         next.set(Field::Inspector);
+        next.set(Field::Shadows);
+        next.set(Field::Shadows);
+        assert_eq!(next.shadow_quality, ShadowQuality::Contact);
         write(&path, next)?;
         assert_eq!(read(&path)?, next);
         fs::remove_dir_all(dir)?;

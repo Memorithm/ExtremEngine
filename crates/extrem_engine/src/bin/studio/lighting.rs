@@ -130,6 +130,144 @@ impl Image {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Lamp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<Rectangle>,
+    pub spot: bool,
+    pub lumens: u16,
+    pub range: u8,
+    pub cone: u8,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum LampKind {
+    Point,
+    Spot,
+    Rectangle,
+}
+
+/// Width and height in quarter metres. Independent from marker gizmo scale.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rectangle {
+    pub width: u8,
+    pub height: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum ShadowQuality {
+    #[default]
+    Standard,
+    Cascades,
+    Contact,
+}
+
+impl ShadowQuality {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Standard => Self::Cascades,
+            Self::Cascades => Self::Contact,
+            Self::Contact => Self::Standard,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Cascades => "Cascades",
+            Self::Contact => "Cascades + contact",
+        }
+    }
+
+    fn settings(self, sun_enabled: bool) -> Option<extrem_gpu::ShadowCascades> {
+        if !sun_enabled || self == Self::Standard {
+            return None;
+        }
+        Some(extrem_gpu::ShadowCascades {
+            count: 3,
+            resolution: 1024,
+            contact: (self == Self::Contact).then(extrem_gpu::ContactShadows::default),
+            ..Default::default()
+        })
+    }
+
+    pub fn upload(self, gpu: &mut extrem_gpu::MeshRenderer, sun_enabled: bool) -> Result<()> {
+        let cascades = self.settings(sun_enabled);
+        gpu.set_geometry_buffers(cascades.is_some_and(|s| s.contact.is_some()))?;
+        gpu.set_shadow_cascades(cascades)?;
+        Ok(())
+    }
+}
+
+impl Lamp {
+    pub(super) fn kind(self) -> LampKind {
+        if self.rect.is_some() {
+            LampKind::Rectangle
+        } else if self.spot {
+            LampKind::Spot
+        } else {
+            LampKind::Point
+        }
+    }
+
+    fn valid(self) -> bool {
+        (100..=20_000).contains(&self.lumens)
+            && (1..=64).contains(&self.range)
+            && (10..=80).contains(&self.cone)
+            && self.rect.is_none_or(|r| {
+                let w = u32::from(r.width);
+                let h = u32::from(r.height);
+                !self.spot
+                    && (1..=64).contains(&w)
+                    && (1..=64).contains(&h)
+                    && w * w + h * h < (8 * u32::from(self.range)).pow(2)
+            })
+    }
+
+    fn gpu(self, t: Transform) -> extrem_gpu::LocalLight {
+        let p = t.translation;
+        let mut light =
+            extrem_gpu::LocalLight::point([p.x, p.y, p.z], self.lumens.into(), self.range.into());
+        if let Some(r) = self.rect {
+            let right = t.rotation.rotate_vec3(Vec3::X);
+            let up = t.rotation.rotate_vec3(Vec3::Y);
+            light.kind = extrem_gpu::LocalLightKind::Rect {
+                right: [right.x, right.y, right.z],
+                up: [up.x, up.y, up.z],
+                width: f32::from(r.width) / 4.,
+                height: f32::from(r.height) / 4.,
+            };
+        } else if self.spot {
+            let axis = t.rotation.rotate_vec3(Vec3::Z);
+            let outer = f32::from(self.cone).to_radians();
+            light.kind = extrem_gpu::LocalLightKind::Spot {
+                axis: [axis.x, axis.y, axis.z],
+                inner: outer * 0.65,
+                outer,
+            };
+        }
+        light
+    }
+}
+
+pub(super) fn local_lights(w: &World, scene: &Scene) -> Option<extrem_gpu::LocalLights> {
+    let lights = scene
+        .roots
+        .iter()
+        .filter_map(|&id| {
+            let lamp = w.get::<Lamp>(id)?;
+            let t = w.get::<Transform>(id)?;
+            visible(w, id).then(|| lamp.gpu(*t))
+        })
+        .collect::<Vec<_>>();
+    (!lights.is_empty()).then_some(extrem_gpu::LocalLights {
+        lights,
+        ..Default::default()
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -137,6 +275,8 @@ struct Document {
     surfaces: Vec<Finish>,
     #[serde(default)]
     roles: Vec<BodyRole>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lamps: Vec<(usize, Lamp)>,
     sun: Sun,
     image: Option<u64>,
     #[serde(default)]
@@ -165,6 +305,13 @@ pub fn encode(app: &Studio, w: &World) -> Result<String> {
             .roots
             .iter()
             .map(|&id| *w.get::<BodyRole>(id).unwrap())
+            .collect(),
+        lamps: app
+            .scene
+            .roots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &id)| w.get::<Lamp>(id).copied().map(|lamp| (i, lamp)))
             .collect(),
         sun: app.sun_settings(w),
         image,
@@ -221,6 +368,16 @@ pub fn decode(
         }
         w.insert(id, a)?;
     }
+    if doc.lamps.len() > 64 || !doc.lamps.windows(2).all(|p| p[0].0 < p[1].0) {
+        return Err("Index des lumières locales invalide".into());
+    }
+    for (index, lamp) in doc.lamps {
+        let id = *scene.roots.get(index).ok_or("Lumière hors de la scène")?;
+        if !lamp.valid() || w.get::<BodyRole>(id) != Some(&BodyRole::Decoration) {
+            return Err("Lumière locale invalide".into());
+        }
+        w.insert(id, lamp)?;
+    }
     w.insert_resource(doc.sun);
     Ok(scene)
 }
@@ -266,7 +423,75 @@ impl Studio {
         Ok(())
     }
 
+    pub(super) fn add_lamp(&mut self, w: &mut World, kind: LampKind, t: Transform) -> Result<()> {
+        self.insert_lamp(
+            w,
+            Lamp {
+                spot: kind == LampKind::Spot,
+                rect: (kind == LampKind::Rectangle).then_some(Rectangle {
+                    width: 8,
+                    height: 4,
+                }),
+                lumens: 1500,
+                range: 12,
+                cone: 35,
+            },
+            t,
+        )
+    }
+    pub(super) fn insert_lamp(&mut self, w: &mut World, lamp: Lamp, t: Transform) -> Result<()> {
+        if self.scene.roots.len() >= MAX || w.iter::<Lamp>().count() >= 64 || !model::valid(t) {
+            return Err("Limite des lumières locales".into());
+        }
+        let name = match lamp.kind() {
+            LampKind::Point => "Lumière ponctuelle",
+            LampKind::Spot => "Spot",
+            LampKind::Rectangle => "Panneau lumineux",
+        };
+        let id = self.scene.spawn_entity(w, name, t)?;
+        model::mesh(w, id, &self.cube, 0xffcb70)?;
+        w.insert(id, BodyRole::Decoration)?;
+        w.insert(id, lamp)?;
+        self.editor.clear_history();
+        self.editor.selection = Some(id);
+        self.shading = true;
+        self.hide_inspector = false;
+        self.scroll = self.scene.roots.len() - 1;
+        self.status = "Lumière placée / Inspecteur : flux et portée".into();
+        Ok(())
+    }
+
     pub fn tune(&mut self, w: &mut World, field: usize, d: i32) -> Result<()> {
+        if (12..=16).contains(&field) {
+            let id = self.editor.selection.ok_or("Sélectionnez une lumière")?;
+            let lamp = w.get_mut::<Lamp>(id).ok_or("Sélectionnez une lumière")?;
+            let mut candidate = *lamp;
+            match field {
+                12 => {
+                    candidate.lumens = (i32::from(lamp.lumens) + 100 * d).clamp(100, 20_000) as u16
+                }
+                13 => candidate.range = step(lamp.range, d, 1, 64),
+                14 => candidate.cone = step(lamp.cone, 5 * d, 10, 80),
+                15 | 16 => {
+                    let rect = candidate
+                        .rect
+                        .as_mut()
+                        .ok_or("Sélectionnez un panneau lumineux")?;
+                    let dim = if field == 15 {
+                        &mut rect.width
+                    } else {
+                        &mut rect.height
+                    };
+                    *dim = step(*dim, d, 1, 64);
+                }
+                _ => unreachable!(),
+            }
+            if !candidate.valid() {
+                return Err("La portée doit dépasser la demi-diagonale du panneau".into());
+            }
+            *lamp = candidate;
+            return Ok(());
+        }
         let (entity, value) = if field >= 7 {
             let mut s = self.sun_settings(w);
             match field {
@@ -366,5 +591,95 @@ mod tests {
         assert!(Image::decode(&b[..61]).is_err());
         b[21] = 1;
         assert!(Image::decode(&b).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn solar_profiles_use_the_native_cascades_and_contact_only_when_enabled() -> Result<()> {
+        use ShadowQuality::{Cascades, Contact, Standard};
+        assert_eq!(ShadowQuality::default(), Standard);
+        assert!(Standard.settings(true).is_none());
+        assert_eq!(Standard.next(), Cascades);
+        assert_eq!(Cascades.next(), Contact);
+        assert_eq!(Contact.next(), Standard);
+        let cascades = Cascades.settings(true).ok_or("cascades")?;
+        let contact = Contact.settings(true).ok_or("contact")?;
+        cascades.validate()?;
+        contact.validate()?;
+        assert_eq!(cascades.count, 3);
+        assert_eq!(cascades.resolution, 1024);
+        assert!(cascades.contact.is_none());
+        assert!(contact.contact.is_some());
+        assert!(Contact.settings(false).is_none());
+        assert!(Cascades.settings(false).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn editor_light_placement_roundtrip_preserves_native_settings() -> Result<()> {
+        let path = PathBuf::new();
+        let mut world = World::new();
+        let scene = Scene::new("Studio 1");
+        let mut studio = Studio::install(&mut world, scene, path.clone())?;
+        let size = Vec3::new(1440., 900., 48.);
+        let mouse = studio
+            .orbit
+            .project(Vec3::new(0., 0., 1.), size)
+            .ok_or("projection")?;
+        for kind in [LampKind::Point, LampKind::Spot, LampKind::Rectangle] {
+            studio.action(&mut world, Action::PlaceLight(kind))?;
+            studio.pointer_click(&mut world, pointer::Mode::Light(kind), mouse, size, true)?;
+            studio.tune(&mut world, 12, 1)?;
+            studio.tune(&mut world, 13, 1)?;
+        }
+        let lights = local_lights(&world, &studio.scene).ok_or("lumières")?;
+        lights.validate()?;
+        assert_eq!(lights.lights.len(), 3);
+        studio.tune(&mut world, 15, 1)?;
+        studio.tune(&mut world, 16, -1)?;
+        let lights = local_lights(&world, &studio.scene).ok_or("lumières")?;
+        assert!(matches!(
+            lights.lights[2].kind,
+            extrem_gpu::LocalLightKind::Rect {
+                width: 2.25,
+                height: 0.75,
+                ..
+            }
+        ));
+        let packed = lights.lights[2].packed();
+        assert!(packed[9] < -0.999);
+        for _ in 0..11 {
+            studio.tune(&mut world, 13, -1)?;
+        }
+        let before = local_lights(&world, &studio.scene).ok_or("lumières")?;
+        assert!(studio.tune(&mut world, 13, -1).is_err());
+        assert_eq!(local_lights(&world, &studio.scene), Some(before.clone()));
+        let lights = before;
+        assert!(matches!(
+            lights.lights[1].kind,
+            extrem_gpu::LocalLightKind::Spot { .. }
+        ));
+        assert_eq!(lights.lights[0].range, 13.);
+        let bytes = encode(&studio, &world)?;
+        let mut copy = World::new();
+        let scene = decode(&mut copy, &bytes, Default::default(), &path)?;
+        let reopened = Studio::install(&mut copy, scene, path.clone())?;
+        assert_eq!(local_lights(&copy, &reopened.scene), Some(lights));
+        assert_eq!(encode(&reopened, &copy)?, bytes);
+        reopened.sync_lighting(&mut copy)?;
+        let (_, playing) = play::Session::start(&reopened, &copy)?;
+        assert_eq!(playing.iter::<Lamp>().count(), 0);
+        let invalid_panel = bytes.replace("width: 9", "width: 0");
+        assert_ne!(invalid_panel, bytes);
+        assert!(decode(&mut World::new(), &invalid_panel, Default::default(), &path).is_err());
+        let invalid = bytes.replace("lumens: 1600", "lumens: 0");
+        assert_ne!(invalid, bytes);
+        assert!(decode(&mut World::new(), &invalid, Default::default(), &path).is_err());
+        Ok(())
     }
 }

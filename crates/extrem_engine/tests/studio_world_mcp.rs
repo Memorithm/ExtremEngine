@@ -78,6 +78,16 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
                 "souterrain":{"seed":73,"largeur":"etroit"}, "scenario":"exploration"
             }),
         ),
+        call(
+            10,
+            "world_preview",
+            json!({"name":"Apercu","template":"grotte"}),
+        ),
+        call(
+            11,
+            "world_preview",
+            json!({"name":"../hors-racine","template":"cour"}),
+        ),
     ];
     let mut input = child.stdin.take().unwrap();
     for request in requests {
@@ -95,11 +105,11 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
         .lines()
         .map(|s| serde_json::from_str(s).unwrap())
         .collect();
-    assert_eq!(replies.len(), 9);
+    assert_eq!(replies.len(), 11);
     for (i, reply) in replies.iter().enumerate() {
         assert_eq!(reply["id"], (i + 1) as u64);
     }
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
     assert_eq!(
         replies[2]["result"]["structuredContent"]["templates"]
             .as_array()
@@ -122,7 +132,13 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
         replies[8]["result"]["structuredContent"]["name"],
         "Ancien Tunnel"
     );
+    let preview = &replies[9]["result"]["structuredContent"];
+    assert_eq!(preview["name"], "Apercu");
+    assert_eq!(preview["published"], false);
+    assert!(preview["entities"].as_u64().unwrap() > 0);
+    assert_eq!(replies[10]["result"]["isError"], true);
     let projects = scratch.0.join("ExtremStudio").join("Projets");
+    assert!(!projects.join("Apercu").exists());
     assert_eq!(std::fs::read_dir(&projects).unwrap().count(), 3);
     let project = projects.join("La Passe");
     assert!(

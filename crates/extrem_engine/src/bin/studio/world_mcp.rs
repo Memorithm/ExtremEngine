@@ -85,7 +85,7 @@ fn negotiate(requested: &str) -> &'static str {
 }
 
 fn tool_list() -> Value {
-    json!({"tools": [
+    let mut list = json!({"tools": [
         {
             "name": "world_templates",
             "description": "Lister les modèles de monde disponibles dans Extrem Studio.",
@@ -135,10 +135,20 @@ fn tool_list() -> Value {
             },
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}
         }
-    ]})
+    ]});
+    let mut preview = list["tools"][1].clone();
+    preview["name"] = json!("world_preview");
+    preview["description"] =
+        json!("Valider et prévisualiser un plan de monde sans créer de projet.");
+    preview["annotations"]["readOnlyHint"] = json!(true);
+    list["tools"]
+        .as_array_mut()
+        .expect("static tool list")
+        .push(preview);
+    list
 }
 
-fn valid_args(name: &str, args: &Value) -> bool {
+pub(super) fn valid_args(name: &str, args: &Value) -> bool {
     let Some(args) = args.as_object() else {
         return false;
     };
@@ -283,7 +293,7 @@ fn dispatch(
             let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
                 return Some(error(id, -32602, "Missing tool name"));
             };
-            if !matches!(name, "world_templates" | "world_create") {
+            if !matches!(name, "world_templates" | "world_preview" | "world_create") {
                 return Some(error(id, -32602, "Unknown tool"));
             }
             let args = params
@@ -354,7 +364,7 @@ mod tests {
         assert_eq!(replies.len(), 3);
         assert_eq!(replies[0]["result"]["protocolVersion"], LATEST);
         assert_eq!(replies[1]["id"], "list");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
         assert_eq!(replies[2]["result"]["structuredContent"]["created"], true);
     }
 

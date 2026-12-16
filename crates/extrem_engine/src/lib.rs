@@ -29,8 +29,8 @@ pub use terrain::{
 pub use terrain_physics::{TerrainColliderError, TerrainColliderStats, TerrainColliders};
 mod mesh;
 pub use mesh::{
-    DirectionalLight, MeshData, MeshError, MeshExtractionStats, MeshExtractor, MeshFrameReport,
-    MeshInstance, MeshVertex, WgpuMeshRenderer,
+    DirectionalLight, ImportedMeshProxy, MeshData, MeshError, MeshExtractionStats, MeshExtractor,
+    MeshFrameReport, MeshInstance, MeshVertex, WgpuMeshRenderer,
 };
 
 use extrem_app::{App, MinimalPlugins, UpdateReport};

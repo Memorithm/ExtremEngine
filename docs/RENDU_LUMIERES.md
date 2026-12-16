@@ -90,3 +90,25 @@ concentration du spot, l'égalité sphère/point, l'éclairement du rectangle
 contre une intégration numérique (écart < 0,2 %), la luminance unité des
 couleurs, les rejets d'entrées invalides et la présence de toute lumière
 contributive dans la grappe de chaque point éclairé.
+
+## Dans Studio
+
+Le menu **Monde** propose une lumière ponctuelle, un spot et un panneau
+rectangulaire. Cliquez sur la scène pour placer le repère au-dessus de la
+surface. Le panneau **Aspect** règle le flux et la portée, ainsi que l’ouverture
+du spot ou la largeur et la hauteur du panneau par quarts de mètre. Les
+commandes de rotation de l’onglet **Objet** orientent les deux sources
+directionnelles, dirigées vers le sol au placement. Le panneau émet d’une
+seule face et sa demi-diagonale doit rester inférieure à la portée.
+
+Masquer le repère éteint la source. Une scène accepte 64 lumières locales.
+Les réglages se conservent dans la version de scène et le mode **F5**
+réutilise les mêmes sources sans afficher leurs repères.
+
+Dans **Fichier → Préférences…**, la qualité des ombres du soleil passe de
+**Standard** (carte de scène existante) à **Cascades** (trois cartes
+1 024²), puis **Cascades + contact** (pré-passe de profondeur et recherche
+d’occulteurs proches). Le choix est enregistré dans les préférences locales
+de Studio, s’applique en édition et avec F5 et ne réactive pas un soleil dont
+les ombres sont désactivées. Les ombres des lumières locales ne sont pas
+exposées : l’atlas n’est pas encore échantillonné.
