@@ -147,6 +147,17 @@ pub struct ContactEvent {
     pub is_sensor: bool,
 }
 
+/// Penetration of a query shape into a body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShapeContact {
+    pub body: BodyId,
+    /// Unit normal from the body towards the query shape.
+    pub normal: Vec3,
+    pub depth: f32,
+    /// Deepest point on the body's surface.
+    pub point: Vec3,
+}
+
 /// First hit of a swept shape.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShapeCastHit {
@@ -670,6 +681,20 @@ impl RigidWorld {
         layer_mask: u32,
         ignore: Option<BodyId>,
     ) -> Result<Option<ShapeCastHit>, RigidError> {
+        self.cast_shape_filtered(shape, position, rotation, displacement, &|body| {
+            Some(body.id) != ignore && body.layer.bit() & layer_mask != 0
+        })
+    }
+
+    /// [`Self::cast_shape`] against the bodies accepted by `filter`.
+    pub fn cast_shape_filtered(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        displacement: Vec3,
+        filter: &dyn Fn(&Body) -> bool,
+    ) -> Result<Option<ShapeCastHit>, RigidError> {
         shape.validate()?;
         if !shape.can_be_dynamic()
             || !position.is_finite()
@@ -684,7 +709,7 @@ impl RigidWorld {
         let mut pieces: Vec<(Shape, Vec3, Quat)> = Vec::new();
         collect_pieces(&moving, &mut pieces);
         for body in self.bodies() {
-            if Some(body.id) == ignore || body.layer.bit() & layer_mask == 0 {
+            if !filter(body) {
                 continue;
             }
             let target = Placed::new(&body.shape, body.position, body.rotation);
@@ -713,6 +738,47 @@ impl RigidWorld {
             }
         }
         Ok(best)
+    }
+
+    /// Penetrating contacts between `shape` (convex or compound) and the bodies accepted by
+    /// `filter`, one per body with its deepest point. Normals point from the body towards
+    /// the shape.
+    pub fn collide_shape(
+        &self,
+        shape: &Shape,
+        position: Vec3,
+        rotation: Quat,
+        filter: &dyn Fn(&Body) -> bool,
+    ) -> Result<Vec<ShapeContact>, RigidError> {
+        shape.validate()?;
+        if !shape.can_be_dynamic() || !position.is_finite() || !rotation.is_finite() {
+            return Err(RigidError::InvalidShape);
+        }
+        let probe = Placed::new(shape, position, rotation.normalized());
+        let mut out = Vec::new();
+        for body in self.bodies() {
+            if !filter(body) {
+                continue;
+            }
+            let target = Placed::new(&body.shape, body.position, body.rotation);
+            let mut found = Vec::new();
+            collide_shapes(&probe, &target, 0.0, &mut found);
+            let mut best: Option<ShapeContact> = None;
+            for (_, m) in &found {
+                for p in &m.points {
+                    if p.depth > 0.0 && best.is_none_or(|b| p.depth > b.depth) {
+                        best = Some(ShapeContact {
+                            body: body.id,
+                            normal: m.normal * -1.0,
+                            depth: p.depth,
+                            point: p.position_b,
+                        });
+                    }
+                }
+            }
+            out.extend(best);
+        }
+        Ok(out)
     }
 
     /// Bodies overlapping `shape` (convex or compound) at the given pose.

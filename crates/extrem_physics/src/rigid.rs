@@ -10,6 +10,7 @@
 //! The staged plan for the remaining capabilities is in `docs/CORPS_RIGIDES.md`.
 
 mod body;
+mod character;
 mod collide;
 mod heightfield;
 mod joint;
@@ -19,6 +20,7 @@ mod shape;
 mod world;
 
 pub use body::{Body, BodyId, BodySettings, CollisionLayer, MotionQuality, MotionType};
+pub use character::{Character, CharacterSettings, GroundInfo, GroundState};
 pub use collide::{ContactManifold, ContactPoint};
 pub use heightfield::HeightField;
 pub use joint::{
@@ -32,7 +34,7 @@ pub use shape::{
 };
 pub use world::{
     CollisionLayers, Contact, ContactEvent, ContactEventKind, RayHit, RigidWorld, ShapeCastHit,
-    StepStats, WorldSettings,
+    ShapeContact, StepStats, WorldSettings,
 };
 
 use std::fmt;
@@ -80,6 +82,8 @@ impl std::error::Error for RigidError {}
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_character;
 #[cfg(test)]
 mod tests_joints;
 #[cfg(test)]

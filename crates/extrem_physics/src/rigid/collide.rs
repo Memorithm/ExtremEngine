@@ -143,11 +143,20 @@ fn simplex_closest(s: &[Vertex]) -> (Vec3, [f32; 4], u8) {
             let faces = [[0usize, 1, 2, 3], [0, 2, 3, 1], [0, 3, 1, 2], [1, 3, 2, 0]];
             let mut best: Option<(Vec3, [f32; 4], u8)> = None;
             let mut best_d = f32::MAX;
+            // A nearly flat tetrahedron cannot enclose the origin reliably: every face is
+            // then a candidate.
+            let mut scale = 0.0_f32;
+            for a in 0..4 {
+                for b in a + 1..4 {
+                    scale = scale.max((pts[a] - pts[b]).length());
+                }
+            }
+            let flat = 1.0e-5 * scale * scale * scale;
             for [i, j, k, opp] in faces {
                 let n = (pts[j] - pts[i]).cross(pts[k] - pts[i]);
                 let side_origin = n.dot(neg(pts[i]));
                 let side_opp = n.dot(pts[opp] - pts[i]);
-                let outside = side_opp.abs() <= 1.0e-12 || side_origin * side_opp < 0.0;
+                let outside = side_opp.abs() <= 1.0e-12 + flat || side_origin * side_opp < 0.0;
                 if !outside {
                     continue;
                 }
@@ -905,6 +914,10 @@ pub(crate) fn cast_convex(
                 (d.point_a - d.point_b) / d.distance
             };
             if face.is_some_and(|f| f.dot(displacement) >= 0.0) {
+                return None;
+            }
+            // Touching but moving apart is not an impact.
+            if !d.overlap && d.distance > 1.0e-6 && displacement.dot(normal) >= 0.0 {
                 return None;
             }
             return Some((t, d.point_b, normal));
