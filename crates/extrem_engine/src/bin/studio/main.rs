@@ -813,6 +813,11 @@ impl App {
                 || click == Some(Action::Material(Command::Close))
             {
                 self.materials = None;
+            } else if click == Some(Action::Material(Command::Apply)) {
+                editor.status = match self.studio.apply_material_graph(world, &editor.graph) {
+                    Ok(()) => "Appliqué à l’objet ; sauvegardez la scène".into(),
+                    Err(error) => format!("Refus : {error}"),
+                };
             } else if let Some(Action::Material(command)) = click {
                 let allowed = if matches!(command, Command::Save | Command::Restore) {
                     if self.studio.project.is_none() {

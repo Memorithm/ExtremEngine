@@ -235,6 +235,37 @@ impl Studio {
             _ => unreachable!("directional light required"),
         }
     }
+    pub(super) fn apply_material_graph(
+        &mut self,
+        w: &mut World,
+        graph: &super::material_lab::Graph,
+    ) -> Result<()> {
+        if self.project.is_none() {
+            return Err("Ouvrez d’abord un projet nommé".into());
+        }
+        self.check_access(Action::Tune(5, 0))?;
+        let entity = self.editor.selection.ok_or("Sélectionnez un objet")?;
+        if !self.scene.roots.contains(&entity) || w.get::<MeshInstance>(entity).is_none() {
+            return Err("Sélectionnez un objet de la scène".into());
+        }
+        let mut f = surface(w, entity);
+        f.pattern = 5;
+        let dir = self.dir.clone();
+        let image = super::material_bake::with_scene_maps(graph, &dir, || {
+            let image = Image::load(&dir, true)?;
+            self.editor.apply(
+                w,
+                EditorCommand::SetAppearance {
+                    entity,
+                    value: Appearance::Surface(f),
+                },
+            )?;
+            Ok(image)
+        })?;
+        self.image = Some(image);
+        Ok(())
+    }
+
     pub fn tune(&mut self, w: &mut World, field: usize, d: i32) -> Result<()> {
         let (entity, value) = if field >= 7 {
             let mut s = self.sun_settings(w);

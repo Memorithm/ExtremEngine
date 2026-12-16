@@ -57,5 +57,18 @@ projet ne sont pas modifiés. **Rouvrir dernière version** restaure le graphe
 dans le panneau. Le panneau peut être fermé avec **Échap** ; enregistrez avant
 de fermer pour garder le brouillon.
 
+**Appliquer à la sélection** fabrique les deux cartes actives à partir du
+graphe affiché et attribue le motif **BMP** à l’objet sélectionné. Ouvrez
+d’abord un projet nommé, sélectionnez un objet, puis cliquez sur ce bouton
+dans l’atelier. Fermez l’atelier et sauvegardez la scène pour conserver le
+motif, qui est aussi utilisé en jeu. L’annulation dans la scène annule
+l’attribution du motif sans effacer les cartes du dossier **Assets**.
+
+La première application crée `Assets/Albedo.bmp` et `Assets/Relief.bmp`.
+Si l’une de ces cartes existe déjà, l’opération refuse de la remplacer :
+les scènes déjà sauvegardées peuvent la référencer. Utilisez un nouveau
+projet pour essayer un autre jeu de cartes. La commande de versionnement de
+l’atelier reste indépendante et n’active aucune texture.
+
 L’atelier ne propose pas encore de câbles déplaçables sur une toile, de
 prévisualisation interactive sur modèle 3D ou de peinture pixel par pixel.

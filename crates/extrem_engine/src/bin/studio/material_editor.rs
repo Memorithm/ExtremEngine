@@ -72,6 +72,7 @@ pub(super) enum Command {
     Output,
     Undo,
     Save,
+    Apply,
     Restore,
 }
 
@@ -207,6 +208,7 @@ impl Editor {
     pub fn handle(&mut self, command: Command, scene_dir: &Path) -> Result<()> {
         match command {
             Command::Open | Command::Close | Command::Hold => (),
+            Command::Apply => return Err("Appliquez le matériau depuis la scène".into()),
             Command::Select(index) => {
                 if index >= self.graph.nodes.len() {
                     return Err("Nœud absent".into());
