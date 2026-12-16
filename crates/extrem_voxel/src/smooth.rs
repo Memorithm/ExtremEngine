@@ -95,10 +95,11 @@ pub fn mesh_smooth_with_overlap(
                         continue;
                     }
                     let t = (va / (va - vb)).clamp(0.0, 1.0);
-                    for axis in 0..3 {
-                        let pa = CORNERS[a][axis] as f32;
-                        let pb = CORNERS[b][axis] as f32;
-                        sum[axis] += pa + (pb - pa) * t;
+                    for (total, (&ca, &cb)) in
+                        sum.iter_mut().zip(CORNERS[a].iter().zip(&CORNERS[b]))
+                    {
+                        let (pa, pb) = (ca as f32, cb as f32);
+                        *total += pa + (pb - pa) * t;
                     }
                     crossings += 1.0;
                 }
