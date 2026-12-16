@@ -126,6 +126,8 @@ pub(super) enum Menu {
     View,
     Play,
     Help,
+    World,
+    Characters,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +151,12 @@ pub(super) enum Item {
     Focus,
     Standard,
     Play,
+    Assets,
+    Paint,
+    Lighting,
+    CharacterRole,
+    CharacterGoal,
+    CharacterExport,
 }
 
 impl Item {
@@ -173,6 +181,12 @@ impl Item {
             Self::Focus => Action::Panels(false),
             Self::Standard => Action::Panels(true),
             Self::Play => Action::Play,
+            Self::Assets => Action::Refresh,
+            Self::Paint => Action::PaintPointer,
+            Self::Lighting => Action::Inspector(true),
+            Self::CharacterRole => Action::MarkNpc(false),
+            Self::CharacterGoal => Action::MarkNpc(true),
+            Self::CharacterExport => Action::CharacterExport,
         }
     }
 }
@@ -192,6 +206,7 @@ pub(super) enum Command {
     Invoke(Item),
     Preferences,
     Help,
+    CharacterHelp,
     Close,
     Hold,
     Toggle(Field),
@@ -206,6 +221,7 @@ pub(super) enum Panel {
     Menu(Menu),
     Preferences(Preferences),
     Help,
+    CharacterHelp,
 }
 
 #[derive(Default)]
@@ -262,12 +278,19 @@ impl Workbench {
                     Panel::Menu(menu)
                 };
             }
-            (Panel::Menu(_), Command::Invoke(item)) => {
+            (Panel::CharacterHelp, Command::Invoke(Item::CharacterExport))
+            | (Panel::Menu(_), Command::Invoke(_)) => {
+                let Command::Invoke(item) = command else {
+                    unreachable!()
+                };
                 self.panel = Panel::Closed;
                 out.action = Some(item.action());
             }
             (Panel::Menu(_), Command::Preferences) => self.panel = Panel::Preferences(live),
             (Panel::Menu(_), Command::Help) => self.panel = Panel::Help,
+            (Panel::Menu(Menu::Characters), Command::CharacterHelp) => {
+                self.panel = Panel::CharacterHelp
+            }
             (Panel::Preferences(mut draft), Command::Toggle(field)) => {
                 draft.set(field);
                 self.panel = Panel::Preferences(draft);
