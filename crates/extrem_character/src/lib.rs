@@ -40,7 +40,7 @@ pub use image::RgbaImage;
 pub use mesh::SkinnedMesh;
 pub use rig::{CharacterRig, Side};
 pub use segment::{Mask, SegmentOptions};
-pub use silhouette::BodyMeasurements;
+pub use silhouette::{BodyMeasurements, Keypoints, LimbKeypoints, LimbPoints};
 
 /// Errors from character generation and export.
 #[derive(Debug, PartialEq)]
@@ -92,6 +92,8 @@ pub struct CharacterOptions {
     pub radial_segments: usize,
     /// Largest side of the embedded texture, in pixels.
     pub max_texture_side: u32,
+    /// Joint positions known in the picture, overriding the estimates.
+    pub keypoints: Option<Keypoints>,
 }
 
 impl Default for CharacterOptions {
@@ -101,6 +103,7 @@ impl Default for CharacterOptions {
             segment: SegmentOptions::default(),
             radial_segments: 16,
             max_texture_side: 1024,
+            keypoints: None,
         }
     }
 }
@@ -138,7 +141,10 @@ pub fn character_from_image(
         ));
     }
     let mask = segment::segment_foreground(image, &options.segment)?;
-    let measurements = silhouette::measure_silhouette(&mask, options.height)?;
+    let mut measurements = silhouette::measure_silhouette(&mask, options.height)?;
+    if let Some(keypoints) = &options.keypoints {
+        measurements.apply_keypoints(keypoints)?;
+    }
     let rig = rig::build_rig(&measurements)?;
     let mesh = mesh::build_body_mesh(&measurements, &rig, options.radial_segments);
     let texture = texture::bleed_texture(image, &mask, options.max_texture_side);

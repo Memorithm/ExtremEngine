@@ -64,34 +64,152 @@ pub struct BodyMeasurements {
     pub chest_half_width: f32,
     pub waist_half_width: f32,
     pub hip_half_width: f32,
-    /// Fingertip of the character's left and right arm, in the image plane.
-    pub left_hand_tip: Vec3,
-    pub right_hand_tip: Vec3,
     pub arm_radius: f32,
     pub thigh_radius: f32,
     pub calf_radius: f32,
-    /// Lateral position of the left and right ankle.
-    pub left_foot_x: f32,
-    pub right_foot_x: f32,
+    /// Joint targets of the character's left limbs, in the image plane.
+    pub left: LimbPoints,
+    /// Joint targets of the character's right limbs, in the image plane.
+    pub right: LimbPoints,
+}
+
+/// Arm and leg joint targets of one side, in world units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LimbPoints {
+    pub shoulder: Vec3,
+    pub elbow: Vec3,
+    pub wrist: Vec3,
+    pub hand_tip: Vec3,
+    pub hip: Vec3,
+    pub knee: Vec3,
+    pub ankle: Vec3,
+}
+
+/// Optional 2D joint positions in image pixels (column, row), for example
+/// clicked by an artist or produced by a pose estimator. Each point given
+/// replaces the one estimated from the silhouette.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LimbKeypoints {
+    pub shoulder: Option<[f32; 2]>,
+    pub elbow: Option<[f32; 2]>,
+    pub wrist: Option<[f32; 2]>,
+    pub hip: Option<[f32; 2]>,
+    pub knee: Option<[f32; 2]>,
+    pub ankle: Option<[f32; 2]>,
+}
+
+/// Keypoints of the character's own left and right sides.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Keypoints {
+    pub left: LimbKeypoints,
+    pub right: LimbKeypoints,
 }
 
 impl BodyMeasurements {
-    /// Shoulder joint position for `side` (+1 left, -1 right).
+    /// Limb targets for `side` (+1 left, -1 right).
+    pub fn limb(&self, side: f32) -> &LimbPoints {
+        if side > 0.0 { &self.left } else { &self.right }
+    }
+
     pub fn shoulder(&self, side: f32) -> Vec3 {
-        Vec3::new(
-            side * (self.shoulder_half_width - SHOULDER_INSET * self.height),
-            self.shoulder_y - SHOULDER_DROP * self.height,
-            0.0,
-        )
+        self.limb(side).shoulder
     }
 
     pub fn hand_tip(&self, side: f32) -> Vec3 {
-        if side > 0.0 {
-            self.left_hand_tip
-        } else {
-            self.right_hand_tip
-        }
+        self.limb(side).hand_tip
     }
+
+    /// Replace estimated joints by the keypoints given. Rejects points that
+    /// are not finite or lie outside the image.
+    pub fn apply_keypoints(&mut self, keypoints: &Keypoints) -> Result<(), CharacterError> {
+        let frame = self.frame;
+        let to_world = |p: Option<[f32; 2]>| -> Result<Option<Vec3>, CharacterError> {
+            let Some([column, row]) = p else {
+                return Ok(None);
+            };
+            if !column.is_finite()
+                || !row.is_finite()
+                || column < 0.0
+                || row < 0.0
+                || column > frame.image_width as f32
+                || row > frame.image_height as f32
+            {
+                return Err(CharacterError::InvalidOption("keypoint outside the image"));
+            }
+            Ok(Some(Vec3::new(
+                frame.world_x(column),
+                frame.world_y(row),
+                0.0,
+            )))
+        };
+        for (limb, kp) in [
+            (&mut self.left, &keypoints.left),
+            (&mut self.right, &keypoints.right),
+        ] {
+            let old_wrist = limb.wrist;
+            let old_hand = limb.hand_tip - limb.wrist;
+            if let Some(p) = to_world(kp.shoulder)? {
+                limb.shoulder = p;
+            }
+            if let Some(p) = to_world(kp.elbow)? {
+                limb.elbow = p;
+            }
+            if let Some(p) = to_world(kp.wrist)? {
+                limb.wrist = p;
+            }
+            if limb.wrist != old_wrist || kp.elbow.is_some() {
+                let forearm = limb.wrist - limb.elbow;
+                let dir = if forearm.length() > 1e-6 {
+                    forearm.normalized()
+                } else {
+                    old_hand.normalized()
+                };
+                limb.hand_tip = limb.wrist + dir * old_hand.length();
+            }
+            let old_hip = limb.hip;
+            let old_ankle = limb.ankle;
+            if let Some(p) = to_world(kp.hip)? {
+                limb.hip = p;
+            }
+            if let Some(p) = to_world(kp.ankle)? {
+                limb.ankle = p;
+            }
+            match to_world(kp.knee)? {
+                Some(p) => limb.knee = p,
+                None if limb.hip != old_hip || limb.ankle != old_ankle => {
+                    limb.knee = straight_knee(limb.hip, limb.ankle, self.knee_y);
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Knee on the straight hip-to-ankle line, at the measured knee height when
+/// it lies between them.
+fn straight_knee(hip: Vec3, ankle: Vec3, knee_y: f32) -> Vec3 {
+    let span = hip.y - ankle.y;
+    let t = if span.abs() > 1e-6 {
+        ((hip.y - knee_y) / span).clamp(0.2, 0.8)
+    } else {
+        0.5
+    };
+    hip.lerp(ankle, t)
+}
+
+/// Point at `fraction` of the arc length of `path`.
+fn along_path(path: &[Vec3], fraction: f32) -> Vec3 {
+    let total: f32 = path.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+    let mut remaining = total * fraction;
+    for w in path.windows(2) {
+        let len = (w[1] - w[0]).length();
+        if remaining <= len && len > 0.0 {
+            return w[0].lerp(w[1], remaining / len);
+        }
+        remaining -= len;
+    }
+    path[path.len() - 1]
 }
 
 const SHOULDER_INSET: f32 = 0.024;
@@ -275,7 +393,7 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
 
     let shoulder_y = frame.world_y(shoulder);
     let arm_radius_default = 0.03 * height;
-    let mut hand_tips = [Vec3::ZERO; 2];
+    let mut arms = [(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO, Vec3::ZERO); 2];
     let mut arm_radius = 0.0f32;
     for (slot, side) in [(0usize, 1.0f32), (1, -1.0)] {
         let shoulder_joint = Vec3::new(
@@ -284,6 +402,7 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
             0.0,
         );
         let mut best: Option<(f32, f32, f32)> = None;
+        let mut arm_pixels: Vec<Vec3> = Vec::new();
         for y in rows.top..=((crotch + 0.1 * h) as i64) {
             let yf = y as f32;
             for &(s, e) in &rows.runs[y as usize] {
@@ -299,7 +418,9 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
                     if !outside {
                         continue;
                     }
-                    let d = (world(x as f32 + 0.5, yf) - shoulder_joint).length();
+                    let point = world(x as f32 + 0.5, yf);
+                    arm_pixels.push(point);
+                    let d = (point - shoulder_joint).length();
                     if best.is_none_or(|(b, _, _)| d > b) {
                         best = Some((d, x as f32 + 0.5, yf));
                     }
@@ -316,12 +437,43 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
             }
             _ => fallback,
         };
-        hand_tips[slot] = tip;
 
-        // Arm thickness across the upper arm, perpendicular to the arm.
-        let dir = (tip - shoulder_joint).normalized();
+        // Centre line of the visible arm: mean offset from the straight
+        // shoulder-to-fingertip line in bins along it. A bent arm bends the
+        // line; the elbow and wrist sit at fixed fractions of its length.
+        let reach = tip - shoulder_joint;
+        let length = reach.length().max(1e-6);
+        let dir = reach / length;
         let perp = Vec3::new(-dir.y, dir.x, 0.0);
-        let mid = shoulder_joint + dir * (0.2 * height);
+        const BINS: usize = 12;
+        let mut sums = [(0.0f32, 0usize); BINS];
+        for p in &arm_pixels {
+            let rel = *p - shoulder_joint;
+            let t = rel.dot(dir) / length;
+            if (0.0..1.0).contains(&t) {
+                let bin = ((t * BINS as f32) as usize).min(BINS - 1);
+                sums[bin].0 += rel.dot(perp);
+                sums[bin].1 += 1;
+            }
+        }
+        let mut path = vec![shoulder_joint];
+        let min_pixels = ((0.01 * h) * (0.01 * h)).max(3.0) as usize;
+        for (bin, (sum, n)) in sums.iter().enumerate().take(BINS - 1) {
+            if *n >= min_pixels {
+                let t = (bin as f32 + 0.5) / BINS as f32;
+                let offset = (sum / *n as f32).clamp(-0.12 * height, 0.12 * height);
+                path.push(shoulder_joint + dir * (t * length) + perp * offset);
+            }
+        }
+        path.push(tip);
+        let elbow = along_path(&path, 0.42);
+        let wrist = along_path(&path, 0.77);
+        arms[slot] = (shoulder_joint, elbow, wrist, tip);
+
+        // Arm thickness across the upper arm, perpendicular to it.
+        let dir = (elbow - shoulder_joint).normalized();
+        let perp = Vec3::new(-dir.y, dir.x, 0.0);
+        let mid = shoulder_joint.lerp(elbow, 0.5);
         let mut width = 0.0;
         for sign in [1.0f32, -1.0] {
             let mut step = 0.0;
@@ -397,6 +549,23 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
         0.04
     };
 
+    let hip_y_world = frame.world_y(hip);
+    let knee_y_world = frame.world_y(knee);
+    let ankle_y_world = frame.world_y(ankle);
+    let limb_points = |slot: usize, side: f32| {
+        let (shoulder, elbow, wrist, hand_tip) = arms[slot];
+        let hip = Vec3::new(side * hip_half * height * 0.55, hip_y_world, 0.0);
+        let ankle = Vec3::new(feet[slot], ankle_y_world, 0.0);
+        LimbPoints {
+            shoulder,
+            elbow,
+            wrist,
+            hand_tip,
+            hip,
+            knee: straight_knee(hip, ankle, knee_y_world),
+            ankle,
+        }
+    };
     Ok(BodyMeasurements {
         frame,
         height,
@@ -415,12 +584,10 @@ pub fn measure_silhouette(mask: &Mask, height: f32) -> Result<BodyMeasurements, 
         chest_half_width: chest_half * height,
         waist_half_width: waist_half * height,
         hip_half_width: hip_half * height,
-        left_hand_tip: hand_tips[0],
-        right_hand_tip: hand_tips[1],
         arm_radius,
         thigh_radius: thigh.clamp(0.035, 0.08) * height,
         calf_radius: calf.clamp(0.025, 0.06) * height,
-        left_foot_x: feet[0],
-        right_foot_x: feet[1],
+        left: limb_points(0, 1.0),
+        right: limb_points(1, -1.0),
     })
 }
