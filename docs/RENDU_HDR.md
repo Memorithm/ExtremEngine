@@ -81,6 +81,7 @@ is not a frame-time or throughput measurement.
 
 ## Not yet covered
 
-Temporal anti-aliasing, motion blur, physically based camera units tied to
+Temporal anti-aliasing is delivered separately (see
+[ANTICRENELAGE_TEMPOREL.md](ANTICRENELAGE_TEMPOREL.md)); motion blur, physically based camera units tied to
 photometric lights, local tone mapping and colour grading tables are separate
 increments listed in [RENDU_PHOTOREALISTE.md](RENDU_PHOTOREALISTE.md).

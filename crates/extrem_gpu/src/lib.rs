@@ -26,6 +26,11 @@ pub use weather::{Particle, ParticleKind, Weather};
 mod surface_light;
 pub use surface_light::{PbrMaterial, SurfacePattern};
 mod geometry;
+mod temporal;
+pub use temporal::{
+    MAX_JITTER_PHASES, MIN_RENDER_SCALE, TemporalSettings, jitter as temporal_jitter,
+    radical_inverse,
+};
 mod mesh_renderer;
 mod mesh_shader;
 pub use extrem_render::{FramePass, FramePassPlan, FramePassRequest};
