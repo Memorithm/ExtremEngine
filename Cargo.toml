@@ -17,6 +17,7 @@ members = [
     "crates/extrem_input",
     "crates/extrem_window",
     "crates/extrem_animation",
+    "crates/extrem_character",
     "crates/extrem_web",
     "crates/extrem_reference",
     "crates/extrem_voxel",
