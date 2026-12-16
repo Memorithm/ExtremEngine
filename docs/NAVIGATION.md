@@ -143,6 +143,26 @@ partiel. `reset_move_target` l'arrête. Les erreurs sont typées : paramètres
 invalides, point hors maillage, foule pleine, agent ou filtre inconnu, pas de
 temps non fini ou négatif. Le calcul est séquentiel et reproductible.
 
+## Intégration au moteur
+
+`extrem_engine::navigation` relie la navigation aux mondes du moteur :
+
+- `NavGeometry` rassemble les triangles praticables. `add_terrain` prend une
+  zone du terrain par carte de hauteur. Les triangles non marqués praticables
+  y reçoivent `NULL_AREA` : ils gardent leur volume et bloquent les
+  personnages. Les trous ne produisent rien. `add_voxel_terrain` prend les
+  blocs maillés d'un terrain voxel, placés à leur origine. Avec le maillage
+  par cubes, seuls les modèles solides comptent, comme pour les collisions.
+  `add_voxel_mesh` et `add_triangles` acceptent toute autre source. `build`
+  construit le maillage, avec des volumes de zones si besoin.
+- `NpcMovers` fait marcher les personnages pilotés par
+  `npc::routine::Routine`. Chaque activité a un lieu. `follow` transforme
+  `Order::Approach` en chemin et replanifie si l’activité ou les coordonnées
+  du lieu enregistré changent. Tout autre ordre arrête le personnage.
+  `arrived` exige une distance horizontale et un écart de hauteur à l’intérieur
+  de leurs seuils respectifs (0,5 m chacun par défaut), afin de ne pas confondre
+  deux étages superposés. La scène renvoie cette observation à la routine.
+
 ## Contrats
 
 - **Entrées refusées avant allocation :** configuration non finie ou hors
@@ -210,7 +230,14 @@ moins de 30 cm de son but. Les tests couvrent aussi la reproductibilité des
 trajectoires, le but inaccessible et les erreurs. Dans l'exemple
 `crowd_crossing`, deux groupes de huit traversent une place autour d'une
 fontaine : les seize arrivent en 17,7 s et deux agents ne passent jamais à
-moins de 0,80 m, soit deux rayons. Aucune mesure de performance n'est
+moins de 0,80 m, soit deux rayons.
+
+Côté moteur, un terrain par carte de hauteur en pente donne une traversée de
+40 m mesurée à 0,5 m près, et une hauteur de maillage à moins de 0,3 m du
+terrain. Une bande non praticable ouverte à une extrémité impose un détour de
+plus de 80 m. Un terrain voxel plat donne un sol praticable à la bonne hauteur.
+Une routine envoie un personnage vers son activité, reçoit l'arrivée et
+termine l'activité. Aucune mesure de performance n'est
 revendiquée.
 
 ## Étapes suivantes
@@ -226,6 +253,7 @@ revendiquée.
 5. **Tuiles et obstacles dynamiques** : maillage découpé en tuiles
    reconstruites séparément, obstacles cylindriques ou boîtes ajoutés en cours
    de partie et sérialisation.
-6. **Intégration au moteur et au Studio** : génération depuis les maillages de
-   la scène, affichage de débogage, puis branchement de `npc::routine` sur les
-   déplacements réels.
+6. **Intégration au moteur et au Studio** : terrains par carte de hauteur et
+   voxel, et branchement de `npc::routine` sur les déplacements réels, livrés.
+   Restent la génération depuis les maillages de la scène et l'affichage de
+   débogage dans le Studio.

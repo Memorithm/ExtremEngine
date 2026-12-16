@@ -91,19 +91,63 @@ formes.
   mouvement du second corps par rapport au premier, ou du corps par rapport au
   monde quand il est attaché au monde.
 
+## Étape 4 : requêtes, continu, capteurs et événements (livrée)
+
+- **Requêtes :** `cast_shape` (balayage d'une forme convexe ou composée,
+  premier impact par avancée prudente, normale et point de contact),
+  `overlap_shape`, `bodies_at_point` (volumes solides seulement), `cast_ray`
+  et `cast_ray_all` (tous les impacts triés). Filtre par masque de couches et
+  corps ignoré.
+- **Détection continue :** `MotionQuality::LinearCast` balaie le déplacement
+  du pas quand il dépasse la moitié du rayon intérieur de la forme ; le corps
+  s'arrête au premier impact (moins une petite marge) et perd sa vitesse
+  d'approche, puis les contacts prennent le relais au pas suivant. Les corps
+  `Discrete` gardent le coût minimal.
+- **Capteurs :** un corps `is_sensor` détecte les chevauchements, apparaît
+  dans les contacts et les événements, mais n'est jamais résolu.
+- **Événements de contact :** `contact_events` donne, une fois par paire de
+  corps et par pas, `Added`, `Persisted` ou `Removed`. Une paire dont un corps
+  s'endort reste silencieuse jusqu'à son réveil.
+
+## Étape 5 : personnage (livrée)
+
+- **Contrôleur virtuel `Character` :** une forme convexe (en général une
+  capsule) déplacée par balayages, hors du monde des corps. À chaque
+  `update(monde, dt)`, avant `RigidWorld::step` : gravité du monde hors sol,
+  sortie des interpénétrations (`collide_shape`), glissement le long des
+  surfaces avec une peau de 0,02 m et gestion des dièdres, montée des marches
+  jusqu'à `step_height` (monter, avancer, redescendre sur un sol praticable),
+  pentes au-delà de `max_slope` traitées comme des murs à la montée et
+  glissantes à la descente, accrochage au sol en descendant marches et pentes.
+- **Sol :** `GroundState::{OnGround, OnSteepGround, InAir}`, normale, point,
+  corps et vitesse du sol. Sur une arête, la normale retenue est celle de la
+  face portante, pas celle du contact arrondi.
+- **Plateformes mobiles :** la vitesse du sol (cinématique ou dynamique) au
+  point d'appui s'ajoute au déplacement ; la vitesse du personnage reste
+  relative au sol.
+- **Poussée :** les corps dynamiques heurtés reçoivent une impulsion bornée
+  par `max_push_force` et la masse du personnage.
+- **Filtrage :** les capteurs sont ignorés, les couches filtrées par
+  `layer_mask`.
+- **Contrôleur rigide :** `BodySettings::with_rotation_locked` garde un corps
+  dynamique debout (inertie inverse nulle), pour un personnage piloté par
+  forces.
+- **Requêtes ajoutées :** `collide_shape` (pénétrations d'une forme, normale
+  vers la forme) et `cast_shape_filtered` (filtre libre sur les corps). Un
+  balayage qui touche une surface en s'en éloignant n'est plus un impact.
+- **Robustesse :** la distance entre convexes ne conclut plus à un
+  chevauchement sur un tétraèdre presque plat (faux contacts avec de grandes
+  boîtes tournées).
+
 ## Étapes suivantes
+
 
 3b. **Contraintes avancées :** six degrés de liberté, engrenage, poulie,
    crémaillère, chemin ; moteurs de swing-twist pour les ragdolls.
 
 
-4. **Requêtes et continu :** lancer de forme, chevauchement, point inclus,
-   collecteurs de résultats ; qualité de mouvement « linéaire » pour la
-   détection continue ; capteurs ; écouteurs de contact (ajout, persistance,
-   retrait) et modification des contacts.
-5. **Personnage :** contrôleur virtuel (glissement, marches, pentes maximales,
-   plateformes mobiles) et contrôleur rigide, à brancher sur les PNJ et la
-   navigation.
+5b. **Personnage, suite :** branchement sur les PNJ et la foule de
+   navigation, changement de forme (accroupi) avec test de place.
 6. **Ragdolls et véhicules :** ragdolls construits depuis un squelette
    d'animation avec moteurs de pose ; véhicules à roues (rayons ou formes de
    roue, suspension, moteur, boîte, différentiels), chenillés et motos.
@@ -112,7 +156,8 @@ formes.
 8. **Échelle et intégration :** hiérarchie de boîtes dynamique pour la phase
    large, formes mises à l'échelle, résolution parallèle des îlots en gardant
    le déterminisme, sauvegarde et restauration d'état, pont ECS remplaçant le
-   pas historique, intégration au Studio.
+   pas historique, intégration au Studio, modification des contacts par
+   rappel (matériaux par sous-forme, plateformes à sens unique).
 
 ## Contrôles
 

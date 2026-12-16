@@ -34,6 +34,7 @@ pub mod mesh;
 pub mod noise;
 pub mod parallel;
 pub mod raycast;
+pub mod seam;
 pub mod smooth;
 pub mod stream;
 pub mod terrain;

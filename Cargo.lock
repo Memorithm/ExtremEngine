@@ -554,6 +554,7 @@ dependencies = [
  "extrem_gpu",
  "extrem_input",
  "extrem_math",
+ "extrem_nav",
  "extrem_physics",
  "extrem_render",
  "extrem_scene",

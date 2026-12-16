@@ -348,7 +348,9 @@ impl Studio {
                     BodyRole::Hearth => BodyRole::Start,
                     BodyRole::Start => BodyRole::Goal,
                     BodyRole::Goal => BodyRole::Decoration,
-                    BodyRole::Decoration => BodyRole::Fixed,
+                    BodyRole::Decoration => BodyRole::Npc,
+                    BodyRole::Npc => BodyRole::NpcGoal,
+                    BodyRole::NpcGoal => BodyRole::Fixed,
                 };
                 self.editor
                     .apply(w, EditorCommand::SetBodyRole { entity, value })?;
@@ -1652,6 +1654,15 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let demo = match mode.as_deref() {
+        Some("--verify-citizen-scene") => {
+            let path = args.next().ok_or("Dossier d’essai manquant")?;
+            if args.next().is_some() {
+                return Err("Options d’essai non reconnues".into());
+            }
+            play::verify_citizen_scene(PathBuf::from(path))?;
+            println!("STUDIO_CITIZEN_SCENE_OK");
+            return Ok(());
+        }
         Some("--materiau") => {
             let input = args
                 .next()

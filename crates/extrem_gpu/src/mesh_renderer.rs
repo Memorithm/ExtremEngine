@@ -105,6 +105,7 @@ pub struct MeshRenderer {
     weather: Option<crate::Weather>,
     particles: Option<crate::weather::Layer>,
     geometry: Option<crate::geometry::Geometry>,
+    imported: Option<crate::imported::Imported>,
     plan: Option<FramePassPlan>,
     sky: crate::sky::gpu::SkyTables,
     physical: Option<crate::PhysicalSky>,
@@ -425,6 +426,7 @@ impl MeshRenderer {
             weather: None,
             particles: None,
             geometry: None,
+            imported: None,
             plan: None,
             sky,
             physical: None,
@@ -851,6 +853,28 @@ impl MeshRenderer {
                 self.context.device(),
                 &self.frame_uniforms,
             )?);
+        }
+        Ok(())
+    }
+
+    /// Imported glTF surfaces drawn in every following frame, after the regular draws of the
+    /// main opaque pass, and into the geometry prepass when it is enabled. Meshes and materials
+    /// stay resident while a later list still references the same `Arc`s; models at the same
+    /// index in the previous list provide motion. An empty slice removes every imported draw.
+    pub fn set_imported_draws(&mut self, draws: &[crate::ImportedDraw]) -> Result<(), MeshError> {
+        if draws.is_empty() && self.imported.is_none() {
+            return Ok(());
+        }
+        if self.imported.is_none() {
+            self.imported = Some(crate::imported::Imported::new(
+                self.context.device(),
+                self.context.queue(),
+                &self.frame_uniforms,
+                self.scene_format,
+            )?);
+        }
+        if let Some(imported) = &mut self.imported {
+            imported.set_draws(self.context.device(), self.context.queue(), draws)?;
         }
         Ok(())
     }
@@ -1315,6 +1339,14 @@ impl MeshRenderer {
                 .collect();
             geometry.upload(self.context.queue(), &camera, &previous);
         }
+        if let Some(imported) = &self.imported {
+            let history = self
+                .geometry
+                .as_ref()
+                .and_then(|g| g.history)
+                .unwrap_or(camera);
+            imported.prepare(self.context.queue(), &history);
+        }
         let mut encoder =
             self.context
                 .device()
@@ -1395,6 +1427,9 @@ impl MeshRenderer {
                                         range,
                                     );
                                 });
+                                if let Some(imported) = &self.imported {
+                                    imported.draw_geometry(pass);
+                                }
                             },
                         );
                     }
@@ -1550,6 +1585,10 @@ impl MeshRenderer {
             pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
         });
         let main = view.camera == SceneCamera::Main;
+        let mut calls = calls;
+        if let Some(imported) = self.imported.as_ref().filter(|i| main && !i.is_empty()) {
+            calls += imported.draw_forward(&mut pass);
+        }
         if let Some(arcs) = self
             .arcs
             .as_ref()

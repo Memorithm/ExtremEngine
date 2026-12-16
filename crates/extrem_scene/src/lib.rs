@@ -17,6 +17,8 @@ pub enum BodyRole {
     Start,
     Goal,
     Decoration,
+    Npc,
+    NpcGoal,
 }
 
 mod appearance;
