@@ -661,7 +661,12 @@ fn landscape_color(dir:vec3f,discs:bool)->vec3f{
 }
 
 fn sky_color(dir:vec3f)->vec3f{
+    if physical_sky_enabled() {return physical_sky(dir,1./max(128.,frame.viewport.y));}
     return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);
+}
+
+fn aerial_layer(p:vec3f,layer:vec4f)->vec4f{
+    return vec4f(physical_aerial(p,layer.rgb),layer.a);
 }
 
 fn output_rgb(rgb:vec3f)->vec4f {
@@ -1648,8 +1653,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let ray=safe_unit(input.world_position-frame.camera_position_specular.xyz);
         return encode_target(through_gas(input.world_position,output_rgb(sky_color(ray))));
     }
-    if input.surface.w==6.0 {return encode_target(through_gas(input.world_position,shade_pool(input)));}
-    if input.surface.y>0.0 {return encode_target(through_gas(input.world_position,shade_surface(input,span)));}
+    if input.surface.w==6.0 {return encode_target(aerial_layer(input.world_position,through_gas(input.world_position,shade_pool(input))));}
+    if input.surface.y>0.0 {return encode_target(aerial_layer(input.world_position,through_gas(input.world_position,shade_surface(input,span))));}
     let normal = normalize(input.world_normal);
     let direction_to_light = normalize(frame.light_direction_intensity.xyz);
     let diffuse = max(dot(normal, direction_to_light), 0.0) * frame.light_direction_intensity.w;

@@ -17,6 +17,7 @@ pub(crate) enum Control {
     Fog(i32),
     Shafts,
     Lightning,
+    Physical,
     Regime(Regime),
 }
 
@@ -34,6 +35,8 @@ pub(crate) struct Sky {
     pub fog: i32,
     pub shafts: bool,
     pub lightning: bool,
+    /// Opt-in physical atmosphere in place of the authored sky.
+    pub physical: bool,
     age: u64,
     anchor: Vec3,
 }
@@ -53,6 +56,7 @@ impl Sky {
             fog: 2,
             shafts: true,
             lightning: false,
+            physical: false,
             age: 0,
             anchor,
         }
@@ -80,6 +84,7 @@ impl Sky {
             Control::Fog(d) => self.fog = (self.fog + d).clamp(0, 5),
             Control::Shafts => self.shafts = !self.shafts,
             Control::Lightning => self.lightning = !self.lightning,
+            Control::Physical => self.physical = !self.physical,
             Control::Regime(mode) if mode != self.regime => {
                 self.age = 0;
                 self.regime = mode;
@@ -135,6 +140,14 @@ impl Sky {
             drought: f.regime == Regime::Drought,
         })
     }
+    /// Physical sky following the calendar sun. Mist raises the aerosol load.
+    pub fn physical(&self) -> Option<extrem_gpu::PhysicalSky> {
+        (self.enabled && self.physical).then(|| {
+            let mut sky = extrem_gpu::PhysicalSky::earth(xyz(self.clock.sun()));
+            sky.model = sky.model.with_turbidity(1. + 0.6 * self.fog as f32);
+            sky
+        })
+    }
     pub fn light(&self, mut light: DirectionalLight, f: Front) -> DirectionalLight {
         light.intensity *= 1. - f.precipitation as f32 * 0.205;
         if !self.enabled {
@@ -185,5 +198,21 @@ mod tests {
             a.step();
         }
         assert_eq!(a.phase, 0);
+    }
+
+    #[test]
+    fn physical_sky_is_opt_in_and_valid_all_day() {
+        let mut a = Sky::new(Vec3::ZERO);
+        assert!(a.physical().is_none());
+        a.control(Control::Physical);
+        for hour in 0..24 {
+            a.control(Control::SetHour(hour));
+            for fog in 0..=5 {
+                a.fog = fog;
+                a.physical().unwrap().validate().unwrap();
+            }
+        }
+        a.control(Control::Enable);
+        assert!(a.physical().is_none());
     }
 }

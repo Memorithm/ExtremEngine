@@ -174,6 +174,9 @@ impl BodySettings {
         {
             return Err(RigidError::InvalidMaterial);
         }
+        if self.motion_type == MotionType::Dynamic && !self.shape.can_be_dynamic() {
+            return Err(RigidError::InvalidMass);
+        }
         if self.motion_type == MotionType::Dynamic {
             let ok_density = self.density.is_finite() && self.density > 0.0;
             match self.mass {

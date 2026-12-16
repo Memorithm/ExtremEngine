@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Added an opt-in physical sky: transmittance, multiple-scattering, sky-view and aerial-perspective tables built on the GPU and checked against a CPU reference, a photometric sun and EV100 exposure (`MeshRenderer::set_physical_sky`, Studio **Physique**).
+
 ## 0.1.0 - initial engine kernel
 
 - Added a modular Rust workspace for ExtremEngine.

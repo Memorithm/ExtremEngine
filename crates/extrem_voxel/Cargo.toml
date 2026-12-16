@@ -1,0 +1,13 @@
+[package]
+name = "extrem_voxel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Editable voxel terrain: chunked storage, procedural generation, blocky and smooth meshing"
+
+[dependencies]
+extrem_math = { path = "../extrem_math" }
+
+[lints]
+workspace = true
