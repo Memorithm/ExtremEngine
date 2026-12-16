@@ -106,22 +106,14 @@ pub fn rotation_between(from: Vec3, to: Vec3) -> Quat {
     Quat::new(c.x, c.y, c.z, 1.0 + d).normalized()
 }
 
-/// Shoulder, elbow-free wrist target: the wrist sits at 77 % of the reach.
-fn measured_wrist(m: &BodyMeasurements, side: Side) -> Vec3 {
-    let shoulder = m.shoulder(side.sign());
-    shoulder + (m.hand_tip(side.sign()) - shoulder) * 0.77
-}
-
-/// Hip and ankle targets for `side`.
-pub fn measured_leg(m: &BodyMeasurements, side: Side) -> (Vec3, Vec3) {
-    let x = match side {
-        Side::Left => m.left_foot_x,
-        Side::Right => m.right_foot_x,
-    };
-    (
-        Vec3::new(side.sign() * m.hip_half_width * 0.55, m.hip_y, 0.0),
-        Vec3::new(x, m.ankle_y, 0.0),
-    )
+/// Rotation taking the orthonormal pair `(a1, a2)` onto `(b1, b2)`.
+fn rotation_from_frames(a1: Vec3, a2: Vec3, b1: Vec3, b2: Vec3) -> Quat {
+    let q1 = rotation_between(a1, b1);
+    let a2r = q1.rotate_vec3(a2);
+    // Remaining turn around b1 taking a2r onto b2.
+    let x = a2r.dot(b2);
+    let y = b1.dot(a2r.cross(b2));
+    (Quat::from_axis_angle(b1, y.atan2(x)) * q1).normalized()
 }
 
 fn world_transforms(definition: &RigDefinition, rig: &Rig) -> Vec<Transform> {
@@ -140,13 +132,94 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Rigid limb placement: template subtree root, measured root and end.
+/// Two-segment limb placement (upper arm and forearm, or thigh and shin).
+/// The upper segment is turned so that the middle joint's hinge axis is the
+/// bend axis of the target limb; the lower segment then differs from it by a
+/// pure hinge rotation, which keeps the bind pose inside the hinge range.
 struct Limb {
     root: usize,
+    mid: usize,
+    upper: Segment,
+    lower: Segment,
+}
+
+struct Segment {
     q: Quat,
     k: f32,
-    template_root: Vec3,
-    target_root: Vec3,
+    template_origin: Vec3,
+    target_origin: Vec3,
+}
+
+impl Segment {
+    fn place(&self, template: Transform) -> Transform {
+        Transform {
+            translation: self.target_origin
+                + self
+                    .q
+                    .rotate_vec3((template.translation - self.template_origin) * self.k),
+            rotation: (self.q * template.rotation).normalized(),
+            scale: Vec3::ONE,
+        }
+    }
+}
+
+/// Smallest bend, in radians, treated as a bent limb.
+const MIN_BEND: f32 = 0.05;
+
+fn fit_limb(
+    tworld: &[Transform],
+    hinge: Option<(Vec3, f32, f32)>,
+    (root, mid, end): (usize, usize, usize),
+    (target_root, target_mid, target_end): (Vec3, Vec3, Vec3),
+) -> Limb {
+    let (troot, tmid, tend) = (
+        tworld[root].translation,
+        tworld[mid].translation,
+        tworld[end].translation,
+    );
+    let t_upper = tmid - troot;
+    let t_lower = tend - tmid;
+    let u = target_mid - target_root;
+    let f = target_end - target_mid;
+    let (tu, tl) = (t_upper.normalized(), t_lower.normalized());
+    let (un, fn_) = (u.normalized(), f.normalized());
+    let bend = un.dot(fn_).clamp(-1.0, 1.0).acos();
+    // Hinge axis in model space for the template, which has identity bind
+    // rotations along its limbs.
+    let (q_upper, q_lower) = match hinge {
+        Some((axis, min, max)) if bend > MIN_BEND && axis.cross(tu).length() > 0.5 => {
+            let axis_world = tworld[mid].rotation.rotate_vec3(axis).normalized();
+            let bend_axis = un.cross(fn_).normalized();
+            let a2 = (axis_world - tu * axis_world.dot(tu)).normalized();
+            let q1 = rotation_from_frames(tu, a2, un, bend_axis);
+            let angle = bend.clamp(min.max(0.0), max);
+            let q2 = (q1 * Quat::from_axis_angle(a2, angle)).normalized();
+            // The template limb is straight; correct any residual between
+            // the template lower direction and the upper one.
+            let fix = rotation_between(q2.rotate_vec3(tl), fn_);
+            (q1, (fix * q2).normalized())
+        }
+        _ => {
+            let q = rotation_between(tu, un);
+            (q, rotation_between(tl, fn_))
+        }
+    };
+    Limb {
+        root,
+        mid,
+        upper: Segment {
+            q: q_upper,
+            k: u.length() / t_upper.length().max(1e-6),
+            template_origin: troot,
+            target_origin: target_root,
+        },
+        lower: Segment {
+            q: q_lower,
+            k: f.length() / t_lower.length().max(1e-6),
+            template_origin: tmid,
+            target_origin: target_mid,
+        },
+    }
 }
 
 /// Fit the standard humanoid rig to `m`.
@@ -178,40 +251,37 @@ pub fn build_rig(m: &BodyMeasurements) -> Result<CharacterRig, CharacterError> {
 
     let mut limbs = Vec::new();
     for side in Side::BOTH {
-        let pairs = [
+        let limb = m.limb(side.sign());
+        let chains = [
             (
-                side.name("upper_arm"),
-                side.name("hand"),
-                m.shoulder(side.sign()),
-                measured_wrist(m, side),
+                ["upper_arm", "forearm", "hand"],
+                (limb.shoulder, limb.elbow, limb.wrist),
             ),
-            (
-                side.name("thigh"),
-                side.name("foot"),
-                measured_leg(m, side).0,
-                measured_leg(m, side).1,
-            ),
+            (["thigh", "shin", "foot"], (limb.hip, limb.knee, limb.ankle)),
         ];
-        for (root_name, end_name, target_root, target_end) in pairs {
-            let (Some(root), Some(end)) = (index(&root_name), index(&end_name)) else {
-                return Err(CharacterError::MissingJoint(root_name));
+        for (names, targets) in chains {
+            let mut ids = [0usize; 3];
+            for (slot, base) in names.iter().enumerate() {
+                let name = side.name(base);
+                ids[slot] = index(&name).ok_or(CharacterError::MissingJoint(name))?;
+            }
+            let hinge = match tdef.joints[ids[1]].limit {
+                JointLimit::Hinge { axis, min, max } => Some((axis, min, max)),
+                _ => None,
             };
-            let template_root = tworld[root].translation;
-            let template_vec = tworld[end].translation - template_root;
-            let target_vec = target_end - target_root;
-            limbs.push(Limb {
-                root,
-                q: rotation_between(template_vec.normalized(), target_vec.normalized()),
-                k: target_vec.length() / template_vec.length().max(1e-6),
-                template_root,
-                target_root,
-            });
+            limbs.push(fit_limb(&tworld, hinge, (ids[0], ids[1], ids[2]), targets));
         }
     }
-    let limb_of = |mut i: usize| -> Option<&Limb> {
+    // Segment owning joint `i`: the nearest limb root or middle joint above it.
+    let segment_of = |mut i: usize| -> Option<&Segment> {
         loop {
-            if let Some(limb) = limbs.iter().find(|l| l.root == i) {
-                return Some(limb);
+            for limb in &limbs {
+                if limb.mid == i {
+                    return Some(&limb.lower);
+                }
+                if limb.root == i {
+                    return Some(&limb.upper);
+                }
             }
             i = parent(i)?;
         }
@@ -249,16 +319,8 @@ pub fn build_rig(m: &BodyMeasurements) -> Result<CharacterRig, CharacterError> {
         };
         let w = if let Some(w) = fixed {
             w
-        } else if let Some(limb) = limb_of(i) {
-            let t = tworld[i];
-            Transform {
-                translation: limb.target_root
-                    + limb
-                        .q
-                        .rotate_vec3((t.translation - limb.template_root) * limb.k),
-                rotation: limb.q * t.rotation,
-                scale: Vec3::ONE,
-            }
+        } else if let Some(segment) = segment_of(i) {
+            segment.place(tworld[i])
         } else {
             match parent(i) {
                 Some(p) => Transform::combine(world[p], def.bind),

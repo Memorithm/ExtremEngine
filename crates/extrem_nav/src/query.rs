@@ -14,6 +14,8 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, VecDeque};
+use std::ops::Deref;
+use std::sync::Arc;
 
 use crate::NavMesh;
 
@@ -128,10 +130,27 @@ struct Bounds {
     max: [f32; 3],
 }
 
+#[derive(Clone, Debug)]
+enum QueryMesh<'a> {
+    Borrowed(&'a NavMesh),
+    Shared(Arc<NavMesh>),
+}
+
+impl Deref for QueryMesh<'_> {
+    type Target = NavMesh;
+
+    fn deref(&self) -> &NavMesh {
+        match self {
+            Self::Borrowed(mesh) => mesh,
+            Self::Shared(mesh) => mesh,
+        }
+    }
+}
+
 /// Read-only query helper over one mesh.
 #[derive(Clone, Debug)]
 pub struct NavMeshQuery<'a> {
-    mesh: &'a NavMesh,
+    mesh: QueryMesh<'a>,
     bounds: Vec<Bounds>,
     grid_origin: [f32; 2],
     grid_cell: f32,
@@ -237,6 +256,15 @@ impl<'a> NavMeshQuery<'a> {
     /// Indexes `mesh`. `max_nodes` bounds the polygons a single search may
     /// visit (at least 1).
     pub fn new(mesh: &'a NavMesh, max_nodes: usize) -> Self {
+        Self::index(QueryMesh::Borrowed(mesh), max_nodes)
+    }
+
+    /// Keeps the mesh alive without tying the query to an external borrow.
+    pub fn shared(mesh: Arc<NavMesh>, max_nodes: usize) -> NavMeshQuery<'static> {
+        NavMeshQuery::index(QueryMesh::Shared(mesh), max_nodes)
+    }
+
+    fn index(mesh: QueryMesh<'a>, max_nodes: usize) -> Self {
         let bounds: Vec<Bounds> = (0..mesh.polygons().len())
             .map(|p| {
                 let mut min = [f32::INFINITY; 3];
@@ -282,8 +310,8 @@ impl<'a> NavMeshQuery<'a> {
         query
     }
 
-    pub fn mesh(&self) -> &'a NavMesh {
-        self.mesh
+    pub fn mesh(&self) -> &NavMesh {
+        &self.mesh
     }
 
     fn cell_of(&self, x: f32, z: f32) -> (usize, usize) {

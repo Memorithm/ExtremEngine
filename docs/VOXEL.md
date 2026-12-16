@@ -53,12 +53,12 @@ Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_pe
 
 `VoxelLodTerrain` gère plusieurs niveaux. Au niveau `l`, un bloc garde le même nombre de voxels mais chaque voxel couvre `2^l` voxels du niveau 0. Autour du joueur, un octree part du niveau le plus grossier : un nœud se divise en huit tant que le joueur est plus proche que `split_ratio` fois sa taille. Les feuilles couvrent l'espace sans trou ni chevauchement (testé) et chacune est maillée à son niveau.
 
-- Raccords : une feuille lisse voisine d'une feuille d'un autre niveau prolonge sa surface d'un voxel au-delà de la face commune. Les deux surfaces se recouvrent au lieu de laisser une fente. Ce recouvrement masque les fentes mais ne recoud pas les sommets.
+- Raccords : près d'un changement de niveau, chaque cellule appartient à la feuille qui contient son centre et elle est évaluée au niveau de cette feuille. Une seule fonction distance sert à tout le monde : un point du réseau prend la valeur de la feuille la plus grossière qui le touche, interpolée dans son niveau. Une arête n'est maillée que par le niveau le plus fin qui la borde, et les sommets de bord sont calculés de façon identique des deux côtés. Les niveaux se raccordent sans fente ni recouvrement : des tests vérifient qu'aucune arête ouverte ne reste à l'intérieur du terrain, sur sol plat et sur relief. Une cellule grossière qui ne voit pas un détail plus fin qu'elle n'a pas de sommet, et le polygone qui en dépend est omis. Cela peut laisser un trou plus petit qu'un voxel grossier autour de détails plus fins que l'échantillonnage grossier.
 - Transitions : quand une zone change de niveau, les anciens maillages restent visibles jusqu'à ce que toutes les feuilles qui les remplacent soient maillées.
 - Édition : `edit_sphere` et `edit_box` modifient le niveau 0, puis recopient un voxel sur deux vers les niveaux grossiers chargés. Chaque niveau modifié est sauvegardé.
 - Requêtes : `is_solid`, `raycast` et `collect_triangles(.., max_lod = 0)` utilisent les données du niveau 0 près du joueur, pour la navigation et les collisions.
 
-Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
+Le mode cubes accepte plusieurs niveaux, sans traitement particulier des raccords.
 
 ## Collisions et objets posés
 

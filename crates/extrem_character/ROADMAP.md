@@ -28,23 +28,42 @@ keypoints, depth), never as a hard dependency.
   and the rig alone as `extrem.rig` JSON.
 - Example: `cargo run -p extrem_character --example image_to_character -- in.png out.glb`.
 
-## Known limits of step 1
+## Step 2: elbows, knees and keypoints
+
+- The visible arm's centre line is traced on the silhouette; elbow and wrist
+  follow it, so bent arms are rebuilt bent and their texture stays in place.
+- Optional 2D keypoints (shoulder, elbow, wrist, hip, knee, ankle per side,
+  in image pixels) replace any estimate; points outside the image are
+  refused.
+- Bent limbs are fitted so that the elbow or knee bend is a pure rotation
+  about that joint's hinge axis: the bind pose stays inside every limit.
+
+## Step 3: welded body
+
+- Trunk, neck, head, arms, legs and feet become one signed distance field,
+  joined with a smooth union; a single closed, consistently wound surface is
+  extracted on a regular grid (one vertex per boundary cell), with normals
+  from the field gradient.
+- Skin weights blend the joint chains of the two nearest parts, so they stay
+  continuous where parts meet. Palms and fingers, thinner than the grid,
+  remain tubes.
+- `MeshStyle::Tubes` keeps the step-1 surface.
+
+## Known limits
 
 - No depth information: depths come from fixed width ratios; the back reuses
   the front colours.
-- Arms are straight from shoulder to fingertip; a bent arm in the picture is
-  straightened, so its texture can slide.
+- Knees are only bent when keypoints say so (legs seen from the front
+  rarely show their bend).
 - Hands and fingers are generic; their size follows arm length.
 - Long clothing hiding the legs falls back to average proportions.
 
 ## Next steps
 
-1. Keypoint input: accept 2D keypoints (manual or from an optional local
-   estimator) to place elbows, knees, wrists and the head precisely.
-2. Optional side or back picture for real depths and a true back texture.
-3. Mesh quality: welded single-surface body, subdivision, face detail.
-4. Corrective blend shapes and face geometry driven by the face joints;
+1. Optional side or back picture for real depths and a true back texture.
+2. Mesh quality: adaptive sampling for hands, face detail, decimation.
+3. Corrective blend shapes and face geometry driven by the face joints;
    retargeting of clips onto the fitted rig through anatomical roles.
-5. Optional learned reconstruction backend behind a feature flag, with the
+4. Optional learned reconstruction backend behind a feature flag, with the
    parametric fit kept as fail-closed fallback.
-6. Studio integration: drop an image, preview, export.
+5. Studio integration: drop an image, preview, export.
