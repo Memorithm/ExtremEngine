@@ -139,6 +139,25 @@ formes.
   chevauchement sur un tétraèdre presque plat (faux contacts avec de grandes
   boîtes tournées).
 
+## Étape 6 : véhicules et ragdolls (livrée)
+
+- **Véhicule à roues `Vehicle` :** pilote un châssis dynamique existant. Chaque
+  roue lance un rayon le long de sa suspension (le châssis et les capteurs sont
+  ignorés), applique ressort et amortisseur, et adhère au sol par une impulsion
+  de frottement longitudinale et latérale bornée par la charge (ellipse de
+  frottement). Vitesse de rotation des roues intégrée avec leur inertie, couple
+  moteur réparti sur les roues motrices, boîte automatique (montée et
+  descente de rapport sur seuils de régime, marche arrière à basse vitesse),
+  freins, frein à main sur les roues choisies, direction. Les corps dynamiques
+  sous les roues reçoivent la réaction. `VehicleSettings::four_wheels` donne
+  une voiture à propulsion.
+- **Ragdolls `Ragdoll` :** une liste de parties (forme, pose, masse, parent,
+  articulation swing-twist, charnière ou fixe) crée corps et contraintes en
+  une fois (rien n'est créé en cas d'erreur). `RagdollSettings::humanoid`
+  donne un humanoïde de 11 parties nommées, genoux et coudes pliant dans le
+  sens naturel. `set_pose` téléporte, `drive_to_pose` suit une pose animée par
+  les vitesses en restant sensible aux chocs.
+
 ## Étapes suivantes
 
 
@@ -148,9 +167,9 @@ formes.
 
 5b. **Personnage, suite :** branchement sur les PNJ et la foule de
    navigation, changement de forme (accroupi) avec test de place.
-6. **Ragdolls et véhicules :** ragdolls construits depuis un squelette
-   d'animation avec moteurs de pose ; véhicules à roues (rayons ou formes de
-   roue, suspension, moteur, boîte, différentiels), chenillés et motos.
+6b. **Véhicules et ragdolls, suite :** chenillés et motos, différentiels à
+   glissement limité, barres antiroulis ; ragdoll construit depuis un rig
+   d'animation et moteurs d'articulation vers une pose.
 7. **Corps mous :** masses-ressorts avec contraintes d'arête, de volume et de
    flexion, collisions contre les corps rigides.
 8. **Échelle et intégration :** hiérarchie de boîtes dynamique pour la phase

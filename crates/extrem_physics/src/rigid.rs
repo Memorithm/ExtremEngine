@@ -16,7 +16,9 @@ mod heightfield;
 mod joint;
 mod math;
 mod mesh;
+mod ragdoll;
 mod shape;
+mod vehicle;
 mod world;
 
 pub use body::{Body, BodyId, BodySettings, CollisionLayer, MotionQuality, MotionType};
@@ -28,10 +30,12 @@ pub use joint::{
 };
 pub use math::{Aabb, Mat3};
 pub use mesh::TriangleMesh;
+pub use ragdoll::{Ragdoll, RagdollJoint, RagdollPart, RagdollSettings};
 pub use shape::{
     Compound, CompoundChild, ConvexHull, DEFAULT_BOX_CONVEX_RADIUS, HullFace,
     MAX_COMPOUND_CHILDREN, MAX_HULL_POINTS, MassProperties, Shape,
 };
+pub use vehicle::{Vehicle, VehicleInput, VehicleSettings, WheelSettings, WheelState};
 pub use world::{
     CollisionLayers, Contact, ContactEvent, ContactEventKind, RayHit, RigidWorld, ShapeCastHit,
     ShapeContact, StepStats, WorldSettings,
@@ -90,3 +94,5 @@ mod tests_joints;
 mod tests_queries;
 #[cfg(test)]
 mod tests_terrain;
+#[cfg(test)]
+mod tests_vehicle;
