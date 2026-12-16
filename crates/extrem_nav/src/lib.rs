@@ -28,6 +28,7 @@
 
 mod compact;
 mod contour;
+mod crowd;
 mod detail;
 mod geom;
 mod heightfield;
@@ -38,6 +39,9 @@ mod region;
 use std::fmt;
 
 use compact::CompactHeightfield;
+pub use crowd::{
+    Agent, AgentId, AgentParams, AvoidanceParams, Crowd, CrowdError, MAX_NEIGHBORS, MoveState,
+};
 pub use detail::DETAIL_EDGE_BOUNDARY;
 use detail::{DetailParams, DetailSubmesh};
 use heightfield::{Heightfield, SPAN_MAX};
