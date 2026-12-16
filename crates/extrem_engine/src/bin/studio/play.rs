@@ -11,6 +11,7 @@ mod checkpoint;
 mod climate;
 mod column;
 pub(super) use checkpoint::Slot;
+mod citizens;
 pub(crate) mod impacts;
 pub(crate) mod sky;
 pub(crate) mod studies;
@@ -191,6 +192,8 @@ pub(super) struct Session {
     pub airborne: airborne::Airborne,
     pub contact: PhysicsStats,
     goal: Option<Vec3>,
+    citizens: Option<citizens::Preview>,
+    pub npc_fault: bool,
     pub goal_reached: bool,
     pub grounded: bool,
     pub swimming: bool,
@@ -259,6 +262,8 @@ impl Session {
         let mut trees = Vec::new();
         let mut start = None;
         let mut goal = None;
+        let mut npc_spawns = Vec::new();
+        let mut npc_goal = None;
         let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
             if !visible(original, source) {
@@ -324,6 +329,19 @@ impl Session {
             }
             w.insert(id, mesh)?;
             w.insert(id, mat)?;
+            if role == BodyRole::Npc {
+                npc_spawns.push((id, t.translation - Vec3::Y * b.half.y, b.half.y));
+                continue;
+            }
+            if role == BodyRole::NpcGoal {
+                if npc_goal
+                    .replace(t.translation - Vec3::Y * b.half.y)
+                    .is_some()
+                {
+                    return Err("plusieurs buts de PNJ visibles".into());
+                }
+                continue;
+            }
             if role == BodyRole::Goal {
                 if goal.replace(t.translation).is_some() {
                     return Err("plusieurs arrivées visibles".into());
@@ -462,6 +480,7 @@ impl Session {
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
+        let citizens = citizens::Preview::start(&cover, &npc_spawns, npc_goal)?;
         let mut climate = Climate::new(pool, fire, &cover, pos)?;
         let selected = trees
             .into_iter()
@@ -481,6 +500,8 @@ impl Session {
                 airborne: airborne::Airborne::new(&cover, &soils),
                 contact: PhysicsStats::default(),
                 goal,
+                citizens,
+                npc_fault: false,
                 goal_reached: false,
                 grounded: false,
                 swimming: false,
@@ -633,6 +654,9 @@ impl Session {
     }
 
     fn step(&mut self, w: &mut World, input: &Input) {
+        if !self.npc_fault && self.citizens.as_mut().is_some_and(|p| p.step(w).is_err()) {
+            self.npc_fault = true;
+        }
         let g = GRAVITIES[self.gravity];
         w.insert_resource(Gravity(Vec3::Y * (-g)));
         let keys = &input.keys;
@@ -840,6 +864,82 @@ impl Session {
     }
 }
 
+pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
+    let mut world = World::new();
+    let mut scene = Scene::new("Studio 1");
+    for (name, pos, scale, role) in [
+        (
+            "Béton sol",
+            Vec3::new(0., -0.25, 0.),
+            Vec3::new(14., 0.5, 14.),
+            BodyRole::Fixed,
+        ),
+        (
+            "Bois PNJ",
+            Vec3::new(-4., 0.55, 0.),
+            Vec3::new(0.6, 1.1, 0.6),
+            BodyRole::Npc,
+        ),
+        (
+            "Verre but",
+            Vec3::new(4., 0.1, 0.),
+            Vec3::new(0.3, 0.2, 0.3),
+            BodyRole::NpcGoal,
+        ),
+    ] {
+        let id = scene.spawn_entity(
+            &mut world,
+            name,
+            Transform {
+                translation: pos,
+                scale,
+                ..Transform::IDENTITY
+            },
+        )?;
+        world.insert(id, role)?;
+    }
+    let studio = Studio::install(&mut world, scene, dir.clone())?;
+    let source = lighting::encode(&studio, &world)?;
+    let (mut original, scene) = model::decode_revision(&dir, &source)?;
+    let actor = *scene
+        .roots
+        .iter()
+        .find(|&&id| original.get::<BodyRole>(id) == Some(&BodyRole::Npc))
+        .ok_or("rôle PNJ perdu au rechargement")?;
+    let before = *original.get::<Transform>(actor).unwrap();
+    let restored = Studio::install(&mut original, scene, dir)?;
+    restored.sync_lighting(&mut original)?;
+    let (mut run, mut play_world) = Session::start(&restored, &original)?;
+    let input = Input::default();
+    for _ in 0..18 {
+        run.step(&mut play_world, &input);
+    }
+    run.control(Action::Pause);
+    let mut checkpoint = Slot::default();
+    checkpoint.command(Action::SavePoint, &mut run, &mut play_world);
+    assert!(checkpoint.available());
+    let finish = |run: &mut Session, world: &mut World| {
+        run.control(Action::Pause);
+        for _ in 0..600 {
+            run.step(world, &input);
+            if run.citizens.as_ref().unwrap().completed() > 0 {
+                break;
+            }
+        }
+        assert!(!run.npc_fault);
+        assert!(run.citizens.as_ref().unwrap().completed() > 0);
+        let residents = run.citizens.as_ref().unwrap();
+        residents.poses(world)
+    };
+    let ending = finish(&mut run, &mut play_world);
+    run.control(Action::Pause);
+    checkpoint.command(Action::RestorePoint, &mut run, &mut play_world);
+    assert_eq!(run.citizens.as_ref().unwrap().completed(), 0);
+    assert_eq!(finish(&mut run, &mut play_world), ending);
+    assert_eq!(*original.get::<Transform>(actor).unwrap(), before);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,6 +954,15 @@ mod tests {
         studio.sync_lighting(&mut world)?;
         Session::start(&studio, &world)
     }
+    #[test]
+    fn saved_scene_runs_authored_npc_without_moving_editor_objects() -> Result<()> {
+        verify_citizen_scene(
+            std::env::temp_dir()
+                .join("studio-citizen-roundtrip")
+                .join("Scenes"),
+        )
+    }
+
     #[test]
     fn lens_restores_camera_without_advancing_time() -> Result<()> {
         let (mut run, mut w) = sample()?;

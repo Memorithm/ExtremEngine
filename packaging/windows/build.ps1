@@ -84,6 +84,12 @@ try {
             throw 'The Start menu shortcut was not created.'
         }
 
+        $fixtureScene = Join-Path $testRoot 'fixture\Scenes'
+        Invoke-SetupStep -File (Join-Path $install 'studio.exe') -Arguments @(
+            '--verify-citizen-scene', ('"{0}"' -f $fixtureScene)
+        )
+        Write-Host 'Installed Studio saved, reloaded and replayed the citizen scene.'
+
         $project = Join-Path $install 'user-project.txt'
         Set-Content -LiteralPath $project -Value 'must survive reinstall and uninstall'
         Invoke-SetupStep -File $output -Arguments $installArgs
