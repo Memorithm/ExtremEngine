@@ -765,6 +765,8 @@ fn w_role(world: &World, id: Entity) -> &'static str {
         BodyRole::Decoration => "Décor   >",
         BodyRole::Npc => "PNJ   >",
         BodyRole::NpcGoal => "But PNJ   >",
+        BodyRole::Vehicle => "Véhicule",
+        BodyRole::Ragdoll => "Mannequin articulé",
     }
 }
 

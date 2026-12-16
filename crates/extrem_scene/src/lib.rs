@@ -19,6 +19,8 @@ pub enum BodyRole {
     Decoration,
     Npc,
     NpcGoal,
+    Vehicle,
+    Ragdoll,
 }
 
 mod appearance;

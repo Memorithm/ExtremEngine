@@ -5,6 +5,7 @@ use super::*;
 pub(super) enum Mode {
     Asset(usize),
     Primitive(usize),
+    Physical(BodyRole),
     Move,
     Paint(Finish),
 }
@@ -51,6 +52,8 @@ impl Studio {
     pub(super) fn placement(&self, world: &World, p: Vec3, size: Vec3) -> Option<Transform> {
         let scale = match self.pending? {
             Mode::Asset(i) => self.catalog.items.get(i)?.dimensions,
+            Mode::Physical(BodyRole::Vehicle) => Vec3::new(1.8, 1.5, 4.),
+            Mode::Physical(BodyRole::Ragdoll) => Vec3::new(0.55, 1.8, 0.4),
             Mode::Primitive(m) if m == olive::INDEX => olive::SIZE,
             Mode::Primitive(m) if m < MATERIALS.len() => Vec3::new(1.0, 1.0, 1.0),
             _ => return None,
@@ -90,6 +93,35 @@ impl Studio {
                     self.add(w, i, t)?;
                 }
                 self.pending = None;
+            }
+            Mode::Physical(role) => {
+                let t = self.placement(w, p, size).ok_or("surface hors champ")?;
+                let label = if role == BodyRole::Vehicle {
+                    "Véhicule"
+                } else {
+                    "Mannequin"
+                };
+                if self.scene.roots.len() >= MAX {
+                    return Err("limite".into());
+                }
+                let name = (1..=MAX)
+                    .map(|i| format!("{label} {i:02}"))
+                    .find(|name| {
+                        !self
+                            .scene
+                            .roots
+                            .iter()
+                            .any(|&id| w.get::<Name>(id).is_some_and(|n| n.0 == *name))
+                    })
+                    .ok_or("nom")?;
+                let id = self.scene.spawn_entity(w, name, t)?;
+                model::mesh(w, id, &self.cube, 0xd98036)?;
+                w.insert(id, role)?;
+                self.editor.clear_history();
+                self.editor.selection = Some(id);
+                self.scroll = self.scene.roots.len() - 1;
+                self.pending = None;
+                self.status = "Objet placé / F5 pour le tester".into();
             }
             Mode::Move | Mode::Paint(_) => {
                 let Some((id, depth)) = self.pointer_pick(w, p, size) else {

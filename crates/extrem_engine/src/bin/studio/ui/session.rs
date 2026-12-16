@@ -138,6 +138,10 @@ impl Ui {
             self.glass([17., 108., 265., 31.]);
             self.text(28., 115., "PNJ : SIMULATION ARRÊTÉE", AMBER);
         }
+        if let Some(message) = s.physical_hint() {
+            self.glass([17., 143., 470., 31.]);
+            self.text(28., 150., message, MINT);
+        }
         let tone = if s.paused { AMBER } else { MINT };
         let bones = s.bone_lines(world, size);
         for &(a, b) in &bones {

@@ -51,6 +51,7 @@ enum Action {
     CycleRole,
     MarkNpc(bool),
     CharacterExport,
+    PlacePhysical(BodyRole),
     Play,
     Pause,
     Stop,
@@ -342,6 +343,10 @@ impl Studio {
                     self.status = "Rien à rétablir".into()
                 }
             }
+            PlacePhysical(role @ (BodyRole::Vehicle | BodyRole::Ragdoll)) => {
+                self.pending = Some(pointer::Mode::Physical(role));
+                self.status = "Cliquez sur le sol pour placer l’objet / Échap annule".into();
+            }
             CycleRole | MarkNpc(_) => {
                 let entity = self.editor.selection.ok_or("sélectionnez un objet")?;
                 let current = w
@@ -358,7 +363,9 @@ impl Studio {
                     (_, BodyRole::Goal) => BodyRole::Decoration,
                     (_, BodyRole::Decoration) => BodyRole::Npc,
                     (_, BodyRole::Npc) => BodyRole::NpcGoal,
-                    (_, BodyRole::NpcGoal) => BodyRole::Fixed,
+                    (_, BodyRole::NpcGoal | BodyRole::Vehicle | BodyRole::Ragdoll) => {
+                        BodyRole::Fixed
+                    }
                 };
                 self.editor
                     .apply(w, EditorCommand::SetBodyRole { entity, value })?;
