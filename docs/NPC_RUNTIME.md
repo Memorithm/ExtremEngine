@@ -67,3 +67,9 @@ navigation. Its ECS checkpoint test replays the same decisions exactly twice
 and diverges when an incident is removed. Run
 `cargo test -p extrem_engine --example npc_village` for that check. This
 example does not integrate a visual scene or character authoring in Studio.
+
+For real movement, `extrem_engine::navigation::NpcMovers` registers one place
+per activity on a navigation mesh. `follow` turns `Order::Approach` into a
+planned path and stops the character on any other order. `arrived` gives the
+observation the scene feeds back as the activity's arrival fact. See
+[NAVIGATION.md](NAVIGATION.md).
