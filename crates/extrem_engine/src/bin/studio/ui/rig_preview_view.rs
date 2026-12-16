@@ -1,5 +1,5 @@
 use super::*;
-use crate::rig_preview::Preview;
+use crate::rig_preview::{ClipSlot, Command, Preview};
 const MINT: u32 = 0x5ce8c0;
 const SKY: u32 = 0x71bcff;
 
@@ -17,9 +17,41 @@ impl Ui {
         self.text(
             x + 24.,
             y + 58.,
-            &format!("{} / exercice de marche natif", preview.source),
+            &format!(
+                "{} / {}",
+                preview.source,
+                preview
+                    .clip(preview.active())
+                    .map_or("Marche", |clip| &clip.name)
+            ),
             DIM,
         );
+        for (i, slot, label) in [
+            (0., ClipSlot::Walk, "Marche"),
+            (1., ClipSlot::Wave, "Salut"),
+            (2., ClipSlot::Custom, "Clip du projet"),
+        ] {
+            let item = [x + 24. + i * 165., y + 82., 154., 27.];
+            if preview.clip(slot).is_some() {
+                self.button(
+                    item,
+                    label,
+                    Action::RigPreview(Command::Choose(slot)),
+                    preview.active() == slot,
+                );
+            } else {
+                self.text(
+                    item[0] + 8.,
+                    item[1] + 7.,
+                    if slot == ClipSlot::Custom && preview.custom_invalid() {
+                        "Clip du projet refusé"
+                    } else {
+                        "Non disponible"
+                    },
+                    DIM,
+                );
+            }
+        }
         if let Ok(points) = preview.points() {
             let rotate = Quat::from_axis_angle(Vec3::Y, 0.4);
             let projected: Vec<_> = points.iter().map(|(p, _)| rotate.rotate_vec3(*p)).collect();
@@ -42,11 +74,11 @@ impl Ui {
             });
             let center = (maximum + minimum) * 0.5;
             let extent = maximum - minimum;
-            let scale = (440. / extent.x.max(0.01)).min(345. / extent.y.max(0.01));
+            let scale = (440. / extent.x.max(0.01)).min(308. / extent.y.max(0.01));
             let screen = |p: Vec3| {
                 Vec3::new(
                     x + 270. + (p.x - center.x) * scale,
-                    y + 274. - (p.y - center.y) * scale,
+                    y + 277. - (p.y - center.y) * scale,
                     0.,
                 )
             };
@@ -79,19 +111,35 @@ impl Ui {
             }
             self.text(
                 x + 24.,
-                y + 475.,
+                y + 443.,
                 &format!(
-                    "{} articulations · {:.2} s{mesh_label}",
+                    "{} articulations · {:.2}/{:.2} s{mesh_label}",
                     points.len(),
-                    preview.time
+                    preview.time,
+                    preview.duration()
                 ),
                 DIM,
             );
         }
+        let progress = preview.time / preview.duration();
+        for step in 0..=10 {
+            let area = [x + 24. + f32::from(step) * 45., y + 469., 42., 28.];
+            self.rect(
+                area,
+                if progress >= f32::from(step) / 10. {
+                    0x25445d
+                } else {
+                    0x152436
+                },
+            );
+            self.text(area[0] + 8., area[1] + 6., &format!("{}", step * 10), INK);
+            self.hits
+                .push((area, Action::RigPreview(Command::Seek(step * 10))));
+        }
         self.button(
             [x + 24., y + 516., 145., 32.],
             if preview.playing { "Pause" } else { "Lecture" },
-            Action::RigPreviewToggle,
+            Action::RigPreview(Command::Toggle),
             false,
         );
         self.button(

@@ -1095,68 +1095,151 @@ mod starter_roundtrip {
         let entry = Entry::new("Materiau", 0)?;
         entry.create(&root, |dir| create_scene(dir, 0))?;
         let (mut studio, mut world, _) = load(&root, &entry)?;
-        let entity = studio
-            .editor
-            .selection
-            .ok_or("sélection initiale absente")?;
-        let index = studio
-            .scene
-            .roots
-            .iter()
-            .position(|&id| id == entity)
-            .unwrap();
+        let first = studio.scene.roots[0];
+        let second = studio.scene.roots[1];
         let draft = crate::material_editor::Editor::new()?;
         let baseline = lighting::encode(&studio, &world)?;
         let assets = studio.dir.with_file_name("Assets");
         let albedo = assets.join("Albedo.bmp");
         let relief = assets.join("Relief.bmp");
+        std::fs::write(&albedo, b"existing albedo")?;
         std::fs::write(&relief, b"existing texture")?;
-        assert!(
-            studio
-                .apply_material_graph(&mut world, &draft.graph)
-                .is_err()
-        );
-        assert!(!albedo.exists());
-        assert_eq!(std::fs::read(&relief)?, b"existing texture");
-        assert_eq!(lighting::encode(&studio, &world)?, baseline);
-        std::fs::remove_file(&relief)?;
-
+        let expect_first = draft.graph.bake([128; 2])?;
+        let mut another = draft.graph.clone();
+        another.nodes[another.outputs.albedo] = crate::material_lab::Node::Color([0.1, 0.6, 0.8]);
+        let expect_second = another.bake([128; 2])?;
+        studio.editor.selection = Some(first);
         studio.apply_material_graph(&mut world, &draft.graph)?;
-        assert_eq!(lighting::surface(&world, entity).pattern, 5);
-        let expected = draft.graph.bake([128; 2])?;
-        assert_eq!(
-            studio.image.as_ref().unwrap().texture.rgba8(),
-            expected.albedo.as_flattened(),
-        );
-        assert!(studio.image.as_ref().unwrap().detail.is_some());
-        let installed = [std::fs::read(&albedo)?, std::fs::read(&relief)?];
-        assert!(
-            studio
-                .apply_material_graph(&mut world, &draft.graph)
-                .is_err()
-        );
-        assert_eq!(
-            [std::fs::read(&albedo)?, std::fs::read(&relief)?],
-            installed
-        );
-
+        assert_eq!(lighting::surface(&world, first).procedural_slot(), Some(0));
         studio.action(&mut world, Action::Undo)?;
         assert_eq!(lighting::encode(&studio, &world)?, baseline);
         studio.action(&mut world, Action::Redo)?;
+        studio.editor.selection = Some(second);
+        studio.apply_material_graph(&mut world, &another)?;
+        studio.apply_material_graph(&mut world, &another)?;
+        assert_eq!(lighting::surface(&world, second).procedural_slot(), Some(1));
+        assert_eq!(studio.procedural.choices().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(std::fs::read(&albedo)?, b"existing albedo");
+        assert_eq!(std::fs::read(&relief)?, b"existing texture");
+        let maps = studio.procedural.maps();
+        assert_ne!(
+            maps[0].as_ref().unwrap().albedo.rgba8(),
+            maps[1].as_ref().unwrap().albedo.rgba8()
+        );
+        for (index, expected) in [(0, expect_first), (1, expect_second)] {
+            let map = maps[index].as_ref().unwrap();
+            assert_eq!(map.albedo.rgba8(), expected.albedo.as_flattened());
+            let pixel = |i: usize| {
+                [
+                    expected.normal[i][0],
+                    expected.normal[i][1],
+                    expected.roughness[i][0],
+                    expected.metallic[i][0],
+                ]
+            };
+            assert_eq!(&map.detail.rgba8()[..4], &pixel(0));
+        }
+
         let revised = lighting::encode(&studio, &world)?;
+        assert!(revised.starts_with("// Extrem Studio 9\n"));
         assert_ne!(baseline, revised);
         studio.write_version(&world)?;
         let (opened, scene, _) = load(&root, &entry)?;
         assert_eq!(
-            lighting::surface(&scene, opened.scene.roots[index]).pattern,
-            5
+            lighting::surface(&scene, opened.scene.roots[0]).procedural_slot(),
+            Some(0)
+        );
+        assert_eq!(
+            lighting::surface(&scene, opened.scene.roots[1]).procedural_slot(),
+            Some(1)
         );
         assert_eq!(lighting::encode(&opened, &scene)?, revised);
+        let reopened = opened.procedural.maps();
+        for i in 0..2 {
+            assert_eq!(
+                reopened[i].as_ref().unwrap().albedo.rgba8(),
+                maps[i].as_ref().unwrap().albedo.rgba8()
+            );
+        }
+        let (_, runtime) = play::Session::start(&opened, &scene)?;
+        for i in 0..2 {
+            assert!(
+                runtime
+                    .iter::<extrem_gpu::PbrMaterial>()
+                    .any(|(_, mat)| { mat.pattern == extrem_gpu::SurfacePattern::Procedural(i) })
+            );
+        }
+        let graph_file = std::fs::read_dir(assets)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("Graphe-")
+            })
+            .unwrap();
+        std::fs::write(graph_file, b"changed")?;
+        assert!(load(&root, &entry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a native renderer adapter"]
+    fn material_lab_gui_two_graphs_through_real_buttons_and_play() -> Result<()> {
+        use crate::material_editor::{Command as Mat, Field as MatField};
+        use crate::workbench::{Command as Editor, Item, Menu};
+
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let entry = Entry::new("Materiaux", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (studio, world, _) = load(&root, &entry)?;
+        let [first, second] = [studio.scene.roots[0], studio.scene.roots[1]];
+        let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Pavilion)?;
+        app.studio = studio;
+        *app.engine.world_mut() = world;
+        app.advance(WIDTH, HEIGHT, &Input::default(), 0.)?;
+        let click = |app: &mut App, action: Action| -> Result<()> {
+            let (x, y) = app
+                .ui
+                .target(action)
+                .ok_or_else(|| format!("{action:?} absent"))?;
+            assert_eq!(app.ui.hit(Vec3::new(x, y, 0.)), Some(action));
+            let mut input = Input::default();
+            input.mouse.move_to(x, y);
+            input.mouse_buttons.press(MouseButton::Left);
+            app.advance(WIDTH, HEIGHT, &input, 0.)
+        };
+        let open = |app: &mut App| -> Result<()> {
+            click(app, Action::Workbench(Editor::Menu(Menu::File)))?;
+            click(app, Action::Workbench(Editor::Invoke(Item::Materials)))
+        };
+        click(&mut app, Action::Select(first))?;
+        open(&mut app)?;
+        click(&mut app, Action::Material(Mat::Apply))?;
+        click(&mut app, Action::Material(Mat::Close))?;
+        click(&mut app, Action::Select(second))?;
+        open(&mut app)?;
+        click(&mut app, Action::Material(Mat::Adjust(MatField::Seed, 1)))?;
+        click(&mut app, Action::Material(Mat::Apply))?;
+        click(&mut app, Action::Material(Mat::Close))?;
+        for (index, entity) in [first, second].into_iter().enumerate() {
+            assert_eq!(
+                lighting::surface(app.engine.world(), entity).procedural_slot(),
+                Some(index)
+            );
+        }
+        let editor_pixels = app.engine.renderer().gpu().read_rgba()?;
+        assert_eq!(editor_pixels.len(), (WIDTH * HEIGHT * 4) as usize);
+
+        let mut start = Input::default();
+        start.keys.press(KeyCode::F5);
+        app.advance(WIDTH, HEIGHT, &start, 0.)?;
+        assert!(app.session.is_some());
         assert_eq!(
-            opened.image.as_ref().unwrap().texture.rgba8(),
-            expected.albedo.as_flattened()
+            app.engine.renderer().gpu().read_rgba()?.len(),
+            editor_pixels.len()
         );
-        let _ = play::Session::start(&opened, &scene)?;
         Ok(())
     }
 

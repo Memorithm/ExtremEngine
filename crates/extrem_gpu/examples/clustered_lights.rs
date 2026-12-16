@@ -358,6 +358,103 @@ fn write_ppm(path: &std::path::Path, width: u32, height: u32, rgba: &[u8]) -> Re
     std::fs::write(path, bytes).map_err(err)
 }
 
+/// A sideways light leaves a visible shadow beside the blocker in camera view.
+fn spot_shadow(renderer: &mut MeshRenderer) -> Result<(), String> {
+    let grey = [ALBEDO; 3];
+    let receiver = quad(
+        [
+            [-1., -1., 0.5],
+            [1., -1., 0.5],
+            [1., 1., 0.5],
+            [-1., 1., 0.5],
+        ],
+        [0., 0., -1.],
+        grey,
+    );
+    let occluder = quad(
+        [
+            [-0.09, -0.13, 0.05],
+            [0.09, -0.13, 0.05],
+            [0.09, 0.13, 0.05],
+            [-0.09, 0.13, 0.05],
+        ],
+        [0., 0., -1.],
+        grey,
+    );
+    let draws = [draw(receiver, IDENTITY), draw(occluder, IDENTITY)];
+    let material = PbrMaterial {
+        roughness: 1.,
+        metallic: 0.,
+        repeat: 1.,
+        pattern: SurfacePattern::Plain,
+    };
+    renderer.set_material_maps(None, None, false).map_err(err)?;
+    let mut lamp = LocalLight::point([-0.50, 0., -0.5], 5.0, 3.);
+    lamp.kind = LocalLightKind::Spot {
+        axis: [1., 0., 1.],
+        inner: 0.65,
+        outer: 0.92,
+    };
+    let frame = |renderer: &mut MeshRenderer, lamp| -> Result<Vec<u8>, String> {
+        renderer
+            .set_local_lights(Some(LocalLights {
+                lights: vec![lamp],
+                ev100: 0.,
+                ..Default::default()
+            }))
+            .map_err(err)?;
+        renderer
+            .render_materials(
+                Some(IDENTITY),
+                [0., 0., -10.],
+                dark(),
+                &draws,
+                &[Some(material); 2],
+            )
+            .map_err(err)?;
+        renderer.read_rgba().map_err(err)
+    };
+    let before = frame(renderer, lamp)?;
+    lamp.shadow = Some(0);
+    let shadowed = frame(renderer, lamp)?;
+    let plan = renderer.last_frame_passes();
+    if !plan.contains(&extrem_gpu::FramePass::SpotShadow)
+        || plan.contains(&extrem_gpu::FramePass::SunShadow)
+    {
+        return Err(format!("invalid spot-shadow plan: {plan:?}"));
+    }
+    let pixel = |x: usize, y: usize| (SIZE as usize * y + x) * 4;
+    let footprint = pixel(66, 47);
+    let control = pixel(66, 19);
+    if before[footprint] < 30
+        || shadowed[footprint] + 25 >= before[footprint]
+        || shadowed[control..control + 4] != before[control..control + 4]
+    {
+        return Err(format!(
+            "spot shadow: footprint {} -> {}, control {} -> {}",
+            before[footprint], shadowed[footprint], before[control], shadowed[control]
+        ));
+    }
+    renderer
+        .set_shadow_cascades(Some(extrem_gpu::ShadowCascades {
+            count: 2,
+            resolution: 1024,
+            contact: None,
+            ..Default::default()
+        }))
+        .map_err(err)?;
+    if frame(renderer, lamp)? != shadowed {
+        return Err("reserving cascade layers changed the spot-only image".into());
+    }
+    renderer.set_shadow_cascades(None).map_err(err)?;
+    lamp.shadow = None;
+    if frame(renderer, lamp)? != before {
+        return Err("disabling a spot shadow did not restore the reference image".into());
+    }
+    println!("PASS native spotlight shadow (sun disabled), exact restoration and control pixel");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let out = std::env::args().nth(1).map(std::path::PathBuf::from);
     if let Some(dir) = &out {
@@ -366,6 +463,7 @@ fn run() -> Result<(), String> {
     let mut renderer = MeshRenderer::headless_developed(SIZE, SIZE, fixed()).map_err(err)?;
     println!("adapter: {}", renderer.adapter_description());
     photometry(&mut renderer)?;
+    spot_shadow(&mut renderer)?;
 
     let (w, h) = (480, 270);
     let mut renderer = MeshRenderer::headless_developed(w, h, fixed()).map_err(err)?;

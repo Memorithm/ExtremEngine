@@ -373,6 +373,17 @@ impl Ui {
                     C::Invoke(Item::ImportHeightmap),
                     true,
                 ),
+                (
+                    "Voxel : créer un bloc 3 × 3 × 3",
+                    C::Invoke(Item::SeedVoxel),
+                    true,
+                ),
+                (
+                    "Voxel : ajouter à une face",
+                    C::Invoke(Item::AddVoxel),
+                    true,
+                ),
+                ("Voxel : creuser un cube", C::Invoke(Item::CarveVoxel), true),
             ],
             Menu::Characters => &[
                 (
@@ -394,6 +405,16 @@ impl Ui {
                     "Définir le retour de patrouille",
                     C::Invoke(Item::CharacterPatrol),
                     studio.editor.selection.is_some(),
+                ),
+                (
+                    "Lier le dernier export au PNJ sélectionné",
+                    C::Invoke(Item::CharacterLink),
+                    studio.editor.selection.is_some() && studio.project.is_some(),
+                ),
+                (
+                    "Délier le personnage sélectionné",
+                    C::Invoke(Item::CharacterUnlink),
+                    studio.editor.selection.is_some() && studio.project.is_some(),
                 ),
                 (
                     "Prévisualiser le dernier squelette",
@@ -508,6 +529,139 @@ mod tests {
                 .action,
             Some(Action::Inspector(true))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn voxel_menu_creates_and_carves_through_xyz_with_persistent_collisions() -> Result<()> {
+        struct Scratch(PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Scratch(std::env::temp_dir().join(format!(
+            "extrem-voxel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos(),
+        )));
+        std::fs::create_dir(&dir.0)?;
+        let mut world = World::new();
+        let mut studio = Studio::install(&mut world, Scene::new("Studio 1"), dir.0.clone())?;
+        let size = Vec3::new(1180., 730., 50.);
+        let arm = |studio: &mut Studio, w: &mut World, row, expected| -> Result<()> {
+            let mut ui = Ui::new();
+            let mut router = crate::workbench::Workbench::default();
+            ui.workbench(studio, size, Panel::Closed);
+            let tab = ui.hit(Vec3::new(566., 10., 0.));
+            router.route(tab, false, studio.view_preferences());
+            assert_eq!(router.panel, Panel::Menu(Menu::World));
+            ui.workbench(studio, size, router.panel);
+            let menu = ui.hit(Vec3::new(570., 42. + row as f32 * 33., 0.));
+            let action = router.route(menu, false, studio.view_preferences()).action;
+            assert_eq!(action, Some(Action::VoxelBrush(expected)));
+            studio.action(w, action.ok_or("menu voxel absent")?)
+        };
+        let click_world = |studio: &mut Studio, world: &mut World, point| -> Result<()> {
+            let p = studio.orbit.project(point, size).ok_or("projection")?;
+            let mut input = Input::default();
+            input.mouse_buttons.press(MouseButton::Left);
+            studio.input(world, &input, p, size, None)
+        };
+        use crate::voxel_volume::Brush;
+        arm(&mut studio, &mut world, 12, Brush::Seed)?;
+        click_world(&mut studio, &mut world, Vec3::new(0.5, 0., 0.5))?;
+        assert_eq!(studio.scene.roots.len(), 27);
+        let seed_ids = studio.scene.roots.clone();
+        let seed_scene = lighting::encode(&studio, &world)?;
+        assert_eq!(studio.editor.undo_len(), 1);
+        studio.action(&mut world, Action::Undo)?;
+        assert!(studio.scene.roots.is_empty());
+        assert!(
+            seed_ids
+                .iter()
+                .all(|&id| world.contains(id) && !visible(&world, id))
+        );
+        studio.action(&mut world, Action::Redo)?;
+        assert_eq!(studio.scene.roots, seed_ids);
+        assert_eq!(lighting::encode(&studio, &world)?, seed_scene);
+        let mesh = |world: &World, name: &str| {
+            world
+                .iter::<Name>()
+                .find_map(|(id, n)| (n.0 == name && visible(world, id)).then_some(id))
+        };
+        let supported_height = mesh(&world, "Terre Vx 0,2,0").ok_or("voxel supérieur")?;
+        assert!(world.get::<MeshInstance>(supported_height).is_some());
+        studio.orbit.yaw = 0.;
+        studio.orbit.pitch = 0.;
+        arm(&mut studio, &mut world, 14, Brush::Carve)?;
+        for z in [1, 0, -1] {
+            click_world(&mut studio, &mut world, Vec3::new(0.5, 1.5, 0.5))?;
+            assert!(mesh(&world, &format!("Terre Vx 0,1,{z}")).is_none());
+        }
+        assert!(world.contains(supported_height));
+        assert_eq!(studio.scene.roots.len(), 24);
+        let tunnel = lighting::encode(&studio, &world)?;
+        let tunnel_roots = studio.scene.roots.clone();
+        studio.action(&mut world, Action::Undo)?;
+        assert_eq!(studio.scene.roots.len(), 25);
+        assert!(
+            studio.scene.roots.contains(
+                &seed_ids
+                    .iter()
+                    .copied()
+                    .find(|&id| world
+                        .get::<Name>(id)
+                        .is_some_and(|n| n.0 == "Terre Vx 0,1,-1"))
+                    .ok_or("identité préservée")?
+            )
+        );
+        let histories = (studio.editor.undo_len(), studio.editor.redo_len());
+        let undone = lighting::encode(&studio, &world)?;
+        arm(&mut studio, &mut world, 13, Brush::Add)?;
+        assert!(click_world(&mut studio, &mut world, Vec3::new(25., 14., 0.)).is_err());
+        assert_eq!(
+            (studio.editor.undo_len(), studio.editor.redo_len()),
+            histories
+        );
+        assert_eq!(lighting::encode(&studio, &world)?, undone);
+        studio.action(&mut world, Action::Redo)?;
+        assert_eq!(studio.scene.roots, tunnel_roots);
+        assert_eq!(lighting::encode(&studio, &world)?, tunnel);
+        arm(&mut studio, &mut world, 13, Brush::Add)?;
+        click_world(&mut studio, &mut world, Vec3::new(0.5, 2.5, 2.))?;
+        assert!(mesh(&world, "Terre Vx 0,2,2").is_some());
+        assert_eq!(studio.scene.roots.len(), 25);
+        let before = lighting::encode(&studio, &world)?;
+        let extension = studio.editor.selection.ok_or("extension sélectionnée")?;
+        studio.action(&mut world, Action::Undo)?;
+        assert!(!studio.scene.roots.contains(&extension) && world.contains(extension));
+        studio.action(&mut world, Action::Redo)?;
+        assert!(studio.scene.roots.contains(&extension));
+        assert_eq!(lighting::encode(&studio, &world)?, before);
+        studio.action(&mut world, Action::Save)?;
+        studio.action(&mut world, Action::Load)?;
+        studio.action(&mut world, Action::Load)?;
+        assert_eq!(lighting::encode(&studio, &world)?, before);
+        studio.sync_lighting(&mut world)?;
+        let (_, runtime) = play::Session::start(&studio, &world)?;
+        let solid = |point| {
+            runtime
+                .iter::<extrem_engine::BoxCollider>()
+                .any(|(id, collider)| {
+                    collider.half_extents == Vec3::ONE * 0.5
+                        && runtime
+                            .get::<Transform>(id)
+                            .is_some_and(|t| t.translation == point)
+                })
+        };
+        assert!(solid(Vec3::new(0.5, 2.5, 2.5)));
+        for z in [-0.5, 0.5, 1.5] {
+            assert!(solid(Vec3::new(0.5, 2.5, z)));
+            assert!(!solid(Vec3::new(0.5, 1.5, z)));
+        }
         Ok(())
     }
 

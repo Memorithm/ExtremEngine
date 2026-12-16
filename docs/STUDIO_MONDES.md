@@ -185,3 +185,23 @@ colonnes suivent X croissant et les rangées Z croissant. Le noir indique
 −0,75 m et le blanc +15 m ; les gris sont arrondis au quart de mètre le
 plus proche. Le relief exporté se réimporte à l'identique sur cette
 grille. Ce format n'importe ni voxels, ni texture, ni maillage lissé.
+
+### Sculpter un petit volume voxel
+
+Dans **Monde**, choisissez **Voxel : créer un bloc 3 × 3 × 3** puis
+cliquez sur un sol. Le bloc contient 27 cubes de 1 m alignés sur la
+grille mondiale. **Voxel : ajouter à une face** remplit la cellule
+voisine dans la direction de la face cliquée (dessus, dessous ou côté).
+**Voxel : creuser un cube** retire la cellule cliquée sans toucher aux
+autres. Tournez autour du volume pour accéder aux côtés, et creusez
+une rangée pour former un passage sous les cellules du dessus.
+Échap termine l'outil. Ctrl+S enregistre les cellules avec la scène,
+et F5 utilise les collisions propres à chaque cellule restante.
+
+**Édition → Annuler / Rétablir** restaure le dernier geste voxel.
+La création des 27 cellules s’annule en une seule fois. L’historique
+est celui de la session ; les versions sauvegardées restent accessibles. Les autres
+terrains ne se convertissent pas automatiquement. Studio accepte
+jusqu'à 96 cellules par scène, dans la limite totale de ses objets.
+L'outil crée du terrain cubique, pas un maillage lissé ou un terrain
+chargé par morceaux.

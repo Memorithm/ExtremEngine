@@ -10,6 +10,7 @@ pub(super) enum Mode {
     Move,
     Paint(Finish),
     Terrain(terrain::Brush),
+    Voxel(voxel_volume::Brush),
 }
 
 pub(super) fn plane_at(orbit: &Orbit, p: Vec3, size: Vec3, height: f32) -> Option<Vec3> {
@@ -129,12 +130,13 @@ impl Studio {
                 let id = self.scene.spawn_entity(w, name, t)?;
                 model::mesh(w, id, &self.cube, 0xd98036)?;
                 w.insert(id, role)?;
-                self.editor.clear_history();
+                self.clear_history(w);
                 self.editor.selection = Some(id);
                 self.scroll = self.scene.roots.len() - 1;
                 self.pending = None;
                 self.status = "Objet placé / F5 pour le tester".into();
             }
+            Mode::Voxel(brush) => voxel_volume::click(self, w, brush, p, size)?,
             Mode::Terrain(brush) => {
                 let Some((id, _)) = self.pointer_pick(w, p, size) else {
                     return Ok(());
@@ -158,6 +160,9 @@ impl Studio {
                 self.editor.selection = Some(id);
                 match mode {
                     Mode::Move if left_held => {
+                        if voxel_volume::marked(w, id) {
+                            return Err("Éditez ce cube via les outils voxel".into());
+                        }
                         let start = *w.get::<Transform>(id).ok_or("Objet absent")?;
                         let (origin, ray) = self.orbit.ray(p, size);
                         self.drag = Some(Drag {
@@ -173,8 +178,7 @@ impl Studio {
                     Mode::Paint(finish) => {
                         let value = Appearance::Surface(finish);
                         if w.get::<Appearance>(id) != Some(&value) {
-                            self.editor
-                                .apply(w, EditorCommand::SetAppearance { entity: id, value })?;
+                            self.apply_edit(w, EditorCommand::SetAppearance { entity: id, value })?;
                             self.status =
                                 "Aspect appliqué   /   Annuler restaure le précédent".into();
                         }

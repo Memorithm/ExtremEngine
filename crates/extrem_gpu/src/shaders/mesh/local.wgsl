@@ -19,6 +19,21 @@ struct LocalLight {
 @group(0) @binding(4) var<storage,read> cluster_counts:array<u32>;
 @group(0) @binding(5) var<storage,read> cluster_lights:array<u32>;
 
+struct SpotProjection {
+    matrix:mat4x4f,
+    layer:vec4u,
+}
+@group(1) @binding(16) var<uniform> spot_projection:SpotProjection;
+fn spot_visibility(p:vec3f,n:vec3f,l:vec3f)->f32{
+    let clip=spot_projection.matrix*vec4f(p,1);
+    if clip.w<=0.0 {return 1.0;}
+    let ndc=clip.xyz/clip.w;
+    let uv=ndc.xy*vec2f(0.5,-0.5)+0.5;
+    if ndc.z<0.0 || ndc.z>=1.0 || any(abs(ndc.xy)>=vec2f(1)) {return 1.0;}
+    let bias=0.00015+0.00035*(1.0-max(dot(n,l),0.0));
+    return textureSampleCompareLevel(cascade_map,cascade_compare,uv,i32(spot_projection.layer.x),ndc.z-bias);
+}
+
 const NO_CLUSTER=0xffffffffu;
 
 fn local_cluster(p:vec3f)->u32{
@@ -104,6 +119,9 @@ fn local_one(light:LocalLight,p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal
         if kind==1.0 {
             let t=clamp((dot(-l,light.axis.xyz)-light.axis.w)/(light.right.w-light.axis.w),0.0,1.0);
             angular=t*t;
+            if angular>0.0 && light.up.w==0.0 {
+                angular*=spot_visibility(p,n,l);
+            }
         }
         e=max(dot(n,l),0.0)*angular*w/(dist*dist);
         spec_e=e;

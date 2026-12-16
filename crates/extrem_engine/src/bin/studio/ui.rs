@@ -366,6 +366,17 @@ impl Ui {
                 } else if lamp.spot {
                     self.setting(x, 226., 14, "Cône (°)", &lamp.cone.to_string());
                     self.text(x, 266., "Objet : rotation du spot", DIM);
+                    self.button(
+                        [x, 293., 204., 30.],
+                        if lamp.shadow {
+                            "Ombre du spot : oui"
+                        } else {
+                            "Ombre du spot : non"
+                        },
+                        Action::Tune(17, 1),
+                        lamp.shadow,
+                    );
+                    self.text(x, 331., "Un seul spot avec ombres", DIM);
                 }
                 return;
             }
@@ -403,7 +414,7 @@ impl Ui {
                     },
                 );
             }
-            self.setting(x, 337.0, 5, "Motif", lighting::NAMES[f.pattern as usize]);
+            self.setting(x, 337.0, 5, "Motif", lighting::label(f));
             self.setting(
                 x,
                 372.0,

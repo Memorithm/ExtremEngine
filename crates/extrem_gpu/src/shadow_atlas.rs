@@ -10,8 +10,9 @@
 //! face. Matrices map world positions to tile clip space with depth in
 //! `[0, 1]`.
 //!
-//! This module plans the atlas; rendering casters into it and sampling it
-//! belong to the local light shading.
+//! This module plans atlas layouts and projection matrices. The renderer uses
+//! the same projection for its dedicated single-spot depth layer; the general
+//! multi-light atlas is not yet attached to the shaded frame.
 use crate::mesh_data::MeshError;
 use std::collections::HashMap;
 
@@ -325,7 +326,7 @@ fn look(
     m
 }
 
-fn matrices(r: &LocalShadowRequest) -> Result<Vec<[f32; 16]>, MeshError> {
+pub(crate) fn matrices(r: &LocalShadowRequest) -> Result<Vec<[f32; 16]>, MeshError> {
     let near = (r.range * 0.005).max(0.01).min(r.range * 0.5);
     let list = match r.kind {
         LocalShadowKind::Spot { direction, outer } => {

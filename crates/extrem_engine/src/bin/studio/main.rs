@@ -15,9 +15,10 @@ mod material_lab;
 mod negative;
 mod play;
 mod pointer;
+mod procedural_slots;
 mod projects;
 mod rig_preview;
-use extrem_scene::{Appearance, BodyRole, Finish, Sun};
+use extrem_scene::{Appearance, BodyRole, CharacterLink, Finish, Sun};
 mod model;
 mod olive;
 mod scene_edit_plan;
@@ -28,6 +29,7 @@ mod underground;
 mod vegetation;
 mod viewport_capture;
 mod viewport_clip;
+mod voxel_volume;
 mod workbench;
 mod world_mcp;
 use camera::Orbit;
@@ -57,10 +59,11 @@ enum Action {
     CycleRole,
     MarkNpc(bool),
     MarkNpcPatrol,
+    LinkNpcCharacter(bool),
     CharacterExport,
     RigPreviewOpen,
     RigPreviewClose,
-    RigPreviewToggle,
+    RigPreview(rig_preview::Command),
     CaptureViewport,
     AiPreview,
     LocalModelPreview,
@@ -95,6 +98,7 @@ enum Action {
     MovePointer,
     PaintPointer,
     TerrainBrush(terrain::Brush),
+    VoxelBrush(voxel_volume::Brush),
     ExportHeightmap,
     ImportHeightmap,
     Drag(usize),
@@ -138,6 +142,7 @@ struct Studio {
     scene: Scene,
     sun: Entity,
     image: Option<lighting::Image>,
+    procedural: procedural_slots::Slots,
     shading: bool,
     shadow_quality: lighting::ShadowQuality,
     catalog: assets::Catalog,
@@ -160,6 +165,7 @@ struct Studio {
     dir: PathBuf,
     project: Option<projects::Entry>,
     drag: Option<Drag>,
+    voxel_history: voxel_volume::History,
 }
 impl Studio {
     fn view_preferences(&self) -> workbench::Preferences {
@@ -252,6 +258,9 @@ impl Studio {
         let settings = w.remove_resource::<Sun>().unwrap_or_default();
         w.insert(sun, Appearance::Light(settings))?;
         let image = w.remove_resource::<lighting::Image>();
+        let procedural = w
+            .remove_resource::<procedural_slots::Slots>()
+            .unwrap_or_default();
         let mut lines = Vec::new();
         for i in -20..=20 {
             for (a, b) in [(Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X)] {
@@ -268,6 +277,7 @@ impl Studio {
             scene,
             sun,
             image,
+            procedural,
             shading: false,
             shadow_quality: lighting::ShadowQuality::default(),
             catalog,
@@ -290,6 +300,7 @@ impl Studio {
             confirm: None,
             status: status.into(),
             drag: None,
+            voxel_history: Default::default(),
         })
     }
     fn add(&mut self, w: &mut World, m: usize, t: Transform) -> Result<()> {
@@ -313,7 +324,7 @@ impl Studio {
             &self.cube
         };
         model::mesh(w, id, shape, MATERIALS[m].1)?;
-        self.editor.clear_history();
+        self.clear_history(w);
         self.editor.selection = Some(id);
         self.scroll = self.scene.roots.len() - 1;
         self.status = "Volume créé   /   Historique réinitialisé".into();
@@ -328,20 +339,27 @@ impl Studio {
         let id = self.scene.spawn_entity(w, asset.key.clone(), t)?;
         model::mesh(w, id, &asset.geometry, 0xffffff)?;
         asset.bind_materials(w, id)?;
+        let status = format!("{}   /   Modèle placé", assets::label(&asset.key));
         self.scene.name = "Studio 3".into();
-        self.editor.clear_history();
+        self.clear_history(w);
         self.editor.selection = Some(id);
         self.scroll = self.scene.roots.len() - 1;
-        self.status = format!("{}   /   Modèle placé", assets::label(&asset.key));
+        self.status = status;
+        Ok(())
+    }
+    fn apply_edit(&mut self, w: &mut World, command: EditorCommand) -> Result<()> {
+        self.editor.apply(w, command)?;
+        self.reconcile_voxels(w);
         Ok(())
     }
     fn set(&mut self, w: &mut World, entity: Entity, transform: Transform) -> Result<()> {
+        if voxel_volume::marked(w, entity) {
+            return Err("Éditez ce cube via les outils voxel".into());
+        }
         if !model::valid(transform) {
             return Err("dimensions".into());
         }
-        self.editor
-            .apply(w, EditorCommand::SetTransform { entity, transform })?;
-        Ok(())
+        self.apply_edit(w, EditorCommand::SetTransform { entity, transform })
     }
     fn action(&mut self, w: &mut World, a: Action) -> Result<()> {
         use Action::*;
@@ -367,12 +385,16 @@ impl Studio {
         match a {
             Undo => {
                 if !self.editor.undo(w)? {
-                    self.status = "Rien à annuler".into()
+                    self.status = "Rien à annuler".into();
+                } else {
+                    self.reconcile_voxels(w);
                 }
             }
             Redo => {
                 if !self.editor.redo(w)? {
-                    self.status = "Rien à rétablir".into()
+                    self.status = "Rien à rétablir".into();
+                } else {
+                    self.reconcile_voxels(w);
                 }
             }
             PlaceLight(spot) => {
@@ -387,6 +409,9 @@ impl Studio {
                 let entity = self.editor.selection.ok_or("sélectionnez un objet")?;
                 if w.get::<lighting::Lamp>(entity).is_some() {
                     return Err("Une lumière n’a pas de rôle physique".into());
+                }
+                if voxel_volume::marked(w, entity) {
+                    return Err("Une cellule voxel doit rester fixe".into());
                 }
                 let current = w
                     .get::<BodyRole>(entity)
@@ -408,9 +433,31 @@ impl Studio {
                         BodyRole::Fixed
                     }
                 };
-                self.editor
-                    .apply(w, EditorCommand::SetBodyRole { entity, value })?;
+                self.apply_edit(w, EditorCommand::SetBodyRole { entity, value })?;
                 self.status = "Physique   /   Cliquez sur Jouer pour tester".into();
+            }
+            LinkNpcCharacter(link) => {
+                self.check_access(Action::Load)?;
+                if self.project.is_none() {
+                    return Err("Ouvrez d’abord un projet nommé".into());
+                }
+                let entity = self.editor.selection.ok_or("Sélectionnez un PNJ")?;
+                let value = if link {
+                    if w.get::<BodyRole>(entity) != Some(&BodyRole::Npc) {
+                        return Err("Transformez d’abord la sélection en PNJ".into());
+                    }
+                    let value = rig_preview::latest_link(&self.dir)?;
+                    rig_preview::validate_play_skin(&self.dir, value)?;
+                    Some(value)
+                } else {
+                    None
+                };
+                self.editor
+                    .apply(w, EditorCommand::SetCharacterLink { entity, value })?;
+                self.status = value.map_or_else(
+                    || "Personnage délié".into(),
+                    |value| format!("Export-{:03} lié au PNJ / F5 pour jouer", value.slot()),
+                );
             }
             Inspector(shading) => {
                 self.shading = shading;
@@ -487,7 +534,10 @@ impl Studio {
             Select(id) => self.editor.selection = Some(id),
             Show(entity) => {
                 let show = !visible(w, entity);
-                self.editor.apply(
+                if voxel_volume::marked(w, entity) {
+                    return Err("Utilisez l’outil voxel pour retirer une cellule".into());
+                }
+                self.apply_edit(
                     w,
                     EditorCommand::SetVisible {
                         entity,
@@ -515,6 +565,10 @@ impl Studio {
                 } else {
                     "Relief identique / Aucun changement".into()
                 };
+            }
+            VoxelBrush(brush) => {
+                self.pending = Some(pointer::Mode::Voxel(brush));
+                self.status = brush.status().into();
             }
             TerrainBrush(brush) => {
                 self.pending = Some(pointer::Mode::Terrain(brush));
@@ -548,12 +602,14 @@ impl Studio {
                     Delete => {
                         self.editor.apply(w, EditorCommand::Delete(id))?;
                         self.scene.prune_roots(w);
+                        self.clear_history(w);
                         self.status = "Volume supprimé   /   Historique réinitialisé".into()
                     }
                     Copy => {
                         let key = &w.get::<Name>(id).unwrap().0;
                         t.translation += Vec3::X * 0.5;
-                        if let Some(lamp) = w.get::<lighting::Lamp>(id).copied() {
+                        if let Some(mut lamp) = w.get::<lighting::Lamp>(id).copied() {
+                            lamp.shadow = false;
                             self.insert_lamp(w, lamp, t)?;
                             return Ok(());
                         }
@@ -655,6 +711,9 @@ impl Studio {
                 Some(Action::Drag(i)) => {
                     self.confirm = None;
                     let id = self.editor.selection.unwrap();
+                    if voxel_volume::marked(w, id) {
+                        return Err("Éditez ce cube via les outils voxel".into());
+                    }
                     let start = *w.get::<Transform>(id).unwrap();
                     let axis = AXIS[i];
                     let Some((dir, k)) = self.orbit.axis(start.translation, axis, size) else {
@@ -1008,10 +1067,9 @@ impl App {
             overlay_input = true;
             if input.keys.just_pressed(KeyCode::Escape) || click == Some(Action::RigPreviewClose) {
                 self.rig_preview = None;
+            } else if let Some(Action::RigPreview(command)) = click {
+                preview.command(command);
             } else {
-                if click == Some(Action::RigPreviewToggle) {
-                    preview.playing = !preview.playing;
-                }
                 preview.advance(dt);
             }
             click = None;
@@ -1146,7 +1204,7 @@ impl App {
             }) {
                 Ok(preview) => {
                     self.rig_preview = Some(preview);
-                    "Aperçu du squelette / Échap pour fermer".into()
+                    "Aperçu du personnage / Échap pour fermer".into()
                 }
                 Err(error) => format!("Aperçu indisponible : {error}"),
             };
@@ -1245,6 +1303,7 @@ impl App {
             let imported = assets::draws(world)?;
             let gpu = self.engine.renderer_mut().gpu_mut();
             gpu.set_imported_draws(&imported)?;
+            self.studio.procedural.upload(gpu)?;
             gpu.resize(width, height)?;
             gpu.set_landscape(run.bounce, run.sway);
             gpu.set_local_lights(lighting::local_lights(&self.edit, &self.studio.scene))?;
@@ -1389,6 +1448,7 @@ impl App {
         }
         let gpu = self.engine.renderer_mut().gpu_mut();
         gpu.set_imported_draws(&imported)?;
+        self.studio.procedural.upload(gpu)?;
         gpu.set_landscape(true, false);
         gpu.set_local_lights(local)?;
         self.studio.shadow_quality.upload(gpu, shadows)?;
