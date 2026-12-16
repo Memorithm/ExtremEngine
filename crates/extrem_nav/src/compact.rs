@@ -29,6 +29,9 @@ pub(crate) struct CompactHeightfield {
     pub cell_height: f32,
 }
 
+/// First of the four regions given to the cells around a tile, one per side.
+pub(crate) const FIRST_BORDER_REGION: u16 = u16::MAX - 3;
+
 impl CompactHeightfield {
     pub fn build(
         hf: &Heightfield,
@@ -245,6 +248,65 @@ impl CompactHeightfield {
     }
 
     /// Gives `area` to walkable spans whose floor lies inside `volume`.
+    /// Walkable spans outside the square `lo..hi` (in cells, on both axes).
+    pub fn outside(&self, lo: usize, hi: usize) -> Vec<bool> {
+        let mut outside = vec![false; self.spans.len()];
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                if (lo..hi).contains(&x) && (lo..hi).contains(&z) {
+                    continue;
+                }
+                for i in self.column(x, z) {
+                    outside[i] = self.areas[i] != NULL_AREA;
+                }
+            }
+        }
+        outside
+    }
+
+    /// Walkable spans not in `set` with a neighbour in `set`.
+    pub fn touching(&self, set: &[bool]) -> Vec<bool> {
+        let mut touching = vec![false; self.spans.len()];
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                for i in self.column(x, z) {
+                    if set[i] || self.areas[i] == NULL_AREA {
+                        continue;
+                    }
+                    touching[i] = (0..4).any(|dir| {
+                        self.neighbor(x, z, i, dir)
+                            .is_some_and(|(_, _, ai)| set[ai])
+                    });
+                }
+            }
+        }
+        touching
+    }
+
+    /// Gives the spans in `set` a border region, one per side of the square
+    /// `lo..hi`, so that outlines stop where they begin and keep a vertex at
+    /// each corner.
+    pub fn mark_border(&mut self, set: &[bool], lo: usize, hi: usize) {
+        for z in 0..self.depth {
+            for x in 0..self.width {
+                let side = if x < lo {
+                    0
+                } else if x >= hi {
+                    1
+                } else if z < lo {
+                    2
+                } else {
+                    3
+                };
+                for i in self.column(x, z) {
+                    if set[i] {
+                        self.spans[i].reg = FIRST_BORDER_REGION + side;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn mark_volume(&mut self, volume: &AreaVolume) {
         let (vmin, vmax) = volume.bounds();
         let ics = 1.0 / self.cell_size;
