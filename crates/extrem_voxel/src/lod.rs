@@ -22,6 +22,7 @@ use crate::edit::{EditMode, EditReport, VoxelTool};
 use crate::generator::VoxelGenerator;
 use crate::map::VoxelMap;
 use crate::mesh::{TriangleSoup, VoxelMesh};
+use crate::parallel::parallel_map;
 use crate::raycast::{RayHit, raycast_blocky, raycast_sdf, sample_sdf};
 use crate::smooth::mesh_smooth_with_overlap;
 use crate::stream::VoxelStream;
@@ -53,6 +54,9 @@ pub struct LodSettings {
     pub max_loads_per_update: usize,
     pub max_meshes_per_update: usize,
     pub mesher: MesherKind,
+    /// Threads used for generation and meshing: `0` uses every core, `1` stays on
+    /// the calling thread. Results do not depend on this value.
+    pub worker_threads: usize,
 }
 
 impl Default for LodSettings {
@@ -67,6 +71,7 @@ impl Default for LodSettings {
             max_loads_per_update: 64,
             max_meshes_per_update: 32,
             mesher: MesherKind::Smooth,
+            worker_threads: 0,
         }
     }
 }
@@ -294,12 +299,12 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
         report.pending += missing
             .len()
             .saturating_sub(self.settings.max_loads_per_update);
-        for (_, key) in missing.into_iter().take(self.settings.max_loads_per_update) {
-            match self.load_block(key) {
-                Ok(()) => report.loaded.push(key),
-                Err(error) => report.errors.push((key, error)),
-            }
-        }
+        let batch: Vec<LodKey> = missing
+            .into_iter()
+            .take(self.settings.max_loads_per_update)
+            .map(|(_, key)| key)
+            .collect();
+        self.load_blocks(&batch, &mut report);
 
         // Mesh leaves that are new, dirty or whose neighbour levels changed.
         let dirty: HashSet<LodKey> = self
@@ -320,12 +325,18 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
         report.pending += candidates
             .len()
             .saturating_sub(self.settings.max_meshes_per_update);
-        for (_, key, overlap) in candidates
+        let batch: Vec<(LodKey, [bool; 6])> = candidates
             .into_iter()
             .take(self.settings.max_meshes_per_update)
-        {
+            .map(|(_, key, overlap)| (key, overlap))
+            .collect();
+        let (maps, library, settings) = (&self.maps, &self.library, &self.settings);
+        let built = parallel_map(&batch, settings.worker_threads, |&(key, overlap)| {
+            build_mesh(maps, library, settings, key, overlap)
+        });
+        for ((key, overlap), mesh) in batch.into_iter().zip(built) {
             self.maps[usize::from(key.0)].clear_dirty(key.1);
-            match self.build_mesh(key, overlap) {
+            match mesh {
                 Ok(mesh) => {
                     report.meshed.push(key);
                     self.ready.insert(key, overlap);
@@ -417,42 +428,60 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
         })
     }
 
-    fn load_block(&mut self, (lod, block): LodKey) -> Result<(), VoxelError> {
-        let map = &self.maps[usize::from(lod)];
-        let side = map.block_size() as u32;
-        let saved = match self.stream.as_mut() {
-            Some(stream) => stream.load_block(lod, block)?,
-            None => None,
-        };
-        let voxels = match saved {
-            Some(voxels) if voxels.size() == [side; 3] => voxels,
-            Some(_) => return Err(VoxelError::SizeMismatch),
-            None => {
+    /// Reads saved blocks first, then generates the rest in parallel.
+    fn load_blocks(&mut self, batch: &[LodKey], report: &mut LodUpdate) {
+        let side = 1u32 << self.settings.block_size_po2;
+        let mut to_generate = Vec::new();
+        for &(lod, block) in batch {
+            let saved = match self.stream.as_mut() {
+                Some(stream) => stream.load_block(lod, block),
+                None => Ok(None),
+            };
+            match saved {
+                Ok(Some(voxels)) if voxels.size() == [side; 3] => {
+                    match self.maps[usize::from(lod)].insert_block(block, voxels) {
+                        Ok(()) => report.loaded.push((lod, block)),
+                        Err(error) => report.errors.push(((lod, block), error)),
+                    }
+                }
+                Ok(Some(_)) => report.errors.push(((lod, block), VoxelError::SizeMismatch)),
+                Ok(None) => to_generate.push((lod, block)),
+                Err(error) => report.errors.push(((lod, block), error)),
+            }
+        }
+        let origins: Vec<(LodKey, Option<VoxelPos>)> = to_generate
+            .iter()
+            .map(|&key| {
+                let origin = self.block_bounds(key).0;
+                let origin = [0, 1, 2].map(|axis| i32::try_from(origin[axis]).ok());
+                (
+                    key,
+                    origin
+                        .iter()
+                        .all(Option::is_some)
+                        .then(|| origin.map(|v| v.unwrap_or(0))),
+                )
+            })
+            .collect();
+        let generator = &self.generator;
+        let generated = parallel_map(
+            &origins,
+            self.settings.worker_threads,
+            |&((lod, _), origin)| {
+                let origin = origin.ok_or(VoxelError::OutOfBounds)?;
                 let mut voxels = VoxelBuffer::new([side; 3])?;
-                let origin = self.block_bounds((lod, block)).0;
-                let origin = origin
-                    .map(|v| i32::try_from(v).unwrap_or(if v < 0 { i32::MIN } else { i32::MAX }));
-                self.generator.generate(origin, lod, &mut voxels);
-                voxels
+                generator.generate(origin, lod, &mut voxels);
+                Ok::<_, VoxelError>(voxels)
+            },
+        );
+        for ((key, _), voxels) in origins.into_iter().zip(generated) {
+            match voxels
+                .and_then(|voxels| self.maps[usize::from(key.0)].insert_block(key.1, voxels))
+            {
+                Ok(()) => report.loaded.push(key),
+                Err(error) => report.errors.push((key, error)),
             }
-        };
-        self.maps[usize::from(lod)].insert_block(block, voxels)
-    }
-
-    fn build_mesh(
-        &self,
-        (lod, block): LodKey,
-        overlap: [bool; 6],
-    ) -> Result<VoxelMesh, VoxelError> {
-        let map = &self.maps[usize::from(lod)];
-        let padded = map.padded_block(block)?;
-        let scale = self.settings.voxel_size * (1u32 << lod) as f32;
-        Ok(match self.settings.mesher {
-            MesherKind::Blocky => mesh_blocky(&padded, map.block_size(), &self.library, scale),
-            MesherKind::Smooth => {
-                mesh_smooth_with_overlap(&padded, map.block_size(), scale, overlap)
-            }
-        })
+        }
     }
 
     /// Applies a sphere edit (world units) at level 0 and propagates it to every level.
@@ -588,6 +617,22 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
     pub fn mesh_overlap(&self, key: LodKey) -> Option<[bool; 6]> {
         self.meshes.get(&key).map(|entry| entry.overlap)
     }
+}
+
+fn build_mesh(
+    maps: &[VoxelMap],
+    library: &BlockyLibrary,
+    settings: &LodSettings,
+    (lod, block): LodKey,
+    overlap: [bool; 6],
+) -> Result<VoxelMesh, VoxelError> {
+    let map = &maps[usize::from(lod)];
+    let padded = map.padded_block(block)?;
+    let scale = settings.voxel_size * (1u32 << lod) as f32;
+    Ok(match settings.mesher {
+        MesherKind::Blocky => mesh_blocky(&padded, map.block_size(), library, scale),
+        MesherKind::Smooth => mesh_smooth_with_overlap(&padded, map.block_size(), scale, overlap),
+    })
 }
 
 #[cfg(test)]

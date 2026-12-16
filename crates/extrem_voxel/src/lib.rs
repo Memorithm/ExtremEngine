@@ -31,6 +31,7 @@ pub mod lod;
 pub mod map;
 pub mod mesh;
 pub mod noise;
+pub mod parallel;
 pub mod raycast;
 pub mod smooth;
 pub mod stream;
@@ -44,7 +45,7 @@ pub use lod::{LodSettings, LodUpdate, VoxelLodTerrain};
 pub use map::VoxelMap;
 pub use mesh::{MeshSurface, TriangleSoup, VoxelMesh};
 pub use raycast::RayHit;
-pub use stream::{MemoryStream, VoxelStream};
+pub use stream::{FileStream, MemoryStream, VoxelStream};
 pub use terrain::{MesherKind, TerrainSettings, TerrainUpdate, VoxelTerrain};
 
 use std::fmt;
