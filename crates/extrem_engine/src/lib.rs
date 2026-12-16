@@ -13,6 +13,7 @@ pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms,
 mod game;
 pub mod navigation;
 pub mod npc;
+pub mod voxel_material;
 pub mod voxel_physics;
 pub mod voxel_render;
 pub use extrem_nav as nav;

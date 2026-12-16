@@ -70,6 +70,14 @@ Le mode cubes accepte plusieurs niveaux, sans traitement particulier des raccord
 
 `extrem_engine::voxel_render::voxel_mesh_data` convertit le maillage d'un bloc en `MeshData` validé : la couleur de chaque sommet est l'occlusion ambiante multipliée par une palette par type de voxel, et les normales du mailleur sont conservées. `VoxelRenderSync` garde une entité par bloc visible (`Transform` à l'origine du bloc et `MeshInstance`). Il suit `TerrainUpdate` ou `LodUpdate`, si bien que le terrain passe par le même rendu éclairé que les autres maillages du moteur.
 
+### Matériaux PBR
+
+`extrem_engine::voxel_material` affiche le terrain avec les matériaux PBR (`GltfMaterial`) du rendu importé. `VoxelMaterials` choisit le matériau de chaque triangle : d'abord celui de la surface du maillage (matériaux par face des modèles blocky), puis celui du type de voxel du triangle (le type porté par au moins deux de ses sommets), sinon le matériau par défaut. Pour un terrain lisse, seuls les types comptent : la surface 0 du mailleur lisse ne doit pas recevoir de matériau de surface.
+
+`voxel_material_draws` découpe le maillage d'un bloc en une géométrie texturée par matériau. Les coordonnées de texture sont projetées depuis la position monde selon l'axe le plus proche de la normale du triangle, divisées par `tile_size`. La texture se répète donc sans couture d'un bloc à l'autre, et les sommets partagés par des triangles projetés sur des axes différents sont dupliqués. Seule la position de l'origine du bloc dans une période de texture est conservée, ce qui garde des coordonnées petites loin de l'origine du monde. Les tangentes sont calculées pour les cartes de normales. `VoxelMaterialSync` garde les tracés de chaque bloc visible à jour (`TerrainUpdate` ou `LodUpdate`) et `draws()` renvoie la liste complète, dans un ordre de blocs stable, pour `MeshRenderer::set_imported_draws`.
+
+Limites : l'occlusion ambiante calculée par le mailleur blocky n'est pas transmise (l'occlusion vient de la texture du matériau), la frontière entre deux matériaux est franche (pas de mélange), et le rendu importé accepte au plus `MAX_IMPORTED_DRAWS` tracés.
+
 ## Persistance
 
 `VoxelStream` abstrait le stockage, bloc par bloc et niveau par niveau. `MemoryStream` garde les blocs encodés en mémoire. `FileStream` écrit un fichier par bloc, `<racine>/lod<l>/<x>_<y>_<z>.exvb`. Il écrit d'abord un fichier temporaire puis le renomme, pour qu'un arrêt brutal ne laisse jamais un bloc à moitié écrit. Il refuse les fichiers de plus de 16 Mio. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
@@ -77,10 +85,11 @@ Le mode cubes accepte plusieurs niveaux, sans traitement particulier des raccord
 ## Étapes suivantes
 
 1. Outil d'édition voxel dans Studio.
-2. Textures par matériau et mélange dans le shader à partir des types portés par les sommets.
+2. Mélange des matériaux dans le shader à partir des types portés par les sommets, et projection sur trois axes pondérée pour les pentes du terrain lisse.
 
 ## Vérification
 
 ```sh
 cargo test --locked -p extrem_voxel
+cargo test --locked -p extrem_engine --lib voxel_
 ```
