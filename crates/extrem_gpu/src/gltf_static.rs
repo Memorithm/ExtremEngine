@@ -3,17 +3,24 @@
 //! Supported subset (honest, not a full glTF loader):
 //! - Binary `.glb` containers with a JSON chunk and an optional BIN chunk
 //! - `TRIANGLES` primitives (mode 4 or omitted default)
-//! - `POSITION` (required), optional `NORMAL`, optional `TEXCOORD_0`, optional `COLOR_0`
+//! - `POSITION` (required), optional `NORMAL`, `TEXCOORD_0`, `TEXCOORD_1`, `TANGENT`, `COLOR_0`
 //! - Indexed or non-indexed primitives
-//! - Material `pbrMetallicRoughness.baseColorFactor` multiplied by linear RGB vertex color
+//! - Full metal/roughness materials with PNG/JPEG textures, samplers and texture transforms,
+//!   plus the clear-coat, sheen, transmission, index-of-refraction and emissive-strength
+//!   material extensions (see `GltfMaterial`). Tangents are generated for normal-mapped
+//!   primitives that do not provide them.
+//! - `pbrMetallicRoughness.baseColorFactor` is also multiplied into linear RGB vertex color for
+//!   the untextured vertex-colour path.
 //!
-//! JSON glTF accepts one embedded buffer or a caller-resolved adjacent .bin file.
-//! Explicitly rejected: skins/`JOINTS_0`/`WEIGHTS_0`, morph targets,
-//! sparse accessors, required unknown extensions, Draco/Meshopt, non-triangle modes, textures,
+//! JSON glTF accepts one embedded buffer or a caller-resolved adjacent .bin file, and embedded or
+//! caller-resolved adjacent .png/.jpg images. Explicitly rejected: skins/`JOINTS_0`/`WEIGHTS_0`,
+//! morph targets, sparse accessors, required unknown extensions, Draco/Meshopt, non-triangle
+//! modes. Unknown optional material extensions are ignored.
 //! Scene transforms, cameras and animation channels are ignored. Mesh coordinates are local.
+use crate::gltf_material::{ImageSource, MaterialTables};
 use crate::{
-    MAX_MESH_INDICES, MAX_MESH_VERTICES, MeshData, MeshError, MeshVertex, TextureError,
-    TexturedGeometry,
+    GltfMaterial, MAX_MESH_INDICES, MAX_MESH_VERTICES, MeshData, MeshError, MeshVertex,
+    TextureError, TexturedGeometry, generate_tangents, validate_tangents,
 };
 use serde_json::Value;
 use std::fmt;
@@ -94,6 +101,8 @@ pub struct ImportedStaticMesh {
     pub primitive_index: usize,
     pub name: Option<String>,
     pub geometry: ImportedGeometry,
+    /// Resolved material; primitives without one receive the glTF default material.
+    pub material: Arc<GltfMaterial>,
 }
 
 /// Geometry produced by the static importer.
@@ -122,14 +131,14 @@ pub fn import_static_glb(bytes: &[u8]) -> Result<Vec<ImportedStaticMesh>, GltfIm
         .map_err(|error| GltfImportError::Json(error.to_string()))?;
     validate_root(&root)?;
     let document = Document::parse(&root)?;
-    document.import_all(bin.as_deref())
+    document.import_all(bin.as_deref(), &mut |_| None)
 }
 
 /// Imports static glTF JSON with one embedded or adjacent binary buffer.
-/// The caller controls I/O. Only a simple ASCII .bin filename reaches resolve.
+/// The caller controls I/O. Only simple ASCII .bin, .png, .jpg or .jpeg filenames reach resolve.
 pub fn import_static_gltf(
     json: &[u8],
-    resolve: impl FnOnce(&str) -> Option<Vec<u8>>,
+    mut resolve: impl FnMut(&str) -> Option<Vec<u8>>,
 ) -> Result<Vec<ImportedStaticMesh>, GltfImportError> {
     if json.len() > MAX_GLB_BYTES {
         return Err(GltfImportError::Capacity);
@@ -158,16 +167,7 @@ pub fn import_static_gltf(
     {
         embedded(data, expected)?
     } else {
-        if uri.len() > 128
-            || !uri
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphanumeric)
-            || !uri
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            || !uri.to_ascii_lowercase().ends_with(".bin")
-        {
+        if !is_adjacent_file(&uri, &[".bin"]) {
             return Err(GltfImportError::Unsupported("expected adjacent .bin"));
         }
         resolve(&uri).ok_or(GltfImportError::Truncated)?
@@ -175,11 +175,25 @@ pub fn import_static_gltf(
     if bytes.len() != expected {
         return Err(GltfImportError::Accessor("buffer length mismatch".into()));
     }
-    doc.import_all(Some(&bytes))
+    doc.import_all(Some(&bytes), &mut resolve)
+}
+
+/// A simple ASCII file name in the same directory with one of the given lowercase extensions.
+pub(crate) fn is_adjacent_file(uri: &str, extensions: &[&str]) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    uri.len() <= 128
+        && uri
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && uri
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        && extensions.iter().any(|ext| lower.ends_with(ext))
 }
 
 // Decode canonical padded base64 only. Check the declared length before reserving.
-fn embedded(data: &str, expected: usize) -> Result<Vec<u8>, GltfImportError> {
+pub(crate) fn embedded(data: &str, expected: usize) -> Result<Vec<u8>, GltfImportError> {
     let error = GltfImportError::Unsupported("invalid base64 buffer");
     let digits = data.trim_end_matches('=');
     if data.len() != expected.div_ceil(3) * 4 || digits.len() != (expected * 8).div_ceil(6) {
@@ -291,7 +305,7 @@ struct Document {
     accessors: Vec<Accessor>,
     buffer_views: Vec<BufferView>,
     buffers: Vec<BufferDesc>,
-    materials: Vec<Material>,
+    tables: MaterialTables,
 }
 
 #[derive(Debug)]
@@ -313,6 +327,8 @@ struct Attributes {
     position: Option<usize>,
     normal: Option<usize>,
     texcoord_0: Option<usize>,
+    texcoord_1: Option<usize>,
+    tangent: Option<usize>,
     color_0: Option<usize>,
     joints_0: Option<usize>,
     weights_0: Option<usize>,
@@ -340,11 +356,6 @@ struct BufferView {
 struct BufferDesc {
     byte_length: usize,
     uri: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct Material {
-    base_color_factor: [f32; 4],
 }
 
 struct DecodeBudget {
@@ -430,24 +441,21 @@ impl Document {
                 return Err(GltfImportError::Unsupported("external buffer URI"));
             }
         }
-        let materials = root
-            .get("materials")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(parse_material)
-            .collect::<Result<Vec<_>, _>>()?;
+        let tables = MaterialTables::parse(root)?;
         Ok(Self {
             meshes,
             accessors,
             buffer_views,
             buffers,
-            materials,
+            tables,
         })
     }
 
-    fn import_all(&self, bin: Option<&[u8]>) -> Result<Vec<ImportedStaticMesh>, GltfImportError> {
+    fn import_all(
+        &self,
+        bin: Option<&[u8]>,
+        resolve: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
+    ) -> Result<Vec<ImportedStaticMesh>, GltfImportError> {
         let bin = match (bin, self.buffers.first()) {
             (Some(bytes), Some(desc)) => {
                 if bytes.len() < desc.byte_length {
@@ -473,16 +481,28 @@ impl Document {
         if primitive_count == 0 || primitive_count > MAX_PRIMITIVES {
             return Err(GltfImportError::Capacity);
         }
+        let views = |index: usize| self.image_view(bin, index);
+        let materials = self.tables.resolve(ImageSource {
+            views: &views,
+            resolve,
+        })?;
+        let default_material = Arc::new(GltfMaterial::default());
         let mut budget = DecodeBudget::new();
         let mut out = budget.reserve_vec(primitive_count)?;
         for (mesh_index, mesh) in self.meshes.iter().enumerate() {
             for (primitive_index, primitive) in mesh.primitives.iter().enumerate() {
+                let material = match primitive.material {
+                    None => Arc::clone(&default_material),
+                    Some(index) => Arc::clone(materials.get(index).ok_or_else(|| {
+                        GltfImportError::Accessor("material index out of bounds".into())
+                    })?),
+                };
                 out.push(self.import_primitive(
                     bin,
-                    mesh_index,
-                    primitive_index,
+                    (mesh_index, primitive_index),
                     mesh,
                     primitive,
+                    material,
                     &mut budget,
                 )?);
             }
@@ -490,13 +510,30 @@ impl Document {
         Ok(out)
     }
 
+    /// Bytes of a buffer view that holds an encoded image (tightly packed, buffer 0).
+    fn image_view<'a>(&self, bin: &'a [u8], index: usize) -> Result<&'a [u8], GltfImportError> {
+        let view = self
+            .buffer_views
+            .get(index)
+            .ok_or_else(|| GltfImportError::Accessor("image bufferView missing".into()))?;
+        if view.buffer != 0 || view.byte_stride.is_some() {
+            return Err(GltfImportError::Unsupported("image bufferView layout"));
+        }
+        let end = view
+            .byte_offset
+            .checked_add(view.byte_length)
+            .ok_or(GltfImportError::Truncated)?;
+        bin.get(view.byte_offset..end)
+            .ok_or(GltfImportError::Truncated)
+    }
+
     fn import_primitive(
         &self,
         bin: &[u8],
-        mesh_index: usize,
-        primitive_index: usize,
+        (mesh_index, primitive_index): (usize, usize),
         mesh: &MeshNode,
         primitive: &Primitive,
+        material: Arc<GltfMaterial>,
         budget: &mut DecodeBudget,
     ) -> Result<ImportedStaticMesh, GltfImportError> {
         if primitive.mode != MODE_TRIANGLES {
@@ -526,20 +563,30 @@ impl Document {
             None => None,
         };
 
-        let base_color = match primitive.material {
-            None => [1.0; 4],
+        let uv1 = match primitive.attributes.texcoord_1 {
             Some(index) => {
-                let material = self.materials.get(index).ok_or_else(|| {
-                    GltfImportError::Accessor("material index out of bounds".into())
-                })?;
-                material.base_color_factor
+                Some(self.read_vec2_f32(bin, index, "TEXCOORD_1", vertex_count, budget)?)
             }
+            None => None,
         };
-        if base_color[3] != 1.0 {
-            return Err(GltfImportError::Unsupported(
-                "transparent baseColorFactor alpha",
+        let material_index = primitive.material;
+        let mask = material_index.map_or(0, |i| self.tables.texcoord_mask(i));
+        if (mask & 1 != 0 && uv0.is_none()) || (mask & 2 != 0 && uv1.is_none()) {
+            return Err(GltfImportError::MissingAttribute(
+                "TEXCOORD_n sampled by the material",
             ));
         }
+        let mut tangents = match primitive.attributes.tangent {
+            Some(index) => {
+                let mut tangents =
+                    self.read_vec4_f32(bin, index, "TANGENT", vertex_count, budget)?;
+                validate_tangents(&mut tangents)?;
+                Some(tangents)
+            }
+            None => None,
+        };
+        // Alpha only drives coverage through the material's alpha mode; vertex colours are RGB.
+        let base_color = material.base_color_factor;
 
         let colors = match primitive.attributes.color_0 {
             Some(index) => {
@@ -592,8 +639,28 @@ impl Document {
                 MeshData::new(vertices, indices)?
             }
         };
+        if tangents.is_none() {
+            if let Some(set) = material_index.and_then(|i| self.tables.normal_texcoord(i)) {
+                let uv = if set == 1 { uv1.as_ref() } else { uv0.as_ref() };
+                if let Some(uv) = uv {
+                    budget.charge::<[f32; 4]>(vertex_count)?;
+                    // Generation accumulates two vectors per vertex before writing the result.
+                    budget.charge::<[f32; 6]>(vertex_count)?;
+                    let positions: Vec<[f32; 3]> =
+                        mesh_data.vertices().iter().map(|v| v.position).collect();
+                    tangents = Some(generate_tangents(
+                        &positions,
+                        mesh_data.normals(),
+                        uv,
+                        mesh_data.indices(),
+                    )?);
+                }
+            }
+        }
         let geometry = match uv0 {
-            Some(uv0) => ImportedGeometry::Textured(TexturedGeometry::new(mesh_data, uv0)?),
+            Some(uv0) => ImportedGeometry::Textured(TexturedGeometry::with_channels(
+                mesh_data, uv0, uv1, tangents,
+            )?),
             None => ImportedGeometry::Untextured(mesh_data),
         };
         Ok(ImportedStaticMesh {
@@ -601,6 +668,7 @@ impl Document {
             primitive_index,
             name: mesh.name.clone(),
             geometry,
+            material,
         })
     }
 
@@ -758,6 +826,40 @@ impl Document {
                 return Err(GltfImportError::Truncated);
             }
             out.push([read_f32(slice, offset)?, read_f32(slice, offset + 4)?]);
+        }
+        Ok(out)
+    }
+
+    fn read_vec4_f32(
+        &self,
+        bin: &[u8],
+        index: usize,
+        label: &'static str,
+        expected: usize,
+        budget: &mut DecodeBudget,
+    ) -> Result<Vec<[f32; 4]>, GltfImportError> {
+        let accessor = self.accessor(index, label)?;
+        if accessor.component_type != COMPONENT_FLOAT
+            || accessor.type_name != "VEC4"
+            || accessor.normalized
+        {
+            return Err(GltfImportError::Accessor(format!(
+                "{label} must be FLOAT VEC4"
+            )));
+        }
+        let count = Self::bounded_count(accessor, label, MAX_MESH_VERTICES, Some(expected))?;
+        let (slice, stride) = self.view_slice(bin, accessor, label, 16)?;
+        let mut out = budget.reserve_vec(count)?;
+        for i in 0..count {
+            let offset = i
+                .checked_mul(stride)
+                .ok_or_else(|| GltfImportError::Accessor(format!("{label} stride overflow")))?;
+            out.push([
+                read_f32(slice, offset)?,
+                read_f32(slice, offset + 4)?,
+                read_f32(slice, offset + 8)?,
+                read_f32(slice, offset + 12)?,
+            ]);
         }
         Ok(out)
     }
@@ -951,9 +1053,10 @@ fn parse_primitive(value: Value) -> Result<Primitive, GltfImportError> {
             "WEIGHTS_0" => {
                 attributes.weights_0 = Some(json_usize(value, "WEIGHTS_0 attribute index")?)
             }
-            "TEXCOORD_1" | "TANGENT" => {
-                return Err(GltfImportError::Unsupported("advanced mesh attributes"));
+            "TEXCOORD_1" => {
+                attributes.texcoord_1 = Some(json_usize(value, "TEXCOORD_1 attribute index")?)
             }
+            "TANGENT" => attributes.tangent = Some(json_usize(value, "TANGENT attribute index")?),
             _ => {
                 return Err(GltfImportError::Unsupported("unknown primitive attribute"));
             }
@@ -1077,48 +1180,6 @@ fn json_usize(value: &Value, label: &str) -> Result<usize, GltfImportError> {
         .map_err(|_| GltfImportError::Json(format!("{label} exceeds platform usize")))
 }
 
-fn parse_material(value: Value) -> Result<Material, GltfImportError> {
-    let object = value
-        .as_object()
-        .ok_or_else(|| GltfImportError::Json("material must be an object".into()))?;
-    if object.get("extensions").is_some() {
-        return Err(GltfImportError::Unsupported("material extensions"));
-    }
-    let mut material = Material {
-        base_color_factor: [1.0, 1.0, 1.0, 1.0],
-    };
-    if let Some(pbr) = object
-        .get("pbrMetallicRoughness")
-        .and_then(Value::as_object)
-    {
-        if pbr.get("baseColorTexture").is_some() || pbr.get("metallicRoughnessTexture").is_some() {
-            return Err(GltfImportError::Unsupported("material textures"));
-        }
-        if let Some(factor) = pbr.get("baseColorFactor").and_then(Value::as_array) {
-            if factor.len() != 4 {
-                return Err(GltfImportError::Json(
-                    "baseColorFactor must have 4 components".into(),
-                ));
-            }
-            for (dst, src) in material.base_color_factor.iter_mut().zip(factor) {
-                *dst = src.as_f64().ok_or_else(|| {
-                    GltfImportError::Json("baseColorFactor must be numeric".into())
-                })? as f32;
-            }
-            if !material
-                .base_color_factor
-                .iter()
-                .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
-            {
-                return Err(GltfImportError::Json(
-                    "baseColorFactor must be finite in [0, 1]".into(),
-                ));
-            }
-        }
-    }
-    Ok(material)
-}
-
 fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, GltfImportError> {
     let array: [u8; 2] = bytes
         .get(offset..offset + 2)
@@ -1229,7 +1290,7 @@ mod tests {
         let bytes = root.to_string();
         let gltf = import_static_gltf(bytes.as_bytes(), |name| {
             assert_eq!(name, "tri.bin");
-            Some(bin.unwrap()[..42].to_vec())
+            Some(bin.as_ref().unwrap()[..42].to_vec())
         })
         .unwrap();
         let glb = import_static_glb(&triangle_glb()).unwrap();

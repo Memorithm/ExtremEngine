@@ -45,3 +45,23 @@ pub use gltf_static::{
 };
 mod overlay;
 pub use overlay::OverlayRect;
+mod image_decode;
+pub use image_decode::{ImageFormat, MAX_ENCODED_IMAGE_BYTES, decode_image};
+mod mipmap;
+pub use mipmap::{MipChain, MipFilter, MipLevel, mip_level_count};
+mod tangent;
+pub use tangent::{generate_tangents, validate_tangents};
+mod pbr_material;
+pub use pbr_material::{
+    AlphaMode, Clearcoat, FilterMode, GltfMaterial, MAX_EMISSIVE_STRENGTH, MaterialTexture,
+    SamplerDesc, Sheen, SurfaceSample, TextureRole, TextureTransform, Transmission, WrapMode,
+};
+pub mod brdf;
+mod gltf_material;
+pub use gltf_material::{MAX_DECODED_IMAGE_BYTES, MAX_IMAGES};
+mod pbr_gpu;
+pub use pbr_gpu::{
+    GpuMaterial, MATERIAL_UNIFORM_BYTES, PbrLutTexture, SLOTS as MATERIAL_SLOTS,
+    material_bind_group_layout, material_shader_source, pack_material_uniform, sampler_descriptor,
+    upload_material_texture,
+};

@@ -24,6 +24,10 @@ pub enum TextureError {
     InvalidUv,
     InvalidMaterial,
     Capacity,
+    /// The encoded image is not a PNG or baseline/progressive JPEG stream.
+    UnsupportedImage,
+    /// The encoded image stream is malformed or truncated.
+    Decode,
 }
 
 impl fmt::Display for TextureError {
