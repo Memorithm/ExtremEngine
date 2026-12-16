@@ -517,6 +517,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "extrem_character"
+version = "0.1.0"
+dependencies = [
+ "extrem_animation",
+ "extrem_math",
+ "png 0.17.16",
+ "serde_json",
+]
+
+[[package]]
 name = "extrem_ecs"
 version = "0.1.0"
 
@@ -527,6 +537,7 @@ dependencies = [
  "extrem_ecs",
  "extrem_math",
  "extrem_scene",
+ "extrem_terrain",
 ]
 
 [[package]]
@@ -546,6 +557,7 @@ dependencies = [
  "extrem_physics",
  "extrem_render",
  "extrem_scene",
+ "extrem_terrain",
  "extrem_web",
  "extrem_window",
  "ron",
@@ -557,8 +569,10 @@ dependencies = [
 name = "extrem_gpu"
 version = "0.1.0"
 dependencies = [
+ "extrem_reference",
+ "extrem_render",
  "jpeg-decoder",
- "png",
+ "png 0.18.1",
  "pollster",
  "serde_json",
  "wgpu",
@@ -592,6 +606,13 @@ dependencies = [
  "extrem_kernels",
  "extrem_math",
  "extrem_scene",
+]
+
+[[package]]
+name = "extrem_reference"
+version = "0.1.0"
+dependencies = [
+ "extrem_math",
 ]
 
 [[package]]
@@ -1579,6 +1600,19 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "png"
+version = "0.17.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
+dependencies = [
+ "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "png"

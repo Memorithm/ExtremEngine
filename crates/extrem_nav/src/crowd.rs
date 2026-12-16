@@ -1,0 +1,1067 @@
+//! Many characters steering along the navigation mesh at once.
+//!
+//! Each agent keeps a polygon corridor towards its target. Every update,
+//! for every agent in index order:
+//!
+//! 1. gather up to six neighbours within the collision query range and the
+//!    nearest wall segments around it;
+//! 2. look up the next corners of its corridor, taking a visible shortcut
+//!    when the next-but-one corner is in sight;
+//! 3. steer towards the corners, slowing down when approaching the goal,
+//!    and push away from close neighbours (separation);
+//! 4. choose a velocity that avoids neighbours and walls, sampled around
+//!    the desired velocity and scored by time to collision (velocity
+//!    obstacle sampling);
+//! 5. limit acceleration, integrate, resolve remaining overlaps and slide
+//!    the result along the mesh surface.
+//!
+//! The scene owns the update rate and calls [`Crowd::update`] with a fixed
+//! step. Neighbour search compares every pair of agents, which suits crowds
+//! of a few hundred; no throughput is claimed.
+
+use crate::query::{CornerKind, NavMeshQuery, PolyRef, QueryFilter};
+
+/// Neighbours considered by each agent.
+pub const MAX_NEIGHBORS: usize = 6;
+/// Corners looked ahead along a corridor.
+const MAX_CORNERS: usize = 4;
+/// Wall segments kept around each agent.
+const MAX_WALLS: usize = 8;
+/// Share of the overlap resolved per collision iteration.
+const COLLISION_RESOLVE_FACTOR: f32 = 0.7;
+const COLLISION_ITERATIONS: usize = 4;
+
+/// Velocity sampling around the desired velocity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AvoidanceParams {
+    /// Share of the desired velocity used as the sampling centre.
+    pub velocity_bias: f32,
+    pub weight_desired_velocity: f32,
+    pub weight_current_velocity: f32,
+    /// Preference for passing neighbours on a consistent side.
+    pub weight_side: f32,
+    pub weight_time_of_impact: f32,
+    /// Collisions further ahead than this many seconds are ignored.
+    pub horizon_time: f32,
+    /// Sample directions per ring, rings and refinement passes.
+    pub divisions: usize,
+    pub rings: usize,
+    pub depth: usize,
+}
+
+impl Default for AvoidanceParams {
+    fn default() -> Self {
+        Self {
+            velocity_bias: 0.4,
+            weight_desired_velocity: 2.0,
+            weight_current_velocity: 0.75,
+            weight_side: 0.75,
+            weight_time_of_impact: 2.5,
+            horizon_time: 2.5,
+            divisions: 7,
+            rings: 2,
+            depth: 5,
+        }
+    }
+}
+
+/// Size, speed and behaviour of one agent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentParams {
+    pub radius: f32,
+    pub height: f32,
+    pub max_speed: f32,
+    pub max_acceleration: f32,
+    /// Neighbours and walls are gathered within this distance.
+    pub collision_query_range: f32,
+    /// Visible shortcuts are tested up to this distance.
+    pub path_optimization_range: f32,
+    /// Strength of the push away from close neighbours; `0.0` disables it.
+    pub separation_weight: f32,
+    /// Steer between the next two corners instead of straight at the next.
+    pub anticipate_turns: bool,
+    pub optimize_visibility: bool,
+    /// `None` keeps the desired velocity and relies on collision resolution.
+    pub avoidance: Option<AvoidanceParams>,
+    /// Index of the crowd filter used by this agent.
+    pub filter: usize,
+}
+
+impl Default for AgentParams {
+    fn default() -> Self {
+        Self {
+            radius: 0.6,
+            height: 2.0,
+            max_speed: 3.5,
+            max_acceleration: 8.0,
+            collision_query_range: 0.6 * 12.0,
+            path_optimization_range: 0.6 * 30.0,
+            separation_weight: 2.0,
+            anticipate_turns: true,
+            optimize_visibility: true,
+            avoidance: Some(AvoidanceParams::default()),
+            filter: 0,
+        }
+    }
+}
+
+impl AgentParams {
+    fn validate(&self) -> Result<(), CrowdError> {
+        let positive = [
+            self.radius,
+            self.height,
+            self.max_speed,
+            self.max_acceleration,
+        ];
+        let non_negative = [
+            self.collision_query_range,
+            self.path_optimization_range,
+            self.separation_weight,
+        ];
+        let ok = positive.iter().all(|v| v.is_finite() && *v > 0.0)
+            && non_negative.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && self.avoidance.as_ref().is_none_or(|a| {
+                [
+                    a.velocity_bias,
+                    a.weight_desired_velocity,
+                    a.weight_current_velocity,
+                    a.weight_side,
+                    a.weight_time_of_impact,
+                ]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0)
+                    && a.horizon_time.is_finite()
+                    && a.horizon_time > 0.0
+                    && (0.0..=1.0).contains(&a.velocity_bias)
+            });
+        if ok {
+            Ok(())
+        } else {
+            Err(CrowdError::InvalidParams)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrowdError {
+    InvalidParams,
+    /// No polygon near the requested position.
+    OffMesh,
+    TooManyAgents,
+    UnknownAgent,
+    UnknownFilter,
+    InvalidStep,
+}
+
+impl std::fmt::Display for CrowdError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::InvalidParams => "agent parameters are not finite or out of range",
+            Self::OffMesh => "position is not on the navigation mesh",
+            Self::TooManyAgents => "the crowd is full",
+            Self::UnknownAgent => "no such agent",
+            Self::UnknownFilter => "no such query filter",
+            Self::InvalidStep => "time step must be finite and positive",
+        };
+        f.write_str(text)
+    }
+}
+
+impl std::error::Error for CrowdError {}
+
+/// Where an agent is heading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MoveState {
+    Idle,
+    /// Following a corridor that reaches the target.
+    Moving,
+    /// The target cannot be reached; heading to the closest reachable point.
+    Partial,
+}
+
+/// Handle of an agent in a [`Crowd`].
+pub type AgentId = usize;
+
+/// Polygon corridor from the agent's polygon towards its target.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Corridor {
+    position: [f32; 3],
+    target: [f32; 3],
+    path: Vec<PolyRef>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Agent {
+    params: AgentParams,
+    corridor: Corridor,
+    state: MoveState,
+    position: [f32; 3],
+    velocity: [f32; 3],
+    desired_velocity: [f32; 3],
+    new_velocity: [f32; 3],
+    new_position: [f32; 3],
+    neighbors: Vec<(AgentId, f32)>,
+    walls: Vec<([f32; 3], [f32; 3])>,
+    walls_center: Option<[f32; 3]>,
+    corners: Vec<([f32; 3], CornerKind)>,
+}
+
+impl Agent {
+    pub fn params(&self) -> &AgentParams {
+        &self.params
+    }
+
+    pub fn position(&self) -> [f32; 3] {
+        self.position
+    }
+
+    pub fn velocity(&self) -> [f32; 3] {
+        self.velocity
+    }
+
+    pub fn desired_velocity(&self) -> [f32; 3] {
+        self.desired_velocity
+    }
+
+    pub fn state(&self) -> MoveState {
+        self.state
+    }
+
+    /// Polygon the agent stands on.
+    pub fn polygon(&self) -> PolyRef {
+        self.corridor.path[0]
+    }
+
+    pub fn corridor(&self) -> &[PolyRef] {
+        &self.corridor.path
+    }
+
+    /// Next corners towards the target, nearest first.
+    pub fn corners(&self) -> impl Iterator<Item = [f32; 3]> + '_ {
+        self.corners.iter().map(|c| c.0)
+    }
+
+    /// Neighbours seen during the last update, nearest first.
+    pub fn neighbors(&self) -> impl Iterator<Item = AgentId> + '_ {
+        self.neighbors.iter().map(|n| n.0)
+    }
+}
+
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+fn len2d(a: [f32; 3]) -> f32 {
+    (a[0] * a[0] + a[2] * a[2]).sqrt()
+}
+
+fn dist2d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    len2d(sub(a, b))
+}
+
+fn dot2d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[2] * b[2]
+}
+
+fn perp2d(u: [f32; 3], v: [f32; 3]) -> f32 {
+    u[2] * v[0] - u[0] * v[2]
+}
+
+fn tri_area2(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> f32 {
+    let (abx, abz) = (b[0] - a[0], b[2] - a[2]);
+    let (acx, acz) = (c[0] - a[0], c[2] - a[2]);
+    acx * abz - abx * acz
+}
+
+fn dist_pt_seg_2d_sq(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (abx, abz) = (b[0] - a[0], b[2] - a[2]);
+    let (dx, dz) = (p[0] - a[0], p[2] - a[2]);
+    let len = abx * abx + abz * abz;
+    let mut t = abx * dx + abz * dz;
+    if len > 0.0 {
+        t /= len;
+    }
+    let t = t.clamp(0.0, 1.0);
+    let (ex, ez) = (a[0] + t * abx - p[0], a[2] + t * abz - p[2]);
+    ex * ex + ez * ez
+}
+
+/// Keeps the polygons of `visited` up to the furthest one shared with
+/// `path`, then the rest of `path`: the corridor after a move.
+fn merge_start_moved(path: &[PolyRef], visited: &[PolyRef]) -> Vec<PolyRef> {
+    let shared = (0..path.len()).rev().find_map(|i| {
+        (0..visited.len())
+            .rev()
+            .find(|&j| path[i] == visited[j])
+            .map(|j| (i, j))
+    });
+    let Some((fp, fv)) = shared else {
+        return path.to_vec();
+    };
+    let mut merged: Vec<PolyRef> = visited[fv..].iter().rev().copied().collect();
+    merged.extend_from_slice(&path[fp + 1..]);
+    merged
+}
+
+/// Replaces the start of `path` by the shortcut `visited` when they meet.
+fn merge_start_shortcut(path: &[PolyRef], visited: &[PolyRef]) -> Vec<PolyRef> {
+    let shared = (0..path.len()).rev().find_map(|i| {
+        (0..visited.len())
+            .rev()
+            .find(|&j| path[i] == visited[j])
+            .map(|j| (i, j))
+    });
+    match shared {
+        Some((fp, fv)) if fv > 0 => {
+            let mut merged = visited[..fv].to_vec();
+            merged.extend_from_slice(&path[fp..]);
+            merged
+        }
+        _ => path.to_vec(),
+    }
+}
+
+struct Circle {
+    position: [f32; 3],
+    velocity: [f32; 3],
+    radius: f32,
+    /// Direction to the neighbour and the preferred passing side.
+    dp: [f32; 3],
+    np: [f32; 3],
+}
+
+struct Segment {
+    p: [f32; 3],
+    q: [f32; 3],
+    touch: bool,
+}
+
+fn sweep_circle_circle(
+    c0: [f32; 3],
+    r0: f32,
+    v: [f32; 3],
+    c1: [f32; 3],
+    r1: f32,
+) -> Option<(f32, f32)> {
+    const EPS: f32 = 0.0001;
+    let s = sub(c1, c0);
+    let r = r0 + r1;
+    let c = dot2d(s, s) - r * r;
+    let a = dot2d(v, v);
+    if a < EPS {
+        return None;
+    }
+    let b = dot2d(v, s);
+    let d = b * b - a * c;
+    if d < 0.0 {
+        return None;
+    }
+    let inv = 1.0 / a;
+    let rd = d.sqrt();
+    Some(((b - rd) * inv, (b + rd) * inv))
+}
+
+fn ray_hits_segment(origin: [f32; 3], dir: [f32; 3], p: [f32; 3], q: [f32; 3]) -> Option<f32> {
+    let v = sub(q, p);
+    let w = sub(origin, p);
+    let d = perp2d(dir, v);
+    if d.abs() < 1e-6 {
+        return None;
+    }
+    let inv = 1.0 / d;
+    let t = perp2d(v, w) * inv;
+    if !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    let s = perp2d(dir, w) * inv;
+    (0.0..=1.0).contains(&s).then_some(t)
+}
+
+struct Avoidance<'a> {
+    params: &'a AvoidanceParams,
+    circles: Vec<Circle>,
+    segments: Vec<Segment>,
+    position: [f32; 3],
+    radius: f32,
+    velocity: [f32; 3],
+    desired: [f32; 3],
+    inv_max_speed: f32,
+}
+
+impl Avoidance<'_> {
+    fn penalty(&self, candidate: [f32; 3], min_penalty: f32) -> f32 {
+        let p = self.params;
+        let vpen = p.weight_desired_velocity * dist2d(candidate, self.desired) * self.inv_max_speed;
+        let vcpen =
+            p.weight_current_velocity * dist2d(candidate, self.velocity) * self.inv_max_speed;
+        let budget = min_penalty - vpen - vcpen;
+        let threshold = (p.weight_time_of_impact / budget - 0.1) * p.horizon_time;
+        if threshold - p.horizon_time > -f32::EPSILON {
+            return min_penalty;
+        }
+        let mut tmin = p.horizon_time;
+        let mut side = 0.0;
+        let mut sides = 0;
+        for c in &self.circles {
+            // Reciprocal: each agent takes half of the avoidance.
+            let vab = sub(sub(scale(candidate, 2.0), self.velocity), c.velocity);
+            side += (dot2d(c.dp, vab) * 0.5 + 0.5)
+                .min(dot2d(c.np, vab) * 2.0)
+                .clamp(0.0, 1.0);
+            sides += 1;
+            let Some((mut htmin, htmax)) =
+                sweep_circle_circle(self.position, self.radius, vab, c.position, c.radius)
+            else {
+                continue;
+            };
+            if htmin < 0.0 && htmax > 0.0 {
+                // Already overlapping: favour separating velocities.
+                htmin = -htmin * 0.5;
+            }
+            if htmin >= 0.0 && htmin < tmin {
+                tmin = htmin;
+                if tmin < threshold {
+                    return min_penalty;
+                }
+            }
+        }
+        for s in &self.segments {
+            let htmin = if s.touch {
+                let dir = sub(s.q, s.p);
+                let normal = [-dir[2], 0.0, dir[0]];
+                if dot2d(normal, candidate) < 0.0 {
+                    continue;
+                }
+                0.0
+            } else {
+                match ray_hits_segment(self.position, candidate, s.p, s.q) {
+                    Some(t) => t,
+                    None => continue,
+                }
+            };
+            // Walls are approached closer than other agents.
+            let htmin = htmin * 2.0;
+            if htmin < tmin {
+                tmin = htmin;
+                if tmin < threshold {
+                    return min_penalty;
+                }
+            }
+        }
+        if sides > 0 {
+            side /= sides as f32;
+        }
+        let spen = p.weight_side * side;
+        let tpen = p.weight_time_of_impact / (0.1 + tmin / p.horizon_time);
+        vpen + vcpen + spen + tpen
+    }
+
+    /// Best velocity found by refining a polar sample pattern aligned with
+    /// the desired velocity.
+    fn sample(&self, max_speed: f32) -> [f32; 3] {
+        let p = self.params;
+        let divisions = p.divisions.clamp(1, 32);
+        let rings = p.rings.clamp(1, 4);
+        let depth = p.depth.clamp(1, 5);
+        let da = std::f32::consts::TAU / divisions as f32;
+        let (ca, sa) = (da.cos(), da.sin());
+        let len = len2d(self.desired);
+        let d0 = if len > 1e-6 {
+            [self.desired[0] / len, self.desired[2] / len]
+        } else {
+            [1.0, 0.0]
+        };
+        let half = da * 0.5;
+        let d1 = [
+            d0[0] * half.cos() - d0[1] * half.sin(),
+            d0[0] * half.sin() + d0[1] * half.cos(),
+        ];
+        let mut pattern: Vec<[f32; 2]> = vec![[0.0, 0.0]];
+        for j in 0..rings {
+            let r = (rings - j) as f32 / rings as f32;
+            let dir = if j % 2 == 0 { d0 } else { d1 };
+            let first = [dir[0] * r, dir[1] * r];
+            pattern.push(first);
+            let (mut right, mut left) = (first, first);
+            for _ in 0..(divisions - 1) / 2 {
+                right = [
+                    right[0] * ca + right[1] * sa,
+                    -right[0] * sa + right[1] * ca,
+                ];
+                left = [left[0] * ca - left[1] * sa, left[0] * sa + left[1] * ca];
+                pattern.push(right);
+                pattern.push(left);
+            }
+            if divisions.is_multiple_of(2) {
+                pattern.push([left[0] * ca - left[1] * sa, left[0] * sa + left[1] * ca]);
+            }
+        }
+
+        let mut radius = max_speed * (1.0 - p.velocity_bias);
+        let mut centre = [
+            self.desired[0] * p.velocity_bias,
+            0.0,
+            self.desired[2] * p.velocity_bias,
+        ];
+        let limit = (max_speed + 0.001) * (max_speed + 0.001);
+        for _ in 0..depth {
+            let mut best = (f32::MAX, [0.0f32; 3]);
+            for offset in &pattern {
+                let candidate = [
+                    centre[0] + offset[0] * radius,
+                    0.0,
+                    centre[2] + offset[1] * radius,
+                ];
+                if candidate[0] * candidate[0] + candidate[2] * candidate[2] > limit {
+                    continue;
+                }
+                let penalty = self.penalty(candidate, best.0);
+                if penalty < best.0 {
+                    best = (penalty, candidate);
+                }
+            }
+            centre = best.1;
+            radius *= 0.5;
+        }
+        centre
+    }
+}
+
+/// Agent state read by others during one update.
+struct Snapshot {
+    id: AgentId,
+    position: [f32; 3],
+    velocity: [f32; 3],
+    desired: [f32; 3],
+    radius: f32,
+}
+
+/// Agents sharing one navigation mesh.
+#[derive(Clone, Debug)]
+pub struct Crowd<'a> {
+    query: NavMeshQuery<'a>,
+    filters: Vec<QueryFilter>,
+    agents: Vec<Option<Agent>>,
+    max_agents: usize,
+}
+
+impl<'a> Crowd<'a> {
+    /// A crowd of at most `max_agents` agents with one default filter.
+    pub fn new(query: NavMeshQuery<'a>, max_agents: usize) -> Self {
+        Self {
+            query,
+            filters: vec![QueryFilter::default()],
+            agents: Vec::new(),
+            max_agents,
+        }
+    }
+
+    pub fn query(&self) -> &NavMeshQuery<'a> {
+        &self.query
+    }
+
+    /// Adds or replaces the filter at `index` (at most 16 filters).
+    pub fn set_filter(&mut self, index: usize, filter: QueryFilter) -> Result<(), CrowdError> {
+        if index >= 16 {
+            return Err(CrowdError::UnknownFilter);
+        }
+        if self.filters.len() <= index {
+            self.filters.resize(index + 1, QueryFilter::default());
+        }
+        self.filters[index] = filter;
+        Ok(())
+    }
+
+    fn filter(&self, params: &AgentParams) -> Result<&QueryFilter, CrowdError> {
+        self.filters
+            .get(params.filter)
+            .ok_or(CrowdError::UnknownFilter)
+    }
+
+    /// Places an agent on the polygon nearest to `position`.
+    pub fn add_agent(
+        &mut self,
+        position: [f32; 3],
+        params: AgentParams,
+    ) -> Result<AgentId, CrowdError> {
+        params.validate()?;
+        let filter = self.filter(&params)?;
+        let extents = [
+            params.radius * 2.0,
+            params.height * 0.75,
+            params.radius * 2.0,
+        ];
+        let (poly, snapped) = self
+            .query
+            .find_nearest_polygon(position, extents, filter)
+            .ok_or(CrowdError::OffMesh)?;
+        let agent = Agent {
+            corridor: Corridor {
+                position: snapped,
+                target: snapped,
+                path: vec![poly],
+            },
+            params,
+            state: MoveState::Idle,
+            position: snapped,
+            velocity: [0.0; 3],
+            desired_velocity: [0.0; 3],
+            new_velocity: [0.0; 3],
+            new_position: snapped,
+            neighbors: Vec::new(),
+            walls: Vec::new(),
+            walls_center: None,
+            corners: Vec::new(),
+        };
+        if let Some(slot) = self.agents.iter().position(Option::is_none) {
+            self.agents[slot] = Some(agent);
+            return Ok(slot);
+        }
+        if self.agents.len() >= self.max_agents {
+            return Err(CrowdError::TooManyAgents);
+        }
+        self.agents.push(Some(agent));
+        Ok(self.agents.len() - 1)
+    }
+
+    pub fn remove_agent(&mut self, id: AgentId) -> Result<Agent, CrowdError> {
+        self.agents
+            .get_mut(id)
+            .and_then(Option::take)
+            .ok_or(CrowdError::UnknownAgent)
+    }
+
+    pub fn agent(&self, id: AgentId) -> Option<&Agent> {
+        self.agents.get(id).and_then(Option::as_ref)
+    }
+
+    /// Live agents in id order.
+    pub fn agents(&self) -> impl Iterator<Item = (AgentId, &Agent)> {
+        self.agents
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| a.as_ref().map(|a| (i, a)))
+    }
+
+    /// Plans a corridor from the agent to the polygon nearest to `target`.
+    pub fn request_move_target(
+        &mut self,
+        id: AgentId,
+        target: [f32; 3],
+    ) -> Result<MoveState, CrowdError> {
+        let agent = self.agent(id).ok_or(CrowdError::UnknownAgent)?;
+        let filter = self.filter(&agent.params)?.clone();
+        let extents = [
+            agent.params.radius * 2.0,
+            agent.params.height * 0.75,
+            agent.params.radius * 2.0,
+        ];
+        let (end, end_pos) = self
+            .query
+            .find_nearest_polygon(target, extents, &filter)
+            .ok_or(CrowdError::OffMesh)?;
+        let start = agent.polygon();
+        let path = self
+            .query
+            .find_path(start, end, agent.position, end_pos, &filter)
+            .ok_or(CrowdError::UnknownAgent)?;
+        let last = *path.polygons.last().unwrap_or(&start);
+        let reached_target = if path.complete {
+            end_pos
+        } else {
+            self.query
+                .closest_point_on_polygon(last, end_pos)
+                .map_or(end_pos, |(p, _)| p)
+        };
+        let state = if path.complete {
+            MoveState::Moving
+        } else {
+            MoveState::Partial
+        };
+        let agent = self.agents[id].as_mut().ok_or(CrowdError::UnknownAgent)?;
+        agent.corridor.path = path.polygons;
+        agent.corridor.target = reached_target;
+        agent.state = state;
+        Ok(state)
+    }
+
+    /// Stops the agent where it stands.
+    pub fn reset_move_target(&mut self, id: AgentId) -> Result<(), CrowdError> {
+        let agent = self
+            .agents
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .ok_or(CrowdError::UnknownAgent)?;
+        agent.corridor.path.truncate(1);
+        agent.corridor.target = agent.position;
+        agent.state = MoveState::Idle;
+        Ok(())
+    }
+
+    /// Advances every agent by `dt` seconds.
+    pub fn update(&mut self, dt: f32) -> Result<(), CrowdError> {
+        if !(dt.is_finite() && dt > 0.0) {
+            return Err(CrowdError::InvalidStep);
+        }
+        let ids: Vec<AgentId> = self.agents().map(|(i, _)| i).collect();
+        let snapshot: Vec<Snapshot> = ids
+            .iter()
+            .map(|&i| {
+                let a = self.agents[i].as_ref().expect("live agent");
+                Snapshot {
+                    id: i,
+                    position: a.position,
+                    velocity: a.velocity,
+                    desired: a.desired_velocity,
+                    radius: a.params.radius,
+                }
+            })
+            .collect();
+
+        // Neighbours, walls, corners and steering.
+        for &id in &ids {
+            let mut agent = self.agents[id].take().expect("live agent");
+            let filter = self.filters[agent.params.filter].clone();
+            let range = agent.params.collision_query_range;
+            let mut neighbors: Vec<(AgentId, f32)> = snapshot
+                .iter()
+                .filter(|other| other.id != id)
+                .filter_map(|other| {
+                    let d = sub(other.position, agent.position);
+                    if d[1].abs() >= (agent.params.height + 0.01) * 0.5 + 0.01 {
+                        return None;
+                    }
+                    let dist = d[0] * d[0] + d[2] * d[2];
+                    (dist <= range * range).then_some((other.id, dist))
+                })
+                .collect();
+            neighbors.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+            neighbors.truncate(MAX_NEIGHBORS);
+            agent.neighbors = neighbors;
+
+            let stale = agent
+                .walls_center
+                .is_none_or(|c| dist2d(c, agent.position) > range * 0.25);
+            if stale {
+                agent.walls = self.query.wall_segments(
+                    agent.polygon(),
+                    agent.position,
+                    range,
+                    &filter,
+                    MAX_WALLS,
+                );
+                agent.walls_center = Some(agent.position);
+            }
+
+            self.update_corners(&mut agent, &filter);
+            agent.desired_velocity = Self::steer(&agent);
+
+            if agent.params.separation_weight > 0.0 && agent.state != MoveState::Idle {
+                let separation = range;
+                let mut push = [0.0f32; 3];
+                let mut weight = 0.0f32;
+                for &(other, _) in &agent.neighbors {
+                    let o = snapshot.iter().find(|s| s.id == other).expect("neighbour");
+                    let mut diff = sub(agent.position, o.position);
+                    diff[1] = 0.0;
+                    let d2 = dot2d(diff, diff);
+                    if d2 < 0.00001 || d2 > separation * separation {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    let w = agent.params.separation_weight * (1.0 - (d / separation).powi(2));
+                    push = add(push, scale(diff, w / d));
+                    weight += 1.0;
+                }
+                if weight > 0.0001 {
+                    // Fade the push with the arrival slowdown so that close
+                    // neighbours cannot hold an agent short of its goal.
+                    let arrival = len2d(agent.desired_velocity) / agent.params.max_speed;
+                    let mut dv = add(agent.desired_velocity, scale(push, arrival / weight));
+                    let speed = len2d(dv);
+                    if speed > agent.params.max_speed {
+                        dv = scale(dv, agent.params.max_speed / speed);
+                    }
+                    agent.desired_velocity = dv;
+                }
+            }
+
+            agent.new_velocity = match &agent.params.avoidance {
+                Some(params) if agent.state != MoveState::Idle => {
+                    let circles = agent
+                        .neighbors
+                        .iter()
+                        .map(|&(other, _)| {
+                            let o = snapshot.iter().find(|s| s.id == other).expect("neighbour");
+                            let dvel_rel = sub(o.desired, agent.desired_velocity);
+                            let mut dp = sub(o.position, agent.position);
+                            dp[1] = 0.0;
+                            let l = len2d(dp);
+                            if l > 1e-6 {
+                                dp = scale(dp, 1.0 / l);
+                            }
+                            let np = if tri_area2([0.0; 3], dp, dvel_rel) < 0.01 {
+                                [-dp[2], 0.0, dp[0]]
+                            } else {
+                                [dp[2], 0.0, -dp[0]]
+                            };
+                            Circle {
+                                position: o.position,
+                                velocity: o.velocity,
+                                radius: o.radius,
+                                dp,
+                                np,
+                            }
+                        })
+                        .collect();
+                    let segments = agent
+                        .walls
+                        .iter()
+                        .map(|&(p, q)| Segment {
+                            p,
+                            q,
+                            touch: dist_pt_seg_2d_sq(agent.position, p, q) < 0.01 * 0.01,
+                        })
+                        .collect();
+                    let avoidance = Avoidance {
+                        params,
+                        circles,
+                        segments,
+                        position: agent.position,
+                        radius: agent.params.radius,
+                        velocity: agent.velocity,
+                        desired: agent.desired_velocity,
+                        inv_max_speed: 1.0 / agent.params.max_speed,
+                    };
+                    avoidance.sample(agent.params.max_speed)
+                }
+                _ => agent.desired_velocity,
+            };
+            self.agents[id] = Some(agent);
+        }
+
+        // Integrate with the acceleration limit.
+        for &id in &ids {
+            let agent = self.agents[id].as_mut().expect("live agent");
+            let mut dv = sub(agent.new_velocity, agent.velocity);
+            dv[1] = 0.0;
+            let ds = len2d(dv);
+            let max_delta = agent.params.max_acceleration * dt;
+            if ds > max_delta {
+                dv = scale(dv, max_delta / ds);
+            }
+            agent.velocity = add(agent.velocity, dv);
+            if len2d(agent.velocity) > 0.0001 {
+                agent.new_position = add(agent.position, scale(agent.velocity, dt));
+            } else {
+                agent.velocity = [0.0; 3];
+                agent.new_position = agent.position;
+            }
+        }
+
+        // Resolve overlaps between agents.
+        for _ in 0..COLLISION_ITERATIONS {
+            let positions: Vec<[f32; 3]> = ids
+                .iter()
+                .map(|&i| self.agents[i].as_ref().expect("live agent").new_position)
+                .collect();
+            let mut displacements = Vec::with_capacity(ids.len());
+            for (k, &id) in ids.iter().enumerate() {
+                let agent = self.agents[id].as_ref().expect("live agent");
+                let mut disp = [0.0f32; 3];
+                let mut weight = 0.0f32;
+                for &(other, _) in &agent.neighbors {
+                    let Some(j) = ids.iter().position(|&i| i == other) else {
+                        continue;
+                    };
+                    let nei = self.agents[other].as_ref().expect("live agent");
+                    let mut diff = sub(positions[k], positions[j]);
+                    diff[1] = 0.0;
+                    let reach = agent.params.radius + nei.params.radius;
+                    let d2 = dot2d(diff, diff);
+                    if d2 > reach * reach {
+                        continue;
+                    }
+                    let d = d2.sqrt();
+                    let pen = if d < 0.0001 {
+                        let dv = agent.desired_velocity;
+                        diff = if id > other {
+                            [-dv[2], 0.0, dv[0]]
+                        } else {
+                            [dv[2], 0.0, -dv[0]]
+                        };
+                        0.01
+                    } else {
+                        (1.0 / d) * ((reach - d) * 0.5) * COLLISION_RESOLVE_FACTOR
+                    };
+                    disp = add(disp, scale(diff, pen));
+                    weight += 1.0;
+                }
+                if weight > 0.0001 {
+                    disp = scale(disp, 1.0 / weight);
+                }
+                displacements.push(disp);
+            }
+            for (k, &id) in ids.iter().enumerate() {
+                let agent = self.agents[id].as_mut().expect("live agent");
+                agent.new_position = add(agent.new_position, displacements[k]);
+            }
+        }
+
+        // Slide along the surface and update corridors.
+        for &id in &ids {
+            let mut agent = self.agents[id].take().expect("live agent");
+            let filter = &self.filters[agent.params.filter];
+            if let Some((reached, visited)) = self.query.move_along_surface(
+                agent.polygon(),
+                agent.position,
+                agent.new_position,
+                filter,
+            ) {
+                agent.corridor.path = merge_start_moved(&agent.corridor.path, &visited);
+                let poly = agent.corridor.path[0];
+                let mut position = reached;
+                if let Some(y) = self.query.polygon_height(poly, position[0], position[2]) {
+                    position[1] = y;
+                }
+                agent.position = position;
+                agent.corridor.position = position;
+            }
+            self.agents[id] = Some(agent);
+        }
+        Ok(())
+    }
+
+    fn update_corners(&self, agent: &mut Agent, filter: &QueryFilter) {
+        agent.corners.clear();
+        if agent.state == MoveState::Idle {
+            return;
+        }
+        let mut corners = self.corners_of(agent);
+        if agent.params.optimize_visibility && !corners.is_empty() {
+            let target = corners[corners.len().min(2) - 1].0;
+            if dist2d(target, agent.position) > 0.01 {
+                let range = agent.params.path_optimization_range;
+                let mut goal = target;
+                let d = dist2d(target, agent.position);
+                if d > range {
+                    goal = add(
+                        agent.position,
+                        scale(sub(target, agent.position), range / d),
+                    );
+                }
+                if let Some(hit) = self
+                    .query
+                    .raycast(agent.polygon(), agent.position, goal, filter)
+                {
+                    let clear = hit.t.is_none_or(|t| t > 0.99);
+                    if hit.polygons.len() > 1 && clear {
+                        agent.corridor.path =
+                            merge_start_shortcut(&agent.corridor.path, &hit.polygons);
+                        corners = self.corners_of(agent);
+                    }
+                }
+            }
+        }
+        agent.corners = corners;
+    }
+
+    fn corners_of(&self, agent: &Agent) -> Vec<([f32; 3], CornerKind)> {
+        let Some(path) = self.query.find_straight_path(
+            agent.position,
+            agent.corridor.target,
+            &agent.corridor.path,
+        ) else {
+            return Vec::new();
+        };
+        path.into_iter()
+            .filter(|c| c.kind != CornerKind::Start)
+            .filter(|c| c.kind == CornerKind::End || dist2d(c.position, agent.position) > 0.01)
+            .take(MAX_CORNERS)
+            .map(|c| (c.position, c.kind))
+            .collect()
+    }
+
+    fn steer(agent: &Agent) -> [f32; 3] {
+        let Some(&(first, _)) = agent.corners.first() else {
+            return [0.0; 3];
+        };
+        let mut dir = if agent.params.anticipate_turns && agent.corners.len() > 1 {
+            let second = agent.corners[1].0;
+            let mut d0 = sub(first, agent.position);
+            let mut d1 = sub(second, agent.position);
+            d0[1] = 0.0;
+            d1[1] = 0.0;
+            let l0 = len2d(d0);
+            let l1 = len2d(d1);
+            if l1 > 0.001 {
+                d1 = scale(d1, 1.0 / l1);
+            }
+            sub(d0, scale(d1, l0 * 0.5))
+        } else {
+            let mut d = sub(first, agent.position);
+            d[1] = 0.0;
+            d
+        };
+        let l = len2d(dir);
+        if l < 1e-6 {
+            return [0.0; 3];
+        }
+        dir = scale(dir, 1.0 / l);
+        // Slow down within two radii of the goal.
+        let slow = agent.params.radius * 2.0;
+        let scale_factor = match agent.corners.last() {
+            Some(&(_, CornerKind::End)) => {
+                let total: f32 = std::iter::once(agent.position)
+                    .chain(agent.corners.iter().map(|c| c.0))
+                    .collect::<Vec<_>>()
+                    .windows(2)
+                    .map(|w| dist2d(w[0], w[1]))
+                    .sum();
+                (total / slow).min(1.0)
+            }
+            _ => 1.0,
+        };
+        scale(dir, agent.params.max_speed * scale_factor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_corridor_keeps_the_rest_of_the_path() {
+        assert_eq!(merge_start_moved(&[1, 2, 3, 4], &[1, 2, 3]), vec![3, 4]);
+        // Moving back onto a polygon before the corridor.
+        assert_eq!(merge_start_moved(&[1, 2, 3], &[1, 9]), vec![9, 1, 2, 3]);
+        assert_eq!(merge_start_moved(&[1, 2, 3], &[7, 8]), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn shortcut_replaces_the_corridor_start() {
+        assert_eq!(
+            merge_start_shortcut(&[1, 2, 3, 4, 5], &[1, 6, 4]),
+            vec![1, 6, 4, 5]
+        );
+        assert_eq!(merge_start_shortcut(&[1, 2, 3], &[1]), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn sweep_reports_entry_and_exit_times() {
+        let (t0, t1) =
+            sweep_circle_circle([0.0; 3], 0.5, [1.0, 0.0, 0.0], [5.0, 0.0, 0.0], 0.5).unwrap();
+        assert!((t0 - 4.0).abs() < 1e-5 && (t1 - 6.0).abs() < 1e-5);
+        assert!(
+            sweep_circle_circle([0.0; 3], 0.5, [0.0, 0.0, 1.0], [5.0, 0.0, 0.0], 0.5).is_none()
+        );
+    }
+}

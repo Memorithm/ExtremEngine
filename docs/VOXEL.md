@@ -39,6 +39,10 @@ Les maillages sont produits dans le repère local du bloc ; `VoxelTerrain::block
 
 Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_per_update` ; `TerrainUpdate` liste ce qui a changé et ce qui reste en attente.
 
+## Travail en parallèle
+
+`worker_threads` (`0` = un fil par cœur, `1` = fil appelant) répartit la génération et le maillage d'une mise à jour sur plusieurs fils. Les lectures du flux et l'insertion dans la carte restent sur le fil appelant. L'ordre des résultats ne dépend pas du nombre de fils : un test compare 1 et 4 fils.
+
 ## Édition et requêtes
 
 - `VoxelTool` : `sphere`, `aabb` et `set_voxel`, en mode `Add(type)`, `Remove` ou `Paint(type)`. Les voxels de blocs non chargés sont ignorés et comptés.
@@ -58,13 +62,12 @@ Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
 
 ## Persistance
 
-`VoxelStream` abstrait le stockage, bloc par bloc et niveau par niveau ; `MemoryStream` garde les blocs encodés en mémoire. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
+`VoxelStream` abstrait le stockage, bloc par bloc et niveau par niveau. `MemoryStream` garde les blocs encodés en mémoire. `FileStream` écrit un fichier par bloc, `<racine>/lod<l>/<x>_<y>_<z>.exvb`. Il écrit d'abord un fichier temporaire puis le renomme, pour qu'un arrêt brutal ne laisse jamais un bloc à moitié écrit. Il refuse les fichiers de plus de 16 Mio. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
 
 ## Étapes suivantes
 
-1. Génération et maillage en tâches parallèles, fichiers de régions sur disque.
-2. Collisions avec `extrem_physics`, instanciation de végétation et d'objets sur la surface.
-3. Branchement au rendu GPU (`extrem_gpu::MeshData`) et à Studio.
+1. Collisions avec `extrem_physics`, instanciation de végétation et d'objets sur la surface.
+2. Branchement au rendu GPU (`extrem_gpu::MeshData`) et à Studio.
 
 ## Vérification
 

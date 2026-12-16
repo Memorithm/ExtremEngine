@@ -1,0 +1,486 @@
+//! Skinned body mesh built from generalized cylinders around the rig.
+//!
+//! Each body part is a tube of elliptical rings following a joint chain. A
+//! ring's skin weights come from its position along the chain: a bone owns
+//! its segment and blends half-and-half with its neighbour at each joint, so
+//! weights are continuous across joints. Texture coordinates project every
+//! vertex onto the source image plane.
+
+use crate::rig::{CharacterRig, FINGERS, Side};
+use crate::silhouette::BodyMeasurements;
+use extrem_animation::JointId;
+use extrem_math::Vec3;
+
+/// Triangle mesh with up to four joint influences per vertex.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkinnedMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub joints: Vec<[u16; 4]>,
+    pub weights: Vec<[f32; 4]>,
+    /// Counter-clockwise triangles seen from outside.
+    pub indices: Vec<u32>,
+}
+
+impl SkinnedMesh {
+    pub fn vertex_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    pub fn triangle_count(&self) -> usize {
+        self.indices.len() / 3
+    }
+
+    /// Signed enclosed volume; positive when triangles wind outward.
+    pub fn signed_volume(&self) -> f32 {
+        self.indices
+            .chunks_exact(3)
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|i| {
+                    let p = self.positions[t[i] as usize];
+                    Vec3::new(p[0], p[1], p[2])
+                });
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum()
+    }
+
+    /// Axis-aligned bounds of the positions.
+    pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {
+        let mut min = [f32::MAX; 3];
+        let mut max = [f32::MIN; 3];
+        for p in &self.positions {
+            for axis in 0..3 {
+                min[axis] = min[axis].min(p[axis]);
+                max[axis] = max[axis].max(p[axis]);
+            }
+        }
+        (min, max)
+    }
+
+    fn push_vertex(&mut self, position: Vec3, influences: &[(JointId, f32)]) -> u32 {
+        let mut joints = [0u16; 4];
+        let mut weights = [0.0f32; 4];
+        let mut used = 0;
+        for &(joint, weight) in influences {
+            if weight <= 0.0 {
+                continue;
+            }
+            if let Some(slot) = joints[..used]
+                .iter()
+                .position(|j| usize::from(*j) == joint.0)
+            {
+                weights[slot] += weight;
+            } else if used < 4 {
+                joints[used] = joint.0 as u16;
+                weights[used] = weight;
+                used += 1;
+            }
+        }
+        let total: f32 = weights.iter().sum();
+        for w in &mut weights {
+            *w /= total;
+        }
+        self.positions.push([position.x, position.y, position.z]);
+        self.normals.push([0.0; 3]);
+        self.uvs.push([0.0; 2]);
+        self.joints.push(joints);
+        self.weights.push(weights);
+        (self.positions.len() - 1) as u32
+    }
+
+    fn finish_normals(&mut self) {
+        let mut acc = vec![Vec3::ZERO; self.positions.len()];
+        let point = |p: [f32; 3]| Vec3::new(p[0], p[1], p[2]);
+        for t in self.indices.chunks_exact(3) {
+            let [a, b, c] = [t[0], t[1], t[2]].map(|i| point(self.positions[i as usize]));
+            let n = (b - a).cross(c - a);
+            for i in t {
+                acc[*i as usize] += n;
+            }
+        }
+        for (normal, sum) in self.normals.iter_mut().zip(acc) {
+            let n = sum.normalized();
+            let n = if n == Vec3::ZERO { Vec3::Y } else { n };
+            *normal = [n.x, n.y, n.z];
+        }
+    }
+}
+
+/// Joint chain used to derive smooth weights along a body part. The last
+/// entry is the end of the final bone and is owned by the previous joint.
+struct Chain {
+    joints: Vec<JointId>,
+    points: Vec<Vec3>,
+}
+
+impl Chain {
+    fn new(rig: &CharacterRig, names: &[String], tip: Vec3) -> Self {
+        let joints: Vec<JointId> = names
+            .iter()
+            .map(|n| rig.joint(n).expect("rig joint"))
+            .collect();
+        let mut points: Vec<Vec3> = joints.iter().map(|j| rig.world_positions[j.0]).collect();
+        points.push(tip);
+        Self { joints, points }
+    }
+
+    /// Influences for `p`, blending across joints within `blend` of a segment.
+    fn weights(&self, p: Vec3) -> Vec<(JointId, f32)> {
+        const BLEND: f32 = 0.25;
+        let mut best = (f32::MAX, 0usize, 0.0f32);
+        for i in 0..self.joints.len() {
+            let (a, b) = (self.points[i], self.points[i + 1]);
+            let ab = b - a;
+            let t = ((p - a).dot(ab) / ab.length_squared().max(1e-12)).clamp(0.0, 1.0);
+            let d = (a + ab * t - p).length_squared();
+            if d < best.0 {
+                best = (d, i, t);
+            }
+        }
+        let (_, i, t) = best;
+        let owner = self.joints[i];
+        if t < BLEND && i > 0 {
+            let w = 0.5 * (1.0 - t / BLEND);
+            vec![(self.joints[i - 1], w), (owner, 1.0 - w)]
+        } else if t > 1.0 - BLEND && i + 1 < self.joints.len() {
+            let w = 0.5 * (t - (1.0 - BLEND)) / BLEND;
+            vec![(self.joints[i + 1], w), (owner, 1.0 - w)]
+        } else {
+            vec![(owner, 1.0)]
+        }
+    }
+}
+
+/// One cross-section of a tube.
+#[derive(Clone, Copy)]
+struct Ring {
+    center: Vec3,
+    /// Radius along the tube's reference direction and the one across it.
+    radius_ref: f32,
+    radius_cross: f32,
+}
+
+struct TubeBuilder<'a> {
+    mesh: &'a mut SkinnedMesh,
+    segments: usize,
+}
+
+impl TubeBuilder<'_> {
+    /// Emit a closed tube through `rings`; `reference` orients ellipses.
+    fn tube(&mut self, rings: &[Ring], reference: Vec3, chain: &Chain) {
+        let n = self.segments;
+        let count = rings.len();
+        let mut starts = Vec::with_capacity(count);
+        let mut tangents = Vec::with_capacity(count);
+        for i in 0..count {
+            let prev = rings[i.saturating_sub(1)].center;
+            let next = rings[(i + 1).min(count - 1)].center;
+            tangents.push((next - prev).normalized());
+        }
+        for (ring, t) in rings.iter().zip(&tangents) {
+            let mut u = reference - *t * reference.dot(*t);
+            if u.length() < 1e-4 {
+                u = Vec3::X - *t * t.x;
+            }
+            let u = u.normalized();
+            let v = t.cross(u);
+            starts.push(self.mesh.positions.len() as u32);
+            for k in 0..n {
+                let angle = std::f32::consts::TAU * k as f32 / n as f32;
+                let p = ring.center
+                    + u * (ring.radius_ref * angle.cos())
+                    + v * (ring.radius_cross * angle.sin());
+                let w = chain.weights(ring.center);
+                self.mesh.push_vertex(p, &w);
+            }
+        }
+        for i in 0..count - 1 {
+            for k in 0..n {
+                let k1 = (k + 1) % n;
+                let a = starts[i] + k as u32;
+                let b = starts[i] + k1 as u32;
+                let c = starts[i + 1] + k1 as u32;
+                let d = starts[i + 1] + k as u32;
+                self.mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+        // Rounded caps: a centre vertex pushed slightly beyond each end.
+        for (end, outward) in [(0usize, -1.0f32), (count - 1, 1.0)] {
+            let ring = rings[end];
+            let bulge = ring.radius_ref.min(ring.radius_cross) * 0.5;
+            let centre_pos = ring.center + tangents[end] * (outward * bulge);
+            let w = chain.weights(ring.center);
+            let centre = self.mesh.push_vertex(centre_pos, &w);
+            for k in 0..n {
+                let a = starts[end] + k as u32;
+                let b = starts[end] + ((k + 1) % n) as u32;
+                if outward > 0.0 {
+                    self.mesh.indices.extend_from_slice(&[centre, a, b]);
+                } else {
+                    self.mesh.indices.extend_from_slice(&[centre, b, a]);
+                }
+            }
+        }
+    }
+}
+
+/// Joints named `prefix0`, `prefix1`... in order, as long as they exist.
+fn prefixed(rig: &CharacterRig, prefix: &str) -> Vec<String> {
+    (0..)
+        .map(|i| format!("{prefix}{i}"))
+        .take_while(|n| rig.joint(n).is_some())
+        .collect()
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Piecewise-linear profile lookup on `(key, value)` pairs sorted by key.
+fn profile(points: &[(f32, f32)], key: f32) -> f32 {
+    if key <= points[0].0 {
+        return points[0].1;
+    }
+    for pair in points.windows(2) {
+        let ((k0, v0), (k1, v1)) = (pair[0], pair[1]);
+        if key <= k1 {
+            return lerp(v0, v1, (key - k0) / (k1 - k0).max(1e-6));
+        }
+    }
+    points[points.len() - 1].1
+}
+
+/// Rings along a straight or bent polyline with radii from `radii` (one per
+/// polyline point), `per_segment` rings per span.
+fn rings_along(points: &[Vec3], radii: &[(f32, f32)], per_segment: usize) -> Vec<Ring> {
+    let mut rings = Vec::new();
+    for i in 0..points.len() - 1 {
+        let last = i + 2 == points.len();
+        let steps = if last { per_segment + 1 } else { per_segment };
+        for s in 0..steps {
+            let t = s as f32 / per_segment as f32;
+            rings.push(Ring {
+                center: points[i].lerp(points[i + 1], t),
+                radius_ref: lerp(radii[i].0, radii[i + 1].0, t),
+                radius_cross: lerp(radii[i].1, radii[i + 1].1, t),
+            });
+        }
+    }
+    rings
+}
+
+/// Build the textured, skinned body for `m` around `rig`.
+pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize) -> SkinnedMesh {
+    let mut mesh = SkinnedMesh::default();
+    let segments = segments.max(6);
+    let mut tb = TubeBuilder {
+        mesh: &mut mesh,
+        segments,
+    };
+    let h = m.height;
+    let pos = |name: &str| rig.position(name).expect("rig joint");
+    let tip = |name: &str| rig.bone_tips[rig.joint(name).expect("rig joint").0];
+
+    // Torso: elliptical sections from the crotch to the base of the neck.
+    let width = [
+        (m.crotch_y - 0.02 * h, m.hip_half_width * 0.92),
+        (m.hip_y, m.hip_half_width),
+        (m.waist_y, m.waist_half_width),
+        (m.chest_y, m.chest_half_width),
+        (m.shoulder_y - 0.03 * h, m.shoulder_half_width * 0.95),
+        (m.shoulder_y + 0.012 * h, m.shoulder_half_width * 0.55),
+    ];
+    let depth_ratio = [
+        (m.crotch_y, 0.68),
+        (m.waist_y, 0.78),
+        (m.chest_y, 0.72),
+        (m.shoulder_y, 0.5),
+    ];
+    let mut torso_names = vec!["pelvis".to_string()];
+    torso_names.extend(prefixed(rig, "spine."));
+    torso_names.push("chest".into());
+    let torso_chain = Chain::new(rig, &torso_names, pos("neck.0"));
+    let (y0, y1) = (width[0].0, width[width.len() - 1].0);
+    let rings: Vec<Ring> = (0..=14)
+        .map(|i| {
+            let y = lerp(y0, y1, i as f32 / 14.0);
+            let half = profile(&width, y);
+            Ring {
+                center: Vec3::new(0.0, y, -0.008 * h),
+                radius_ref: half,
+                radius_cross: half * profile(&depth_ratio, y),
+            }
+        })
+        .collect();
+    tb.tube(&rings, Vec3::X, &torso_chain);
+
+    // Neck and head.
+    let mut neck_names = vec!["chest".to_string()];
+    neck_names.extend(prefixed(rig, "neck."));
+    neck_names.push("head".into());
+    let neck_chain = Chain::new(rig, &neck_names, tip("head"));
+    let neck_r = m.neck_half_width;
+    let neck = [
+        Vec3::new(0.0, m.shoulder_y - 0.01 * h, -0.008 * h),
+        Vec3::new(0.0, m.neck_y + 0.025 * h, 0.0),
+    ];
+    tb.tube(
+        &rings_along(&neck, &[(neck_r * 1.1, neck_r), (neck_r, neck_r)], 4),
+        Vec3::X,
+        &neck_chain,
+    );
+    let head_rx = m.head_half_width;
+    let head_ry = (m.head_top_y - m.neck_y) * 0.55;
+    let head_rz = m.head_half_width * 1.12;
+    let head_c = Vec3::new(0.0, m.head_top_y - head_ry, 0.004 * h);
+    let head_rings: Vec<Ring> = (0..=12)
+        .map(|i| {
+            let phi = std::f32::consts::PI * (0.04 + 0.92 * i as f32 / 12.0);
+            let s = phi.sin();
+            Ring {
+                center: head_c + Vec3::Y * (-head_ry * phi.cos()),
+                radius_ref: head_rx * s,
+                radius_cross: head_rz * s,
+            }
+        })
+        .collect();
+    let head_only = Chain::new(rig, &["head".to_string()], tip("head"));
+    tb.tube(&head_rings, Vec3::X, &head_only);
+
+    // Arms with twist joints, palms and fingers.
+    for side in Side::BOTH {
+        let n = |base: &str| side.name(base);
+        let shoulder = pos(&n("upper_arm"));
+        let elbow = pos(&n("forearm"));
+        let wrist = pos(&n("hand"));
+        let hand_id = rig.joint(&n("hand")).expect("hand");
+        let back = rig.world[hand_id.0].rotation.rotate_vec3(Vec3::Y);
+        let r = m.arm_radius;
+        let arm_names: Vec<String> = [
+            "clavicle",
+            "upper_arm",
+            "upper_arm_twist",
+            "forearm",
+            "forearm_twist",
+            "hand",
+        ]
+        .iter()
+        .map(|b| n(b))
+        .collect();
+        let arm_chain = Chain::new(rig, &arm_names, tip(&n("hand")));
+        let forward = (elbow - shoulder).normalized();
+        let start = shoulder - forward * (0.6 * r);
+        tb.tube(
+            &rings_along(
+                &[start, shoulder, elbow, wrist],
+                &[
+                    (r, r),
+                    (r * 1.05, r * 1.05),
+                    (r * 0.8, r * 0.8),
+                    (r * 0.6, r * 0.55),
+                ],
+                4,
+            ),
+            back,
+            &arm_chain,
+        );
+
+        let index_base = pos(&n("index.0"));
+        let little_base = pos(&n("little.0"));
+        let knuckles = index_base.lerp(little_base, 0.5);
+        let palm_half = (index_base - little_base).length() * 0.5 + r * 0.25;
+        let palm_chain = Chain::new(rig, &[n("forearm_twist"), n("hand")], knuckles);
+        let thickness = palm_half * 0.35;
+        // The reference axis across the palm is the back of the hand.
+        tb.tube(
+            &rings_along(
+                &[wrist, knuckles],
+                &[(thickness, palm_half * 0.8), (thickness * 0.8, palm_half)],
+                3,
+            ),
+            back,
+            &palm_chain,
+        );
+        for finger in FINGERS {
+            let joints: Vec<String> = (0..3).map(|i| n(&format!("{finger}.{i}"))).collect();
+            let mut chain_names = vec![n("hand")];
+            chain_names.extend(joints.iter().cloned());
+            let tip_pos = tip(&joints[2]);
+            let chain = Chain::new(rig, &chain_names, tip_pos);
+            let base = pos(&joints[0]);
+            let first = pos(&joints[1]) - base;
+            let mut pts = vec![base - first * 0.3];
+            pts.extend(joints.iter().map(|j| pos(j)));
+            pts.push(tip_pos);
+            let fr = first.length() * if finger == "thumb" { 0.32 } else { 0.27 };
+            let radii: Vec<(f32, f32)> = (0..pts.len())
+                .map(|i| {
+                    let k = 1.0 - 0.25 * i as f32 / (pts.len() - 1) as f32;
+                    (fr * k, fr * k)
+                })
+                .collect();
+            tb.tube(&rings_along(&pts, &radii, 2), back, &chain);
+        }
+    }
+
+    // Legs and feet.
+    for side in Side::BOTH {
+        let n = |base: &str| side.name(base);
+        let hip = pos(&n("thigh"));
+        let knee = pos(&n("shin"));
+        let ankle = pos(&n("foot"));
+        let ball = pos(&n("toes"));
+        let toe = tip(&n("toes"));
+        let (tr, cr) = (m.thigh_radius, m.calf_radius);
+        let leg_names = vec!["pelvis".to_string(), n("thigh"), n("shin"), n("foot")];
+        let leg_chain = Chain::new(rig, &leg_names, ball);
+        let top = hip + Vec3::Y * (0.03 * h);
+        let mid_calf = knee.lerp(ankle, 0.35);
+        tb.tube(
+            &rings_along(
+                &[top, hip, knee, mid_calf, ankle],
+                &[
+                    (tr * 0.95, tr * 0.95),
+                    (tr, tr),
+                    (cr * 0.95, cr * 0.95),
+                    (cr, cr),
+                    (cr * 0.6, cr * 0.6),
+                ],
+                3,
+            ),
+            Vec3::X,
+            &leg_chain,
+        );
+        let foot_chain = Chain::new(rig, &[n("shin"), n("foot"), n("toes")], toe);
+        let foot_w = cr * 0.95;
+        // Keep every section of the foot above the ground plane.
+        let lift = |p: Vec3, r: f32| Vec3::new(p.x, p.y.max(r), p.z);
+        let heel = lift(Vec3::new(ankle.x, 0.0, ankle.z - 0.045 * h), 0.025 * h);
+        let arch = lift(ankle.lerp(ball, 0.5), 0.035 * h);
+        tb.tube(
+            &rings_along(
+                &[heel, arch, lift(ball, 0.02 * h), lift(toe, 0.012 * h)],
+                &[
+                    (foot_w * 0.7, 0.025 * h),
+                    (foot_w, 0.035 * h),
+                    (foot_w * 1.05, 0.02 * h),
+                    (foot_w * 0.8, 0.012 * h),
+                ],
+                3,
+            ),
+            Vec3::X,
+            &foot_chain,
+        );
+    }
+
+    mesh.finish_normals();
+    let uvs: Vec<[f32; 2]> = mesh
+        .positions
+        .iter()
+        .map(|p| m.frame.uv(Vec3::new(p[0], p[1], p[2])))
+        .collect();
+    mesh.uvs = uvs;
+    mesh
+}

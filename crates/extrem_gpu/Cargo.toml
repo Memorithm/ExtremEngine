@@ -7,11 +7,15 @@ license.workspace = true
 description = "Isolated wgpu device initialization for ExtremEngine"
 
 [dependencies]
+extrem_render = { path = "../extrem_render" }
 pollster = "1"
 wgpu = "30"
 serde_json.workspace = true
 jpeg-decoder = { version = "0.3.2", default-features = false }
 png = { version = "0.18", default-features = false }
+
+[dev-dependencies]
+extrem_reference = { path = "../extrem_reference" }
 
 [lints]
 workspace = true

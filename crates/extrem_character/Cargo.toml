@@ -1,0 +1,16 @@
+[package]
+name = "extrem_character"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Rigged, textured 3D characters built from a single front-view image for ExtremEngine"
+
+[dependencies]
+extrem_animation = { path = "../extrem_animation" }
+extrem_math = { path = "../extrem_math" }
+png = "0.17"
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

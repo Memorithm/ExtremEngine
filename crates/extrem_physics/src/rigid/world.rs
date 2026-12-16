@@ -3,6 +3,7 @@
 use super::RigidError;
 use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
 use super::collide::{ContactManifold, collide_shapes};
+use super::joint::{Constraint, ConstraintId, ConstraintSettings, Motor, Pose, Row, SolverBody};
 use super::math::{Aabb, Mat3, integrate_rotation, orthonormal_basis};
 use super::shape::{Placed, Shape};
 use extrem_math::{Quat, Vec3};
@@ -162,14 +163,35 @@ struct CachedPoint {
     tangent_impulse: [f32; 2],
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SolverBody {
-    v: Vec3,
-    w: Vec3,
-    com: Vec3,
-    rotation: Quat,
-    inv_mass: f32,
-    inv_inertia: Mat3,
+#[derive(Clone, Debug)]
+struct ConstraintSlot {
+    generation: u32,
+    constraint: Option<Constraint>,
+}
+
+/// Rows of one constraint for the current step.
+struct PreparedJoint {
+    index: usize,
+    a: Option<usize>,
+    b: Option<usize>,
+    rows: Vec<Row>,
+}
+
+fn with_pair(
+    bodies: &mut [SolverBody],
+    a: Option<usize>,
+    b: Option<usize>,
+    f: impl FnOnce(&mut SolverBody, &mut SolverBody),
+) {
+    let mut sa = a.map_or(SolverBody::WORLD, |i| bodies[i]);
+    let mut sb = b.map_or(SolverBody::WORLD, |i| bodies[i]);
+    f(&mut sa, &mut sb);
+    if let Some(i) = a {
+        bodies[i] = sa;
+    }
+    if let Some(i) = b {
+        bodies[i] = sb;
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -206,6 +228,8 @@ pub struct RigidWorld {
     cache: BTreeMap<PairKey, Vec<CachedPoint>>,
     contacts: Vec<Contact>,
     stats: StepStats,
+    joints: Vec<ConstraintSlot>,
+    free_joints: Vec<u32>,
 }
 
 impl RigidWorld {
@@ -271,6 +295,15 @@ impl RigidWorld {
         let body = slot.body.take()?;
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(id.index);
+        // Constraints on the removed body go with it.
+        let attached: Vec<ConstraintId> = self
+            .constraints()
+            .filter(|c| c.settings.body_a == id || c.settings.body_b == Some(id))
+            .map(|c| c.id)
+            .collect();
+        for c in attached {
+            self.remove_constraint(c);
+        }
         // Wake whatever rested on the removed body.
         self.forget_contacts(id, &[region]);
         Some(body)
@@ -592,12 +625,250 @@ impl RigidWorld {
         best
     }
 
+    /// Adds a constraint and wakes its bodies. Points and axes are read in world space from the
+    /// bodies' current poses.
+    pub fn add_constraint(
+        &mut self,
+        settings: ConstraintSettings,
+    ) -> Result<ConstraintId, RigidError> {
+        let a = self.body(settings.body_a).ok_or(RigidError::UnknownBody)?;
+        let pose_a = Pose {
+            com: a.center_of_mass(),
+            rotation: a.rotation,
+        };
+        let (pose_b, b_dynamic) = match settings.body_b {
+            Some(id) => {
+                if id == settings.body_a {
+                    return Err(RigidError::InvalidConstraint);
+                }
+                let b = self.body(id).ok_or(RigidError::UnknownBody)?;
+                (
+                    Pose {
+                        com: b.center_of_mass(),
+                        rotation: b.rotation,
+                    },
+                    b.is_dynamic(),
+                )
+            }
+            None => (
+                Pose {
+                    com: Vec3::ZERO,
+                    rotation: Quat::IDENTITY,
+                },
+                false,
+            ),
+        };
+        if !a.is_dynamic() && !b_dynamic {
+            return Err(RigidError::InvalidConstraint);
+        }
+        let (index, generation) = match self.free_joints.pop() {
+            Some(index) => (index, self.joints[index as usize].generation),
+            None => {
+                let index =
+                    u32::try_from(self.joints.len()).map_err(|_| RigidError::TooManyBodies)?;
+                self.joints.push(ConstraintSlot {
+                    generation: 0,
+                    constraint: None,
+                });
+                (index, 0)
+            }
+        };
+        let id = ConstraintId { index, generation };
+        match Constraint::new(id, settings, pose_a, pose_b) {
+            Ok(c) => {
+                self.joints[index as usize].constraint = Some(c);
+                self.activate(settings.body_a);
+                if let Some(b) = settings.body_b {
+                    self.activate(b);
+                }
+                Ok(id)
+            }
+            Err(e) => {
+                self.free_joints.push(index);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn remove_constraint(&mut self, id: ConstraintId) -> Option<Constraint> {
+        let slot = self.joints.get_mut(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        let c = slot.constraint.take()?;
+        slot.generation = slot.generation.wrapping_add(1);
+        self.free_joints.push(id.index);
+        self.activate(c.settings.body_a);
+        if let Some(b) = c.settings.body_b {
+            self.activate(b);
+        }
+        Some(c)
+    }
+
+    pub fn constraint(&self, id: ConstraintId) -> Option<&Constraint> {
+        self.joints
+            .get(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.constraint.as_ref())
+    }
+
+    fn constraint_mut(&mut self, id: ConstraintId) -> Option<&mut Constraint> {
+        self.joints
+            .get_mut(id.index as usize)
+            .filter(|s| s.generation == id.generation)
+            .and_then(|s| s.constraint.as_mut())
+    }
+
+    /// Constraints in storage order.
+    pub fn constraints(&self) -> impl Iterator<Item = &Constraint> {
+        self.joints.iter().filter_map(|s| s.constraint.as_ref())
+    }
+
+    pub fn set_constraint_enabled(
+        &mut self,
+        id: ConstraintId,
+        enabled: bool,
+    ) -> Result<(), RigidError> {
+        let c = self
+            .constraint_mut(id)
+            .ok_or(RigidError::UnknownConstraint)?;
+        c.enabled = enabled;
+        c.impulses = Default::default();
+        let (a, b) = (c.settings.body_a, c.settings.body_b);
+        self.activate(a);
+        if let Some(b) = b {
+            self.activate(b);
+        }
+        Ok(())
+    }
+
+    /// Replaces the motor of a hinge or slider.
+    pub fn set_motor(&mut self, id: ConstraintId, motor: Motor) -> Result<(), RigidError> {
+        let c = self
+            .constraint_mut(id)
+            .ok_or(RigidError::UnknownConstraint)?;
+        let mut settings = c.settings;
+        match &mut settings.kind {
+            super::joint::ConstraintKind::Hinge { motor: m, .. }
+            | super::joint::ConstraintKind::Slider { motor: m, .. } => *m = motor,
+            _ => return Err(RigidError::InvalidConstraint),
+        }
+        // Validate through the constructor rules with the current frames kept.
+        let probe = Constraint::new(
+            c.id,
+            settings,
+            Pose {
+                com: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+            },
+            Pose {
+                com: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+            },
+        );
+        probe?;
+        c.settings = settings;
+        let (a, b) = (c.settings.body_a, c.settings.body_b);
+        self.activate(a);
+        if let Some(b) = b {
+            self.activate(b);
+        }
+        Ok(())
+    }
+
+    /// Current hinge angle (rad), slider position (m) or distance (m) of a constraint.
+    pub fn constraint_value(&self, id: ConstraintId) -> Option<f32> {
+        let c = self.constraint(id)?;
+        let pose = |id: Option<BodyId>| match id {
+            Some(id) => self.solver_pose(Some(id)),
+            None => Some(SolverBody::WORLD),
+        };
+        let (a, b) = (pose(c.inner_a)?, pose(c.inner_b)?);
+        c.measure(&a, &b)
+    }
+
+    fn solver_pose(&self, id: Option<BodyId>) -> Option<SolverBody> {
+        let b = self.body(id?)?;
+        Some(SolverBody {
+            com: b.center_of_mass(),
+            rotation: b.rotation,
+            ..SolverBody::WORLD
+        })
+    }
+
+    fn slot_of(&self, id: BodyId) -> Option<usize> {
+        self.body(id).map(|_| id.index as usize)
+    }
+
+    /// Wakes sleeping bodies held by a constraint to a moving body.
+    fn wake_jointed_bodies(&mut self) {
+        let mut wake = Vec::new();
+        for c in self.constraints().filter(|c| c.is_active()) {
+            let Some(b_id) = c.settings.body_b else {
+                continue;
+            };
+            let (Some(a), Some(b)) = (self.body(c.settings.body_a), self.body(b_id)) else {
+                continue;
+            };
+            if a.sleeping && b.is_active() && b.motion_type != MotionType::Static {
+                wake.push(a.id);
+            }
+            if b.sleeping && a.is_active() && a.motion_type != MotionType::Static {
+                wake.push(b.id);
+            }
+        }
+        for id in wake {
+            self.activate(id);
+        }
+    }
+
+    /// Slot pairs that must not collide because a constraint joins them.
+    fn jointed_pairs(&self) -> std::collections::BTreeSet<(usize, usize)> {
+        self.constraints()
+            .filter(|c| c.is_active() && !c.settings.collide_connected)
+            .filter_map(|c| {
+                let a = self.slot_of(c.settings.body_a)?;
+                let b = self.slot_of(c.settings.body_b?)?;
+                Some((a.min(b), a.max(b)))
+            })
+            .collect()
+    }
+
+    fn prepare_joints(&self, bodies: &[SolverBody], dt: f32) -> Vec<PreparedJoint> {
+        let mut out = Vec::new();
+        for (index, slot) in self.joints.iter().enumerate() {
+            let Some(c) = slot.constraint.as_ref().filter(|c| c.is_active()) else {
+                continue;
+            };
+            let slot = |id: Option<BodyId>| match id {
+                Some(id) => self.slot_of(id).map(Some),
+                None => Some(None),
+            };
+            let (Some(a), Some(b)) = (slot(c.inner_a), slot(c.inner_b)) else {
+                continue;
+            };
+            let active = |i: Option<usize>| {
+                i.and_then(|i| self.slots[i].body.as_ref())
+                    .is_some_and(|b| b.is_active())
+            };
+            if !active(a) && !active(b) {
+                continue;
+            }
+            let sa = a.map_or(SolverBody::WORLD, |i| bodies[i]);
+            let sb = b.map_or(SolverBody::WORLD, |i| bodies[i]);
+            let rows = c.rows(&sa, &sb, dt);
+            out.push(PreparedJoint { index, a, b, rows });
+        }
+        out
+    }
+
     /// Advances the simulation by `dt` seconds.
     pub fn step(&mut self, dt: f32) -> Result<StepStats, RigidError> {
         if !dt.is_finite() || dt <= 0.0 {
             return Err(RigidError::InvalidTimeStep);
         }
         let settings = self.settings;
+        self.wake_jointed_bodies();
         self.integrate_velocities(dt);
         let pairs = self.broad_phase(dt);
         let manifolds = self.narrow_phase(&pairs);
@@ -634,7 +905,15 @@ impl RigidWorld {
             .collect();
 
         let mut constraints = self.build_constraints(&manifolds, &solver_bodies, dt);
+        let joints = self.prepare_joints(&solver_bodies, dt);
         if settings.warm_starting {
+            for j in &joints {
+                if let Some(c) = self.joints[j.index].constraint.as_ref() {
+                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
+                        c.warm_start(&j.rows, a, b)
+                    });
+                }
+            }
             for c in &constraints {
                 for p in &c.points {
                     let impulse = c.normal * p.normal_impulse
@@ -645,8 +924,20 @@ impl RigidWorld {
             }
         }
         for _ in 0..settings.velocity_iterations {
+            for j in &joints {
+                if let Some(c) = self.joints[j.index].constraint.as_mut() {
+                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
+                        c.solve_velocity(&j.rows, a, b)
+                    });
+                }
+            }
             for c in constraints.iter_mut() {
                 solve_velocity(&mut solver_bodies, c);
+            }
+        }
+        for j in &joints {
+            if let Some(c) = self.joints[j.index].constraint.as_mut() {
+                c.finish_step(&j.rows);
             }
         }
 
@@ -674,6 +965,19 @@ impl RigidWorld {
             }
         }
         for _ in 0..settings.position_iterations {
+            for j in &joints {
+                if let Some(c) = self.joints[j.index].constraint.as_ref() {
+                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
+                        c.solve_position(
+                            a,
+                            b,
+                            dt,
+                            settings.baumgarte,
+                            settings.max_penetration_correction,
+                        )
+                    });
+                }
+            }
             for c in &constraints {
                 solve_position(&mut solver_bodies, c, &settings);
             }
@@ -690,6 +994,7 @@ impl RigidWorld {
         }
 
         self.update_sleep(&constraints, dt);
+
         self.cache = cache;
         let mut stats = StepStats {
             broad_pairs: pairs.len(),
@@ -764,6 +1069,7 @@ impl RigidWorld {
             entries.push((i, aabb));
         }
         entries.sort_by(|x, y| x.1.min.x.total_cmp(&y.1.min.x).then(x.0.cmp(&y.0)));
+        let jointed = self.jointed_pairs();
         let mut pairs = Vec::new();
         for i in 0..entries.len() {
             let (si, ai) = entries[i];
@@ -786,7 +1092,10 @@ impl RigidWorld {
                 if !self.layers.collides(a.layer, b.layer) {
                     continue;
                 }
-                pairs.push((si.min(sj), si.max(sj)));
+                let pair = (si.min(sj), si.max(sj));
+                if !jointed.contains(&pair) {
+                    pairs.push(pair);
+                }
             }
         }
         pairs.sort_unstable();
@@ -950,9 +1259,18 @@ impl RigidWorld {
         }
         let dynamic =
             |slots: &[Slot], i: usize| slots[i].body.as_ref().is_some_and(|b| b.is_dynamic());
-        for c in constraints {
-            if dynamic(&self.slots, c.a) && dynamic(&self.slots, c.b) {
-                let (ra, rb) = (find(&mut parent, c.a), find(&mut parent, c.b));
+        let mut links: Vec<(usize, usize)> = constraints.iter().map(|c| (c.a, c.b)).collect();
+        for c in self.constraints().filter(|c| c.is_active()) {
+            if let (Some(a), Some(b)) = (
+                self.slot_of(c.settings.body_a),
+                c.settings.body_b.and_then(|b| self.slot_of(b)),
+            ) {
+                links.push((a, b));
+            }
+        }
+        for (a, b) in links {
+            if dynamic(&self.slots, a) && dynamic(&self.slots, b) {
+                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
                 if ra != rb {
                     parent[ra.max(rb)] = ra.min(rb);
                 }
