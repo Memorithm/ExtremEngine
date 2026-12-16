@@ -69,6 +69,8 @@ impl Point {
             .component::<GlobalTransform>()
             .component::<Visibility>()
             .component::<MeshInstance>()
+            .component::<assets::NativeMaterials>()
+            .component::<extrem_engine::ImportedMeshProxy>()
             .component::<PbrMaterial>()
             .component::<Material>()
             .component::<BoxCollider>()

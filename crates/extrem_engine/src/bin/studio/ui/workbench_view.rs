@@ -1,7 +1,7 @@
 use super::*;
 use crate::workbench::{Command as C, Field, Item, Menu, Panel};
 
-const TABS: [(Menu, &str, f32, f32); 7] = [
+const TABS: [(Menu, &str, f32, f32); 9] = [
     (Menu::File, "Fichier", 47., 89.),
     (Menu::Edit, "Édition", 141., 87.),
     (Menu::View, "Affichage", 233., 113.),
@@ -9,9 +9,84 @@ const TABS: [(Menu, &str, f32, f32); 7] = [
     (Menu::Help, "Aide", 482., 68.),
     (Menu::World, "Monde", 555., 88.),
     (Menu::Characters, "Personnages", 648., 132.),
+    (Menu::Capture, "Capture", 785., 108.),
+    (Menu::Ai, "IA / MCP", 900., 108.),
 ];
 
 impl Ui {
+    pub(crate) fn ai_draft(&mut self, draft: &crate::projects::AiDraft, status: &str, size: Vec3) {
+        let scrim = [0., 0., size.x, size.y];
+        self.rect(scrim, 0x080d16);
+        self.rects.last_mut().unwrap().rgba[3] = 220;
+        self.hits.push((scrim, Action::Idle));
+        let x = (size.x - 560.) * 0.5;
+        let y = (size.y - 288.) * 0.5;
+        self.rect([x, y, 560., 288.], PANEL);
+        self.rect([x, y, 560., 3.], BLUE);
+        self.text(x + 24., y + 22., "Aperçu du plan IA", INK);
+        self.text(x + 24., y + 67., &format!("Projet : {}", draft.name), INK);
+        self.text(
+            x + 24.,
+            y + 102.,
+            &format!("Modèle : {} / {}", draft.template, draft.scenario),
+            DIM,
+        );
+        self.text(
+            x + 24.,
+            y + 137.,
+            &format!("Éléments générés : {}", draft.entities),
+            DIM,
+        );
+        let short = status.chars().take(55).collect::<String>();
+        self.text(x + 24., y + 180., &short, INK);
+        self.button(
+            [x + 24., y + 225., 136., 36.],
+            "Annuler",
+            Action::AiDiscard,
+            false,
+        );
+        self.button(
+            [x + 340., y + 225., 196., 36.],
+            "Créer le projet",
+            Action::AiPublish,
+            true,
+        );
+    }
+
+    pub(crate) fn ai_edit(
+        &mut self,
+        edit: &crate::scene_edit_plan::Draft,
+        status: &str,
+        size: Vec3,
+    ) {
+        let scrim = [0., 0., size.x, size.y];
+        self.rect(scrim, 0x080d16);
+        self.rects.last_mut().unwrap().rgba[3] = 220;
+        self.hits.push((scrim, Action::Idle));
+        let x = (size.x - 560.) * 0.5;
+        let y = (size.y - 288.) * 0.5;
+        self.rect([x, y, 560., 288.], PANEL);
+        self.rect([x, y, 560., 3.], BLUE);
+        self.text(x + 24., y + 22., "Aperçu du déplacement IA", INK);
+        let object = edit.object.chars().take(42).collect::<String>();
+        self.text(x + 24., y + 67., &format!("Objet : {object}"), INK);
+        self.text(x + 24., y + 102., &edit.details(), DIM);
+        let short = status.chars().take(55).collect::<String>();
+        self.text(x + 24., y + 180., &short, INK);
+        self.button(
+            [x + 24., y + 225., 136., 36.],
+            "Annuler",
+            Action::AiDiscard,
+            false,
+        );
+        self.button(
+            [x + 340., y + 225., 196., 36.],
+            "Appliquer",
+            Action::AiEditApply,
+            true,
+        );
+    }
+
     pub(crate) fn workbench(&mut self, studio: &Studio, size: Vec3, panel: Panel) {
         use Action::Workbench as Work;
         if matches!(
@@ -55,9 +130,16 @@ impl Ui {
                             enabled,
                         );
                     }
+                    self.text(x + 26., y + 253., "Qualité des ombres du soleil", INK);
+                    self.button(
+                        [x + 387., y + 243., 146., 27.],
+                        p.shadow_quality.label(),
+                        Work(C::Toggle(Field::Shadows)),
+                        false,
+                    );
                     if studio.status.starts_with("Préférences indisponibles") {
                         let warning: String = studio.status.chars().take(56).collect();
-                        self.text(x + 24., y + 242., &warning, 0xffbc8b);
+                        self.text(x + 24., y + 78., &warning, 0xffbc8b);
                     }
                     self.button(
                         [x + 24., y + 274., 138., 37.],
@@ -152,7 +234,13 @@ impl Ui {
             );
         }
         let Panel::Menu(menu) = panel else { return };
-        let x = TABS.iter().find(|t| t.0 == menu).unwrap().2;
+        const MENU_WIDTH: f32 = 340.;
+        let x = TABS
+            .iter()
+            .find(|t| t.0 == menu)
+            .unwrap()
+            .2
+            .min((size.x - MENU_WIDTH).max(0.));
         let entries: &[(&str, C, bool)] = match menu {
             Menu::File => &[
                 ("Projets…", C::Invoke(Item::Projects), true),
@@ -235,13 +323,56 @@ impl Ui {
                 ("Vue dégagée", C::Invoke(Item::Focus), true),
                 ("Disposition standard", C::Invoke(Item::Standard), true),
             ],
+            Menu::Capture => &[
+                (
+                    "Enregistrer la vue en PNG",
+                    C::Invoke(Item::CaptureViewport),
+                    true,
+                ),
+                (
+                    "Filmer 5 s / arrêter (AVI)",
+                    C::Invoke(Item::CaptureClip),
+                    true,
+                ),
+            ],
             Menu::Play => &[("Jouer   F5", C::Invoke(Item::Play), true)],
             Menu::World => &[
                 ("Projets et générateurs…", C::Invoke(Item::Projects), true),
                 ("Actualiser les modèles 3D", C::Invoke(Item::Assets), true),
                 ("Peindre les surfaces", C::Invoke(Item::Paint), true),
                 ("Inspecteur du soleil", C::Invoke(Item::Lighting), true),
+                (
+                    "Ajouter une lumière ponctuelle",
+                    C::Invoke(Item::PlacePoint),
+                    true,
+                ),
+                ("Ajouter un spot", C::Invoke(Item::PlaceSpot), true),
+                (
+                    "Ajouter un panneau lumineux",
+                    C::Invoke(Item::PlaceRectangle),
+                    true,
+                ),
                 ("Ajouter un véhicule", C::Invoke(Item::Vehicle), true),
+                (
+                    "Terrain : monter une tuile",
+                    C::Invoke(Item::RaiseTerrain),
+                    true,
+                ),
+                (
+                    "Terrain : creuser une tuile",
+                    C::Invoke(Item::LowerTerrain),
+                    true,
+                ),
+                (
+                    "Exporter le relief PGM",
+                    C::Invoke(Item::ExportHeightmap),
+                    true,
+                ),
+                (
+                    "Importer le relief PGM",
+                    C::Invoke(Item::ImportHeightmap),
+                    true,
+                ),
             ],
             Menu::Characters => &[
                 (
@@ -260,15 +391,41 @@ impl Ui {
                     studio.editor.selection.is_some(),
                 ),
                 (
+                    "Définir le retour de patrouille",
+                    C::Invoke(Item::CharacterPatrol),
+                    studio.editor.selection.is_some(),
+                ),
+                (
+                    "Prévisualiser le dernier squelette",
+                    C::Invoke(Item::RigPreview),
+                    true,
+                ),
+                (
                     "Ajouter un mannequin articulé",
                     C::Invoke(Item::Ragdoll),
                     true,
                 ),
             ],
             Menu::Help => &[("Prise en main", C::Help, true)],
+            Menu::Ai => &[
+                (
+                    "Proposer via modèle local",
+                    C::Invoke(Item::LocalModelPreview),
+                    true,
+                ),
+                (
+                    "Prévisualiser Plan-IA.json",
+                    C::Invoke(Item::AiPreview),
+                    true,
+                ),
+                (
+                    "Prévisualiser un déplacement",
+                    C::Invoke(Item::AiEditPreview),
+                    studio.project.is_some(),
+                ),
+            ],
         };
         let height = entries.len() as f32 * 33. + 12.;
-        const MENU_WIDTH: f32 = 340.;
         self.rect([x, 23., MENU_WIDTH, height], BG);
         self.rect([x, 23., MENU_WIDTH, 2.], BLUE);
         self.hits
@@ -288,6 +445,27 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::workbench::Preferences;
+
+    #[test]
+    fn capture_menu_routes_the_png_action() -> Result<()> {
+        let mut world = World::new();
+        let scene = model::pavilion(&mut world)?;
+        let studio = Studio::install(&mut world, scene, PathBuf::new())?;
+        let mut ui = Ui::new();
+        let mut router = crate::workbench::Workbench::default();
+        let size = Vec3::new(1180., 730., 1.);
+        ui.workbench(&studio, size, Panel::Closed);
+        let tab = ui.hit(Vec3::new(800., 10., 0.));
+        assert_eq!(tab, Some(Action::Workbench(C::Menu(Menu::Capture))));
+        router.route(tab, false, studio.view_preferences());
+        ui.workbench(&studio, size, router.panel);
+        let click = ui.hit(Vec3::new(810., 42., 0.));
+        assert_eq!(
+            router.route(click, false, studio.view_preferences()).action,
+            Some(Action::CaptureViewport),
+        );
+        Ok(())
+    }
 
     #[test]
     fn character_menu_opens_help_and_world_commands_route() -> Result<()> {

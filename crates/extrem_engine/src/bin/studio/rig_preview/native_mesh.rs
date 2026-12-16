@@ -1,0 +1,296 @@
+//! Strict reader for the geometry subset written by extrem_character::to_glb.
+use crate::Result;
+use extrem_animation::{Skeleton, rig::RigDefinition};
+use extrem_math::{Mat4, Vec3};
+use serde_json::Value;
+
+pub(super) const MAX_GLB: u64 = 16 * 1024 * 1024;
+const MAX_VERTICES: usize = 100_000;
+const MAX_INDICES: usize = 600_000;
+const PREVIEW_TRIANGLES: usize = 512;
+const INVALID: &str = "GLB de personnage ExtremEngine invalide ou non compatible";
+
+#[derive(Clone, Copy)]
+struct Vertex {
+    position: Vec3,
+    joints: [u16; 4],
+    weights: [f32; 4],
+}
+
+pub(super) struct Mesh {
+    triangles: Vec<[Vertex; 3]>,
+    pub(super) total: usize,
+}
+
+fn number(value: &Value) -> Result<usize> {
+    Ok(value
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(INVALID)?)
+}
+
+fn le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes.try_into().expect("fixed four-byte field"))
+}
+
+fn floats<const N: usize>(bytes: &[u8]) -> [f32; N] {
+    std::array::from_fn(|i| f32::from_bits(le_u32(&bytes[i * 4..i * 4 + 4])))
+}
+
+fn chunk<'a>(input: &mut &'a [u8], kind: &[u8; 4]) -> Result<&'a [u8]> {
+    let header = input.get(..8).ok_or(INVALID)?;
+    let len = le_u32(&header[..4]) as usize;
+    if &header[4..] != kind || !len.is_multiple_of(4) {
+        return Err(INVALID.into());
+    }
+    let (data, rest) = input[8..].split_at_checked(len).ok_or(INVALID)?;
+    *input = rest;
+    Ok(data)
+}
+
+fn accessor<'a>(
+    json: &Value,
+    bin: &'a [u8],
+    index: &Value,
+    component: u64,
+    kind: &str,
+    element_bytes: usize,
+    max: usize,
+) -> Result<(&'a [u8], usize)> {
+    let a = &json["accessors"][number(index)?];
+    let count = number(&a["count"])?;
+    if a["componentType"].as_u64() != Some(component)
+        || a["type"].as_str() != Some(kind)
+        || a.get("sparse").is_some()
+        || a.get("normalized").is_some()
+        || a.get("byteOffset").is_some()
+        || !(1..=max).contains(&count)
+    {
+        return Err(INVALID.into());
+    }
+    let v = &json["bufferViews"][number(&a["bufferView"])?];
+    let offset = number(&v["byteOffset"])?;
+    let len = number(&v["byteLength"])?;
+    if number(&v["buffer"])? != 0
+        || v.get("byteStride").is_some()
+        || !offset.is_multiple_of(4)
+        || len != count * element_bytes
+    {
+        return Err(INVALID.into());
+    }
+    let end = offset.checked_add(len).ok_or(INVALID)?;
+    Ok((bin.get(offset..end).ok_or(INVALID)?, count))
+}
+
+impl Mesh {
+    pub(super) fn decode(bytes: &[u8], spec: &RigDefinition, skeleton: &Skeleton) -> Result<Self> {
+        if bytes.len() as u64 > MAX_GLB
+            || bytes.get(..8) != Some(b"glTF\x02\0\0\0")
+            || bytes.get(8..12).map(le_u32) != Some(bytes.len() as u32)
+        {
+            return Err(INVALID.into());
+        }
+        let mut rest = &bytes[12..];
+        let json_bytes = chunk(&mut rest, b"JSON")?;
+        if json_bytes.len() > 512 * 1024 {
+            return Err(INVALID.into());
+        }
+        let json: Value = serde_json::from_slice(json_bytes)?;
+        let bin = chunk(&mut rest, b"BIN\0")?;
+        if !rest.is_empty()
+            || json["asset"]["generator"] != "ExtremEngine extrem_character"
+            || json["asset"]["version"] != "2.0"
+            || json["scene"] != 0
+            || json.get("extensionsRequired").is_some()
+            || json.get("animations").is_some()
+            || json["buffers"].as_array().map(Vec::len) != Some(1)
+            || json["buffers"][0].get("uri").is_some()
+            || json["meshes"].as_array().map(Vec::len) != Some(1)
+            || json["meshes"][0]["primitives"].as_array().map(Vec::len) != Some(1)
+            || json["skins"].as_array().map(Vec::len) != Some(1)
+        {
+            return Err(INVALID.into());
+        }
+        let used = number(&json["buffers"][0]["byteLength"])?;
+        if used > bin.len() || bin.len() - used > 3 {
+            return Err(INVALID.into());
+        }
+        let bin = &bin[..used];
+        let scene = &json["scenes"][0];
+        let embedded: RigDefinition =
+            serde_json::from_value(scene["extras"]["extrem.rig"].clone())?;
+        let skin = &json["skins"][0];
+        let joints = skin["joints"].as_array().ok_or(INVALID)?;
+        let nodes = json["nodes"].as_array().ok_or(INVALID)?;
+        let mesh_node = nodes.last().ok_or(INVALID)?;
+        if &embedded != spec
+            || joints.len() != skeleton.len()
+            || nodes.len() != skeleton.len() + 1
+            || mesh_node.get("skin").and_then(Value::as_u64) != Some(0)
+            || mesh_node.get("mesh").and_then(Value::as_u64) != Some(0)
+            || ["rotation", "translation", "scale", "matrix", "children"]
+                .iter()
+                .any(|key| mesh_node.get(key).is_some())
+        {
+            return Err(INVALID.into());
+        }
+        if joints
+            .iter()
+            .enumerate()
+            .any(|(i, j)| j.as_u64() != Some(i as u64))
+        {
+            return Err(INVALID.into());
+        }
+        let mut children = vec![Vec::new(); skeleton.len()];
+        let mut roots = Vec::new();
+        for (i, joint) in skeleton.joints().iter().enumerate() {
+            if let Some(parent) = joint.parent {
+                children[parent.0].push(i);
+            } else {
+                roots.push(i);
+            }
+        }
+        let root = *roots.first().ok_or(INVALID)?;
+        roots.push(skeleton.len());
+        if scene["nodes"] != serde_json::to_value(roots)?
+            || skin["skeleton"].as_u64() != Some(root as u64)
+        {
+            return Err(INVALID.into());
+        }
+        for (i, joint) in skeleton.joints().iter().enumerate() {
+            let node = &nodes[i];
+            let t = joint.bind_pose.translation;
+            let r = joint.bind_pose.rotation;
+            if node["name"].as_str() != Some(joint.name.as_str())
+                || serde_json::from_value::<[f32; 3]>(node["translation"].clone())?
+                    != [t.x, t.y, t.z]
+                || serde_json::from_value::<[f32; 4]>(node["rotation"].clone())?
+                    != [r.x, r.y, r.z, r.w]
+                || node.get("scale").is_some()
+                || node.get("matrix").is_some()
+                || node.get("skin").is_some()
+                || node.get("mesh").is_some()
+                || if children[i].is_empty() {
+                    node.get("children").is_some()
+                } else {
+                    node["children"] != serde_json::to_value(&children[i])?
+                }
+            {
+                return Err(INVALID.into());
+            }
+        }
+        let (bind, nbind) = accessor(
+            &json,
+            bin,
+            &skin["inverseBindMatrices"],
+            5126,
+            "MAT4",
+            64,
+            skeleton.len(),
+        )?;
+        if nbind != skeleton.len()
+            || bind
+                .chunks_exact(64)
+                .zip(skeleton.joints())
+                .any(|(bytes, joint)| floats::<16>(bytes) != joint.inverse_bind_matrix.data)
+        {
+            return Err(INVALID.into());
+        }
+        let prim = &json["meshes"][0]["primitives"][0];
+        if prim.get("mode").is_some()
+            || prim.get("targets").is_some()
+            || prim.get("extensions").is_some()
+        {
+            return Err(INVALID.into());
+        }
+        let attrs = &prim["attributes"];
+        let (pos, n) = accessor(
+            &json,
+            bin,
+            &attrs["POSITION"],
+            5126,
+            "VEC3",
+            12,
+            MAX_VERTICES,
+        )?;
+        let (ids, nj) = accessor(
+            &json,
+            bin,
+            &attrs["JOINTS_0"],
+            5123,
+            "VEC4",
+            8,
+            MAX_VERTICES,
+        )?;
+        let (ws, nw) = accessor(
+            &json,
+            bin,
+            &attrs["WEIGHTS_0"],
+            5126,
+            "VEC4",
+            16,
+            MAX_VERTICES,
+        )?;
+        let (indices, ni) = accessor(&json, bin, &prim["indices"], 5125, "SCALAR", 4, MAX_INDICES)?;
+        if n != nj || n != nw || !ni.is_multiple_of(3) {
+            return Err(INVALID.into());
+        }
+        let mut vertices = Vec::with_capacity(n);
+        for i in 0..n {
+            let [x, y, z] = floats::<3>(&pos[i * 12..i * 12 + 12]);
+            let weights = floats::<4>(&ws[i * 16..i * 16 + 16]);
+            let joints = std::array::from_fn(|j| {
+                u16::from_le_bytes([ids[i * 8 + j * 2], ids[i * 8 + j * 2 + 1]])
+            });
+            if [x, y, z]
+                .iter()
+                .any(|c| !c.is_finite() || c.abs() > 10_000.)
+                || joints.iter().any(|&j| usize::from(j) >= skeleton.len())
+                || weights.iter().any(|&w| !(0.0..=1.0).contains(&w))
+                || (weights.iter().sum::<f32>() - 1.).abs() > 0.001
+            {
+                return Err(INVALID.into());
+            }
+            vertices.push(Vertex {
+                position: Vec3::new(x, y, z),
+                joints,
+                weights,
+            });
+        }
+        let total = ni / 3;
+        let mut triangles = Vec::with_capacity(total.min(PREVIEW_TRIANGLES));
+        for (i, triangle) in indices.chunks_exact(12).enumerate() {
+            let [a, b, c] = std::array::from_fn(|j| le_u32(&triangle[j * 4..j * 4 + 4]) as usize);
+            if [a, b, c].iter().any(|&idx| idx >= n) {
+                return Err(INVALID.into());
+            }
+            if total <= PREVIEW_TRIANGLES
+                || i * PREVIEW_TRIANGLES / total != (i + 1) * PREVIEW_TRIANGLES / total
+            {
+                triangles.push([vertices[a], vertices[b], vertices[c]]);
+            }
+        }
+        Ok(Self { triangles, total })
+    }
+
+    pub(super) fn posed(&self, palette: &[Mat4]) -> Result<Vec<[Vec3; 3]>> {
+        let mut triangles = Vec::with_capacity(self.triangles.len());
+        for tri in &self.triangles {
+            let mut points = [Vec3::ZERO; 3];
+            for (p, vertex) in points.iter_mut().zip(tri) {
+                for (idx, w) in vertex.joints.iter().zip(vertex.weights) {
+                    let matrix = palette.get(usize::from(*idx)).ok_or(INVALID)?;
+                    *p += matrix.transform_point3(vertex.position) * w;
+                }
+                if [p.x, p.y, p.z]
+                    .iter()
+                    .any(|c| !c.is_finite() || c.abs() > 10_000.)
+                {
+                    return Err(INVALID.into());
+                }
+            }
+            triangles.push(points);
+        }
+        Ok(triangles)
+    }
+}

@@ -294,3 +294,29 @@ revendiquée.
    voxel, et branchement de `npc::routine` sur les déplacements réels, livrés.
    Restent la génération depuis les maillages de la scène et l'affichage de
    débogage dans le Studio.
+
+### Diagnostic dans Studio
+
+Placez un PNJ et son objectif sur du sol praticable, lancez **F5**, puis
+activez **Navigation PNJ**. La vue d’ensemble est accessible avec **V**.
+Le vert représente les arêtes internes du maillage réellement utilisé, l’orange
+ses frontières (dont les bords autour des obstacles) et le bleu le trajet initial
+calculé jusqu’au but. Cette vue ne modifie ni la scène ni la simulation ;
+elle n’affiche pas le chemin réactualisé ni un outil de patrouille.
+
+### Faire patrouiller un PNJ
+
+1. Placez les PNJ sur un sol accessible et attribuez-leur le rôle PNJ.
+2. Placez deux repères au sol. Dans **Personnages**, attribuez au premier
+   **Définir la sélection comme objectif PNJ**, et au second **Définir le
+   retour de patrouille**. Les deux rôles et les positions sont enregistrés
+   avec la scène ; le second repère n'est pas un obstacle.
+3. Lancez **Jouer (F5)** : chaque PNJ se dirige vers l'objectif, puis alterne
+   entre les deux repères. Sans retour de patrouille, le comportement
+   antérieur vers l'objectif est conservé. La superposition Navigation PNJ
+   affiche également les chemins initiaux entre les deux repères.
+
+Cette première version gère une patrouille commune de deux points, avec au
+minimum un mètre entre leurs projections sur le sol et un chemin possible
+dans les deux sens. Pas encore de listes de points distinctes par PNJ ni de
+temps d'arrêt personnalisables.

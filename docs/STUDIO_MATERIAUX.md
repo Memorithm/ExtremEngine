@@ -72,3 +72,18 @@ l’atelier reste indépendante et n’active aucune texture.
 
 L’atelier ne propose pas encore de câbles déplaçables sur une toile, de
 prévisualisation interactive sur modèle 3D ou de peinture pixel par pixel.
+
+## Matériaux par primitive des GLB
+
+Dans un projet nommé, déposez un GLB statique dans `Assets`, actualisez les
+modèles 3D et placez-le à la souris. L'éditeur et le mode jeu conservent
+les matériaux des primitives importées (facteurs et textures validés par
+l'importeur). Les modèles GLB utilisent leurs propres matériaux, distincts
+du jeu de cartes partagé de l'atelier ; modifier un aspect dans l'inspecteur
+ne réécrit pas le GLB. La sélection conserve un maillage de repérage invisible
+au rendu. Les références aux fichiers Assets restent vérifiées à la réouverture.
+
+Les limites de l'import statique restent en vigueur : ni squelette, ni
+animation, ni morphing. Ce raccord affiche les matériaux d'un GLB ;
+il ne permet pas de modifier ses graphes PBR par primitive. Le chemin
+`.gltf` historique n'est pas changé par ce raccord.

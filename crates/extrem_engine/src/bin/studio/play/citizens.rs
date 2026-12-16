@@ -2,25 +2,33 @@
 use super::*;
 use extrem_engine::nav::{AgentParams, NavMeshConfig, NavMeshQuery, QueryFilter, WALKABLE_AREA};
 use extrem_engine::navigation::{NavGeometry, NpcMovers};
-use extrem_engine::npc::routine::{Activity, Book, Character, Routine};
+use extrem_engine::npc::routine::{Activity, Book, Character, Order, Routine};
 use extrem_engine::npc::{Condition, Facts};
 
 const ARRIVED: u64 = 1;
 const ACTIVITY: u16 = 1;
+const PATROL_RETURN: u16 = 2;
 const MAX_ACTORS: usize = 32;
 
 #[derive(Clone)]
 struct Actor {
     object: Entity,
     half_height: f32,
-    routine: Routine,
+    mode: Movement,
     completed: u32,
+}
+
+#[derive(Clone)]
+enum Movement {
+    Routine(Routine),
+    Patrol { target: u16 },
 }
 
 #[derive(Clone)]
 pub(super) struct Preview {
     movers: NpcMovers<'static, Entity>,
     actors: Vec<Actor>,
+    routes: Arc<[Vec<[f32; 3]>]>,
 }
 
 impl Preview {
@@ -28,6 +36,7 @@ impl Preview {
         blocks: &[Bounds],
         spawns: &[(Entity, Vec3, f32)],
         goal: Option<Vec3>,
+        patrol: Option<Vec3>,
     ) -> Result<Option<Self>> {
         if spawns.is_empty() {
             return Ok(None);
@@ -88,19 +97,49 @@ impl Preview {
             .find_nearest_polygon(xyz(goal), extents, &filter)
             .ok_or("Le but du PNJ doit être placé sur un sol accessible")?;
         let mut starts = Vec::with_capacity(spawns.len());
+        let mut routes = Vec::with_capacity(spawns.len());
         for &(_, spawn, _) in spawns {
             let (poly, start) = query
                 .find_nearest_polygon(xyz(spawn), extents, &filter)
                 .ok_or("Chaque PNJ doit être placé sur un sol accessible")?;
-            if !query
+            let path = query
                 .find_path(poly, target_poly, start, target, &filter)
-                .is_some_and(|path| path.complete)
-            {
-                return Err("Un PNJ ne peut pas rejoindre son but".into());
+                .filter(|path| path.complete)
+                .ok_or("Un PNJ ne peut pas rejoindre son but")?;
+            if let Some(corners) = query.find_straight_path(start, target, &path.polygons) {
+                routes.push(corners.into_iter().map(|corner| corner.position).collect());
             }
             starts.push(start);
         }
+        let patrol = if let Some(patrol) = patrol {
+            let (return_poly, return_point) = query
+                .find_nearest_polygon(xyz(patrol), extents, &filter)
+                .ok_or("Le retour de patrouille doit être placé sur un sol accessible")?;
+            if (vec(return_point) - vec(target)).length() < 1.0 {
+                return Err("Écartez les deux points de patrouille d’au moins un mètre".into());
+            }
+            for (p0, p1, start, end) in [
+                (target_poly, return_poly, target, return_point),
+                (return_poly, target_poly, return_point, target),
+            ] {
+                let path = query
+                    .find_path(p0, p1, start, end, &filter)
+                    .filter(|path| path.complete)
+                    .ok_or(
+                        "Les deux points de patrouille doivent être reliés dans les deux sens",
+                    )?;
+                if let Some(corners) = query.find_straight_path(start, end, &path.polygons) {
+                    routes.push(corners.into_iter().map(|corner| corner.position).collect());
+                }
+            }
+            Some(return_point)
+        } else {
+            None
+        };
         movers.set_place(ACTIVITY, target);
+        if let Some(point) = patrol {
+            movers.set_place(PATROL_RETURN, point);
+        }
 
         let book = Book::new(vec![Activity {
             id: ACTIVITY,
@@ -117,27 +156,77 @@ impl Preview {
             actors.push(Actor {
                 object,
                 half_height,
-                routine: book.spawn(
-                    Character {
-                        accrual: [1, 0, 0, 0],
-                        weight: [1000, 0, 0, 0],
-                        variety: 0,
-                    },
-                    [700, 0, 0, 0],
-                )?,
+                mode: if patrol.is_some() {
+                    Movement::Patrol { target: ACTIVITY }
+                } else {
+                    Movement::Routine(book.spawn(
+                        Character {
+                            accrual: [1, 0, 0, 0],
+                            weight: [1000, 0, 0, 0],
+                            variety: 0,
+                        },
+                        [700, 0, 0, 0],
+                    )?)
+                },
                 completed: 0,
             });
         }
-        Ok(Some(Self { movers, actors }))
+        Ok(Some(Self {
+            movers,
+            actors,
+            routes: routes.into(),
+        }))
+    }
+
+    pub(super) fn for_debug_line(&self, mut emit: impl FnMut(Vec3, Vec3, u32)) {
+        let mesh = self.movers.crowd().query().mesh();
+        let lift = Vec3::Y * 0.045;
+        for poly in mesh.polygons().iter().take(1024) {
+            for (i, &from) in poly.vertices.iter().enumerate() {
+                let to = poly.vertices[(i + 1) % poly.vertices.len()];
+                let color = if poly.neighbors[i].is_some() {
+                    0x42c6a0
+                } else {
+                    0xffae5a
+                };
+                emit(
+                    vec(mesh.vertices()[from as usize]) + lift,
+                    vec(mesh.vertices()[to as usize]) + lift,
+                    color,
+                );
+            }
+        }
+        for route in self.routes.iter() {
+            for pair in route.windows(2).take(128) {
+                emit(vec(pair[0]) + lift * 2., vec(pair[1]) + lift * 2., 0x72bcff);
+            }
+        }
     }
 
     pub(super) fn step(&mut self, world: &mut World) -> Result<()> {
         for a in &mut self.actors {
-            let arrived = self.movers.arrived(a.object, ACTIVITY);
-            let observations = Facts::from_masks(ARRIVED, if arrived { ARRIVED } else { 0 })?;
-            let turn = a.routine.advance(observations);
-            self.movers.follow(a.object, turn.order)?;
-            if turn.completed.is_some() {
+            let (order, completed) = match &mut a.mode {
+                Movement::Routine(routine) => {
+                    let arrived = self.movers.arrived(a.object, ACTIVITY);
+                    let observations =
+                        Facts::from_masks(ARRIVED, if arrived { ARRIVED } else { 0 })?;
+                    let turn = routine.advance(observations);
+                    (turn.order, turn.completed.is_some())
+                }
+                Movement::Patrol { target } => {
+                    let reached = self.movers.arrived(a.object, *target);
+                    if reached {
+                        *target = if *target == ACTIVITY {
+                            PATROL_RETURN
+                        } else {
+                            ACTIVITY
+                        };
+                    }
+                    (Order::Approach(*target), reached)
+                }
+            };
+            self.movers.follow(a.object, order)?;
+            if completed {
                 a.completed = a.completed.saturating_add(1);
             }
         }
@@ -161,5 +250,43 @@ impl Preview {
 
     pub(super) fn completed(&self) -> u32 {
         self.actors.iter().map(|a| a.completed).sum()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_diagnostic_routes_around_a_fixed_wall() -> Result<()> {
+        let floor = bounds(Transform {
+            translation: Vec3::new(0., -0.25, 0.),
+            scale: Vec3::new(16., 0.5, 16.),
+            ..Transform::IDENTITY
+        })?;
+        let wall = bounds(Transform {
+            translation: Vec3::Y,
+            scale: Vec3::new(1., 2., 4.),
+            ..Transform::IDENTITY
+        })?;
+        let mut world = World::new();
+        let id = world.try_spawn(Transform::IDENTITY)?;
+        let preview = Preview::start(
+            &[floor, wall],
+            &[(id, Vec3::new(-4., 0., 0.), 0.6)],
+            Some(Vec3::new(4., 0., 0.)),
+            None,
+        )?
+        .ok_or("PNJ de diagnostic absent")?;
+        assert_eq!(preview.routes.len(), 1);
+        assert!(preview.routes[0].iter().any(|point| point[2].abs() >= 2.0));
+        let mut edges = 0;
+        let mut route = 0;
+        preview.for_debug_line(|_, _, color| {
+            edges += usize::from(color == 0xffae5a);
+            route += usize::from(color == 0x72bcff);
+        });
+        assert!(edges > 0 && route > 1);
+        Ok(())
     }
 }

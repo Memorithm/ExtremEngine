@@ -96,3 +96,92 @@ Pour les modèles couverts, exemple :
 `{"name":"Ancien Tunnel","template":"conduites","souterrain":{"seed":73,"largeur":"etroit"},"scenario":"exploration"}`.
 Les types d’objet `conifere`, `feuillu` et `buisson` s’ajoutent aux types
 existants. Chaque plante occupe plusieurs volumes dans le budget de la scène.
+
+### Retoucher le relief des tuiles
+
+Dans **Monde**, choisissez **Terrain : monter une tuile** ou **Terrain :
+creuser une tuile**, puis cliquez sur une tuile d’un terrain généré. Chaque
+clic déplace le dessus de 25 cm en conservant la base et le quadrillage.
+Les objets posés et le niveau de l’eau ne se déplacent pas. Échap quitte
+l’outil. Les coups sont annulables et rétablissables, et une sauvegarde de la
+scène conserve les nouvelles hauteurs pour l’éditeur et la simulation.
+
+L’outil agit sur les terrasses de Studio, pas sur un terrain voxel, une
+surface continue ou une carte de hauteurs importée.
+## Brouillon local IA / MCP
+
+Un modèle ou un outil peut produire un JSON de plan respectant le contrat du
+générateur natif. Enregistrez-le dans `ExtremStudio/Plan-IA.json` sous votre
+dossier personnel, puis ouvrez **IA / MCP → Prévisualiser Plan-IA.json**.
+Le plan est validé en mémoire et ne modifie aucun fichier. **Créer le
+projet** utilise exactement le brouillon affiché, même si le fichier a changé
+entre-temps, et refuse d’écraser un projet existant. **Annuler** ferme le
+brouillon sans créer de projet. Le projet se rouvre dans **Monde → Projets**.
+Vous pouvez par exemple commencer avec ce plan :
+
+```json
+{"name":"Grotte IA","template":"grotte","scenario":"exploration"}
+```
+
+Le serveur local `studio --mcp` expose aussi `world_preview` : mêmes
+arguments que `world_create`, mais aucune écriture. Son résultat est un
+résumé, pas une scène déjà publiée. Cet écran n’envoie pas d’images ou de
+prompts à un fournisseur et ne retouche pas le projet actuellement ouvert.
+
+### Interroger un modèle local à la demande
+
+Avant de lancer Studio, définissez dans son environnement :
+`EXTREM_STUDIO_MODEL_ADDR` (par exemple `127.0.0.1:8080`),
+`EXTREM_STUDIO_MODEL_ID` (identifiant du modèle chargé) et
+`EXTREM_STUDIO_MODEL_BRIEF` (description du monde, 4 Kio maximum).
+Lancez votre service de modèle séparément. Il doit exposer
+`POST /v1/chat/completions` sans authentification, sur une adresse de
+bouclage littérale, et répondre sans streaming ni compression.
+
+**IA / MCP → Proposer via modèle local** envoie uniquement le brief et
+le format attendu. Aucun fichier, contenu de la scène, identifiant
+d’accès ou image n’est transmis. Studio ne contacte pas le modèle en
+arrière-plan, ne suit pas les redirections et ne conserve ni le brief ni
+la réponse dans le projet. Un seul appel est possible à la fois, limité
+à 45 secondes et à 96 Kio de réponse. Un proxy ou service local qui
+relaie les appels ailleurs n’est pas requis : utilisez un serveur
+d’inférence local de confiance.
+
+Une réponse valide ouvre le même aperçu qu’un plan importé. **Créer le
+projet** reste nécessaire pour écrire sur le disque. Les réponses libres,
+les requêtes d’outils et les plans hors limites sont refusés.
+
+### Proposer un déplacement dans la scène ouverte
+
+Dans un projet nommé, déposez un fichier `Assets/Modification-IA.json` :
+
+```json
+{"version":1,"project":"Grotte IA","object":"Bois 01","translation_delta":[1,0,0]}
+```
+
+**IA / MCP → Prévisualiser un déplacement** montre la destination d’un objet
+existant au nom unique. **Appliquer** réalise uniquement ce déplacement,
+via l’historique de l’éditeur ; une scène changée ou une proposition visant
+un autre projet est refusée. Vous pouvez annuler comme pour tout autre
+déplacement. Le fichier ne peut pas ajouter, supprimer ni exécuter des actions.
+
+### Échanger un relief de tuiles
+
+Dans un projet **Vallons**, **Montagne** ou **Rivière** dont les 81 tuiles
+sont à leur place, **Monde → Exporter le relief PGM** crée
+`Assets/Terrain.pgm` (9 × 9, PGM binaire 16 bits). Déplacez le fichier
+existant avant de réexporter : il n'est jamais écrasé par Studio.
+
+**Monde → Importer le relief PGM** lit ce même fichier. Sélectionnez
+l'action une seconde fois pour confirmer et remplacer la hauteur des
+81 tuiles. Sauvegardez avec Ctrl+S pour conserver le nouveau relief.
+Un import qui change le relief vide l'historique d'annulation ; une
+image invalide ne modifie rien. Les scènes enregistrées auparavant
+restent disponibles. Les objets, la végétation et l'eau ne sont pas
+déplacés.
+
+Un fichier binaire P5 en 8 ou 16 bits de 4 Kio maximum convient. Les
+colonnes suivent X croissant et les rangées Z croissant. Le noir indique
+−0,75 m et le blanc +15 m ; les gris sont arrondis au quart de mètre le
+plus proche. Le relief exporté se réimporte à l'identique sur cette
+grille. Ce format n'importe ni voxels, ni texture, ni maillage lissé.

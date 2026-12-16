@@ -87,7 +87,7 @@ Le format d'échange des squelettes, les rotules contraintes et les gabarits de 
 
 ## Deferred work
 
-- glTF/GLB skin/animation import;
+- generic glTF/GLB skin and animation import;
 - animation events/notifies;
 - general N-way blends;
 - root motion;
@@ -96,3 +96,17 @@ Le format d'échange des squelettes, les rotules contraintes et les gabarits de 
 - morph targets;
 - actual GPU LBS/DQS shaders;
 - motion matching and Recovery-Aware Motion Matching experiments.
+
+## Prévisualiser le squelette exporté
+
+Après avoir exporté un personnage depuis des PNG dans un projet nommé,
+ouvrez **Personnages → Prévisualiser le dernier squelette**. Studio lit
+le fichier natif `Personnage.rig.json` du dernier lot et joue un exercice
+de marche sur les articulations du rig ajusté. **Pause** arrête le temps ;
+**Échap** revient à l’éditeur sans modifier le projet. Si le lot contient
+aussi le `Personnage.glb` natif, Studio vérifie qu’il correspond au rig et
+déforme son maillage avec le même exercice. Le filaire affiche au maximum
+512 triangles répartis dans le maillage ; le panneau indique la couverture
+exacte. Un GLB présent mais incohérent est refusé. Sans GLB, seul le squelette
+est affiché. Cet aperçu ne charge ni les textures, ni les animations externes
+et ne crée pas de PNJ.

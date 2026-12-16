@@ -143,6 +143,9 @@ impl Ui {
             self.text(28., 150., message, MINT);
         }
         let tone = if s.paused { AMBER } else { MINT };
+        for (a, b, color) in s.navigation_lines(world, size) {
+            self.line(a, b, color, 2.);
+        }
         let bones = s.bone_lines(world, size);
         for &(a, b) in &bones {
             if (a - b).length() <= 480. {
@@ -241,6 +244,19 @@ impl Ui {
             Action::View,
             s.eye_view(),
         );
+        if s.has_navigation() {
+            self.button(
+                [mid + 132., 73., 164., 34.],
+                "Navigation PNJ",
+                Action::NavigationOverlay,
+                s.navigation_overlay,
+            );
+            if s.navigation_overlay {
+                self.text(mid + 132., 116., "Vert : maillage", MINT);
+                self.text(mid + 132., 137., "Orange : limites", AMBER);
+                self.text(mid + 132., 158., "Bleu : trajet initial", SKY);
+            }
+        }
         if s.eye_view() {
             let center = h * 0.5;
             self.rect([mid - 6., center - 1., 12., 2.], INK);

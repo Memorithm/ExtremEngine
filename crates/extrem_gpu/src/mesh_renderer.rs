@@ -76,6 +76,8 @@ pub struct MeshRenderer {
     width: u32,
     height: u32,
     color: Option<wgpu::Texture>,
+    capture_requested: bool,
+    captured_color: Option<wgpu::Texture>,
     depth: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
     sensor_offset: [f32; 2],
@@ -401,6 +403,8 @@ impl MeshRenderer {
             width,
             height,
             color,
+            capture_requested: false,
+            captured_color: None,
             depth,
             pipeline,
             frame_uniforms,
@@ -1607,6 +1611,27 @@ impl MeshRenderer {
                 }
             }
         }
+        if std::mem::take(&mut self.capture_requested) {
+            let capture = self
+                .context
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Studio viewport capture"),
+                    size: texture.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+            encoder.copy_texture_to_texture(
+                texture.as_image_copy(),
+                capture.as_image_copy(),
+                capture.size(),
+            );
+            self.captured_color = Some(capture);
+        }
         self.plan = Some(plan);
         self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
@@ -1743,6 +1768,54 @@ impl MeshRenderer {
             }
         }
         calls
+    }
+
+    /// Arms a bounded, single-frame copy before the surface frame is presented.
+    pub fn request_viewport_capture(&mut self) -> Result<(), MeshError> {
+        self.captured_color = None;
+        self.capture_requested = false;
+        if self.width == 0
+            || self.height == 0
+            || self.width > 4096
+            || self.height > 4096
+            || self.surface.as_ref().is_some_and(|s| !s.is_copyable())
+            || !matches!(
+                self.format,
+                wgpu::TextureFormat::Rgba8Unorm
+                    | wgpu::TextureFormat::Rgba8UnormSrgb
+                    | wgpu::TextureFormat::Bgra8Unorm
+                    | wgpu::TextureFormat::Bgra8UnormSrgb
+            )
+        {
+            return Err(MeshError::ReadbackUnavailable);
+        }
+        self.capture_requested = true;
+        Ok(())
+    }
+
+    /// Takes the requested frame, returning top-to-bottom RGBA8 pixels.
+    pub fn take_viewport_capture(&mut self) -> Result<Vec<u8>, MeshError> {
+        self.capture_requested = false;
+        let texture = self
+            .captured_color
+            .take()
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        if !self.has_frame || texture.width() != self.width || texture.height() != self.height {
+            return Err(MeshError::ReadbackUnavailable);
+        }
+        let mut pixels = Vec::with_capacity((self.width * self.height) as usize * 4);
+        self.read_rows(&texture, wgpu::TextureAspect::All, |row| {
+            pixels.extend_from_slice(row)
+        })?;
+        if matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(pixels)
     }
 
     /// Reads the last submitted offscreen RGBA8 image with padded GPU rows removed.
@@ -2076,5 +2149,36 @@ mod tests {
             collect(&[2, 2, 1, 1, 1, 2]),
             (3, vec![(2, 0..2), (1, 2..5), (2, 5..6)])
         );
+    }
+}
+
+#[cfg(test)]
+mod viewport_capture_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_capture_is_exact_one_shot_at_non_aligned_width() {
+        let mut renderer = match MeshRenderer::headless(17, 9) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("EXTREM_REQUIRE_VIEWPORT_ADAPTER").is_none(),
+                    "{error}"
+                );
+                eprintln!("No GPU adapter for viewport capture: {error}");
+                return;
+            }
+        };
+        assert!(renderer.take_viewport_capture().is_err());
+        renderer.set_background([0.75, 0.125, 0.25]).unwrap();
+        renderer.request_viewport_capture().unwrap();
+        assert!(renderer.render(None, &[]).unwrap().submitted);
+        let reference = renderer.read_rgba().unwrap();
+        assert_eq!(reference.len(), 17 * 9 * 4);
+        assert!(reference[0] > reference[2] && reference[2] > reference[1]);
+        assert_eq!(renderer.take_viewport_capture().unwrap(), reference);
+        assert!(renderer.take_viewport_capture().is_err());
+        renderer.resize(0, 0).unwrap();
+        assert!(renderer.request_viewport_capture().is_err());
     }
 }

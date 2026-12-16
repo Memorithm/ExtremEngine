@@ -69,6 +69,10 @@ pub struct MeshExtractionStats {
     pub selected_light: Option<Entity>,
 }
 
+/// A mesh retained for picking and collision, rendered by another pass.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportedMeshProxy;
+
 /// Bounded reusable mesh extraction. No GPU or window is needed to test mesh collection.
 #[derive(Debug, Default)]
 pub struct MeshExtractor {
@@ -87,7 +91,7 @@ impl MeshExtractor {
         let mut stats = MeshExtractionStats::default();
         let mut visible = self.visibility.query(world);
         for (entity, instance) in world.iter::<MeshInstance>() {
-            if !visible(entity) {
+            if !visible(entity) || world.get::<ImportedMeshProxy>(entity).is_some() {
                 stats.hidden += 1;
                 continue;
             }
