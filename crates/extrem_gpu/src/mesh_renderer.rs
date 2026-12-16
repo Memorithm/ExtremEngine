@@ -69,6 +69,9 @@ pub struct MeshRenderer {
     context: GpuContext,
     surface: Option<SurfaceTarget>,
     format: wgpu::TextureFormat,
+    /// Format of the main, reflected and submerged colour passes.
+    scene_format: wgpu::TextureFormat,
+    develop: Option<crate::develop::Development>,
     width: u32,
     height: u32,
     color: Option<wgpu::Texture>,
@@ -154,7 +157,58 @@ impl MeshRenderer {
     pub fn headless(width: u32, height: u32) -> Result<Self, MeshError> {
         validate_extent(width, height, 4096)?;
         let context = GpuContext::headless().map_err(|error| MeshError::Gpu(error.to_string()))?;
-        Self::new(context, None, width, height)
+        Self::new(context, None, width, height, None)
+    }
+
+    /// Offscreen renderer drawing linear radiance and developing it with `settings`.
+    pub fn headless_developed(
+        width: u32,
+        height: u32,
+        settings: crate::PostProcess,
+    ) -> Result<Self, MeshError> {
+        settings.validate()?;
+        validate_extent(width, height, 4096)?;
+        let context = GpuContext::headless().map_err(|error| MeshError::Gpu(error.to_string()))?;
+        Self::new(context, None, width, height, Some(settings))
+    }
+
+    /// Surface renderer drawing linear radiance and developing it with `settings`.
+    pub fn for_surface_developed(
+        target: impl Into<wgpu::SurfaceTarget<'static>>,
+        width: u32,
+        height: u32,
+        settings: crate::PostProcess,
+    ) -> Result<Self, MeshError> {
+        settings.validate()?;
+        validate_extent(width, height, 4096)?;
+        let (context, surface) = GpuContext::for_surface(target, width, height)
+            .map_err(|error| MeshError::Gpu(error.to_string()))?;
+        Self::new(context, Some(surface), width, height, Some(settings))
+    }
+
+    /// Current development settings, or `None` for a renderer that encodes
+    /// its display colours directly in the scene pass.
+    pub fn post_process(&self) -> Option<crate::PostProcess> {
+        self.develop
+            .as_ref()
+            .map(crate::develop::Development::settings)
+    }
+
+    /// Replaces the development settings of a developed renderer.
+    ///
+    /// Renderers created without development return `MeshError::InvalidColor`.
+    pub fn set_post_process(&mut self, settings: crate::PostProcess) -> Result<(), MeshError> {
+        self.develop
+            .as_mut()
+            .ok_or(MeshError::InvalidColor)?
+            .configure(settings)
+    }
+
+    /// The next developed frame adopts its metered exposure without adaptation.
+    pub fn reset_exposure(&mut self) {
+        if let Some(develop) = &mut self.develop {
+            develop.reset_adaptation();
+        }
     }
 
     /// Uses the existing surface-compatible adapter selection.
@@ -166,7 +220,7 @@ impl MeshRenderer {
         validate_extent(width, height, 4096)?;
         let (context, surface) = GpuContext::for_surface(target, width, height)
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
-        Self::new(context, Some(surface), width, height)
+        Self::new(context, Some(surface), width, height, None)
     }
 
     fn new(
@@ -174,12 +228,21 @@ impl MeshRenderer {
         surface: Option<SurfaceTarget>,
         width: u32,
         height: u32,
+        development: Option<crate::PostProcess>,
     ) -> Result<Self, MeshError> {
         let device = context.device();
         validate_extent(width, height, device.limits().max_texture_dimension_2d)?;
         let format = surface
             .as_ref()
             .map_or(wgpu::TextureFormat::Rgba8Unorm, SurfaceTarget::format);
+        let scene_format = if development.is_some() {
+            crate::develop::SCENE_FORMAT
+        } else {
+            format
+        };
+        let develop = development
+            .map(|settings| crate::develop::Development::new(device, format, settings))
+            .transpose()?;
         let scope = GpuScopes::new(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ExtremEngine lit indexed mesh shader"),
@@ -211,7 +274,7 @@ impl MeshRenderer {
             }),
         ];
         let targets = [Some(wgpu::ColorTargetState {
-            format,
+            format: scene_format,
             blend: Some(wgpu::BlendState::REPLACE),
             write_mask: wgpu::ColorWrites::ALL,
         })];
@@ -312,8 +375,8 @@ impl MeshRenderer {
             None,
             false,
         );
-        let optics = pool::Optics::new(device, &pipeline, format);
-        let mirror = reflection::Mirror::new(device, &pipeline, format);
+        let optics = pool::Optics::new(device, &pipeline, scene_format);
+        let mirror = reflection::Mirror::new(device, &pipeline, scene_format);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: (MAX_FRAME_DRAWS * INSTANCE_STRIDE) as u64,
@@ -330,6 +393,8 @@ impl MeshRenderer {
             context,
             surface,
             format,
+            scene_format,
+            develop,
             width,
             height,
             color,
@@ -503,7 +568,7 @@ impl MeshRenderer {
         if strike[3] > 0. && self.arcs.is_none() {
             self.arcs = Some(channel::Layer::new(
                 self.context.device(),
-                self.format,
+                self.scene_format,
                 [&self.frame_uniforms, &self.mirror.camera],
             )?);
         }
@@ -601,7 +666,7 @@ impl MeshRenderer {
             if self.particles.is_none() && !particles.is_empty() {
                 self.particles = Some(crate::weather::Layer::new(
                     self.context.device(),
-                    self.format,
+                    self.scene_format,
                     &self.frame_uniforms,
                 )?);
             }
@@ -973,6 +1038,14 @@ impl MeshRenderer {
         let depth_view = self
             .depth
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let scene_view = match &mut self.develop {
+            Some(develop) => Some(
+                develop
+                    .scene(self.context.device(), self.width, self.height)?
+                    .clone(),
+            ),
+            None => None,
+        };
         self.cached
             .retain(|entry| seen.contains(&Arc::as_ptr(&entry.source)));
         let mut uploaded = 0;
@@ -1011,8 +1084,15 @@ impl MeshRenderer {
         for (chunk, value) in frame_bytes[..64].chunks_exact_mut(4).zip(camera) {
             chunk.copy_from_slice(&value.to_le_bytes());
         }
-        frame_bytes[116..120]
-            .copy_from_slice(&(if self.format.is_srgb() { 1.0f32 } else { 0.0 }).to_le_bytes());
+        // 0: gamma-encoded storage, 1: hardware sRGB storage, 2: linear radiance.
+        let storage = if self.develop.is_some() {
+            2.0f32
+        } else if self.format.is_srgb() {
+            1.0
+        } else {
+            0.0
+        };
+        frame_bytes[116..120].copy_from_slice(&storage.to_le_bytes());
         frame_bytes[112..116].copy_from_slice(&(if shadows { 1.0_f32 } else { 0.0 }).to_le_bytes());
         for (chunk, value) in frame_bytes[128..].chunks_exact_mut(4).zip(sun_matrix) {
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -1108,7 +1188,7 @@ impl MeshRenderer {
             self.mirror.prepare(
                 self.context.device(),
                 &self.pipeline,
-                self.format,
+                self.scene_format,
                 (self.width, self.height),
             );
             let mut bytes = frame_bytes;
@@ -1124,7 +1204,7 @@ impl MeshRenderer {
         }
         if let Some(p) = bed {
             self.optics
-                .prepare(self.context.device(), &self.pipeline, self.format, p);
+                .prepare(self.context.device(), &self.pipeline, self.scene_format, p);
             let mut bytes = frame_bytes;
             for (dst, n) in bytes[..64].chunks_exact_mut(4).zip(p.matrix) {
                 dst.copy_from_slice(&n.to_le_bytes());
@@ -1192,7 +1272,10 @@ impl MeshRenderer {
             bottom.map(|t| ("Submerged surfaces", &t.color, &t.depth, &self.optics.bind)),
             Some((
                 "ExtremEngine lit opaque meshes",
-                self.objective.as_ref().map_or(&view, |o| &o.eye),
+                scene_view
+                    .as_ref()
+                    .or(self.objective.as_ref().map(|o| &o.eye))
+                    .unwrap_or(&view),
                 &depth_view,
                 &self.frame_bind,
             )),
@@ -1269,39 +1352,22 @@ impl MeshRenderer {
             {
                 layer.draw(&mut pass)
             }
-            if let (None, Some(layer)) = (&self.objective, &self.overlay) {
+            if let (None, None, Some(layer)) = (&self.objective, &self.develop, &self.overlay) {
                 layer.draw(&mut pass);
+            }
+        }
+        if let Some(develop) = &mut self.develop {
+            let output = self.objective.as_ref().map_or(&view, |o| &o.eye);
+            develop.record(self.context.queue(), &mut encoder, output)?;
+            if let (None, Some(layer)) = (&self.objective, &self.overlay) {
+                annotate(&mut encoder, &view, &depth_view, layer);
             }
         }
         if let Some(o) = &self.objective {
             o.develop(&mut encoder, &view);
             // Keep diagnostics sharp and out of the optical neighbourhood.
             if let Some(layer) = &self.overlay {
-                let keep = wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                };
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("Studio capture annotations"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: keep,
-                    })],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &depth_view,
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                layer.draw(&mut pass);
+                annotate(&mut encoder, &view, &depth_view, layer);
             }
         }
         self.context.queue().submit(Some(encoder.finish()));
@@ -1456,6 +1522,40 @@ fn visit_consecutive_batches(slots: &[usize], mut visit: impl FnMut(usize, Range
         start = end;
     }
     batches
+}
+
+/// Draws the overlay over a finished display image, sharing the scene depth.
+fn annotate(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    depth_view: &wgpu::TextureView,
+    layer: &crate::overlay::Overlay,
+) {
+    let keep = wgpu::Operations {
+        load: wgpu::LoadOp::Load,
+        store: wgpu::StoreOp::Store,
+    };
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Studio capture annotations"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: keep,
+        })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: depth_view,
+            depth_ops: Some(wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    layer.draw(&mut pass);
 }
 
 fn target(
