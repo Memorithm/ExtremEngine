@@ -229,3 +229,49 @@ fn mover_errors_are_typed() {
     movers.remove(1).unwrap();
     assert_eq!(movers.remove(1), Err(NpcMoveError::UnknownActor));
 }
+
+#[test]
+fn arrival_distinguishes_stacked_floors() {
+    let mut geometry = NavGeometry::new();
+    for height in [0.0, 4.0] {
+        let corners = [
+            [0.0, height, 0.0],
+            [0.0, height, 20.0],
+            [20.0, height, 20.0],
+            [20.0, height, 0.0],
+        ];
+        geometry.add_triangles(&corners, &[[0, 1, 2], [0, 2, 3]], WALKABLE_AREA);
+    }
+    let mesh = geometry.build(&config(), &[]).unwrap();
+    let mut movers = NpcMovers::new(&mesh, 2);
+    movers.set_place(7, [10.0, 4.0, 10.0]);
+    movers
+        .add("downstairs", [10.0, 0.0, 10.0], AgentParams::default())
+        .unwrap();
+    movers
+        .add("upstairs", [10.0, 4.0, 10.0], AgentParams::default())
+        .unwrap();
+    assert!(movers.position("downstairs").unwrap()[1] < 1.0);
+    assert!(movers.position("upstairs").unwrap()[1] > 3.0);
+    assert!(!movers.arrived("downstairs", 7));
+    assert!(movers.arrived("upstairs", 7));
+}
+
+#[test]
+fn repeated_approach_replans_when_the_registered_place_moves() {
+    let mesh = floor();
+    let mut movers = NpcMovers::new(&mesh, 1);
+    let params = AgentParams::default();
+    movers.add(1, [10.0, 0.0, 10.0], params).unwrap();
+    movers.set_place(7, [17.0, 0.0, 10.0]);
+    movers.follow(1, Order::Approach(7)).unwrap();
+    for _ in 0..15 {
+        movers.update(1.0 / 30.0).unwrap();
+    }
+    movers.set_place(7, [3.0, 0.0, 10.0]);
+    for _ in 0..300 {
+        movers.follow(1, Order::Approach(7)).unwrap();
+        movers.update(1.0 / 30.0).unwrap();
+    }
+    assert!(movers.arrived(1, 7), "{:?}", movers.position(1));
+}

@@ -199,8 +199,8 @@ impl From<CrowdError> for NpcMoveError {
 #[derive(Clone, Copy, Debug)]
 struct Mover {
     agent: AgentId,
-    /// Activity whose place the agent is walking to.
-    heading: Option<u16>,
+    /// Activity and exact registered position submitted to the crowd.
+    heading: Option<(u16, [f32; 3])>,
 }
 
 /// Moves routine-driven characters through a crowd on one navigation mesh.
@@ -208,8 +208,10 @@ pub struct NpcMovers<'a, Actor> {
     crowd: Crowd<'a>,
     places: BTreeMap<u16, [f32; 3]>,
     movers: BTreeMap<Actor, Mover>,
-    /// Horizontal distance under which a character counts as arrived.
+    /// Maximum horizontal distance from the registered place for arrival.
     pub arrival_radius: f32,
+    /// Maximum height difference from the registered place for arrival.
+    pub arrival_height_tolerance: f32,
 }
 
 impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
@@ -219,6 +221,7 @@ impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
             places: BTreeMap::new(),
             movers: BTreeMap::new(),
             arrival_radius: 0.5,
+            arrival_height_tolerance: 0.5,
         }
     }
 
@@ -278,22 +281,23 @@ impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
         self.crowd.agent(mover.agent).map(|a| a.position())
     }
 
-    /// Applies a routine order. A path is planned only when the destination
-    /// changes, so the order can be passed again every step.
+    /// Applies a routine order. The same order can be passed every step:
+    /// only a change of activity or registered position replans the path.
     pub fn follow(&mut self, actor: Actor, order: Order) -> Result<(), NpcMoveError> {
         let mover = *self.movers.get(&actor).ok_or(NpcMoveError::UnknownActor)?;
         let heading = match order {
-            Order::Approach(activity) => Some(activity),
+            Order::Approach(activity) => Some((
+                activity,
+                self.place(activity)
+                    .ok_or(NpcMoveError::UnknownPlace(activity))?,
+            )),
             Order::Idle | Order::Perform(_) => None,
         };
         if heading == mover.heading {
             return Ok(());
         }
         match heading {
-            Some(activity) => {
-                let target = self
-                    .place(activity)
-                    .ok_or(NpcMoveError::UnknownPlace(activity))?;
+            Some((_, target)) => {
                 self.crowd.request_move_target(mover.agent, target)?;
             }
             None => self.crowd.reset_move_target(mover.agent)?,
@@ -302,13 +306,14 @@ impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
         Ok(())
     }
 
-    /// True when the actor stands within [`Self::arrival_radius`] of the
-    /// place of `activity`, horizontally.
+    /// True within both the horizontal [`Self::arrival_radius`] and the
+    /// vertical [`Self::arrival_height_tolerance`] of the registered place.
     pub fn arrived(&self, actor: Actor, activity: u16) -> bool {
         match (self.position(actor), self.place(activity)) {
             (Some(p), Some(q)) => {
                 let (dx, dz) = (p[0] - q[0], p[2] - q[2]);
-                dx * dx + dz * dz <= self.arrival_radius * self.arrival_radius
+                (p[1] - q[1]).abs() <= self.arrival_height_tolerance
+                    && dx * dx + dz * dz <= self.arrival_radius * self.arrival_radius
             }
             _ => false,
         }

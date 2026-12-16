@@ -157,9 +157,11 @@ temps non fini ou négatif. Le calcul est séquentiel et reproductible.
   construit le maillage, avec des volumes de zones si besoin.
 - `NpcMovers` fait marcher les personnages pilotés par
   `npc::routine::Routine`. Chaque activité a un lieu. `follow` transforme
-  `Order::Approach` en chemin, et ne replanifie que si la destination change.
-  Tout autre ordre arrête le personnage. `arrived` fournit l'observation
-  d'arrivée que la scène renvoie à la routine.
+  `Order::Approach` en chemin et replanifie si l’activité ou les coordonnées
+  du lieu enregistré changent. Tout autre ordre arrête le personnage.
+  `arrived` exige une distance horizontale et un écart de hauteur à l’intérieur
+  de leurs seuils respectifs (0,5 m chacun par défaut), afin de ne pas confondre
+  deux étages superposés. La scène renvoie cette observation à la routine.
 
 ## Contrats
 
