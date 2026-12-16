@@ -2,7 +2,7 @@
 use super::*;
 use model::versions::{self, Revision};
 use std::path::Path;
-mod catalog;
+pub(super) mod catalog;
 pub(super) use catalog::TEMPLATES;
 pub(super) use catalog::{Entry, plain};
 
@@ -897,6 +897,78 @@ mod starter_roundtrip {
                 "{name:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn material_lab_selection_roundtrips_into_the_scene_without_replacing_assets() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let entry = Entry::new("Materiau", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (mut studio, mut world, _) = load(&root, &entry)?;
+        let entity = studio
+            .editor
+            .selection
+            .ok_or("sélection initiale absente")?;
+        let index = studio
+            .scene
+            .roots
+            .iter()
+            .position(|&id| id == entity)
+            .unwrap();
+        let draft = crate::material_editor::Editor::new()?;
+        let baseline = lighting::encode(&studio, &world)?;
+        let assets = studio.dir.with_file_name("Assets");
+        let albedo = assets.join("Albedo.bmp");
+        let relief = assets.join("Relief.bmp");
+        std::fs::write(&relief, b"existing texture")?;
+        assert!(
+            studio
+                .apply_material_graph(&mut world, &draft.graph)
+                .is_err()
+        );
+        assert!(!albedo.exists());
+        assert_eq!(std::fs::read(&relief)?, b"existing texture");
+        assert_eq!(lighting::encode(&studio, &world)?, baseline);
+        std::fs::remove_file(&relief)?;
+
+        studio.apply_material_graph(&mut world, &draft.graph)?;
+        assert_eq!(lighting::surface(&world, entity).pattern, 5);
+        let expected = draft.graph.bake([128; 2])?;
+        assert_eq!(
+            studio.image.as_ref().unwrap().texture.rgba8(),
+            expected.albedo.as_flattened(),
+        );
+        assert!(studio.image.as_ref().unwrap().detail.is_some());
+        let installed = [std::fs::read(&albedo)?, std::fs::read(&relief)?];
+        assert!(
+            studio
+                .apply_material_graph(&mut world, &draft.graph)
+                .is_err()
+        );
+        assert_eq!(
+            [std::fs::read(&albedo)?, std::fs::read(&relief)?],
+            installed
+        );
+
+        studio.action(&mut world, Action::Undo)?;
+        assert_eq!(lighting::encode(&studio, &world)?, baseline);
+        studio.action(&mut world, Action::Redo)?;
+        let revised = lighting::encode(&studio, &world)?;
+        assert_ne!(baseline, revised);
+        studio.write_version(&world)?;
+        let (opened, scene, _) = load(&root, &entry)?;
+        assert_eq!(
+            lighting::surface(&scene, opened.scene.roots[index]).pattern,
+            5
+        );
+        assert_eq!(lighting::encode(&opened, &scene)?, revised);
+        assert_eq!(
+            opened.image.as_ref().unwrap().texture.rgba8(),
+            expected.albedo.as_flattened()
+        );
+        let _ = play::Session::start(&opened, &scene)?;
         Ok(())
     }
 
