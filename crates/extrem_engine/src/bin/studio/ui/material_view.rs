@@ -197,6 +197,12 @@ impl Ui {
             );
         }
         self.button(
+            [x + 266., y + 568., 242., 33.],
+            "Appliquer à la sélection",
+            Act(Command::Apply),
+            false,
+        );
+        self.button(
             [x + 530., y + 568., 213., 33.],
             "Rouvrir dernière version",
             Act(Command::Restore),
