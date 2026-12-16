@@ -38,6 +38,17 @@ keypoints, depth), never as a hard dependency.
 - Bent limbs are fitted so that the elbow or knee bend is a pure rotation
   about that joint's hinge axis: the bind pose stays inside every limit.
 
+## Step 3: welded body
+
+- Trunk, neck, head, arms, legs and feet become one signed distance field,
+  joined with a smooth union; a single closed, consistently wound surface is
+  extracted on a regular grid (one vertex per boundary cell), with normals
+  from the field gradient.
+- Skin weights blend the joint chains of the two nearest parts, so they stay
+  continuous where parts meet. Palms and fingers, thinner than the grid,
+  remain tubes.
+- `MeshStyle::Tubes` keeps the step-1 surface.
+
 ## Known limits
 
 - No depth information: depths come from fixed width ratios; the back reuses
@@ -50,7 +61,7 @@ keypoints, depth), never as a hard dependency.
 ## Next steps
 
 1. Optional side or back picture for real depths and a true back texture.
-2. Mesh quality: welded single-surface body, subdivision, face detail.
+2. Mesh quality: adaptive sampling for hands, face detail, decimation.
 3. Corrective blend shapes and face geometry driven by the face joints;
    retargeting of clips onto the fitted rig through anatomical roles.
 4. Optional learned reconstruction backend behind a feature flag, with the

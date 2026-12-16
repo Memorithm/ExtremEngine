@@ -10,8 +10,11 @@
 //!    72 joints: spine, neck, head and face, clavicles, arms with twist
 //!    joints, three phalanges per finger, legs, feet and toes) with an
 //!    anatomical limit, role and mirror for every joint.
-//! 4. [`mesh`] builds a closed body from elliptical tubes around the bones,
-//!    with smooth skin weights and texture coordinates projected on the image.
+//! 4. [`mesh`] builds the body from elliptical tubes around the bones and,
+//!    by default, welds trunk, head and limbs into one closed surface through
+//!    a smoothly blended distance field. Skin weights are continuous across
+//!    joints and part junctions; texture coordinates are projected on the
+//!    image.
 //! 5. [`gltf`] writes a binary glTF file with the skeleton, the skin and the
 //!    source picture as base-colour texture.
 //!
@@ -35,9 +38,10 @@ pub mod rig;
 pub mod segment;
 pub mod silhouette;
 pub mod texture;
+mod weld;
 
 pub use image::RgbaImage;
-pub use mesh::SkinnedMesh;
+pub use mesh::{MeshStyle, SkinnedMesh};
 pub use rig::{CharacterRig, Side};
 pub use segment::{Mask, SegmentOptions};
 pub use silhouette::{BodyMeasurements, Keypoints, LimbKeypoints, LimbPoints};
@@ -90,6 +94,8 @@ pub struct CharacterOptions {
     pub segment: SegmentOptions,
     /// Vertices around each body tube.
     pub radial_segments: usize,
+    /// Separate tubes or one welded body surface.
+    pub mesh_style: MeshStyle,
     /// Largest side of the embedded texture, in pixels.
     pub max_texture_side: u32,
     /// Joint positions known in the picture, overriding the estimates.
@@ -102,6 +108,7 @@ impl Default for CharacterOptions {
             height: 1.75,
             segment: SegmentOptions::default(),
             radial_segments: 16,
+            mesh_style: MeshStyle::default(),
             max_texture_side: 1024,
             keypoints: None,
         }
@@ -135,6 +142,13 @@ pub fn character_from_image(
     image: &RgbaImage,
     options: &CharacterOptions,
 ) -> Result<Character, CharacterError> {
+    if let MeshStyle::Welded { cell, blend } = options.mesh_style {
+        if !(0.002..=0.05).contains(&cell) || !(0.0..=0.05).contains(&blend) {
+            return Err(CharacterError::InvalidOption(
+                "welded cell must be in [0.002, 0.05] and blend in [0, 0.05] of the height",
+            ));
+        }
+    }
     if !(3..=256).contains(&options.radial_segments) {
         return Err(CharacterError::InvalidOption(
             "radial_segments must be between 3 and 256",
@@ -146,7 +160,12 @@ pub fn character_from_image(
         measurements.apply_keypoints(keypoints)?;
     }
     let rig = rig::build_rig(&measurements)?;
-    let mesh = mesh::build_body_mesh(&measurements, &rig, options.radial_segments);
+    let mesh = mesh::build_body_mesh(
+        &measurements,
+        &rig,
+        options.radial_segments,
+        options.mesh_style,
+    );
     let texture = texture::bleed_texture(image, &mask, options.max_texture_side);
     Ok(Character {
         measurements,
