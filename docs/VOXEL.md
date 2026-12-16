@@ -66,13 +66,18 @@ Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
 - `extrem_engine::voxel_physics::VoxelColliders` garde un corps statique `extrem_physics::rigid` par bloc maillé, placé à l'origine du bloc. Après chaque mise à jour, `sync` (ou `sync_lod`, niveau 0 seulement) remplace la forme des blocs remaillés en gardant leur poignée, ce qui réveille les corps posés dessus. Il supprime aussi les corps des blocs vidés ou déchargés.
 - `instancer::scatter` répartit des objets (herbe, rochers, arbres) sur le maillage d'un bloc selon une `InstanceRule` : densité par unité de surface, pente minimale, types de voxels acceptés, échelle et décalage le long de la normale. Le hasard ne vient que de la position du bloc, de l'indice du triangle et de la graine. Après une édition, les objets restent les mêmes là où la surface n'a pas changé, et un objet ne flotte jamais au-dessus d'un trou creusé.
 
+## Affichage
+
+`extrem_engine::voxel_render::voxel_mesh_data` convertit le maillage d'un bloc en `MeshData` validé : la couleur de chaque sommet est l'occlusion ambiante multipliée par une palette par type de voxel, et les normales du mailleur sont conservées. `VoxelRenderSync` garde une entité par bloc visible (`Transform` à l'origine du bloc et `MeshInstance`). Il suit `TerrainUpdate` ou `LodUpdate`, si bien que le terrain passe par le même rendu éclairé que les autres maillages du moteur.
+
 ## Persistance
 
 `VoxelStream` abstrait le stockage, bloc par bloc et niveau par niveau. `MemoryStream` garde les blocs encodés en mémoire. `FileStream` écrit un fichier par bloc, `<racine>/lod<l>/<x>_<y>_<z>.exvb`. Il écrit d'abord un fichier temporaire puis le renomme, pour qu'un arrêt brutal ne laisse jamais un bloc à moitié écrit. Il refuse les fichiers de plus de 16 Mio. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
 
 ## Étapes suivantes
 
-1. Branchement au rendu GPU (`extrem_gpu::MeshData`) et à Studio.
+1. Outil d'édition voxel dans Studio.
+2. Textures par matériau et mélange dans le shader à partir des types portés par les sommets.
 
 ## Vérification
 

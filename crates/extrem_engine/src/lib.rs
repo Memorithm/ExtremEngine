@@ -13,6 +13,7 @@ pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms,
 mod game;
 pub mod npc;
 pub mod voxel_physics;
+pub mod voxel_render;
 pub use extrem_voxel as voxel;
 pub use game::{GameWindow, run_mesh_game};
 mod mesh;
