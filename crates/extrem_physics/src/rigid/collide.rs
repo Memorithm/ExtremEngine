@@ -808,3 +808,122 @@ fn collide_triangles(
         out.push((key | index as u64, m));
     }
 }
+
+/// Calls `f` for every convex piece of `placed` whose bounds overlap `region` (world space):
+/// the shape itself, compound children, or mesh and height-field triangles. Triangles come
+/// with their outward face normal.
+pub(crate) fn for_each_convex(
+    placed: &Placed<'_>,
+    region: &super::math::Aabb,
+    f: &mut dyn FnMut(&Placed<'_>, Option<Vec3>),
+) {
+    if !placed.aabb().overlaps(region) {
+        return;
+    }
+    match placed.shape {
+        Shape::Compound(c) => {
+            for child in c.children() {
+                let p = placed.child(&child.shape, child.position, child.rotation);
+                for_each_convex(&p, region, f);
+            }
+        }
+        Shape::Mesh(_) | Shape::HeightField(_) => {
+            // Region in the concave shape's space, through its eight corners.
+            let mut lo = Vec3::new(f32::INFINITY, f32::INFINITY, f32::INFINITY);
+            let mut hi = Vec3::new(f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for i in 0..8 {
+                let corner = Vec3::new(
+                    if i & 1 == 0 {
+                        region.min.x
+                    } else {
+                        region.max.x
+                    },
+                    if i & 2 == 0 {
+                        region.min.y
+                    } else {
+                        region.max.y
+                    },
+                    if i & 4 == 0 {
+                        region.min.z
+                    } else {
+                        region.max.z
+                    },
+                );
+                let l = placed.to_local_point(corner);
+                lo = super::math::min_v(lo, l);
+                hi = super::math::max_v(hi, l);
+            }
+            let local = super::math::Aabb::new(lo, hi);
+            let mut triangles = Vec::new();
+            match placed.shape {
+                Shape::Mesh(m) => m.query(&local, &mut triangles),
+                Shape::HeightField(h) => h.query(&local, &mut triangles),
+                _ => {}
+            }
+            for index in triangles {
+                let local = match placed.shape {
+                    Shape::Mesh(m) => m.triangle(index),
+                    Shape::HeightField(h) => h.triangle(index),
+                    _ => continue,
+                };
+                let world = local.map(|p| placed.to_world_point(p));
+                let face = triangle_normal(&world);
+                if face == Vec3::ZERO {
+                    continue;
+                }
+                let centroid = (world[0] + world[1] + world[2]) / 3.0;
+                let tri = Shape::Triangle {
+                    vertices: world.map(|p| p - centroid),
+                };
+                f(&Placed::new(&tri, centroid, Quat::IDENTITY), Some(face));
+            }
+        }
+        _ => f(placed, None),
+    }
+}
+
+/// First time of impact of a convex shape moved by `displacement` against a convex target,
+/// by conservative advancement. Returns the fraction, the contact point on the target and the
+/// target's surface normal (pointing towards the moving shape).
+pub(crate) fn cast_convex(
+    moving: &Shape,
+    position: Vec3,
+    rotation: Quat,
+    displacement: Vec3,
+    target: &Placed<'_>,
+    face: Option<Vec3>,
+) -> Option<(f32, Vec3, Vec3)> {
+    const TOLERANCE: f32 = 1.0e-3;
+    let mut t = 0.0_f32;
+    for _ in 0..40 {
+        let placed = Placed::new(moving, position + displacement * t, rotation);
+        let d = distance(&placed, target, false);
+        if d.overlap || d.distance <= TOLERANCE {
+            let normal = if d.overlap || d.distance <= 1.0e-6 {
+                face.unwrap_or_else(|| neg(displacement.normalized()))
+            } else {
+                (d.point_a - d.point_b) / d.distance
+            };
+            if face.is_some_and(|f| f.dot(displacement) >= 0.0) {
+                return None;
+            }
+            return Some((t, d.point_b, normal));
+        }
+        let towards = (d.point_b - d.point_a) / d.distance;
+        let closing = displacement.dot(towards);
+        if closing <= 1.0e-9 {
+            return None;
+        }
+        t += (d.distance - 0.5 * TOLERANCE) / closing;
+        if t > 1.0 {
+            return None;
+        }
+    }
+    None
+}
+
+/// Whether two convex pieces overlap (touching counts).
+pub(crate) fn convex_overlap(a: &Placed<'_>, b: &Placed<'_>) -> bool {
+    let d = distance(a, b, false);
+    d.overlap || d.distance <= 1.0e-5
+}
