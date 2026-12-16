@@ -45,16 +45,26 @@ Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_pe
 - `VoxelTerrain::raycast` : parcours voxel par voxel pour les cubes, marche sur le champ de distance puis dichotomie pour le lisse.
 - `VoxelTerrain::is_solid` et `VoxelTerrain::collect_triangles` exposent la solidité et des triangles en unités du monde sans notion de voxel, pour la construction du maillage de navigation ou des collisions.
 
+## Niveaux de détail
+
+`VoxelLodTerrain` gère plusieurs niveaux. Au niveau `l`, un bloc garde le même nombre de voxels mais chaque voxel couvre `2^l` voxels du niveau 0. Autour du joueur, un octree part du niveau le plus grossier : un nœud se divise en huit tant que le joueur est plus proche que `split_ratio` fois sa taille. Les feuilles couvrent l'espace sans trou ni chevauchement (testé) et chacune est maillée à son niveau.
+
+- Raccords : une feuille lisse voisine d'une feuille d'un autre niveau prolonge sa surface d'un voxel au-delà de la face commune. Les deux surfaces se recouvrent au lieu de laisser une fente. Ce recouvrement masque les fentes mais ne recoud pas les sommets.
+- Transitions : quand une zone change de niveau, les anciens maillages restent visibles jusqu'à ce que toutes les feuilles qui les remplacent soient maillées.
+- Édition : `edit_sphere` et `edit_box` modifient le niveau 0, puis recopient un voxel sur deux vers les niveaux grossiers chargés. Chaque niveau modifié est sauvegardé.
+- Requêtes : `is_solid`, `raycast` et `collect_triangles(.., max_lod = 0)` utilisent les données du niveau 0 près du joueur, pour la navigation et les collisions.
+
+Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
+
 ## Persistance
 
-`VoxelStream` abstrait le stockage ; `MemoryStream` garde les blocs encodés en mémoire. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
+`VoxelStream` abstrait le stockage, bloc par bloc et niveau par niveau ; `MemoryStream` garde les blocs encodés en mémoire. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
 
 ## Étapes suivantes
 
-1. Niveaux de détail en octree autour du joueur et raccord des maillages entre niveaux.
-2. Génération et maillage en tâches parallèles, fichiers de régions sur disque.
-3. Collisions avec `extrem_physics`, instanciation de végétation et d'objets sur la surface.
-4. Branchement au rendu GPU (`extrem_gpu::MeshData`) et à Studio.
+1. Génération et maillage en tâches parallèles, fichiers de régions sur disque.
+2. Collisions avec `extrem_physics`, instanciation de végétation et d'objets sur la surface.
+3. Branchement au rendu GPU (`extrem_gpu::MeshData`) et à Studio.
 
 ## Vérification
 

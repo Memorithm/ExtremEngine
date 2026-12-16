@@ -219,7 +219,7 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         for block in leaving {
             if self.map.is_modified(block) {
                 let saved = match (self.stream.as_mut(), self.map.block(block)) {
-                    (Some(stream), Some(voxels)) => stream.save_block(block, voxels),
+                    (Some(stream), Some(voxels)) => stream.save_block(0, block, voxels),
                     _ => Ok(()),
                 };
                 if let Err(error) = saved {
@@ -297,7 +297,7 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
     fn load_block(&mut self, block: BlockPos) -> Result<(), VoxelError> {
         let side = self.map.block_size() as u32;
         let saved = match self.stream.as_mut() {
-            Some(stream) => stream.load_block(block)?,
+            Some(stream) => stream.load_block(0, block)?,
             None => None,
         };
         let voxels = match saved {
@@ -348,7 +348,7 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         blocks.sort_unstable();
         for &block in &blocks {
             if let Some(voxels) = self.map.block(block) {
-                stream.save_block(block, voxels)?;
+                stream.save_block(0, block, voxels)?;
             }
         }
         Ok(blocks.len())

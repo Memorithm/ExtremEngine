@@ -8,7 +8,7 @@
 //! cracks.
 
 use crate::buffer::VoxelBuffer;
-use crate::map::MESH_PAD_MIN;
+use crate::map::{MESH_PAD_MAX, MESH_PAD_MIN};
 use crate::mesh::VoxelMesh;
 use crate::{AIR, SDF_CLAMP};
 
@@ -47,11 +47,23 @@ pub const SMOOTH_SURFACE: u32 = 0;
 /// Meshes the block held in `padded` (see [`crate::VoxelMap::padded_block`]).
 /// Positions are block-local, multiplied by `voxel_scale` world units per voxel.
 pub fn mesh_smooth(padded: &VoxelBuffer, block_size: i32, voxel_scale: f32) -> VoxelMesh {
+    mesh_smooth_with_overlap(padded, block_size, voxel_scale, [false; 6])
+}
+
+/// Like [`mesh_smooth`], but extends the surface one voxel past each block face whose
+/// flag is set (faces in [`crate::blocky::FACE_NORMALS`] order). Blocks next to a
+/// neighbour of another level of detail overlap it instead of leaving a crack.
+pub fn mesh_smooth_with_overlap(
+    padded: &VoxelBuffer,
+    block_size: i32,
+    voxel_scale: f32,
+    overlap: [bool; 6],
+) -> VoxelMesh {
     let mut mesh = VoxelMesh::default();
     let size = padded.size().map(|axis| axis as i32);
     if size
         .iter()
-        .any(|&axis| axis < block_size + MESH_PAD_MIN + 2)
+        .any(|&axis| axis < block_size + MESH_PAD_MIN + MESH_PAD_MAX)
     {
         return mesh;
     }
@@ -61,8 +73,8 @@ pub fn mesh_smooth(padded: &VoxelBuffer, block_size: i32, voxel_scale: f32) -> V
     let sdf = |p: [i32; 3]| padded.sdf(p).unwrap_or(SDF_CLAMP);
     let solid = |p: [i32; 3]| sdf(p) < 0.0;
 
-    // Cells 0..=block_size on each axis are the ones touched by owned edges.
-    let cells = block_size + 1;
+    // Cells touched by owned edges, including the optional overlap ring.
+    let cells = block_size + MESH_PAD_MIN + 1;
     let cell_index = |c: [i32; 3]| (c[0] + cells * (c[1] + cells * c[2])) as usize;
     let mut cell_vertex = vec![u32::MAX; (cells * cells * cells) as usize];
     let surface = mesh.surfaces.entry(SMOOTH_SURFACE).or_default();
@@ -135,12 +147,13 @@ pub fn mesh_smooth(padded: &VoxelBuffer, block_size: i32, voxel_scale: f32) -> V
         }
     }
 
-    // Owned edges start on padded voxels [PAD_MIN, PAD_MIN + block_size).
-    let first = MESH_PAD_MIN;
-    let last = MESH_PAD_MIN + block_size;
-    for z in first..last {
-        for y in first..last {
-            for x in first..last {
+    // Owned edges start on padded voxels [PAD_MIN, PAD_MIN + block_size), widened by
+    // one voxel on overlapping faces.
+    let first = [0, 1, 2].map(|axis| MESH_PAD_MIN - i32::from(overlap[2 * axis]));
+    let last = [0, 1, 2].map(|axis| MESH_PAD_MIN + block_size + i32::from(overlap[2 * axis + 1]));
+    for z in first[2]..last[2] {
+        for y in first[1]..last[1] {
+            for x in first[0]..last[0] {
                 let p = [x, y, z];
                 let p_solid = solid(p);
                 for axis in 0..3 {
@@ -236,7 +249,8 @@ mod tests {
     use extrem_math::Vec3;
 
     fn padded_from(generator: &impl VoxelGenerator, block: i32, origin: [i32; 3]) -> VoxelBuffer {
-        let mut buffer = VoxelBuffer::new([(block + 3) as u32; 3]).unwrap();
+        let mut buffer =
+            VoxelBuffer::new([(block + MESH_PAD_MIN + MESH_PAD_MAX) as u32; 3]).unwrap();
         generator.generate(origin.map(|a| a - MESH_PAD_MIN), 0, &mut buffer);
         buffer
     }
@@ -321,8 +335,28 @@ mod tests {
     }
 
     #[test]
+    fn overlap_extends_one_voxel_past_flagged_faces() {
+        let generator = FlatGenerator {
+            height: 4.5,
+            voxel_type: 3,
+        };
+        let padded = padded_from(&generator, 8, [0, 0, 0]);
+        let mut overlap = [false; 6];
+        overlap[1] = true; // +X
+        let mesh = mesh_smooth_with_overlap(&padded, 8, 1.0, overlap);
+        let surface = &mesh.surfaces[&SMOOTH_SURFACE];
+        assert_eq!(surface.triangle_count(), 9 * 8 * 2);
+        let max_x = surface
+            .positions
+            .iter()
+            .map(|p| p[0])
+            .fold(f32::MIN, f32::max);
+        assert!(max_x > 8.4);
+    }
+
+    #[test]
     fn uniform_blocks_produce_nothing() {
-        let buffer = VoxelBuffer::new([11; 3]).unwrap();
+        let buffer = VoxelBuffer::new([12; 3]).unwrap();
         assert!(mesh_smooth(&buffer, 8, 1.0).is_empty());
     }
 }
