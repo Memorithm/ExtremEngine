@@ -538,6 +538,29 @@ impl Shape {
         }
     }
 
+    /// Radius of a sphere around the centre of mass that the shape surely contains; used to
+    /// decide when a move is fast enough to need a sweep.
+    pub(crate) fn inner_radius(&self) -> f32 {
+        match self {
+            Self::Sphere { radius } | Self::Capsule { radius, .. } => *radius,
+            Self::Box { half_extents, .. } => {
+                half_extents.x.min(half_extents.y).min(half_extents.z)
+            }
+            Self::ConvexHull(hull) => hull
+                .faces
+                .iter()
+                .map(|f| f.distance - f.normal.dot(hull.center_of_mass))
+                .fold(f32::INFINITY, f32::min)
+                .max(0.0),
+            Self::Compound(c) => c
+                .children
+                .iter()
+                .map(|ch| ch.shape.inner_radius())
+                .fold(f32::INFINITY, f32::min),
+            Self::Triangle { .. } | Self::Mesh(_) | Self::HeightField(_) => 0.0,
+        }
+    }
+
     /// Rounding radius around the core used by the distance query.
     pub(crate) fn convex_radius(&self) -> f32 {
         match self {
