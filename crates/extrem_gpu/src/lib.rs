@@ -23,7 +23,13 @@ pub use mesh_data::{
 };
 mod weather;
 pub use weather::{Particle, ParticleKind, Weather};
+pub mod local_light;
 mod surface_light;
+pub use local_light::{
+    CLUSTER_GRID, LightColor, LightPower, LocalLight, LocalLightKind, LocalLights,
+    MAX_LIGHTS_PER_CLUSTER, MAX_LOCAL_LIGHTS,
+};
+mod light_clusters;
 pub use surface_light::{PbrMaterial, SurfacePattern};
 mod geometry;
 mod mesh_renderer;

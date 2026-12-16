@@ -7,6 +7,7 @@
 //! | `frame` | Frame uniforms, shared bindings and the vertex interface |
 //! | `vertex` | Water displacement, foliage wind, burn front and `vs_main` |
 //! | `light` | Material bindings, sun shadow map, diffuse bounce, visibility |
+//! | `local` | Photometric local lights looked up through view clusters |
 //! | `pattern` | Procedural surface finishes and relief |
 //! | `sky` | Sky, celestial bodies, distant landscape and output encoding |
 //! | `fire` | Fire light, flames, smoke, gas and discharges |
@@ -22,6 +23,7 @@ pub(crate) const FORWARD: &str = concat!(
     include_str!("shaders/mesh/frame.wgsl"),
     include_str!("shaders/mesh/vertex.wgsl"),
     include_str!("shaders/mesh/light.wgsl"),
+    include_str!("shaders/mesh/local.wgsl"),
     include_str!("shaders/mesh/pattern.wgsl"),
     include_str!("shaders/mesh/sky.wgsl"),
     include_str!("shaders/mesh/fire.wgsl"),
@@ -38,6 +40,7 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("shaders/mesh/frame.wgsl"),
     include_str!("shaders/mesh/vertex.wgsl"),
     include_str!("shaders/mesh/light.wgsl"),
+    include_str!("shaders/mesh/local.wgsl"),
     include_str!("shaders/mesh/pattern.wgsl"),
     include_str!("shaders/mesh/sky.wgsl"),
     include_str!("shaders/mesh/fire.wgsl"),
