@@ -329,7 +329,7 @@ mod tests {
     use super::*;
 
     fn padded(block: i32) -> VoxelBuffer {
-        VoxelBuffer::new([(block + 3) as u32; 3]).unwrap()
+        VoxelBuffer::new([(block + MESH_PAD_MIN + crate::map::MESH_PAD_MAX) as u32; 3]).unwrap()
     }
 
     fn library() -> (BlockyLibrary, u16, u16) {
@@ -366,10 +366,10 @@ mod tests {
     fn shared_faces_are_culled_and_glass_shows_stone() {
         let (library, stone, glass) = library();
         let mut buffer = padded(4);
-        buffer.set_type([1, 1, 1], stone).unwrap();
-        buffer.set_type([2, 1, 1], stone).unwrap();
+        buffer.set_type([2, 2, 2], stone).unwrap();
+        buffer.set_type([3, 2, 2], stone).unwrap();
         assert_eq!(mesh_blocky(&buffer, 4, &library, 1.0).triangle_count(), 20);
-        buffer.set_type([2, 1, 1], glass).unwrap();
+        buffer.set_type([3, 2, 2], glass).unwrap();
         let mesh = mesh_blocky(&buffer, 4, &library, 1.0);
         // Stone keeps its face toward the glass; glass hides its face toward the stone.
         assert_eq!(mesh.surfaces[&0].triangle_count(), 12);
@@ -380,8 +380,8 @@ mod tests {
     fn padding_voxels_cull_but_are_not_meshed() {
         let (library, stone, _) = library();
         let mut buffer = padded(4);
-        buffer.set_type([0, 1, 1], stone).unwrap(); // padding, belongs to the neighbour
-        buffer.set_type([1, 1, 1], stone).unwrap();
+        buffer.set_type([1, 2, 2], stone).unwrap(); // padding, belongs to the neighbour
+        buffer.set_type([2, 2, 2], stone).unwrap();
         assert_eq!(mesh_blocky(&buffer, 4, &library, 1.0).triangle_count(), 10);
     }
 
@@ -389,12 +389,12 @@ mod tests {
     fn corners_next_to_walls_are_darkened() {
         let (library, stone, _) = library();
         let mut buffer = padded(4);
-        for x in 1..4 {
-            for z in 1..4 {
-                buffer.set_type([x, 1, z], stone).unwrap();
+        for x in 2..5 {
+            for z in 2..5 {
+                buffer.set_type([x, 2, z], stone).unwrap();
             }
         }
-        buffer.set_type([3, 2, 2], stone).unwrap();
+        buffer.set_type([4, 3, 3], stone).unwrap();
         let mesh = mesh_blocky(&buffer, 4, &library, 1.0);
         let surface = &mesh.surfaces[&0];
         assert!(surface.colors.iter().any(|c| c[0] < 1.0));

@@ -17,6 +17,7 @@ use crate::edit::VoxelTool;
 use crate::generator::VoxelGenerator;
 use crate::map::VoxelMap;
 use crate::mesh::{TriangleSoup, VoxelMesh};
+use crate::parallel::parallel_map;
 use crate::raycast::{RayHit, raycast_blocky, raycast_sdf, sample_sdf};
 use crate::smooth::mesh_smooth;
 use crate::stream::VoxelStream;
@@ -48,6 +49,9 @@ pub struct TerrainSettings {
     /// Blocks meshed per update at most.
     pub max_meshes_per_update: usize,
     pub mesher: MesherKind,
+    /// Threads used for generation and meshing: `0` uses every core, `1` stays on
+    /// the calling thread. Results do not depend on this value.
+    pub worker_threads: usize,
 }
 
 impl Default for TerrainSettings {
@@ -60,6 +64,7 @@ impl Default for TerrainSettings {
             max_loads_per_update: 64,
             max_meshes_per_update: 32,
             mesher: MesherKind::Smooth,
+            worker_threads: 0,
         }
     }
 }
@@ -219,7 +224,7 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         for block in leaving {
             if self.map.is_modified(block) {
                 let saved = match (self.stream.as_mut(), self.map.block(block)) {
-                    (Some(stream), Some(voxels)) => stream.save_block(block, voxels),
+                    (Some(stream), Some(voxels)) => stream.save_block(0, block, voxels),
                     _ => Ok(()),
                 };
                 if let Err(error) = saved {
@@ -252,12 +257,12 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         report.pending += wanted
             .len()
             .saturating_sub(self.settings.max_loads_per_update);
-        for (_, block) in wanted.into_iter().take(self.settings.max_loads_per_update) {
-            match self.load_block(block) {
-                Ok(()) => report.loaded.push(block),
-                Err(error) => report.errors.push((block, error)),
-            }
-        }
+        let batch: Vec<BlockPos> = wanted
+            .into_iter()
+            .take(self.settings.max_loads_per_update)
+            .map(|(_, block)| block)
+            .collect();
+        self.load_blocks(&batch, &mut report);
 
         // Mesh dirty blocks whose whole neighbourhood is available.
         let mut ready: Vec<(i32, BlockPos)> = self
@@ -273,9 +278,18 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         report.pending += ready
             .len()
             .saturating_sub(self.settings.max_meshes_per_update);
-        for (_, block) in ready.into_iter().take(self.settings.max_meshes_per_update) {
+        let batch: Vec<BlockPos> = ready
+            .into_iter()
+            .take(self.settings.max_meshes_per_update)
+            .map(|(_, block)| block)
+            .collect();
+        let (map, library, settings) = (&self.map, &self.library, &self.settings);
+        let built = parallel_map(&batch, settings.worker_threads, |&block| {
+            build_mesh(map, library, settings, block)
+        });
+        for (block, mesh) in batch.into_iter().zip(built) {
             self.map.clear_dirty(block);
-            let mesh = match self.build_mesh(block) {
+            let mesh = match mesh {
                 Ok(mesh) => mesh,
                 Err(error) => {
                     report.errors.push((block, error));
@@ -294,23 +308,39 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         report
     }
 
-    fn load_block(&mut self, block: BlockPos) -> Result<(), VoxelError> {
+    /// Reads saved blocks first, then generates the rest in parallel.
+    fn load_blocks(&mut self, batch: &[BlockPos], report: &mut TerrainUpdate) {
         let side = self.map.block_size() as u32;
-        let saved = match self.stream.as_mut() {
-            Some(stream) => stream.load_block(block)?,
-            None => None,
-        };
-        let voxels = match saved {
-            Some(voxels) if voxels.size() == [side; 3] => voxels,
-            Some(_) => return Err(VoxelError::SizeMismatch),
-            None => {
-                let mut voxels = VoxelBuffer::new([side; 3])?;
-                self.generator
-                    .generate(self.map.block_origin(block), 0, &mut voxels);
-                voxels
+        let mut to_generate = Vec::new();
+        for &block in batch {
+            let saved = match self.stream.as_mut() {
+                Some(stream) => stream.load_block(0, block),
+                None => Ok(None),
+            };
+            match saved {
+                Ok(Some(voxels)) if voxels.size() == [side; 3] => {
+                    match self.map.insert_block(block, voxels) {
+                        Ok(()) => report.loaded.push(block),
+                        Err(error) => report.errors.push((block, error)),
+                    }
+                }
+                Ok(Some(_)) => report.errors.push((block, VoxelError::SizeMismatch)),
+                Ok(None) => to_generate.push(block),
+                Err(error) => report.errors.push((block, error)),
             }
-        };
-        self.map.insert_block(block, voxels)
+        }
+        let (map, generator) = (&self.map, &self.generator);
+        let generated = parallel_map(&to_generate, self.settings.worker_threads, |&block| {
+            let mut voxels = VoxelBuffer::new([side; 3])?;
+            generator.generate(map.block_origin(block), 0, &mut voxels);
+            Ok::<_, VoxelError>(voxels)
+        });
+        for (block, voxels) in to_generate.into_iter().zip(generated) {
+            match voxels.and_then(|voxels| self.map.insert_block(block, voxels)) {
+                Ok(()) => report.loaded.push(block),
+                Err(error) => report.errors.push((block, error)),
+            }
+        }
     }
 
     fn neighbourhood_loaded(&self, block: BlockPos) -> bool {
@@ -321,17 +351,6 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
                         .has_block([block[0] + dx, block[1] + dy, block[2] + dz])
                 })
             })
-        })
-    }
-
-    fn build_mesh(&self, block: BlockPos) -> Result<VoxelMesh, VoxelError> {
-        let padded = self.map.padded_block(block)?;
-        let size = self.map.block_size();
-        Ok(match self.settings.mesher {
-            MesherKind::Blocky => {
-                mesh_blocky(&padded, size, &self.library, self.settings.voxel_size)
-            }
-            MesherKind::Smooth => mesh_smooth(&padded, size, self.settings.voxel_size),
         })
     }
 
@@ -348,7 +367,7 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         blocks.sort_unstable();
         for &block in &blocks {
             if let Some(voxels) = self.map.block(block) {
-                stream.save_block(block, voxels)?;
+                stream.save_block(0, block, voxels)?;
             }
         }
         Ok(blocks.len())
@@ -405,6 +424,20 @@ impl<G: VoxelGenerator> VoxelTerrain<G> {
         hit.point *= scale;
         Some(hit)
     }
+}
+
+fn build_mesh(
+    map: &VoxelMap,
+    library: &BlockyLibrary,
+    settings: &TerrainSettings,
+    block: BlockPos,
+) -> Result<VoxelMesh, VoxelError> {
+    let padded = map.padded_block(block)?;
+    let size = map.block_size();
+    Ok(match settings.mesher {
+        MesherKind::Blocky => mesh_blocky(&padded, size, library, settings.voxel_size),
+        MesherKind::Smooth => mesh_smooth(&padded, size, settings.voxel_size),
+    })
 }
 
 #[cfg(test)]
@@ -468,6 +501,58 @@ mod tests {
         assert_eq!(moved.unloaded.len(), 75);
         assert_eq!(moved.mesh_removed.len(), 9);
         assert!(terrain.mesh([0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn worker_count_does_not_change_results() {
+        let generator = NoiseHeightmapGenerator {
+            noise: Fractal {
+                seed: 11,
+                ..Fractal::default()
+            },
+            base_height: 4.0,
+            amplitude: 3.0,
+            strata: Strata::single(1),
+        };
+        let run = |workers: usize| {
+            let mut s = settings(MesherKind::Smooth);
+            s.worker_threads = workers;
+            let mut terrain = VoxelTerrain::new(s, generator).unwrap();
+            let report = terrain.update(Vec3::ZERO);
+            let soup = terrain
+                .collect_triangles(Vec3::new(-99.0, -99.0, -99.0), Vec3::new(99.0, 99.0, 99.0));
+            (report, soup)
+        };
+        assert_eq!(run(1), run(4));
+    }
+
+    #[test]
+    fn file_stream_keeps_edits_between_sessions() {
+        let root =
+            std::env::temp_dir().join(format!("extrem_voxel_terrain_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let flat = FlatGenerator {
+            height: 3.5,
+            voxel_type: 1,
+        };
+        {
+            let stream = crate::stream::FileStream::new(&root).unwrap();
+            let mut terrain = VoxelTerrain::new(settings(MesherKind::Smooth), flat)
+                .unwrap()
+                .with_stream(Box::new(stream));
+            terrain.update(Vec3::ZERO);
+            terrain
+                .tool()
+                .sphere(Vec3::new(1.0, 3.0, 1.0), 2.0, EditMode::Remove);
+            assert!(terrain.save_modified().unwrap() > 0);
+        }
+        let stream = crate::stream::FileStream::new(&root).unwrap();
+        let mut terrain = VoxelTerrain::new(settings(MesherKind::Smooth), flat)
+            .unwrap()
+            .with_stream(Box::new(stream));
+        terrain.update(Vec3::ZERO);
+        assert!(terrain.map().sdf([1, 2, 1]).unwrap() > 0.0);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

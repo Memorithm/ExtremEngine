@@ -57,6 +57,8 @@ fn base_config(partition: Partition) -> NavMeshConfig {
         partition,
         merge_region_area: 400,
         median_area_filter: false,
+        detail_sample_distance: 1.5,
+        detail_sample_max_error: 0.1,
         cell_size: 0.25,
         cell_height: 0.1,
         agent_height: 1.8,
@@ -76,6 +78,28 @@ fn assert_well_formed(nav: &NavMesh) {
     let report = nav.report();
     assert_eq!(report.skipped_contours, 0, "{report:?}");
     assert_eq!(report.triangulation_failures, 0, "{report:?}");
+    assert_eq!(
+        report.detail_triangles,
+        (0..nav.polygons().len())
+            .map(|p| nav.detail(p).triangles.len())
+            .sum::<usize>()
+    );
+    for (p, poly) in nav.polygons().iter().enumerate() {
+        let detail = nav.detail(p);
+        for (k, &v) in poly.vertices.iter().enumerate() {
+            assert_eq!(detail.vertices[k], nav.vertices()[v as usize]);
+        }
+        let mut covered = 0.0f32;
+        for t in detail.triangles {
+            let [a, b, c] = [0, 1, 2].map(|k| detail.vertices[usize::from(t[k])]);
+            covered += ((b[0] - a[0]) * (c[2] - a[2]) - (c[0] - a[0]) * (b[2] - a[2])).abs() * 0.5;
+        }
+        let area = nav.polygon_area_xz(p);
+        assert!(
+            (covered - area).abs() <= 1e-3 * area.max(1.0),
+            "detail of polygon {p} covers {covered} of {area}"
+        );
+    }
     let mut winding = 0.0f32;
     for (p, poly) in nav.polygons().iter().enumerate() {
         let n = poly.vertices.len();
@@ -346,6 +370,101 @@ fn degenerate_volumes_are_rejected() {
         assert_eq!(
             build_nav_mesh(&mesh, &base_config(Partition::Watershed)),
             Err(NavMeshError::InvalidVolume)
+        );
+    }
+}
+
+/// A walkable hill sampled on a 0.5 m grid: y = 1.5 · cos(π r / 10) bump.
+fn hill() -> (Level, impl Fn(f32, f32) -> f32) {
+    let height = |x: f32, z: f32| {
+        let r = ((x - 12.0).powi(2) + (z - 12.0).powi(2)).sqrt();
+        if r < 10.0 {
+            0.75 * (1.0 + (std::f32::consts::PI * r / 10.0).cos())
+        } else {
+            0.0
+        }
+    };
+    let mut level = Level::default();
+    let n = 48;
+    for i in 0..=n {
+        for j in 0..=n {
+            let (x, z) = (i as f32 * 0.5, j as f32 * 0.5);
+            level.vertices.push([x, height(x, z), z]);
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let v = |a: usize, b: usize| (a * (n + 1) + b) as u32;
+            level
+                .indices
+                .extend([v(i, j), v(i, j + 1), v(i + 1, j + 1)]);
+            level
+                .indices
+                .extend([v(i, j), v(i + 1, j + 1), v(i + 1, j)]);
+            level.areas.extend([WALKABLE_AREA, WALKABLE_AREA]);
+        }
+    }
+    (level, height)
+}
+
+fn worst_height_error(nav: &NavMesh, truth: &impl Fn(f32, f32) -> f32) -> f32 {
+    let mut worst = 0.0f32;
+    let mut probes = 0;
+    for i in 0..60 {
+        for j in 0..60 {
+            let (x, z) = (3.0 + i as f32 * 0.3, 3.0 + j as f32 * 0.3);
+            let found = (0..nav.polygons().len()).find_map(|p| nav.height_at(p, x, z));
+            if let Some(y) = found {
+                probes += 1;
+                worst = worst.max((y - truth(x, z)).abs());
+            }
+        }
+    }
+    assert!(probes > 3000, "{probes} probes hit the mesh");
+    worst
+}
+
+#[test]
+fn detail_triangles_follow_the_relief() {
+    let (level, truth) = hill();
+    let flat = NavMeshConfig {
+        detail_sample_distance: 0.0,
+        ..base_config(Partition::Watershed)
+    };
+    let outlines_only = build_nav_mesh(&level.mesh(), &flat).unwrap();
+    assert_well_formed(&outlines_only);
+    let coarse = worst_height_error(&outlines_only, &truth);
+    for partition in [Partition::Watershed, Partition::Monotone, Partition::Layers] {
+        let nav = build_nav_mesh(&level.mesh(), &base_config(partition)).unwrap();
+        assert_well_formed(&nav);
+        assert!(nav.report().detail_vertices > nav.vertices().len());
+        let fine = worst_height_error(&nav, &truth);
+        // Sampling error, plus one voxel of quantization on each side.
+        assert!(fine < 0.1 + 2.0 * 0.1 + 0.05, "{partition:?}: {fine} m");
+        assert!(fine < coarse, "{partition:?}: {fine} m vs {coarse} m");
+    }
+}
+
+#[test]
+fn boundary_flags_mark_polygon_edges() {
+    let level = plaza();
+    let nav = build_nav_mesh(&level.mesh(), &base_config(Partition::Watershed)).unwrap();
+    for p in 0..nav.polygons().len() {
+        let detail = nav.detail(p);
+        let n = nav.polygons()[p].vertices.len();
+        let flagged = detail
+            .triangles
+            .iter()
+            .map(|t| {
+                (0..3)
+                    .filter(|k| t[3] >> (k * 2) & extrem_nav::DETAIL_EDGE_BOUNDARY != 0)
+                    .count()
+            })
+            .sum::<usize>();
+        // Every hull segment belongs to exactly one detail triangle.
+        assert!(
+            flagged >= n,
+            "polygon {p}: {flagged} flagged edges for {n} sides"
         );
     }
 }

@@ -15,6 +15,8 @@
 //! exactly, so malformed input never yields a partially filled block.
 
 use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
 
 use crate::buffer::{Store, VoxelBuffer};
 use crate::{BlockPos, VoxelError};
@@ -24,17 +26,22 @@ const VERSION: u16 = 1;
 
 /// Storage for edited blocks. Implementations decide where bytes live.
 pub trait VoxelStream: Send {
-    /// Loads a saved block, or `Ok(None)` when the stream has none at that position.
-    fn load_block(&mut self, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError>;
-    /// Saves a block, replacing any previous version.
-    fn save_block(&mut self, block: BlockPos, voxels: &VoxelBuffer) -> Result<(), VoxelError>;
+    /// Loads a saved block of a level of detail, or `Ok(None)` when there is none.
+    fn load_block(&mut self, lod: u8, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError>;
+    /// Saves a block of a level of detail, replacing any previous version.
+    fn save_block(
+        &mut self,
+        lod: u8,
+        block: BlockPos,
+        voxels: &VoxelBuffer,
+    ) -> Result<(), VoxelError>;
 }
 
 /// In-memory stream holding encoded blocks. Useful for tests, editors and sessions
 /// that persist elsewhere.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryStream {
-    blocks: HashMap<BlockPos, Vec<u8>>,
+    blocks: HashMap<(u8, BlockPos), Vec<u8>>,
 }
 
 impl MemoryStream {
@@ -53,22 +60,97 @@ impl MemoryStream {
     }
 
     /// Encoded bytes of a saved block.
-    pub fn encoded(&self, block: BlockPos) -> Option<&[u8]> {
-        self.blocks.get(&block).map(Vec::as_slice)
+    pub fn encoded(&self, lod: u8, block: BlockPos) -> Option<&[u8]> {
+        self.blocks.get(&(lod, block)).map(Vec::as_slice)
     }
 }
 
 impl VoxelStream for MemoryStream {
-    fn load_block(&mut self, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError> {
+    fn load_block(&mut self, lod: u8, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError> {
         self.blocks
-            .get(&block)
+            .get(&(lod, block))
             .map(|bytes| decode_block(bytes))
             .transpose()
     }
 
-    fn save_block(&mut self, block: BlockPos, voxels: &VoxelBuffer) -> Result<(), VoxelError> {
-        self.blocks.insert(block, encode_block(voxels));
+    fn save_block(
+        &mut self,
+        lod: u8,
+        block: BlockPos,
+        voxels: &VoxelBuffer,
+    ) -> Result<(), VoxelError> {
+        self.blocks.insert((lod, block), encode_block(voxels));
         Ok(())
+    }
+}
+
+/// Largest block file accepted from disk. A 64³ block of alternating values encodes
+/// to about 4 MiB; anything far larger is not a block.
+pub const MAX_BLOCK_FILE_BYTES: u64 = 16 << 20;
+
+/// One file per saved block under a root directory:
+/// `<root>/lod<l>/<x>_<y>_<z>.exvb`. Names are built from integers only. Writes go to
+/// a temporary file renamed into place, so a crash never leaves a half-written block.
+#[derive(Clone, Debug)]
+pub struct FileStream {
+    root: PathBuf,
+}
+
+impl FileStream {
+    /// Uses `root`, creating it when missing.
+    pub fn new(root: impl Into<PathBuf>) -> Result<Self, VoxelError> {
+        let root = root.into();
+        std::fs::create_dir_all(&root).map_err(io_error)?;
+        Ok(Self { root })
+    }
+
+    /// Root directory.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Path of a block's file.
+    pub fn block_path(&self, lod: u8, block: BlockPos) -> PathBuf {
+        self.root
+            .join(format!("lod{lod}"))
+            .join(format!("{}_{}_{}.exvb", block[0], block[1], block[2]))
+    }
+}
+
+fn io_error(error: std::io::Error) -> VoxelError {
+    VoxelError::Stream(error.to_string())
+}
+
+impl VoxelStream for FileStream {
+    fn load_block(&mut self, lod: u8, block: BlockPos) -> Result<Option<VoxelBuffer>, VoxelError> {
+        let file = match std::fs::File::open(self.block_path(lod, block)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error(error)),
+        };
+        let mut bytes = Vec::new();
+        file.take(MAX_BLOCK_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(io_error)?;
+        if bytes.len() as u64 > MAX_BLOCK_FILE_BYTES {
+            return Err(VoxelError::Corrupt("block file too large"));
+        }
+        decode_block(&bytes).map(Some)
+    }
+
+    fn save_block(
+        &mut self,
+        lod: u8,
+        block: BlockPos,
+        voxels: &VoxelBuffer,
+    ) -> Result<(), VoxelError> {
+        let path = self.block_path(lod, block);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io_error)?;
+        }
+        let temporary = path.with_extension("exvb.tmp");
+        std::fs::write(&temporary, encode_block(voxels)).map_err(io_error)?;
+        std::fs::rename(&temporary, &path).map_err(io_error)
     }
 }
 
@@ -262,11 +344,34 @@ mod tests {
     }
 
     #[test]
+    fn file_stream_round_trips_and_rejects_damage() {
+        let root = std::env::temp_dir().join(format!("extrem_voxel_stream_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut stream = FileStream::new(&root).unwrap();
+        assert_eq!(stream.load_block(2, [-1, 0, 5]).unwrap(), None);
+        stream.save_block(2, [-1, 0, 5], &sample()).unwrap();
+        assert_eq!(stream.load_block(2, [-1, 0, 5]).unwrap(), Some(sample()));
+        assert_eq!(stream.load_block(0, [-1, 0, 5]).unwrap(), None);
+        assert!(
+            stream
+                .block_path(2, [-1, 0, 5])
+                .ends_with("lod2/-1_0_5.exvb")
+        );
+        std::fs::create_dir_all(root.join("lod1")).unwrap();
+        std::fs::write(stream.block_path(1, [0, 0, 0]), b"EXVB").unwrap();
+        assert!(matches!(
+            stream.load_block(1, [0, 0, 0]),
+            Err(VoxelError::Corrupt(_))
+        ));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
     fn memory_stream_round_trips() {
         let mut stream = MemoryStream::new();
-        assert_eq!(stream.load_block([1, 2, 3]).unwrap(), None);
-        stream.save_block([1, 2, 3], &sample()).unwrap();
-        assert_eq!(stream.load_block([1, 2, 3]).unwrap(), Some(sample()));
+        assert_eq!(stream.load_block(0, [1, 2, 3]).unwrap(), None);
+        stream.save_block(0, [1, 2, 3], &sample()).unwrap();
+        assert_eq!(stream.load_block(0, [1, 2, 3]).unwrap(), Some(sample()));
         assert_eq!(stream.len(), 1);
     }
 }
