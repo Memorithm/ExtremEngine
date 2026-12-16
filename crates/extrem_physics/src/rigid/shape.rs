@@ -1,7 +1,9 @@
 //! Convex collision shapes, their mass properties and local queries.
 
 use super::RigidError;
+use super::heightfield::HeightField;
 use super::math::{Aabb, Mat3, abs_v, axis, max_v, min_v, neg};
+use super::mesh::{TriangleMesh, ray_triangle, triangle_normal};
 use extrem_math::{Quat, Vec3};
 use std::sync::Arc;
 
@@ -241,6 +243,111 @@ pub enum Shape {
         radius: f32,
     },
     ConvexHull(Arc<ConvexHull>),
+    /// Single triangle; static or kinematic bodies only.
+    Triangle {
+        vertices: [Vec3; 3],
+    },
+    /// Indexed triangle mesh; static or kinematic bodies only.
+    Mesh(Arc<TriangleMesh>),
+    /// Terrain height field; static or kinematic bodies only.
+    HeightField(Arc<HeightField>),
+    /// Convex children placed in body space.
+    Compound(Arc<Compound>),
+}
+
+/// Child of a [`Compound`] shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompoundChild {
+    pub shape: Shape,
+    pub position: Vec3,
+    pub rotation: Quat,
+}
+
+/// Rigid assembly of convex shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Compound {
+    children: Vec<CompoundChild>,
+    local_aabb: Aabb,
+}
+
+/// Largest number of children of a [`Compound`].
+pub const MAX_COMPOUND_CHILDREN: usize = 65_535;
+
+impl Compound {
+    pub fn new(children: Vec<CompoundChild>) -> Result<Self, RigidError> {
+        if children.is_empty() || children.len() > MAX_COMPOUND_CHILDREN {
+            return Err(RigidError::InvalidShape);
+        }
+        let mut aabb: Option<Aabb> = None;
+        let mut normalized = Vec::with_capacity(children.len());
+        for child in children {
+            if !child.shape.is_convex()
+                || !child.position.is_finite()
+                || !child.rotation.is_finite()
+                || child.rotation.length_squared() <= 1.0e-12
+            {
+                return Err(RigidError::InvalidShape);
+            }
+            child.shape.validate()?;
+            let rotation = child.rotation.normalized();
+            let b = child
+                .shape
+                .world_aabb(child.position, &Mat3::from_quat(rotation));
+            aabb = Some(match aabb {
+                None => b,
+                Some(a) => Aabb::new(min_v(a.min, b.min), max_v(a.max, b.max)),
+            });
+            normalized.push(CompoundChild {
+                shape: child.shape,
+                position: child.position,
+                rotation,
+            });
+        }
+        Ok(Self {
+            children: normalized,
+            local_aabb: aabb.unwrap_or(Aabb::new(Vec3::ZERO, Vec3::ZERO)),
+        })
+    }
+
+    pub fn children(&self) -> &[CompoundChild] {
+        &self.children
+    }
+
+    pub fn local_aabb(&self) -> Aabb {
+        self.local_aabb
+    }
+
+    fn mass_properties(&self, density: f32) -> MassProperties {
+        let parts: Vec<(MassProperties, Vec3, Mat3)> = self
+            .children
+            .iter()
+            .map(|c| {
+                let props = c.shape.mass_properties(density);
+                let rot = Mat3::from_quat(c.rotation);
+                (props, c.position + rot.mul_vec(props.center_of_mass), rot)
+            })
+            .collect();
+        let mass: f32 = parts.iter().map(|p| p.0.mass).sum();
+        let com = if mass > 0.0 {
+            parts.iter().fold(Vec3::ZERO, |acc, p| acc + p.1 * p.0.mass) / mass
+        } else {
+            Vec3::ZERO
+        };
+        let mut inertia = Mat3::ZERO;
+        for (props, c, rot) in parts {
+            let d = c - com;
+            let shift = Mat3::IDENTITY
+                .scale(d.length_squared())
+                .add(&Mat3::outer(d, d).scale(-1.0))
+                .scale(props.mass);
+            inertia = inertia.add(&props.inertia.rotated(&rot)).add(&shift);
+        }
+        MassProperties {
+            mass,
+            center_of_mass: com,
+            inertia,
+        }
+    }
 }
 
 fn positive(value: f32) -> bool {
@@ -280,6 +387,50 @@ impl Shape {
         Ok(Self::ConvexHull(Arc::new(ConvexHull::new(points)?)))
     }
 
+    /// Single triangle, counter-clockwise when seen from its front.
+    pub fn triangle(a: Vec3, b: Vec3, c: Vec3) -> Result<Self, RigidError> {
+        let shape = Self::Triangle {
+            vertices: [a, b, c],
+        };
+        shape.validate()?;
+        Ok(shape)
+    }
+
+    pub fn mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<Self, RigidError> {
+        Ok(Self::Mesh(Arc::new(TriangleMesh::new(
+            positions, triangles,
+        )?)))
+    }
+
+    pub fn height_field(field: HeightField) -> Self {
+        Self::HeightField(Arc::new(field))
+    }
+
+    pub fn compound(children: Vec<CompoundChild>) -> Result<Self, RigidError> {
+        Ok(Self::Compound(Arc::new(Compound::new(children)?)))
+    }
+
+    /// Whether the shape is a single convex volume or triangle handled directly by the
+    /// narrow phase.
+    pub fn is_convex(&self) -> bool {
+        matches!(
+            self,
+            Self::Sphere { .. }
+                | Self::Box { .. }
+                | Self::Capsule { .. }
+                | Self::ConvexHull(_)
+                | Self::Triangle { .. }
+        )
+    }
+
+    /// Whether a dynamic body may carry this shape (it must enclose a volume).
+    pub fn can_be_dynamic(&self) -> bool {
+        !matches!(
+            self,
+            Self::Triangle { .. } | Self::Mesh(_) | Self::HeightField(_)
+        )
+    }
+
     /// Re-checks the numeric contract, for shapes built field by field.
     pub fn validate(&self) -> Result<(), RigidError> {
         match self {
@@ -300,7 +451,15 @@ impl Shape {
                 half_height,
                 radius,
             } if positive(*half_height) && positive(*radius) => Ok(()),
-            Self::ConvexHull(_) => Ok(()),
+            Self::ConvexHull(_) | Self::Mesh(_) | Self::HeightField(_) | Self::Compound(_) => {
+                Ok(())
+            }
+            Self::Triangle { vertices }
+                if vertices.iter().all(|v| v.is_finite())
+                    && triangle_normal(vertices) != Vec3::ZERO =>
+            {
+                Ok(())
+            }
             _ => Err(RigidError::InvalidShape),
         }
     }
@@ -317,6 +476,8 @@ impl Shape {
                 radius,
             } => PI * radius * radius * (2.0 * half_height + 4.0 / 3.0 * radius),
             Self::ConvexHull(hull) => hull.volume,
+            Self::Compound(c) => c.children.iter().map(|c| c.shape.volume()).sum(),
+            Self::Triangle { .. } | Self::Mesh(_) | Self::HeightField(_) => 0.0,
         }
     }
 
@@ -368,6 +529,12 @@ impl Shape {
                 center_of_mass: hull.center_of_mass,
                 inertia: hull.unit_inertia.scale(density),
             },
+            Self::Compound(c) => c.mass_properties(density),
+            Self::Triangle { .. } | Self::Mesh(_) | Self::HeightField(_) => MassProperties {
+                mass: 0.0,
+                center_of_mass: Vec3::ZERO,
+                inertia: Mat3::ZERO,
+            },
         }
     }
 
@@ -376,7 +543,7 @@ impl Shape {
         match self {
             Self::Sphere { radius } | Self::Capsule { radius, .. } => *radius,
             Self::Box { convex_radius, .. } => *convex_radius,
-            Self::ConvexHull(_) => 0.0,
+            _ => 0.0,
         }
     }
 
@@ -405,6 +572,17 @@ impl Shape {
                 }
                 best
             }
+            Self::Triangle { vertices } => {
+                let mut best = vertices[0];
+                for &v in &vertices[1..] {
+                    if v.dot(dir) > best.dot(dir) {
+                        best = v;
+                    }
+                }
+                best
+            }
+            // Non-convex shapes are decomposed before any support query.
+            Self::Mesh(_) | Self::HeightField(_) | Self::Compound(_) => Vec3::ZERO,
         }
     }
 
@@ -483,11 +661,29 @@ impl Shape {
                     .map(|&i| hull.points[i as usize])
                     .collect()
             }
+            Self::Triangle { vertices } => vertices.to_vec(),
+            Self::Mesh(_) | Self::HeightField(_) | Self::Compound(_) => Vec::new(),
         }
     }
 
     /// World bounds for a placement.
     pub(crate) fn world_aabb(&self, position: Vec3, rotation: &Mat3) -> Aabb {
+        let local = match self {
+            Self::Mesh(m) => Some(m.local_aabb()),
+            Self::HeightField(h) => Some(h.local_aabb()),
+            Self::Compound(c) => Some(c.local_aabb()),
+            _ => None,
+        };
+        if let Some(local) = local {
+            let center = (local.min + local.max) * 0.5;
+            let half = (local.max - local.min) * 0.5;
+            let mut extent = Vec3::ZERO;
+            for (i, h) in [half.x, half.y, half.z].into_iter().enumerate() {
+                extent += abs_v(rotation.cols[i]) * h;
+            }
+            let c = position + rotation.mul_vec(center);
+            return Aabb::new(c - extent, c + extent);
+        }
         let rt = rotation.transpose();
         let mut min = Vec3::ZERO;
         let mut max = Vec3::ZERO;
@@ -621,6 +817,28 @@ impl Shape {
                     Some((t0, normal))
                 }
             }
+            Self::Triangle { vertices } => ray_triangle(origin, dir, vertices).map(|(t, front)| {
+                let n = triangle_normal(vertices);
+                (t, if front { n } else { neg(n) })
+            }),
+            Self::Mesh(m) => m.cast_ray(origin, dir),
+            Self::HeightField(h) => h.cast_ray(origin, dir),
+            Self::Compound(c) => {
+                let mut best: Option<(f32, Vec3)> = None;
+                for child in &c.children {
+                    let rot = Mat3::from_quat(child.rotation);
+                    let rt = rot.transpose();
+                    let hit = child
+                        .shape
+                        .cast_ray(rt.mul_vec(origin - child.position), rt.mul_vec(dir));
+                    if let Some((t, n)) = hit {
+                        if best.is_none_or(|(b, _)| t < b) {
+                            best = Some((t, rot.mul_vec(n)));
+                        }
+                    }
+                }
+                best
+            }
         }
     }
 }
@@ -649,6 +867,7 @@ pub(crate) struct Placed<'a> {
     pub shape: &'a Shape,
     pub position: Vec3,
     pub rotation: Mat3,
+    pub quat: Quat,
 }
 
 impl<'a> Placed<'a> {
@@ -657,7 +876,26 @@ impl<'a> Placed<'a> {
             shape,
             position,
             rotation: Mat3::from_quat(rotation),
+            quat: rotation,
         }
+    }
+
+    /// World transform of a body-space child.
+    pub fn child(&self, shape: &'a Shape, position: Vec3, rotation: Quat) -> Placed<'a> {
+        Placed::new(shape, self.to_world(position), self.quat * rotation)
+    }
+
+    pub fn to_local_point(&self, world: Vec3) -> Vec3 {
+        self.rotation.transpose().mul_vec(world - self.position)
+    }
+
+    pub fn to_world_point(&self, local: Vec3) -> Vec3 {
+        self.to_world(local)
+    }
+
+    /// Bounds of the shape in world space.
+    pub fn aabb(&self) -> Aabb {
+        self.shape.world_aabb(self.position, &self.rotation)
     }
 
     fn to_local_dir(&self, dir: Vec3) -> Vec3 {
