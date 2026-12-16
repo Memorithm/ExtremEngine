@@ -81,6 +81,10 @@ hard invariants true  → observe → Continue | Accept | Recover
 
 No learned policy is bundled. Hard correctness invariants are deliberately separate from frame-budget objectives.
 
+## Rigs articulés
+
+Le format d'échange des squelettes, les rotules contraintes et les gabarits de personnages sont décrits dans [RIG.md](RIG.md), avec la feuille de route de l'animation avancée.
+
 ## Deferred work
 
 - glTF/GLB skin/animation import;

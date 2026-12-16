@@ -1,0 +1,17 @@
+[package]
+name = "extrem_terrain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sparse region-based heightfield terrain for ExtremEngine"
+
+[dependencies]
+extrem_math = { path = "../extrem_math" }
+serde.workspace = true
+
+[dev-dependencies]
+ron.workspace = true
+
+[lints]
+workspace = true

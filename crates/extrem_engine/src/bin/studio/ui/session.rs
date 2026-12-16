@@ -24,14 +24,16 @@ impl Ui {
         let f = s.climate.front();
         let m = a.clock.minutes();
         self.button(
-            [x, 97., 194., 30.],
-            if a.enabled {
-                "Climat actif"
-            } else {
-                "Activer le climat"
-            },
+            [x, 97., 94., 30.],
+            "Climat",
             Action::Sky(C::Enable),
             a.enabled,
+        );
+        self.button(
+            [x + 100., 97., 94., 30.],
+            "Physique",
+            Action::Sky(C::Physical),
+            a.enabled && a.physical,
         );
         for (i, (label, control, on)) in [
             ("Aube", C::SetHour(7), false),
@@ -225,6 +227,17 @@ impl Ui {
         self.rect([w - 135., 25., 10., 10.], 0xff8a91);
         self.text(w - 116., 20., "Stop   Échap", 0xffc3bc);
         self.hits.push((stop, Action::Stop));
+        self.button(
+            [mid - 122., 73., 244., 34.],
+            &format!("Vue [V] : {}", s.camera_label()),
+            Action::View,
+            s.eye_view(),
+        );
+        if s.eye_view() {
+            let center = h * 0.5;
+            self.rect([mid - 6., center - 1., 12., 2.], INK);
+            self.rect([mid - 1., center - 6., 2., 12.], INK);
+        }
         if s.panel {
             let area = [20., 83., 216., 185.];
             self.glass(area);

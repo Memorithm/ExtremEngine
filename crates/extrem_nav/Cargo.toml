@@ -1,0 +1,12 @@
+[package]
+name = "extrem_nav"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Navigation mesh generation for walking characters in ExtremEngine"
+
+[dependencies]
+
+[lints]
+workspace = true

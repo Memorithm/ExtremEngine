@@ -118,6 +118,7 @@ impl Ui {
         let entries: &[(&str, C, bool)] = match menu {
             Menu::File => &[
                 ("Projets…", C::Invoke(Item::Projects), true),
+                ("Atelier matériaux", C::Invoke(Item::Materials), true),
                 ("Enregistrer   Ctrl+S", C::Invoke(Item::Save), true),
                 ("Recharger la version", C::Invoke(Item::Reload), true),
             ],
