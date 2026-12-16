@@ -1,4 +1,4 @@
-use super::Action;
+use super::{Action, BodyRole};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -157,6 +157,8 @@ pub(super) enum Item {
     CharacterRole,
     CharacterGoal,
     CharacterExport,
+    Vehicle,
+    Ragdoll,
 }
 
 impl Item {
@@ -187,6 +189,8 @@ impl Item {
             Self::CharacterRole => Action::MarkNpc(false),
             Self::CharacterGoal => Action::MarkNpc(true),
             Self::CharacterExport => Action::CharacterExport,
+            Self::Vehicle => Action::PlacePhysical(BodyRole::Vehicle),
+            Self::Ragdoll => Action::PlacePhysical(BodyRole::Ragdoll),
         }
     }
 }

@@ -10,6 +10,7 @@ mod avatar;
 mod checkpoint;
 mod climate;
 mod column;
+mod physical_props;
 pub(super) use checkpoint::Slot;
 mod citizens;
 pub(crate) mod impacts;
@@ -215,6 +216,7 @@ pub(super) struct Session {
     player: Entity,
     avatar: avatar::Pilot,
     props: Vec<Immersion>,
+    physical: Option<physical_props::Props>,
     cover: Vec<Bounds>,
     camera: Entity,
     sky: Entity,
@@ -247,6 +249,19 @@ impl Session {
         world.get::<Transform>(self.player).unwrap().translation
     }
 
+    pub(super) fn physical_hint(&self) -> Option<&'static str> {
+        let props = self.physical.as_ref()?;
+        if props.fault {
+            Some("OBJETS RIGIDES : SIMULATION ARRÊTÉE")
+        } else if props.driver.is_some() {
+            Some("FLÈCHES : CONDUIRE / ESPACE : FREIN / Q : SORTIR")
+        } else if props.vehicle_count() > 0 {
+            Some("APPROCHEZ D’UN VÉHICULE / Q : MONTER")
+        } else {
+            None
+        }
+    }
+
     pub fn has_goal(&self) -> bool {
         self.goal.is_some()
     }
@@ -264,6 +279,7 @@ impl Session {
         let mut goal = None;
         let mut npc_spawns = Vec::new();
         let mut npc_goal = None;
+        let mut physical_markers = Vec::new();
         let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
             if !visible(original, source) {
@@ -329,6 +345,10 @@ impl Session {
             }
             w.insert(id, mesh)?;
             w.insert(id, mat)?;
+            if matches!(role, BodyRole::Vehicle | BodyRole::Ragdoll) {
+                physical_markers.push((id, role, t));
+                continue;
+            }
             if role == BodyRole::Npc {
                 npc_spawns.push((id, t.translation - Vec3::Y * b.half.y, b.half.y));
                 continue;
@@ -481,6 +501,8 @@ impl Session {
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
         let citizens = citizens::Preview::start(&cover, &npc_spawns, npc_goal)?;
+        let physical =
+            physical_props::Props::spawn(w, &cover, &physical_markers, &studio.cube, &round)?;
         let mut climate = Climate::new(pool, fire, &cover, pos)?;
         let selected = trees
             .into_iter()
@@ -523,6 +545,7 @@ impl Session {
                 player,
                 avatar,
                 props,
+                physical,
                 cover,
                 camera,
                 sky,
@@ -659,7 +682,12 @@ impl Session {
         }
         let g = GRAVITIES[self.gravity];
         w.insert_resource(Gravity(Vec3::Y * (-g)));
-        let keys = &input.keys;
+        if let Some(physical) = &mut self.physical {
+            physical.step(w, input, g);
+        }
+        let neutral = Input::default();
+        let driving = self.physical.as_ref().is_some_and(|p| p.driver.is_some());
+        let keys = if driving { &neutral.keys } else { &input.keys };
         let axis = |a, b| i32::from(keys.pressed(a) || keys.pressed(b)) as f32;
         use KeyCode::*;
         let wish = Vec3::new(
@@ -808,6 +836,20 @@ impl Session {
             self.photo = !self.photo;
         }
         if !self.paused {
+            if input.keys.just_pressed(KeyCode::Q) {
+                let player = w.get_mut::<Transform>(self.player).unwrap();
+                if let Some(props) = &mut self.physical {
+                    if let Some(exit) = props.switch_driver(player.translation, &self.cover) {
+                        player.translation = exit;
+                        w.get_mut::<Velocity>(self.player).unwrap().0 = Vec3::ZERO;
+                    }
+                    if props.driver.is_some() {
+                        self.view = viewpoint::Mode::Follow;
+                        self.close = false;
+                        self.photo = false;
+                    }
+                }
+            }
             if input.mouse_buttons.pressed(MouseButton::Right) {
                 self.yaw -= input.mouse.delta.0 * 0.005;
                 if self.view != viewpoint::Mode::Survey || self.diving {
@@ -816,7 +858,8 @@ impl Session {
                 }
             }
             self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
-            self.jump |= input.keys.just_pressed(KeyCode::Space);
+            self.jump |= input.keys.just_pressed(KeyCode::Space)
+                && !self.physical.as_ref().is_some_and(|p| p.driver.is_some());
             self.accumulator += dt.clamp(0., 0.1);
             let mut n = 0;
             while self.accumulator >= STEP && n < 12 {
@@ -833,8 +876,18 @@ impl Session {
         }
         let p = w.get::<Transform>(self.player).unwrap().translation;
         self.avatar.pose(w, p);
-        self.avatar.show(w, self.show_pilot());
-        self.update_camera(w, p);
+        if let Some((seat, yaw, speed)) =
+            self.physical.as_ref().and_then(physical_props::Props::seat)
+        {
+            self.avatar.show(w, false);
+            self.yaw = yaw;
+            self.diving = false;
+            self.speed = speed;
+            self.update_camera(w, seat + Vec3::Y * 0.45);
+        } else {
+            self.avatar.show(w, self.show_pilot());
+            self.update_camera(w, p);
+        }
         let sun = w.get_mut::<DirectionalLight>(self.sun).unwrap();
         *sun = self
             .climate

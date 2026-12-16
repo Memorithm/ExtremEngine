@@ -241,6 +241,7 @@ impl Ui {
                 ("Actualiser les modèles 3D", C::Invoke(Item::Assets), true),
                 ("Peindre les surfaces", C::Invoke(Item::Paint), true),
                 ("Inspecteur du soleil", C::Invoke(Item::Lighting), true),
+                ("Ajouter un véhicule", C::Invoke(Item::Vehicle), true),
             ],
             Menu::Characters => &[
                 (
@@ -257,6 +258,11 @@ impl Ui {
                     "Définir la sélection comme objectif PNJ",
                     C::Invoke(Item::CharacterGoal),
                     studio.editor.selection.is_some(),
+                ),
+                (
+                    "Ajouter un mannequin articulé",
+                    C::Invoke(Item::Ragdoll),
+                    true,
                 ),
             ],
             Menu::Help => &[("Prise en main", C::Help, true)],
