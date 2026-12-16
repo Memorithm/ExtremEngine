@@ -32,8 +32,29 @@ fn f(fraction: f32) -> f32 {
     TOP + fraction * H
 }
 
-/// A figure drawn from capsules: head, neck, torso, legs and two arms.
+/// Arm poses of the synthetic figure.
+#[derive(Clone, Copy, PartialEq)]
+enum Arms {
+    Raised,
+    Lowered,
+    /// Elbow out at shoulder height, forearm hanging down.
+    Bent,
+}
+
+/// Pixel coordinates of the drawn left elbow and wrist for `Arms::Bent`.
+const BENT_ELBOW: (f32, f32) = (0.28, 0.25);
+const BENT_WRIST: (f32, f32) = (0.30, 0.43);
+
 fn figure(arms_raised: bool) -> RgbaImage {
+    figure_with(if arms_raised {
+        Arms::Raised
+    } else {
+        Arms::Lowered
+    })
+}
+
+/// A figure drawn from capsules: head, neck, torso, legs and two arms.
+fn figure_with(arms: Arms) -> RgbaImage {
     let mut image = RgbaImage::filled(W, 640, [245, 245, 240, 255]).unwrap();
     let skin = [205, 150, 120, 255];
     let shirt = [40, 90, 170, 255];
@@ -84,18 +105,31 @@ fn figure(arms_raised: bool) -> RgbaImage {
             0.02 * H,
             [20, 20, 20, 255],
         );
-        let (hand_x, hand_y) = if arms_raised {
-            (0.45, 0.19)
-        } else {
-            (0.17, 0.55)
-        };
-        capsule(
-            &mut image,
-            (CX + side * 0.11 * H, f(0.19)),
-            (CX + side * hand_x * H, f(hand_y)),
-            0.025 * H,
-            skin,
-        );
+        let shoulder = (CX + side * 0.11 * H, f(0.19));
+        match arms {
+            Arms::Raised => capsule(
+                &mut image,
+                shoulder,
+                (CX + side * 0.45 * H, f(0.19)),
+                0.025 * H,
+                skin,
+            ),
+            Arms::Lowered => capsule(
+                &mut image,
+                shoulder,
+                (CX + side * 0.17 * H, f(0.55)),
+                0.025 * H,
+                skin,
+            ),
+            Arms::Bent => {
+                let elbow = (CX + side * BENT_ELBOW.0 * H, f(BENT_ELBOW.1));
+                let wrist = (CX + side * BENT_WRIST.0 * H, f(BENT_WRIST.1));
+                let tip = (CX + side * 0.305 * H, f(0.5));
+                capsule(&mut image, shoulder, elbow, 0.025 * H, skin);
+                capsule(&mut image, elbow, wrist, 0.022 * H, skin);
+                capsule(&mut image, wrist, tip, 0.018 * H, skin);
+            }
+        }
     }
     image
 }
@@ -137,8 +171,8 @@ fn landmarks_match_drawn_proportions() {
                 );
             }
         }
-        assert!((m.left_foot_x - 0.06 * height).abs() < 0.03 * height);
-        assert!((m.right_foot_x + 0.06 * height).abs() < 0.03 * height);
+        assert!((m.left.ankle.x - 0.06 * height).abs() < 0.03 * height);
+        assert!((m.right.ankle.x + 0.06 * height).abs() < 0.03 * height);
     }
 }
 
@@ -360,4 +394,62 @@ fn fitted_bind_pose_respects_every_joint_limit() {
         assert!(c.rig.rig.admits(&pose, 1e-4).unwrap());
         assert_eq!(c.rig.rig.constrain(&mut pose).unwrap(), 0);
     }
+}
+
+#[test]
+fn bent_elbows_are_found_and_bent_within_the_hinge() {
+    let c = character_from_image(&figure_with(Arms::Bent), &CharacterOptions::default()).unwrap();
+    let h = 1.75;
+    let elbow = c.measurements.left.elbow;
+    let frame = c.measurements.frame;
+    let expected = Vec3::new(
+        frame.world_x(CX + BENT_ELBOW.0 * H),
+        frame.world_y(f(BENT_ELBOW.1)),
+        0.0,
+    );
+    assert!(
+        (elbow - expected).length() < 0.06 * h,
+        "elbow {elbow:?} vs {expected:?}"
+    );
+    let rig_elbow = c.rig.position("forearm.L").unwrap();
+    let rig_wrist = c.rig.position("hand.L").unwrap();
+    let rig_shoulder = c.rig.position("upper_arm.L").unwrap();
+    let upper = (rig_elbow - rig_shoulder).normalized();
+    let lower = (rig_wrist - rig_elbow).normalized();
+    assert!(upper.dot(lower) < 0.7, "the rig arm is not bent");
+    let mut pose = c.rig.rig.bind_pose();
+    assert!(c.rig.rig.admits(&pose, 1e-3).unwrap());
+    assert_eq!(c.rig.rig.constrain(&mut pose).unwrap(), 0);
+}
+
+#[test]
+fn keypoints_override_the_silhouette() {
+    use extrem_character::{Keypoints, LimbKeypoints};
+    let image = figure(false);
+    let mut options = CharacterOptions::default();
+    // Bend the left knee forward in the picture plane: knee pushed outward.
+    let knee_px = [CX + 0.11 * H, f(0.72)];
+    options.keypoints = Some(Keypoints {
+        left: LimbKeypoints {
+            knee: Some(knee_px),
+            ..LimbKeypoints::default()
+        },
+        right: LimbKeypoints::default(),
+    });
+    let c = character_from_image(&image, &options).unwrap();
+    let knee = c.rig.position("shin.L").unwrap();
+    let frame = c.measurements.frame;
+    assert!((knee.x - frame.world_x(knee_px[0])).abs() < 1e-3);
+    assert!((knee.y - frame.world_y(knee_px[1])).abs() < 1e-3);
+    let mut pose = c.rig.rig.bind_pose();
+    assert_eq!(c.rig.rig.constrain(&mut pose).unwrap(), 0);
+
+    options.keypoints = Some(Keypoints {
+        left: LimbKeypoints {
+            elbow: Some([-5.0, 10.0]),
+            ..LimbKeypoints::default()
+        },
+        right: LimbKeypoints::default(),
+    });
+    assert!(character_from_image(&image, &options).is_err());
 }

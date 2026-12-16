@@ -13,6 +13,10 @@ use extrem_gpu::{
     SamplerDesc, Sheen, SurfaceSample, TextureColorSpace, TextureData, TextureRole,
     TextureTransform, Transmission, WrapMode, material_bind_group_layout, material_shader_source,
 };
+use extrem_gpu::{
+    GeometryPlane, ImportedDraw, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex,
+    TexturedGeometry,
+};
 use std::error::Error;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -89,6 +93,8 @@ fn main() -> Result<()> {
     let material = textured_material();
     material_parity(&context, &material)?;
     render(&context, out.as_deref())?;
+    drop(context);
+    scene(out.as_deref())?;
     println!("PASS pbr qualification");
     Ok(())
 }
@@ -885,5 +891,211 @@ fn render(context: &GpuContext, out: Option<&str>) -> Result<()> {
     if !failures.is_empty() {
         return Err(failures.join("; ").into());
     }
+    Ok(())
+}
+
+/// UV sphere with seam duplication: positions, UV0 (top-left origin) and indices.
+fn sphere(rings: u32, segments: u32) -> Result<Arc<TexturedGeometry>> {
+    let mut vertices = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let theta = v * std::f32::consts::PI;
+        for k in 0..=segments {
+            let u = k as f32 / segments as f32;
+            let phi = u * std::f32::consts::TAU;
+            let n = [
+                theta.sin() * phi.cos(),
+                theta.cos(),
+                -theta.sin() * phi.sin(),
+            ];
+            vertices.push(MeshVertex {
+                position: n,
+                color: [1.0; 3],
+            });
+            normals.push(n);
+            uvs.push([u, v]);
+        }
+    }
+    let mut indices = Vec::new();
+    let row = segments + 1;
+    for r in 0..rings {
+        for k in 0..segments {
+            let a = r * row + k;
+            let b = a + row;
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    let mesh = MeshData::new_with_normals(vertices, normals, indices)?;
+    Ok(TexturedGeometry::new(mesh, uvs)?)
+}
+
+fn multiply(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| {
+        let (col, row) = (i / 4, i % 4);
+        (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum()
+    })
+}
+
+fn camera(eye: [f32; 3], aspect: f32) -> [f32; 16] {
+    // Looking down -Z from `eye`; right-handed, depth in [0, 1].
+    let (near, far, f) = (0.1f32, 50.0f32, 1.0 / (0.45f32).tan());
+    let projection = [
+        f / aspect,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        far / (near - far),
+        -1.0,
+        0.0,
+        0.0,
+        near * far / (near - far),
+        0.0,
+    ];
+    let view = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -eye[0], -eye[1], -eye[2], 1.0,
+    ];
+    multiply(&projection, &view)
+}
+
+fn translate(x: f32, y: f32, z: f32, scale: f32) -> [f32; 16] {
+    [
+        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, x, y, z, 1.0,
+    ]
+}
+
+/// Imported surfaces inside a real frame: opt-in, depth-tested against regular draws and
+/// written to the geometry prepass.
+fn scene(out: Option<&str>) -> Result<()> {
+    let (width, height) = (320u32, 200u32);
+    let mut renderer = MeshRenderer::headless(width, height)?;
+    let view = camera([0.0, 0.0, 4.0], width as f32 / height as f32);
+    let light = MeshLight {
+        direction_to_light: normalize([0.4, 0.7, 0.6]),
+        color: [1.0, 0.96, 0.9],
+        intensity: 1.1,
+        ambient: 0.35,
+        specular_intensity: 0.0,
+    };
+    let cube = sphere(6, 8)?;
+    let blocker = MeshDraw {
+        mesh: Arc::clone(cube.mesh()),
+        model: translate(1.6, 0.0, 1.0, 0.35),
+        color: [0.2, 0.8, 0.3, 1.0],
+        shininess: 0.0,
+    };
+    let legacy = [blocker];
+    renderer.render_lit(Some(view), [0.0, 0.0, 4.0], light, &legacy)?;
+    let baseline = renderer.read_rgba()?;
+
+    let ball = sphere(48, 96)?;
+    let material = Arc::new(textured_material());
+    let draws = [
+        ImportedDraw {
+            geometry: Arc::clone(&ball),
+            material: Arc::clone(&material),
+            model: translate(-0.9, 0.0, 0.0, 1.0),
+        },
+        ImportedDraw {
+            geometry: Arc::clone(&ball),
+            material: Arc::new(GltfMaterial {
+                base_color_factor: [1.0, 0.77, 0.34, 1.0],
+                metallic_factor: 1.0,
+                roughness_factor: 0.3,
+                ..GltfMaterial::default()
+            }),
+            // Partly behind the regular sphere, which must stay in front.
+            model: translate(1.3, 0.0, 0.0, 0.8),
+        },
+    ];
+    renderer.set_geometry_buffers(true)?;
+    renderer.set_imported_draws(&draws)?;
+    renderer.render_lit(Some(view), [0.0, 0.0, 4.0], light, &legacy)?;
+    let image = renderer.read_rgba()?;
+    let px = |img: &[u8], x: u32, y: u32| {
+        let i = ((y * width + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]]
+    };
+    let mut failures = Vec::new();
+    // Screen position of a world point.
+    let project = |p: [f32; 3]| {
+        let c: [f32; 4] = std::array::from_fn(|r| {
+            (0..3).map(|k| view[k * 4 + r] * p[k]).sum::<f32>() + view[12 + r]
+        });
+        (
+            ((c[0] / c[3] * 0.5 + 0.5) * width as f32) as u32,
+            ((0.5 - c[1] / c[3] * 0.5) * height as f32) as u32,
+        )
+    };
+    let (bx, by) = project([-0.9, 0.0, 1.0]);
+    let (gx, gy) = project([1.3, 0.3, 0.8]);
+    let (ox, oy) = project([1.6, 0.0, 1.35]);
+    let mut reds = Vec::new();
+    for y in by - 20..by + 20 {
+        for x in bx - 20..bx + 20 {
+            reds.push(i32::from(px(&image, x, y)[0]));
+        }
+    }
+    let spread = reds.iter().max().unwrap_or(&0) - reds.iter().min().unwrap_or(&0);
+    // Away from the sun highlight, on the lower left of the metal sphere.
+    let (wx, wy) = project([0.9, -0.32, 0.62]);
+    let gold = px(&image, wx, wy);
+    let front = px(&image, ox, oy);
+    println!(
+        "scene: textured spread {spread}, gold {gold:?}, regular sphere in front {front:?} (was {:?})",
+        px(&baseline, ox, oy)
+    );
+    if spread < 30 {
+        failures.push("imported textured sphere shows no texture detail");
+    }
+    if u16::from(gold[0]) <= u16::from(gold[2]) + 30 {
+        failures.push("imported gold is not warm");
+    }
+    if front != px(&baseline, ox, oy) {
+        failures.push("imported surface drew over a nearer regular draw");
+    }
+    let normal = renderer.read_geometry(GeometryPlane::Normal)?;
+    let albedo = renderer.read_geometry(GeometryPlane::Albedo)?;
+    let at = |plane: &[f32], x: u32, y: u32| {
+        let i = ((y * width + x) * 4) as usize;
+        [plane[i], plane[i + 1], plane[i + 2], plane[i + 3]]
+    };
+    let g_normal = at(&normal, gx, gy);
+    let g_albedo = at(&albedo, gx, gy);
+    println!("geometry planes at gold: normal+rough {g_normal:?}, albedo+metal {g_albedo:?}");
+    let length = (g_normal[0].powi(2) + g_normal[1].powi(2) + g_normal[2].powi(2)).sqrt();
+    if (length - 1.0).abs() > 0.02 || (g_normal[3] - 0.3).abs() > 0.01 {
+        failures.push("imported normal/roughness plane is wrong");
+    }
+    if (g_albedo[0] - 1.0).abs() > 0.01 || (g_albedo[2] - 0.34).abs() > 0.01 || g_albedo[3] < 0.99 {
+        failures.push("imported albedo/metal plane is wrong");
+    }
+    if let Some(path) = out {
+        let path = path.replace(".ppm", "-scene.ppm");
+        let mut file = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for p in image.chunks_exact(4) {
+            file.extend_from_slice(&p[..3]);
+        }
+        std::fs::write(&path, file)?;
+        println!("wrote {path}");
+    }
+    // Removing every imported draw restores the regular image exactly.
+    renderer.set_imported_draws(&[])?;
+    renderer.set_geometry_buffers(false)?;
+    renderer.render_lit(Some(view), [0.0, 0.0, 4.0], light, &legacy)?;
+    if renderer.read_rgba()? != baseline {
+        failures.push("frame without imported draws differs from the baseline");
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    println!("scene: imported surfaces are opt-in, depth-tested and in the geometry planes");
     Ok(())
 }
