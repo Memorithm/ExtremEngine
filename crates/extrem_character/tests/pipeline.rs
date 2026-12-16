@@ -453,3 +453,57 @@ fn keypoints_override_the_silhouette() {
     });
     assert!(character_from_image(&image, &options).is_err());
 }
+
+#[test]
+fn welded_body_is_one_closed_oriented_surface() {
+    use extrem_character::MeshStyle;
+    use std::collections::HashMap;
+    let welded = character_from_image(&figure(false), &CharacterOptions::default()).unwrap();
+    let tubes = character_from_image(
+        &figure(false),
+        &CharacterOptions {
+            mesh_style: MeshStyle::Tubes,
+            ..CharacterOptions::default()
+        },
+    )
+    .unwrap();
+    let mesh = &welded.mesh;
+    // Every directed edge appears once and its reverse once: closed and
+    // consistently wound.
+    let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in mesh.indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *directed.entry((a, b)).or_default() += 1;
+        }
+    }
+    let bad = directed
+        .iter()
+        .filter(|((a, b), n)| **n != 1 || directed.get(&(*b, *a)) != Some(&1))
+        .count();
+    assert_eq!(bad, 0, "{bad} open or non-manifold edges");
+    // Same body, within a few percent of the volume of the overlapping tubes
+    // (which count overlaps twice, so they are larger).
+    let (vw, vt) = (mesh.signed_volume(), tubes.mesh.signed_volume());
+    assert!(
+        vw > 0.0 && vw < vt * 1.05 && vw > vt * 0.6,
+        "welded {vw} tubes {vt}"
+    );
+    for (w, n) in mesh.weights.iter().zip(&mesh.normals) {
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-3);
+    }
+    assert!(
+        character_from_image(
+            &figure(false),
+            &CharacterOptions {
+                mesh_style: MeshStyle::Welded {
+                    cell: 0.0,
+                    blend: 0.01
+                },
+                ..CharacterOptions::default()
+            }
+        )
+        .is_err()
+    );
+}
