@@ -80,6 +80,8 @@ pub struct BodySettings {
     /// A sensor reports overlaps in the contact events but never pushes or is pushed.
     pub is_sensor: bool,
     pub motion_quality: MotionQuality,
+    /// Keeps a dynamic body upright: contacts and constraints never rotate it.
+    pub lock_rotation: bool,
 }
 
 impl BodySettings {
@@ -105,6 +107,7 @@ impl BodySettings {
             user_data: 0,
             is_sensor: false,
             motion_quality: MotionQuality::Discrete,
+            lock_rotation: false,
         }
     }
 
@@ -167,6 +170,11 @@ impl BodySettings {
 
     pub fn with_sensor(mut self, is_sensor: bool) -> Self {
         self.is_sensor = is_sensor;
+        self
+    }
+
+    pub fn with_rotation_locked(mut self, locked: bool) -> Self {
+        self.lock_rotation = locked;
         self
     }
 
@@ -260,6 +268,11 @@ impl Body {
         };
         let (inv_mass, inv_inertia_local) = if settings.motion_type == MotionType::Dynamic {
             let inv = mass.inertia.inverse().ok_or(RigidError::InvalidMass)?;
+            let inv = if settings.lock_rotation {
+                Mat3::ZERO
+            } else {
+                inv
+            };
             (1.0 / mass.mass, inv)
         } else {
             (0.0, Mat3::ZERO)
