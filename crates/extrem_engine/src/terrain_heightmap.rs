@@ -151,14 +151,63 @@ fn neighbourhood(terrain: &Terrain, coord: RegionCoord) -> Vec<Option<u64>> {
     out
 }
 
+/// Linear `[0, 1]` to an 8-bit sRGB code, through a 4096-entry table.
 fn linear_to_srgb(value: f32) -> u8 {
-    let c = value.clamp(0.0, 1.0);
-    let encoded = if c <= 0.003_130_8 {
-        c * 12.92
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (encoded * 255.0).round() as u8
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..4096)
+            .map(|i| {
+                let c = i as f32 / 4095.0;
+                let encoded = if c <= 0.003_130_8 {
+                    c * 12.92
+                } else {
+                    1.055 * c.powf(1.0 / 2.4) - 0.055
+                };
+                (encoded * 255.0).round() as u8
+            })
+            .collect()
+    });
+    table[(value.clamp(0.0, 1.0) * 4095.0).round() as usize]
+}
+
+/// The region and its eight neighbours, for constant-time vertex lookups around it.
+struct Neighbourhood<'a> {
+    origin: (i64, i64),
+    size: i64,
+    regions: [Option<&'a extrem_terrain::Region>; 9],
+}
+
+impl<'a> Neighbourhood<'a> {
+    fn new(terrain: &'a Terrain, coord: RegionCoord) -> Self {
+        let size = i64::from(terrain.config().region_size());
+        let regions = std::array::from_fn(|i| {
+            let (dx, dz) = (i as i32 % 3 - 1, i as i32 / 3 - 1);
+            terrain.region(RegionCoord::new(
+                coord.x.saturating_add(dx),
+                coord.z.saturating_add(dz),
+            ))
+        });
+        Self {
+            origin: region_origin(coord, size as u32),
+            size,
+            regions,
+        }
+    }
+
+    /// Region and local index of the vertex at `(x, z)` relative to the centre region.
+    fn locate(&self, x: i64, z: i64) -> Option<(&'a extrem_terrain::Region, usize)> {
+        let (rx, rz) = (x.div_euclid(self.size), z.div_euclid(self.size));
+        if !(-1..=1).contains(&rx) || !(-1..=1).contains(&rz) {
+            return None;
+        }
+        let region = self.regions[((rz + 1) * 3 + rx + 1) as usize]?;
+        let (lx, lz) = (x.rem_euclid(self.size), z.rem_euclid(self.size));
+        Some((region, (lz * self.size + lx) as usize))
+    }
+
+    fn height(&self, x: i64, z: i64) -> Option<f32> {
+        self.locate(x, z).map(|(region, i)| region.heights()[i])
+    }
 }
 
 /// One tile per region: `(size + 1)²` samples (the far edge comes from the neighbours) with
@@ -171,42 +220,43 @@ fn build_tile(
     apron: u32,
 ) -> Result<HeightmapTile, TerrainRenderError> {
     let config = terrain.config();
-    let size = config.region_size();
+    let size = i64::from(config.region_size());
     let spacing = config.vertex_spacing();
-    let (ox, oz) = region_origin(coord, size);
-    let last = i64::from(size) - 1;
+    let around = Neighbourhood::new(terrain, coord);
+    let last = size - 1;
     let height = |x: i64, z: i64| {
-        terrain.vertex_height(ox + x, oz + z).unwrap_or_else(|| {
-            terrain
-                .vertex_height(ox + x.clamp(0, last), oz + z.clamp(0, last))
-                .unwrap_or(0.0)
-        })
+        around
+            .height(x, z)
+            .or_else(|| around.height(x.clamp(0, last), z.clamp(0, last)))
+            .unwrap_or(0.0)
     };
 
-    let side = i64::from(size + 1 + 2 * apron);
-    let apron_i = i64::from(apron);
+    let a = i64::from(apron);
+    let side = size + 1 + 2 * a;
     let mut heights = Vec::with_capacity((side * side) as usize);
-    for z in 0..side {
-        for x in 0..side {
-            heights.push(height(x - apron_i, z - apron_i));
+    for z in -a..side - a {
+        for x in -a..side - a {
+            heights.push(height(x, z));
         }
     }
+    let at = |x: i64, z: i64| heights[((z + a) * side + x + a) as usize];
 
-    let samples = i64::from(size) + 1;
+    let samples = size + 1;
     let mut colors = Vec::with_capacity((samples * samples) as usize);
     for z in 0..samples {
         for x in 0..samples {
-            let (gx, gz) = (ox + x, oz + z);
-            let vertex = terrain
-                .vertex(gx, gz)
-                .or_else(|| terrain.vertex(ox + x.min(last), oz + z.min(last)));
-            let color = match vertex {
-                Some(vertex) => {
-                    let normal = terrain
-                        .vertex_normal(gx, gz)
-                        .or_else(|| terrain.vertex_normal(ox + x.min(last), oz + z.min(last)))
-                        .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-                    let rgb = palette.shade(vertex.control, vertex.color, normal);
+            let found = around
+                .locate(x, z)
+                .or_else(|| around.locate(x.min(last), z.min(last)));
+            let color = match found {
+                Some((region, i)) => {
+                    let normal = Vec3::new(
+                        at(x - 1, z) - at(x + 1, z),
+                        2.0 * spacing,
+                        at(x, z - 1) - at(x, z + 1),
+                    )
+                    .normalized();
+                    let rgb = palette.shade(region.control()[i], region.colors()[i], normal);
                     [
                         linear_to_srgb(rgb[0]),
                         linear_to_srgb(rgb[1]),
@@ -221,16 +271,24 @@ fn build_tile(
     }
 
     let mut holes = Vec::with_capacity((size * size) as usize);
-    for z in 0..i64::from(size) {
-        for x in 0..i64::from(size) {
-            holes.push(u8::from(!terrain.quad_is_solid(ox + x, oz + z)));
+    for z in 0..size {
+        for x in 0..size {
+            let corners = [(x + 1, z), (x, z + 1), (x + 1, z + 1)];
+            let open = around
+                .locate(x, z)
+                .is_none_or(|(region, i)| region.control()[i].is_hole())
+                || corners
+                    .iter()
+                    .any(|&(cx, cz)| around.locate(cx, cz).is_none());
+            holes.push(u8::from(open));
         }
     }
 
+    let (ox, oz) = around.origin;
     Ok(HeightmapTile::new(
         [ox as f32 * spacing, oz as f32 * spacing],
         spacing,
-        size,
+        size as u32,
         apron,
         heights,
         colors,
