@@ -112,6 +112,15 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 - `standard_expressions` fournit, pour tout rig doté des rôles du visage (mâchoire, paupières, sourcils, commissures), clignement, sourire, froncement, surprise, colère et une expression par visème (`viseme:open_a`…). Les articulations absentes sont ignorées.
 - `Viseme` décrit 15 formes de bouche (silence, bilabiale, labiodentale, dentale, alvéolaire, vélaire, postalvéolaire, sifflante, nasale, roulée, a, e, i, o, u). `VisemeTrack::weights` mélange chaque forme avec la suivante sur une durée de co-articulation ; les poids sont positifs et de somme 1.
 
+## Corps physique
+
+`extrem_engine::ragdoll_rig` relie les rigs au moteur de corps rigides.
+
+- `RigRagdoll::build` dérive une poupée de n'importe quel rig validé. Les articulations dont le rôle porte le poids (bassin, colonne, thorax, cou, tête, membres, pattes, queue, ailes, tentacules) reçoivent une capsule, de même que les os assez longs sans rôle. La capsule va de l'articulation à son enfant principal (le premier enfant retenu du même côté, sinon le premier enfant retenu) ; un os terminal s'étend jusqu'à son descendant le plus éloigné. La masse totale est répartie selon le volume des os. Chaque limite devient son équivalent physique : charnière, rotule (cône circulaire égal au plus grand demi-axe du cône elliptique, torsion identique) ou attache fixe. Une articulation libre devient une rotule sans butée utile.
+- `body_targets` calcule la pose monde des corps pour une pose d'animation, à passer à `Ragdoll::set_pose` ou `drive_to_pose`. `pose_from_bodies` fait l'inverse : les articulations portant un corps prennent son orientation, le premier corps donne aussi la position du bassin, les autres articulations gardent la pose de base. L'aller-retour est exact.
+- `blend_with_physics` mélange l'animation et la pose physique pour les chutes et les relevés.
+- Les parties d'une poupée sont placées sur une couche de collision (1 par défaut) ; le monde doit désactiver les collisions de cette couche avec elle-même, les articulations maintenant les parties séparées.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
@@ -120,5 +129,5 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré.
-7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.
+7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique — livré.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.
