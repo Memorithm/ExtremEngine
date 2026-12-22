@@ -107,7 +107,7 @@ adressage matériel des faces, parité GPU.
 Images inchangées hors mode : `mesh_qualification`, `mesh_scene`, `relay`,
 `studio --headless`, `geometry_prepass`, `pbr_qualification` rendus avant et
 après sur llvmpipe, mêmes SHA-256 (hors `studio.versions.ppm`, horodaté).
-Le passage du film de pluie en tampon de stockage laisse 56 des 57 images
+Le passage du film de pluie en tampon de stockage laisse 54 des 56 images
 identiques au bit ; `studio.play` et `studio.skeleton` diffèrent d'un niveau
 sur 255 sur un seul pixel (1 296 000 pixels), écart d'arrondi du compilateur
 de shaders quand le décodage unorm devient de l'arithmétique visible.
