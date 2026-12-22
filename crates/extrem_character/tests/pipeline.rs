@@ -807,6 +807,15 @@ fn facial_expressions_are_morph_targets_driven_by_the_face_joints() {
 
     // Every preset resolves, and deforming keeps the vertex count.
     assert!(c.face.expressions.len() >= 16);
+    // One expression per viseme, named like the joint-driven ones.
+    for v in [
+        extrem_animation::face::Viseme::OpenA,
+        extrem_animation::face::Viseme::Bilabial,
+        extrem_animation::face::Viseme::RoundU,
+    ] {
+        let name = format!("viseme:{}", extrem_animation::face::viseme_name(v));
+        assert!(c.face.expressions.iter().any(|e| e.name == name), "{name}");
+    }
     let base: Vec<Vec3> = c
         .mesh
         .positions

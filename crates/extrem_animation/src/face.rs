@@ -59,12 +59,12 @@ pub struct Expression {
     pub joints: Vec<JointOffset>,
 }
 
-impl From<crate::morph::Expression> for Expression {
-    /// A morph-only expression: same weights, no joint offsets.
-    fn from(e: crate::morph::Expression) -> Self {
+impl Expression {
+    /// An expression made of target weights only, without joint offsets.
+    pub fn morphs_only(name: impl Into<String>, morphs: &[(&str, f32)]) -> Self {
         Self {
-            name: e.name,
-            morphs: e.weights,
+            name: name.into(),
+            morphs: morphs.iter().map(|(n, w)| ((*n).to_owned(), *w)).collect(),
             joints: Vec::new(),
         }
     }
