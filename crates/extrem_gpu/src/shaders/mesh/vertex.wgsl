@@ -58,17 +58,17 @@ fn consumed(center:vec3f,pos:vec3f,color:vec3f)->f32{
     return select(damage,2.+damage,color.g>color.r);
 }
 
-@vertex
-fn vs_main(
-    @location(0) position: vec3<f32>,
-    @location(1) color: vec3<f32>,
-    @location(2) normal: vec3<f32>,
-    @location(3) model_0: vec4<f32>,
-    @location(4) model_1: vec4<f32>,
-    @location(5) model_2: vec4<f32>,
-    @location(6) model_3: vec4<f32>,
-    @location(7) tint: vec4<f32>,
-    @location(8) material: vec4<f32>,
+// Vertex stage shared by the forward views and the probe capture.
+fn mesh_vertex(
+    position: vec3<f32>,
+    color: vec3<f32>,
+    normal: vec3<f32>,
+    model_0: vec4<f32>,
+    model_1: vec4<f32>,
+    model_2: vec4<f32>,
+    model_3: vec4<f32>,
+    tint: vec4<f32>,
+    material: vec4<f32>,
 ) -> VertexOutput {
     let model = mat4x4<f32>(model_0, model_1, model_2, model_3);
     let c0 = model_0.xyz;
@@ -103,5 +103,20 @@ fn vs_main(
     output.local = position * vec3f(length(c0),length(c1),length(c2));
     output.local_normal = select(normal,vec3f(position.xz+0.5,0),material.w==6.0);
     return output;
+}
+
+@vertex
+fn vs_main(
+    @location(0) position: vec3<f32>,
+    @location(1) color: vec3<f32>,
+    @location(2) normal: vec3<f32>,
+    @location(3) model_0: vec4<f32>,
+    @location(4) model_1: vec4<f32>,
+    @location(5) model_2: vec4<f32>,
+    @location(6) model_3: vec4<f32>,
+    @location(7) tint: vec4<f32>,
+    @location(8) material: vec4<f32>,
+) -> VertexOutput {
+    return mesh_vertex(position, color, normal, model_0, model_1, model_2, model_3, tint, material);
 }
 

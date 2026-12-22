@@ -369,6 +369,49 @@ impl Maps {
         self.group = self.parts.bind(device, pipeline, cascades);
     }
 
+    /// Binds another probe grid; the caller rebuilds the group with `rebind`.
+    pub fn set_probe_grid(&mut self, storage: &wgpu::Buffer) {
+        self.parts.probe_grid = storage.clone();
+    }
+
+    /// Group 1 entries of the probe capture pass.
+    pub fn capture_entries<'a>(
+        &'a self,
+        cascades: &'a crate::cascades::CascadeMaps,
+    ) -> [wgpu::BindGroupEntry<'a>; 11] {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let p = &self.parts;
+        [
+            entry(0, TextureView(&p.depth)),
+            entry(1, TextureView(&p.albedo)),
+            entry(2, Sampler(&p.sampler)),
+            entry(3, TextureView(&p.water)),
+            entry(6, TextureView(&p.measured)),
+            entry(13, TextureView(&cascades.array)),
+            entry(14, Sampler(&cascades.compare)),
+            entry(16, cascades.local_uniform.as_entire_binding()),
+            entry(17, p.atlas_layout.as_entire_binding()),
+            entry(20, p.ibl_uniforms.as_entire_binding()),
+            entry(23, p.probe_grid.as_entire_binding()),
+        ]
+    }
+
+    /// Group 1 entries of the probe integration pass.
+    pub fn sky_entries(&self) -> [wgpu::BindGroupEntry<'_>; 6] {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let p = &self.parts;
+        [
+            entry(8, TextureView(&p.sky_view)),
+            entry(10, p.sky_uniforms.as_entire_binding()),
+            entry(11, Sampler(&p.sky_sampler)),
+            entry(20, p.ibl_uniforms.as_entire_binding()),
+            entry(21, TextureView(&p.ibl_cube)),
+            entry(22, Sampler(&p.ibl_sampler)),
+        ]
+    }
+
     pub fn set_procedural(
         &mut self,
         context: &crate::GpuContext,
@@ -405,6 +448,7 @@ impl Maps {
             &wgpu::TextureView,
             &crate::sky::gpu::SkyTables,
             &crate::ibl::gpu::IblResources,
+            &wgpu::Buffer,
         ),
         source: Option<Arc<TextureData>>,
         detail: Option<Arc<TextureData>>,
@@ -495,6 +539,7 @@ impl Maps {
             ibl_uniforms: inputs.3.uniforms.clone(),
             ibl_cube: inputs.3.cube.clone(),
             ibl_sampler: inputs.3.sampler.clone(),
+            probe_grid: inputs.4.clone(),
         };
         let group = parts.bind(device, pipeline, cascades);
         Self {
@@ -531,6 +576,7 @@ struct Parts {
     ibl_uniforms: wgpu::Buffer,
     ibl_cube: wgpu::TextureView,
     ibl_sampler: wgpu::Sampler,
+    probe_grid: wgpu::Buffer,
 }
 
 impl Parts {
@@ -561,6 +607,7 @@ impl Parts {
                 entry(20, self.ibl_uniforms.as_entire_binding()),
                 entry(21, TextureView(&self.ibl_cube)),
                 entry(22, Sampler(&self.ibl_sampler)),
+                entry(23, self.probe_grid.as_entire_binding()),
                 entry(12, cascades.uniforms.as_entire_binding()),
                 entry(13, TextureView(&cascades.array)),
                 entry(14, Sampler(&cascades.compare)),
