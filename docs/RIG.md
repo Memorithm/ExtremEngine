@@ -99,13 +99,19 @@ Chaque personnage possède un `StateMachinePlayer`. `update` avance les phases, 
 
 Dans les rôles, `segment` numérote les articulations successives d'une même partie (vertèbres, phalanges, queue) et `limb` les membres répétés (paires de pattes). Deux parties différentes d'une jambe ont chacune `segment = 0`, ce qui permet d'associer les pattes d'un quadrupède aux membres d'un humanoïde.
 
+## Skinning sur la carte graphique
+
+- `dual_quat` fournit la référence CPU du skinning par quaternions duaux : `DualQuat::from_matrix` convertit une matrice de skinning rigide et refuse l'échelle, le cisaillement et la réflexion (`SkinError::NonRigid`). `dual_quaternion_palette` construit la palette d'une pose. `SkinVertex::deform_dual_quaternion` aligne les influences sur l'hémisphère de la première, mélange puis normalise par la partie réelle. Contrairement au mélange linéaire, une torsion d'un demi-tour conserve le rayon d'un membre.
+- `extrem_gpu::skinning::GpuSkin` exécute le skinning dans une passe de calcul. Les sommets de repos (position, normale, quatre articulations et poids) sont validés puis téléversés une fois. À chaque image, `upload` reçoit soit des matrices (`modèle × inverse de liaison`, colonnes d'abord) soit des quaternions duaux (`[réel.xyzw, dual.xyzw]`), et `encode` enregistre la passe. La sortie contient deux `vec4` par sommet (position, normale) et sert aussi de tampon de sommets. Une palette refusée laisse la précédente en place. Jusqu'à 1 024 articulations et 1 048 576 sommets.
+- `skin_cpu` effectue exactement les mêmes calculs sur le processeur, avec les mêmes contrôles, pour les comparaisons et les hôtes sans carte graphique. Les tests comparent la passe GPU, `skin_cpu` et les références d'`extrem_animation`.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
 2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
-5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU, import des peaux et animations glTF.
+5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.

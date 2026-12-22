@@ -73,6 +73,7 @@ pub use pbr_material::{
 };
 pub mod brdf;
 mod gltf_material;
+pub mod skinning;
 pub use gltf_material::{MAX_DECODED_IMAGE_BYTES, MAX_IMAGES};
 mod pbr_gpu;
 pub use pbr_gpu::{
