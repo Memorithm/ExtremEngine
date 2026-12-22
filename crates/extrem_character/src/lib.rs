@@ -32,6 +32,7 @@ use extrem_animation::rig::RigError;
 use std::fmt;
 
 pub mod autoskin;
+pub mod face;
 pub mod gltf;
 pub mod image;
 pub mod mesh;
@@ -42,6 +43,7 @@ pub mod texture;
 pub mod views;
 mod weld;
 
+pub use face::FaceShapes;
 pub use image::RgbaImage;
 pub use mesh::{MeshStyle, SkinnedMesh};
 pub use rig::{CharacterRig, Side};
@@ -103,6 +105,8 @@ pub struct CharacterOptions {
     pub max_texture_side: u32,
     /// Joint positions known in the picture, overriding the estimates.
     pub keypoints: Option<Keypoints>,
+    /// Build facial expression shapes (morph targets).
+    pub expressions: bool,
 }
 
 impl Default for CharacterOptions {
@@ -114,6 +118,7 @@ impl Default for CharacterOptions {
             mesh_style: MeshStyle::default(),
             max_texture_side: 1024,
             keypoints: None,
+            expressions: true,
         }
     }
 }
@@ -125,12 +130,14 @@ pub struct Character {
     pub rig: CharacterRig,
     pub mesh: SkinnedMesh,
     pub texture: RgbaImage,
+    /// Expression shapes, presets and joint drivers; empty when disabled.
+    pub face: FaceShapes,
 }
 
 impl Character {
     /// Binary glTF bytes for this character.
     pub fn to_glb(&self, name: &str) -> Result<Vec<u8>, CharacterError> {
-        gltf::export_glb(&self.rig, &self.mesh, &self.texture, name)
+        gltf::export_glb(&self.rig, &self.mesh, &self.face, &self.texture, name)
     }
 
     /// The fitted rig in the `extrem.rig` exchange format, as JSON.
@@ -222,10 +229,16 @@ pub fn character_from_views(
                 .downscaled(options.max_texture_side.saturating_mul(2))
         }
     };
+    let face = if options.expressions {
+        face::build_face_shapes(&measurements, &rig, &mesh)
+    } else {
+        FaceShapes::default()
+    };
     Ok(Character {
         measurements,
         rig,
         mesh,
         texture,
+        face,
     })
 }

@@ -25,6 +25,9 @@ pub enum FramePass {
     GeometryPrepass,
     /// Main-camera shaded opaque meshes and their layered effects.
     Opaque,
+    /// Temporal accumulation of jittered scene colour, reprojected by the
+    /// geometry buffer's motion, reconstructed at the output resolution.
+    TemporalResolve,
     /// Photographic development of the shaded scene (focus, exposure).
     Lens,
     /// Diagnostic annotations drawn after the lens, kept sharp.
@@ -33,7 +36,7 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 10] = [
+    pub const ALL: [FramePass; 11] = [
         FramePass::LightClusters,
         FramePass::LocalShadows,
         FramePass::SunShadow,
@@ -42,6 +45,7 @@ impl FramePass {
         FramePass::SubmergedSurfaces,
         FramePass::GeometryPrepass,
         FramePass::Opaque,
+        FramePass::TemporalResolve,
         FramePass::Lens,
         FramePass::Annotations,
     ];
@@ -57,6 +61,7 @@ impl FramePass {
             FramePass::SubmergedSurfaces => "submerged surfaces",
             FramePass::GeometryPrepass => "geometry prepass",
             FramePass::Opaque => "opaque",
+            FramePass::TemporalResolve => "temporal resolve",
             FramePass::Lens => "lens",
             FramePass::Annotations => "annotations",
         }
@@ -87,6 +92,7 @@ impl FramePass {
                 R::Reflection,
                 R::Submerged,
             ],
+            FramePass::TemporalResolve => &[R::SceneColor, R::GeometryBuffer],
             FramePass::Lens => &[R::SceneColor, R::SceneDepth],
             FramePass::Annotations => &[R::Output],
         }
@@ -104,6 +110,7 @@ impl FramePass {
             FramePass::SubmergedSurfaces => &[R::Submerged],
             FramePass::GeometryPrepass => &[R::GeometryBuffer],
             FramePass::Opaque => &[R::SceneColor, R::SceneDepth],
+            FramePass::TemporalResolve => &[R::SceneColor],
             FramePass::Lens | FramePass::Annotations => &[R::Output],
         }
     }
@@ -144,6 +151,9 @@ pub struct FramePassRequest {
     pub submerged_surfaces: bool,
     /// Keeps the geometry buffer as an observable frame product.
     pub geometry_prepass: bool,
+    /// Accumulates jittered frames before the lens. Implies the geometry
+    /// prepass, whose motion and depth it reads, and is ignored without a lens.
+    pub temporal_resolve: bool,
     pub lens: bool,
     /// A separate pass only after a lens. Without a lens, annotations
     /// belong to the end of the opaque pass.
@@ -187,8 +197,11 @@ impl FramePassPlan {
             FramePass::LightTransport => request.sun_shadow && request.light_transport,
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
-            FramePass::GeometryPrepass => request.geometry_prepass,
+            FramePass::GeometryPrepass => {
+                request.geometry_prepass || (request.lens && request.temporal_resolve)
+            }
             FramePass::Opaque => true,
+            FramePass::TemporalResolve => request.lens && request.temporal_resolve,
             FramePass::Lens => request.lens,
             FramePass::Annotations => request.lens && request.annotations,
         };
@@ -225,6 +238,7 @@ impl FramePassPlan {
         if let Some(&(_, id)) = nodes
             .iter()
             .find(|(pass, _)| *pass == FramePass::GeometryPrepass)
+            .filter(|_| request.geometry_prepass)
         {
             roots.push(id);
         }
@@ -272,6 +286,7 @@ mod tests {
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
+            temporal_resolve: true,
             lens: true,
             annotations: true,
         };
@@ -311,6 +326,7 @@ mod tests {
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
+            temporal_resolve: true,
             lens: true,
             annotations: true,
         };
@@ -348,6 +364,23 @@ mod tests {
         assert_eq!(
             plan(request),
             [P::LightClusters, P::PoolReflection, P::Opaque, P::Lens]
+        );
+    }
+
+    #[test]
+    fn temporal_resolve_needs_a_lens_and_brings_its_prepass() {
+        let temporal = FramePassRequest {
+            temporal_resolve: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(plan(temporal), [P::Opaque]);
+        let lens = FramePassRequest {
+            lens: true,
+            ..temporal
+        };
+        assert_eq!(
+            plan(lens),
+            [P::GeometryPrepass, P::Opaque, P::TemporalResolve, P::Lens]
         );
     }
 }
