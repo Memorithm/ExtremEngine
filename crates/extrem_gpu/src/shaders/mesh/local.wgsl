@@ -19,19 +19,52 @@ struct LocalLight {
 @group(0) @binding(4) var<storage,read> cluster_counts:array<u32>;
 @group(0) @binding(5) var<storage,read> cluster_lights:array<u32>;
 
-struct SpotProjection {
+// Shadow views of the local lights, tiles of one layer of the shared
+// shadow array. See `MeshRenderer::plan_local_shadows`.
+struct ShadowSlot {
     matrix:mat4x4f,
-    layer:vec4u,
+    rect:vec4f,  // tile origin and size in atlas UV, world texel per metre
+    clamp:vec4f, // tile UV inset by one texel
 }
-@group(1) @binding(16) var<uniform> spot_projection:SpotProjection;
-fn spot_visibility(p:vec3f,n:vec3f,l:vec3f)->f32{
-    let clip=spot_projection.matrix*vec4f(p,1);
+struct LocalShadows {
+    header:vec4u, // layer, view count, atlas side
+    slots:array<ShadowSlot,64>,
+}
+@group(1) @binding(16) var<uniform> local_shadows:LocalShadows;
+
+// Fraction of the light reaching p, 1 without a shadow view. Points and
+// spheres pick the cube face of the major axis, in `CUBE_FACES` order.
+fn local_shadow(light:LocalLight,p:vec3f,n:vec3f,l:vec3f,d:f32)->f32{
+    if light.up.w<0.0 {return 1.0;}
+    var slot=u32(light.up.w);
+    let kind=light.color.w;
+    if kind==0.0 || kind==2.0 {
+        let a=p-light.position.xyz;
+        let m=abs(a);
+        if m.x>=m.y && m.x>=m.z {slot+=select(1u,0u,a.x>0.0);}
+        else if m.y>=m.z {slot+=select(3u,2u,a.y>0.0);}
+        else {slot+=select(5u,4u,a.z>0.0);}
+    }
+    if slot>=local_shadows.header.y {return 1.0;}
+    let s=local_shadows.slots[slot];
+    let nl=max(dot(n,l),0.0);
+    // Offset along the normal by about one shadow texel at this distance.
+    let q=p+n*(1.5*d*s.rect.w*(1.0-0.5*nl));
+    let clip=s.matrix*vec4f(q,1);
     if clip.w<=0.0 {return 1.0;}
     let ndc=clip.xyz/clip.w;
-    let uv=ndc.xy*vec2f(0.5,-0.5)+0.5;
-    if ndc.z<0.0 || ndc.z>=1.0 || any(abs(ndc.xy)>=vec2f(1)) {return 1.0;}
-    let bias=0.00015+0.00035*(1.0-max(dot(n,l),0.0));
-    return textureSampleCompareLevel(cascade_map,cascade_compare,uv,i32(spot_projection.layer.x),ndc.z-bias);
+    if ndc.z>=1.0 || any(abs(ndc.xy)>vec2f(1)) {return 1.0;}
+    let uv=s.rect.xy+(ndc.xy*vec2f(0.5,-0.5)+0.5)*s.rect.z;
+    let texel=1.0/f32(local_shadows.header.z);
+    let reference=ndc.z-(0.00005+0.0002*(1.0-nl));
+    let layer=i32(local_shadows.header.x);
+    var lit=0.0;
+    for(var i=0u;i<4u;i++){
+        let o=vec2f(f32(i&1u)-0.5,f32(i>>1u)-0.5)*texel;
+        let at=clamp(uv+o,s.clamp.xy,s.clamp.zw);
+        lit+=textureSampleCompareLevel(cascade_map,cascade_compare,at,layer,reference);
+    }
+    return lit*0.25;
 }
 
 const NO_CLUSTER=0xffffffffu;
@@ -86,7 +119,9 @@ fn local_rect_factor(light:LocalLight,p:vec3f,n:vec3f)->f32{
 fn local_one(light:LocalLight,p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal:f32,glossy:bool)->vec3f{
     let to=light.position.xyz-p;
     let d=length(to);
-    let w=local_window(d,light.position.w);
+    let reach=local_window(d,light.position.w);
+    if reach<=0.0 {return vec3f(0);}
+    let w=reach*local_shadow(light,p,n,to/max(d,1e-9),d);
     if w<=0.0 {return vec3f(0);}
     let kind=light.color.w;
     let r=reflect(-v,n);
@@ -119,9 +154,6 @@ fn local_one(light:LocalLight,p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal
         if kind==1.0 {
             let t=clamp((dot(-l,light.axis.xyz)-light.axis.w)/(light.right.w-light.axis.w),0.0,1.0);
             angular=t*t;
-            if angular>0.0 && light.up.w==0.0 {
-                angular*=spot_visibility(p,n,l);
-            }
         }
         e=max(dot(n,l),0.0)*angular*w/(dist*dist);
         spec_e=e;

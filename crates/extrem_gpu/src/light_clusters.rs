@@ -111,6 +111,7 @@ impl Clusters {
         lights: Option<&LocalLights>,
         view_projection: [f32; 16],
         exposure: f32,
+        shadow_views: &[Option<u32>],
     ) {
         let lights = lights.filter(|l| !l.lights.is_empty());
         let mut uniform = [0u8; UNIFORM_BYTES];
@@ -159,8 +160,9 @@ impl Clusters {
         }
         queue.write_buffer(&self.uniforms, 0, &uniform);
         let mut bytes = Vec::with_capacity(lights.lights.len() * PACKED_LIGHT_BYTES);
-        for light in &lights.lights {
-            for v in light.packed() {
+        for (n, light) in lights.lights.iter().enumerate() {
+            let first = shadow_views.get(n).copied().flatten();
+            for v in light.packed_with_shadow(first) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
         }

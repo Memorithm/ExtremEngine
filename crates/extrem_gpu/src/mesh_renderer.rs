@@ -64,6 +64,42 @@ struct UploadedMesh {
     index: wgpu::Buffer,
 }
 
+/// Shadow views of the frame's local lights, in atlas order.
+#[derive(Default)]
+struct LocalShadowPlan {
+    /// First view of each local light, `None` without a shadow.
+    first: Vec<Option<u32>>,
+    tiles: Vec<crate::AtlasTile>,
+    matrices: Vec<[f32; 16]>,
+    /// Tile origin and size in atlas UV, world texel size per metre.
+    rects: Vec<[f32; 4]>,
+    /// UV rectangle inset by one texel.
+    clamps: Vec<[f32; 4]>,
+}
+
+impl LocalShadowPlan {
+    /// Uniform block read by `local.wgsl`: header, then one slot per view.
+    fn uniform(&self, layer: u32, side: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; crate::cascades::LOCAL_SHADOW_UNIFORM_BYTES];
+        for (i, v) in [layer, self.tiles.len() as u32, side, 0].iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (n, ((m, r), c)) in self
+            .matrices
+            .iter()
+            .zip(&self.rects)
+            .zip(&self.clamps)
+            .enumerate()
+        {
+            let at = 16 + n * 96;
+            for (k, v) in m.iter().chain(r).chain(c).enumerate() {
+                bytes[at + k * 4..at + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        bytes
+    }
+}
+
 /// Opaque indexed renderer with Lambert, Blinn-Phong or direct GGX shading.
 /// Uses GpuContext/SurfaceTarget rather than a second device/surface implementation.
 pub struct MeshRenderer {
@@ -115,6 +151,8 @@ pub struct MeshRenderer {
     sky_tables: Option<std::sync::Arc<crate::sky::reference::Tables>>,
     clusters: crate::light_clusters::Clusters,
     local: Option<crate::LocalLights>,
+    /// Tile planner of the local shadow atlas and the side it plans for.
+    shadow_atlas: Option<(u32, crate::ShadowAtlas)>,
 }
 
 impl MeshRenderer {
@@ -442,6 +480,7 @@ impl MeshRenderer {
             sky_tables: None,
             clusters,
             local: None,
+            shadow_atlas: None,
         })
     }
 
@@ -456,6 +495,81 @@ impl MeshRenderer {
         }
         self.local = lights.filter(|l| !l.lights.is_empty());
         Ok(())
+    }
+
+    /// Plans the atlas tiles of every shadowed local light for this frame.
+    /// Lights that find no room, or exceed the view budget, cast no shadow.
+    fn plan_local_shadows(&mut self, eye: [f32; 3]) -> Result<Option<LocalShadowPlan>, MeshError> {
+        let Some(lights) = &self.local else {
+            return Ok(None);
+        };
+        let shadowed: Vec<usize> = (0..lights.lights.len())
+            .filter(|&i| lights.lights[i].shadow.is_some())
+            .collect();
+        if shadowed.is_empty() {
+            return Ok(None);
+        }
+        let side = self
+            .cascades
+            .settings
+            .map_or(crate::cascades::LOCAL_ATLAS_SIDE, |s| s.resolution);
+        let planned = 1u32 << (31 - side.leading_zeros());
+        if self
+            .shadow_atlas
+            .as_ref()
+            .is_none_or(|(s, _)| *s != planned)
+        {
+            let max_tile = planned.min(1024);
+            let atlas = crate::ShadowAtlas::new(planned, max_tile.min(128), max_tile)?;
+            self.shadow_atlas = Some((planned, atlas));
+        }
+        let requests: Vec<crate::LocalShadowRequest> = shadowed
+            .iter()
+            .map(|&i| {
+                let light = &lights.lights[i];
+                let d = (0..3)
+                    .map(|c| (light.position[c] - eye[c]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                crate::LocalShadowRequest {
+                    id: u64::from(light.shadow.unwrap_or(0)),
+                    kind: light.shadow_kind(),
+                    position: light.position,
+                    range: light.range,
+                    importance: (0.5 * light.range / d.max(1e-3)).clamp(0.0, 1.0),
+                }
+            })
+            .collect();
+        let Some((_, atlas)) = self.shadow_atlas.as_mut() else {
+            return Ok(None);
+        };
+        let planned_side = planned as f32;
+        let mut plan = LocalShadowPlan {
+            first: vec![None; lights.lights.len()],
+            ..LocalShadowPlan::default()
+        };
+        for (&i, shadow) in shadowed.iter().zip(atlas.update(&requests)?) {
+            let n = shadow.views.len();
+            if n == 0 || plan.tiles.len() + n > crate::cascades::MAX_LOCAL_SHADOW_VIEWS {
+                continue;
+            }
+            plan.first[i] = Some(plan.tiles.len() as u32);
+            for view in shadow.views {
+                let m = view.matrix;
+                let focal = (m[1] * m[1] + m[5] * m[5] + m[9] * m[9]).sqrt();
+                let t = view.tile;
+                plan.tiles.push(t);
+                plan.matrices.push(m);
+                plan.rects.push([
+                    t.x as f32 / planned_side,
+                    t.y as f32 / planned_side,
+                    t.size as f32 / planned_side,
+                    2.0 / (focal * t.size as f32),
+                ]);
+                plan.clamps.push(view.uv);
+            }
+        }
+        Ok((!plan.tiles.is_empty()).then_some(plan))
     }
 
     /// Per-cluster light counts and lists of the last binning pass, for
@@ -1147,29 +1261,8 @@ impl MeshRenderer {
         let reflected = level
             .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
             .map(|h| reflection::reflect(camera, h));
-        let spot_matrix = self
-            .local
-            .as_ref()
-            .and_then(|lights| lights.lights.iter().find(|l| l.shadow == Some(0)))
-            .map(|light| {
-                let crate::LocalLightKind::Spot { axis, outer, .. } = light.kind else {
-                    return Err(MeshError::InvalidLight);
-                };
-                let len = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let request = crate::LocalShadowRequest {
-                    id: 0,
-                    kind: crate::LocalShadowKind::Spot {
-                        direction: axis.map(|x| x / len),
-                        outer,
-                    },
-                    position: light.position,
-                    range: light.range,
-                    importance: 1.0,
-                };
-                Ok(crate::shadow_atlas::matrices(&request)?[0])
-            })
-            .transpose()?;
-        if shadows || spot_matrix.is_some() || reflected.is_some() || bed.is_some() {
+        let local_plan = self.plan_local_shadows(camera_position)?;
+        if shadows || local_plan.is_some() || reflected.is_some() || bed.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
@@ -1182,7 +1275,7 @@ impl MeshRenderer {
                     }
                 }
             }
-            if shadows || spot_matrix.is_some() {
+            if shadows || local_plan.is_some() {
                 kept_indices
                     .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
             }
@@ -1406,6 +1499,7 @@ impl MeshRenderer {
             self.local.as_ref(),
             camera,
             local_exposure,
+            local_plan.as_ref().map_or(&[][..], |p| &p.first[..]),
         );
         if let Some(vp) = reflected {
             self.mirror.prepare(
@@ -1445,23 +1539,22 @@ impl MeshRenderer {
         let contact = cascade_frame.is_some()
             && self.geometry.is_some()
             && self.cascades.settings.is_some_and(|s| s.contact.is_some());
-        if self.cascades.configure_spot(
+        if self.cascades.configure_local(
             self.context.device(),
             &self.frame_uniforms,
-            spot_matrix.is_some(),
+            local_plan.is_some(),
         ) {
             self.maps
                 .rebind(self.context.device(), &self.pipeline, &self.cascades);
         }
-        if let Some(matrix) = spot_matrix {
-            let mut bytes = [0u8; 80];
-            for (dst, v) in bytes[..64].chunks_exact_mut(4).zip(matrix) {
-                dst.copy_from_slice(&v.to_le_bytes());
-            }
-            bytes[64..68].copy_from_slice(&self.cascades.spot_layer().to_le_bytes());
-            self.context
-                .queue()
-                .write_buffer(&self.cascades.spot_uniform, 0, &bytes);
+        if let Some(plan) = &local_plan {
+            let queue = self.context.queue();
+            self.cascades.write_local_casters(queue, &plan.matrices);
+            queue.write_buffer(
+                &self.cascades.local_uniform,
+                0,
+                &plan.uniform(self.cascades.local_layer(), self.cascades.local_side()),
+            );
         }
         if self.cascades.ensure_contact(
             self.context.device(),
@@ -1513,7 +1606,7 @@ impl MeshRenderer {
         let request = FramePassRequest {
             light_clusters: self.clusters.needs_binning(),
             sun_shadow: shadows,
-            spot_shadow: spot_matrix.is_some(),
+            local_shadows: local_plan.is_some(),
             light_transport: self.bounce,
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
@@ -1530,9 +1623,10 @@ impl MeshRenderer {
         for &pass in plan.passes() {
             match pass {
                 FramePass::LightClusters => self.clusters.encode(&mut encoder),
-                FramePass::SpotShadow => {
+                FramePass::LocalShadows => {
+                    let tiles = local_plan.as_ref().map_or(&[][..], |p| &p.tiles[..]);
                     self.cascades
-                        .encode_spot(&mut encoder, &self.instances, |pass| {
+                        .encode_local(&mut encoder, &self.instances, tiles, |pass| {
                             visit_consecutive_batches(&slots, |slot, instances| {
                                 let mesh = &self.cached[slot];
                                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));

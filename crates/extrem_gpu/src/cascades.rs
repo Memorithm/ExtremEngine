@@ -20,6 +20,12 @@ pub const MAX_SHADOW_CASCADES: usize = 4;
 pub(crate) const UNIFORM_BYTES: usize = 368;
 /// Byte stride between caster matrices, the minimum uniform offset alignment.
 const CASTER_STRIDE: u64 = 256;
+/// Local light shadow views rendered into the shared atlas layer.
+pub const MAX_LOCAL_SHADOW_VIEWS: usize = 64;
+/// Header (layer, view count, atlas side) and one 96-byte slot per view.
+pub(crate) const LOCAL_SHADOW_UNIFORM_BYTES: usize = 16 + 96 * MAX_LOCAL_SHADOW_VIEWS;
+/// Side of the atlas layer when no cascades fix the layer size.
+pub(crate) const LOCAL_ATLAS_SIDE: u32 = 2048;
 pub(crate) const CASCADE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 /// Screen-space contact shadows: a short ray towards the sun is marched
@@ -413,14 +419,17 @@ pub(crate) struct CascadeMaps {
     /// Extent and row pitch, in values, of `contact`; zero when unallocated.
     pub contact_layout: (u32, u32, u32),
     pub last: Option<CascadeFrame>,
-    spot_view: Option<wgpu::TextureView>,
-    pub spot_uniform: wgpu::Buffer,
-    spot_caster: Option<(wgpu::RenderPipeline, wgpu::BindGroup)>,
+    /// Layer holding the local light shadow atlas, when requested.
+    local_view: Option<wgpu::TextureView>,
+    local_side: u32,
+    pub local_uniform: wgpu::Buffer,
+    local_casters: wgpu::Buffer,
+    local_caster: Option<(wgpu::RenderPipeline, Vec<wgpu::BindGroup>)>,
 }
 
 fn depth_array(device: &wgpu::Device, side: u32, layers: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Sun and spot shadow layers"),
+        label: Some("Sun and local light shadow layers"),
         size: wgpu::Extent3d {
             width: side,
             height: side,
@@ -495,77 +504,114 @@ impl CascadeMaps {
             contact: contact_buffer(device, 16),
             contact_layout: (0, 0, 0),
             last: None,
-            spot_view: None,
-            spot_uniform: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Spot shadow projection"),
-                size: 80,
+            local_view: None,
+            local_side: 0,
+            local_uniform: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Local light shadow views"),
+                size: LOCAL_SHADOW_UNIFORM_BYTES as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            spot_caster: None,
+            local_casters: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("Local light shadow casters"),
+                size: CASTER_STRIDE * MAX_LOCAL_SHADOW_VIEWS as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            local_caster: None,
         }
     }
 
-    /// Allocate the one bounded spotlight layer only when requested.
-    pub fn configure_spot(
+    /// Allocates the local light shadow atlas layer only when requested.
+    /// Returns true when the sampled array changed.
+    pub fn configure_local(
         &mut self,
         device: &wgpu::Device,
         frame: &wgpu::Buffer,
         enabled: bool,
     ) -> bool {
-        if enabled == self.spot_caster.is_some() {
+        if enabled == self.local_caster.is_some() {
             return false;
         }
-        self.spot_caster = enabled.then(|| {
+        self.local_caster = enabled.then(|| {
             let pipeline = caster_pipeline(device);
-            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Spot shadow caster"),
-                layout: &pipeline.get_bind_group_layout(0),
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: frame.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 15,
-                        resource: self.spot_uniform.as_entire_binding(),
-                    },
-                ],
-            });
-            (pipeline, bind)
+            let binds = (0..MAX_LOCAL_SHADOW_VIEWS as u64)
+                .map(|i| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("Local light shadow caster"),
+                        layout: &pipeline.get_bind_group_layout(0),
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: frame.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 15,
+                                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &self.local_casters,
+                                    offset: i * CASTER_STRIDE,
+                                    size: wgpu::BufferSize::new(64),
+                                }),
+                            },
+                        ],
+                    })
+                })
+                .collect();
+            (pipeline, binds)
         });
         self.allocate_layers(device, self.settings);
         true
     }
 
-    pub fn spot_layer(&self) -> u32 {
+    /// Array layer of the local light shadow atlas.
+    pub fn local_layer(&self) -> u32 {
         self.settings.map_or(0, |s| s.count)
+    }
+
+    /// Side of the atlas layer in texels; zero when no atlas is allocated.
+    pub fn local_side(&self) -> u32 {
+        self.local_side
     }
 
     fn allocate_layers(&mut self, device: &wgpu::Device, settings: Option<ShadowCascades>) {
         // The directions share one sampled texture binding. Distinct render
         // attachment views prevent their draws from overwriting one another.
-        let spot = self.spot_caster.is_some();
+        let local = self.local_caster.is_some();
         let cascades = settings.map_or(0, |s| s.count);
-        let side = settings.map_or(if spot { 1024 } else { 1 }, |s| s.resolution);
-        let texture = depth_array(device, side, (cascades + u32::from(spot)).max(2));
-        let (array, mut layers) = views(&texture, cascades + u32::from(spot));
+        let side = settings.map_or(if local { LOCAL_ATLAS_SIDE } else { 1 }, |s| s.resolution);
+        let texture = depth_array(device, side, (cascades + u32::from(local)).max(2));
+        let (array, mut layers) = views(&texture, cascades + u32::from(local));
         self.array = array;
-        self.spot_view = if spot { layers.pop() } else { None };
+        self.local_view = if local { layers.pop() } else { None };
+        self.local_side = if local { side } else { 0 };
         self.layers = layers;
     }
 
-    pub fn encode_spot(
+    /// Writes the caster matrix of every planned view.
+    pub fn write_local_casters(&self, queue: &wgpu::Queue, matrices: &[[f32; 16]]) {
+        let mut bytes = vec![0u8; (CASTER_STRIDE as usize) * matrices.len().max(1)];
+        for (i, m) in matrices.iter().enumerate().take(MAX_LOCAL_SHADOW_VIEWS) {
+            let at = i * CASTER_STRIDE as usize;
+            for (dst, v) in bytes[at..at + 64].chunks_exact_mut(4).zip(m) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        queue.write_buffer(&self.local_casters, 0, &bytes);
+    }
+
+    /// Renders every caster into each planned atlas tile, one viewport per view.
+    pub fn encode_local(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         instances: &wgpu::Buffer,
-        draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+        tiles: &[crate::AtlasTile],
+        mut draw: impl FnMut(&mut wgpu::RenderPass<'_>),
     ) {
-        let (Some((pipeline, bind)), Some(view)) = (&self.spot_caster, &self.spot_view) else {
+        let (Some((pipeline, binds)), Some(view)) = (&self.local_caster, &self.local_view) else {
             return;
         };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Spot shadow depth"),
+            label: Some("Local light shadow atlas"),
             color_attachments: &[],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view,
@@ -580,9 +626,17 @@ impl CascadeMaps {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, bind, &[]);
         pass.set_vertex_buffer(1, instances.slice(..));
-        draw(&mut pass);
+        for (tile, bind) in tiles.iter().zip(binds) {
+            if tile.x + tile.size > self.local_side || tile.y + tile.size > self.local_side {
+                continue;
+            }
+            let (x, y, size) = (tile.x as f32, tile.y as f32, tile.size as f32);
+            pass.set_viewport(x, y, size, size, 0.0, 1.0);
+            pass.set_scissor_rect(tile.x, tile.y, tile.size, tile.size);
+            pass.set_bind_group(0, bind, &[]);
+            draw(&mut pass);
+        }
     }
 
     /// Allocates (or releases) the cascade layers and the caster pipeline.

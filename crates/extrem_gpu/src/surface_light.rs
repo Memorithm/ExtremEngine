@@ -551,7 +551,7 @@ impl Parts {
                 entry(13, TextureView(&cascades.array)),
                 entry(14, Sampler(&cascades.compare)),
                 entry(15, cascades.contact.as_entire_binding()),
-                entry(16, cascades.spot_uniform.as_entire_binding()),
+                entry(16, cascades.local_uniform.as_entire_binding()),
                 entry(17, self.atlas_layout.as_entire_binding()),
             ],
         })
