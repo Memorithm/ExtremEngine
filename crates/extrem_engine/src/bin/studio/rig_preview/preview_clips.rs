@@ -20,6 +20,8 @@ pub(crate) enum Command {
     Choose(ClipSlot),
     Seek(u8),
     Toggle,
+    /// Index into the face close-up's expressions.
+    Expression(u8),
 }
 
 #[derive(Deserialize)]
