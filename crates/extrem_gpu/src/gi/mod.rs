@@ -86,13 +86,6 @@ impl IrradianceProbes {
         Ok(())
     }
 
-    /// Refreshes of the whole grid after a change before it is considered
-    /// settled: enough for the kept history and for the repeated bounces to
-    /// fall below half a percent.
-    pub fn settling_passes(&self) -> u32 {
-        (0.005f32.ln() / self.hysteresis.max(0.5).ln()).ceil() as u32
-    }
-
     fn min_spacing(&self) -> f32 {
         self.spacing.iter().copied().fold(f32::INFINITY, f32::min)
     }
@@ -129,45 +122,98 @@ pub enum ProbeState {
     Buried,
 }
 
-/// Which probes to refresh, spread over the grid, until it settles.
+/// A pass over the grid that changes no probe by more than this share of its
+/// light is the last one. At albedo 0.9 the missing bounces then hold less
+/// than two percent.
+const SETTLED_CHANGE: f32 = 0.002;
+/// Passes after a change during which probes may still be displaced.
+const MOVABLE_PASSES: u32 = 4;
+/// Passes after which a grid that never quietens is left as it is.
+const MAX_PASSES: u32 = 256;
+
+/// Probes to refresh by one frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Batch {
+    pub probes: Vec<u32>,
+    /// Probes may move away from geometry.
+    pub movable: bool,
+    /// The scene changed: earlier measurements of change are void.
+    pub restarted: bool,
+    /// This batch completes a pass over the grid.
+    pub completes: bool,
+}
+
+/// Spreads refreshes over the grid, pass after pass, until the light
+/// measured on the GPU stops changing.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Schedule {
     cursor: u32,
-    /// Refreshes left before the grid is settled.
-    remaining: u32,
+    /// Probes refreshed in the current pass, and passes completed.
+    done: u32,
+    passes: u32,
     signature: Option<u64>,
+    /// Identifies the scene state that a reported change belongs to.
+    epoch: u64,
+    settled: bool,
 }
 
 impl Schedule {
-    /// Next batch as (probe, displacement allowed). Empty once settled.
-    pub fn next(&mut self, grid: &IrradianceProbes, signature: u64) -> Vec<(u32, bool)> {
+    /// Next batch. Empty once settled.
+    pub fn next(&mut self, grid: &IrradianceProbes, signature: u64) -> Batch {
         let count = grid.probe_count();
-        let passes = grid.settling_passes();
-        if self.signature != Some(signature) {
+        let restarted = self.signature != Some(signature);
+        if restarted {
             self.signature = Some(signature);
-            self.remaining = passes * count;
+            self.epoch += 1;
+            (self.done, self.passes, self.settled) = (0, 0, false);
         }
-        let stride = spreading_stride(count);
-        let batch = grid.probes_per_frame.min(count).min(self.remaining);
-        (0..batch)
+        if self.settled {
+            return Batch::default();
+        }
+        let stride = u64::from(spreading_stride(count));
+        let size = grid.probes_per_frame.min(count - self.done);
+        let probes = (0..size)
             .map(|_| {
-                let index = (u64::from(self.cursor) * u64::from(stride) % u64::from(count)) as u32;
+                let index = (u64::from(self.cursor) * stride % u64::from(count)) as u32;
                 self.cursor = (self.cursor + 1) % count;
-                // Positions are frozen for the last half of the passes.
-                let movable = self.remaining > (passes / 2) * count;
-                self.remaining -= 1;
-                (index, movable)
+                index
             })
-            .collect()
+            .collect();
+        let movable = self.passes < MOVABLE_PASSES;
+        self.done += size;
+        let completes = self.done == count;
+        if completes {
+            self.done = 0;
+            self.passes += 1;
+            self.settled = self.passes >= MAX_PASSES;
+        }
+        Batch {
+            probes,
+            movable,
+            restarted,
+            completes,
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Largest relative change over at least one whole pass of `epoch`.
+    pub fn report(&mut self, epoch: u64, change: f32) {
+        if epoch == self.epoch && self.passes > MOVABLE_PASSES && change <= SETTLED_CHANGE {
+            self.settled = true;
+        }
     }
 
     pub fn settled(&self) -> bool {
-        self.signature.is_some() && self.remaining == 0
+        self.signature.is_some() && self.settled
     }
 
     /// Forces a complete refresh at the next frame.
     pub fn restart(&mut self) {
         self.signature = None;
+        self.settled = false;
     }
 }
 

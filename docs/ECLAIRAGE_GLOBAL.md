@@ -32,9 +32,13 @@ Une sonde occupe 1 168 octets.
   reste ignorée. Une sonde collée à une surface s'en écarte.
 - **Mise à jour progressive** : `probes_per_frame` sondes par image (64 au
   plus), réparties dans toute la grille. Tout changement de lumière,
-  d'objet, de matériau ou d'environnement relance le cycle. Après
-  `settling_passes()` tours complets, la grille est stable et la passe
-  disparaît du plan d'image. `hysteresis` adoucit les transitions.
+  d'objet, de matériau, de texture ou d'environnement relance le cycle. Le GPU
+  mesure le plus grand changement relatif de chaque tour complet ; sous 0,2 %,
+  la grille est stable et la passe disparaît du plan d'image. L'arrêt dépend
+  donc de la scène : une pièce très claire demande plus de tours. Les rendus
+  hors écran attendent cette mesure (nombre d'images reproductible), les
+  rendus affichés ne bloquent jamais dessus. `hysteresis` adoucit les
+  transitions.
 
 Non suivis automatiquement : vagues, vent, feu et marques d'usure. Appeler
 `refresh_irradiance_probes` pour en tenir compte.
@@ -82,13 +86,13 @@ ombrées.
 
 1. ciel ouvert : chaque sonde rapporte le ciel uniforme ;
 2. sphère intégrante : lumière au centre d'une sphère diffuse fermée, dont la
-   somme de tous les rebonds a une solution exacte `E₀·a/(1 − a)` ; 93 sondes à
-   0,11 % près ;
+   somme de tous les rebonds a une solution exacte `E₀·a/(1 − a)` ; à albédo
+   0,9, 93 sondes à 1,8 % près au moment où la grille se déclare stable ;
 3. mode coupé : radiance identique au bit ;
 4. deux pièces fermées séparées par une cloison de 15 cm, une seule éclairée :
    radiance nulle dans l'autre (seuil du contrôle : 1 %) ;
-5. cloison retirée : la grille suit en 264 images (528 sondes, 16 par image),
-   nombre prédit par `settling_passes()`, puis la passe disparaît.
+5. cloison retirée : la grille suit en 528 images (528 sondes, 16 par image),
+   puis la passe disparaît.
 
 Images inchangées hors mode : 59 images de `mesh_qualification`, `mesh_scene`,
 `relay`, `studio --headless`, `geometry_prepass`, `pbr_qualification`,

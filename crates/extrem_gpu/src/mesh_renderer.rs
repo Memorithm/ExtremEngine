@@ -840,6 +840,7 @@ impl MeshRenderer {
         );
         scope.check()?;
         self.maps = maps;
+        self.refresh_irradiance_probes();
         Ok(())
     }
 
@@ -863,6 +864,7 @@ impl MeshRenderer {
         if !same {
             self.maps
                 .set_procedural(&self.context, maps, &self.pipeline, &self.cascades)?;
+            self.refresh_irradiance_probes();
         }
         Ok(())
     }
@@ -1912,15 +1914,19 @@ impl MeshRenderer {
             local_exposure,
             local_plan.as_ref().map_or(&[][..], |p| &p.first[..]),
         );
-        let mut probe_batch = Vec::new();
+        let mut probe_batch = crate::gi::Batch::default();
         let mut probe_bounds = Vec::new();
         if grid {
             let signature = self.probe_signature(&light, draws, materials, shadows, local_exposure);
             if let Some(active) = &mut self.probes.active {
+                // A new mesh may reuse the address of a released one.
+                if uploaded > 0 {
+                    active.schedule.restart();
+                }
                 probe_batch = active.schedule.next(&active.settings, signature);
                 active.prepare(self.context.queue(), &probe_batch);
             }
-            if !probe_batch.is_empty() {
+            if !probe_batch.probes.is_empty() {
                 for &i in &kept_indices {
                     let material = materials.get(i).copied().flatten();
                     probe_bounds.push(crate::frustum::animated_bounds(&draws[i], material)?);
@@ -1957,7 +1963,7 @@ impl MeshRenderer {
                 .queue()
                 .write_buffer(&self.optics.camera, 0, &bytes);
         }
-        if !kept.is_empty() || !probe_batch.is_empty() {
+        if !kept.is_empty() || !probe_batch.probes.is_empty() {
             self.context
                 .queue()
                 .write_buffer(&self.instances, 0, &self.instance_bytes);
@@ -2042,7 +2048,7 @@ impl MeshRenderer {
             sun_shadow: shadows,
             local_shadows: local_plan.is_some(),
             light_transport: self.bounce,
-            irradiance_probes: !probe_batch.is_empty(),
+            irradiance_probes: !probe_batch.probes.is_empty(),
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
             geometry_prepass: self.geometry_requested,
@@ -2285,11 +2291,17 @@ impl MeshRenderer {
             self.captured_color = Some(capture);
         }
         self.plan = Some(plan);
-        self.context.queue().submit(Some(encoder.finish()));
+        let submission = self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
             self.cached.clear();
             self.has_frame = false;
             return Err(error);
+        }
+        // Offscreen frames wait, so that they settle after the same number of
+        // refreshes everywhere; presented frames never block on the grid.
+        let offscreen = surface_texture.is_none();
+        if let Some(active) = &mut self.probes.active {
+            active.collect(self.context.device(), submission, &probe_batch, offscreen)?;
         }
         if let Some(texture) = surface_texture {
             self.context.queue().present(texture);
@@ -2325,7 +2337,7 @@ impl MeshRenderer {
     fn encode_probes(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        batch: &[(u32, bool)],
+        batch: &crate::gi::Batch,
         slots: &[usize],
         bounds: &[crate::Aabb],
     ) -> Result<(), MeshError> {

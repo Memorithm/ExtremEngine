@@ -64,24 +64,46 @@ fn invalid_settings_are_rejected() {
 #[test]
 fn every_probe_is_visited_once_a_pass_and_the_grid_settles() {
     let g = grid();
-    let count = g.probe_count();
+    let count = g.probe_count() as usize;
     let mut schedule = Schedule::default();
-    let mut visited = Vec::new();
-    while visited.len() < count as usize {
-        visited.extend(schedule.next(&g, 7).into_iter().map(|(i, _)| i));
+    let pass = |schedule: &mut Schedule, signature| {
+        let mut visited = Vec::new();
+        loop {
+            let batch = schedule.next(&g, signature);
+            visited.extend(batch.probes);
+            if batch.completes || schedule.settled() {
+                return visited;
+            }
+        }
+    };
+    for number in 0..=MOVABLE_PASSES {
+        let visited = pass(&mut schedule, 7);
+        assert_eq!(visited.len(), count);
+        assert_eq!(visited.iter().collect::<BTreeSet<_>>().len(), count);
+        // A quiet pass counts only once positions are frozen.
+        schedule.report(schedule.epoch(), 0.0);
+        assert_eq!(schedule.settled(), number == MOVABLE_PASSES);
     }
-    let unique: BTreeSet<_> = visited[..count as usize].iter().collect();
-    assert_eq!(unique.len(), count as usize);
-    let mut refreshed = visited.len();
-    while !schedule.settled() {
-        refreshed += schedule.next(&g, 7).len();
+    assert!(schedule.next(&g, 7).probes.is_empty());
+    // Any change of the scene starts over, and voids older measurements.
+    let old = schedule.epoch();
+    assert!(schedule.next(&g, 8).restarted && !schedule.settled());
+    for _ in 0..=MOVABLE_PASSES {
+        pass(&mut schedule, 8);
     }
-    assert_eq!(refreshed as u32, g.settling_passes() * count);
-    assert!(schedule.next(&g, 7).is_empty());
-    // Any change of the scene starts over; so does an explicit restart.
-    assert!(!schedule.next(&g, 8).is_empty() && !schedule.settled());
-    schedule.restart();
+    schedule.report(old, 0.0);
+    schedule.report(schedule.epoch(), 2.0 * SETTLED_CHANGE);
+    schedule.report(schedule.epoch(), f32::NAN);
     assert!(!schedule.settled());
+    schedule.report(schedule.epoch(), SETTLED_CHANGE);
+    assert!(schedule.settled());
+    schedule.restart();
+    assert!(!schedule.settled() && schedule.next(&g, 8).restarted);
+    // Light that never quietens stops after a bounded number of passes.
+    for _ in 0..MAX_PASSES {
+        pass(&mut schedule, 8);
+    }
+    assert!(schedule.settled());
 }
 
 #[test]

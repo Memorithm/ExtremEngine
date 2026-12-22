@@ -75,6 +75,9 @@ struct GiBatch {
 @group(2) @binding(10) var gi_faces:texture_2d<f32>;
 @group(2) @binding(11) var<storage,read_write> gi_store:GiGrid;
 @group(2) @binding(12) var<uniform> gi_batch:GiBatch;
+// Largest relative change since it was cleared, as the bits of a float:
+// they order like the non-negative values they encode.
+@group(2) @binding(13) var<storage,read_write> gi_change:atomic<u32>;
 
 fn gi_face_dir(face:u32,at:vec2u)->vec3f{
     let q=(vec2f(at)+0.5)*2.0/f32(GI_FACE)-1.0;
@@ -157,6 +160,11 @@ fn gi_project(@builtin(workgroup_id) id:vec3u){
     }
     let response=array<f32,9>(1.0,2.0/3.0,2.0/3.0,2.0/3.0,0.25,0.25,0.25,0.25,0.25);
     let keep=select(0.0,gi_batch.params.x,gi_store.probes[index].sh[0].w>0.0);
+    // Undo the kept history: how far the light still is from this capture.
+    let now0=acc[0]*(4.0*3.14159265/total);
+    let gap=abs(now0-gi_store.probes[index].sh[0].rgb)/max(max(now0,gi_store.probes[index].sh[0].rgb),vec3f(0.002));
+    let change=select(max(gap.x,max(gap.y,gap.z)),1.0,gi_store.probes[index].sh[0].w==0.0);
+    if !buried {atomicMax(&gi_change,bitcast<u32>(change));}
     let tail=array<f32,9>(select(1.0,-1.0,buried),shift.x,shift.y,shift.z,0.0,0.0,0.0,0.0,0.0);
     for(var k=0u;k<9u;k++){
         let now=acc[k]*(4.0*3.14159265/total)*response[k];

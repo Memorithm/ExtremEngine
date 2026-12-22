@@ -1,8 +1,9 @@
 //! GPU resources of the probe grid: storage, capture faces and the passes
 //! that rasterise and integrate a batch of probes.
-use super::{IrradianceProbe, IrradianceProbes, MAX_PROBES_PER_FRAME, ProbeState, Schedule};
+use super::{Batch, IrradianceProbe, IrradianceProbes, MAX_PROBES_PER_FRAME, ProbeState, Schedule};
 use crate::MeshError;
 use crate::mesh_safety::GpuScopes;
+use std::sync::mpsc;
 
 /// Face side in texels, `GI_FACE` in `capture.wgsl`.
 pub(crate) const FACE: u32 = 16;
@@ -48,6 +49,13 @@ pub(crate) struct ActiveGrid {
     pub settings: IrradianceProbes,
     pub schedule: Schedule,
     passes: Passes,
+    pending: Option<Pending>,
+}
+
+/// Change measured by a completed pass, on its way back from the GPU.
+struct Pending {
+    epoch: u64,
+    mapped: mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
 }
 
 /// Bind group resources shared with the shaded passes.
@@ -64,6 +72,8 @@ struct Passes {
     measure: wgpu::ComputePipeline,
     faces: wgpu::Buffer,
     batch: wgpu::Buffer,
+    change: wgpu::Buffer,
+    readback: wgpu::Buffer,
     color: wgpu::TextureView,
     depth: wgpu::TextureView,
 }
@@ -122,10 +132,16 @@ impl ProbeGrid {
             Some(active) => active.passes,
             None => Passes::new(device),
         };
+        // A copy still being mapped belongs to the discarded grid.
+        let passes = Passes {
+            readback: readback(device),
+            ..passes
+        };
         self.active = Some(ActiveGrid {
             settings,
             schedule: Schedule::default(),
             passes,
+            pending: None,
         });
         true
     }
@@ -185,10 +201,10 @@ impl ActiveGrid {
     }
 
     /// Uploads the batch of probes refreshed by the coming frame.
-    pub fn prepare(&self, queue: &wgpu::Queue, batch: &[(u32, bool)]) {
+    pub fn prepare(&self, queue: &wgpu::Queue, batch: &Batch) {
         let settings = &self.settings;
         let mut bytes = Vec::with_capacity(BATCH_BYTES);
-        bytes.extend_from_slice(&(batch.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(batch.probes.len() as u32).to_le_bytes());
         bytes.resize(16, 0);
         bytes.extend(floats(&[
             settings.hysteresis,
@@ -196,9 +212,9 @@ impl ActiveGrid {
             0.0,
             0.0,
         ]));
-        let mut faces = vec![0u8; batch.len() * 6 * FACE_STRIDE as usize];
-        for (slot, &(index, movable)) in batch.iter().enumerate() {
-            for v in [index, u32::from(movable), 0, 0] {
+        let mut faces = vec![0u8; batch.probes.len() * 6 * FACE_STRIDE as usize];
+        for (slot, &index) in batch.probes.iter().enumerate() {
+            for v in [index, u32::from(batch.movable), 0, 0] {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             for face in 0..6 {
@@ -224,7 +240,7 @@ impl ActiveGrid {
         encoder: &mut wgpu::CommandEncoder,
         storage: &wgpu::Buffer,
         inputs: &CaptureInputs<'_>,
-        batch: &[(u32, bool)],
+        batch: &Batch,
         mut draw: impl FnMut(&mut wgpu::RenderPass<'_>, &[f32; 16], [f32; 3]),
     ) {
         let passes = &self.passes;
@@ -262,7 +278,7 @@ impl ActiveGrid {
             pass.set_bind_group(1, &maps, &[]);
             pass.set_vertex_buffer(1, inputs.instances.slice(..));
             let reach = self.settings.spacing.map(|s| 0.45 * s);
-            for (slot, &(index, _)) in batch.iter().enumerate() {
+            for (slot, &index) in batch.probes.iter().enumerate() {
                 let position = lattice_position(&self.settings, index);
                 for face in 0..6u32 {
                     let mut entries = inputs.frame.to_vec();
@@ -319,7 +335,20 @@ impl ActiveGrid {
             layout: &passes.project.get_bind_group_layout(1),
             entries: inputs.sky,
         });
-        let count = batch.len() as u32;
+        let count = batch.probes.len() as u32;
+        if batch.restarted {
+            encoder.clear_buffer(&passes.change, 0, None);
+        }
+        let project = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Probe projection"),
+            layout: &passes.project.get_bind_group_layout(2),
+            entries: &[
+                entry(10, wgpu::BindingResource::TextureView(&passes.color)),
+                entry(11, storage.as_entire_binding()),
+                entry(12, passes.batch.as_entire_binding()),
+                entry(13, passes.change.as_entire_binding()),
+            ],
+        });
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Irradiance probe integration"),
             timestamp_writes: None,
@@ -330,9 +359,80 @@ impl ActiveGrid {
         pass.set_pipeline(&passes.project);
         pass.set_bind_group(0, &frame, &[]);
         pass.set_bind_group(1, &sky, &[]);
-        pass.set_bind_group(2, &integrate(&passes.project), &[]);
+        pass.set_bind_group(2, &project, &[]);
         pass.dispatch_workgroups(count, 1, 1);
+        drop(pass);
+        // While a measurement is in flight the next one keeps accumulating.
+        if batch.completes && self.pending.is_none() {
+            encoder.copy_buffer_to_buffer(&passes.change, 0, &passes.readback, 0, 4);
+            encoder.clear_buffer(&passes.change, 0, None);
+        }
     }
+}
+
+impl ActiveGrid {
+    /// Reports the change measured by a completed pass to the schedule. Call
+    /// after every submission. `wait` blocks for it, which makes the number
+    /// of refreshes reproducible; otherwise it arrives some frames later.
+    pub fn collect(
+        &mut self,
+        device: &wgpu::Device,
+        submission: wgpu::SubmissionIndex,
+        batch: &Batch,
+        wait: bool,
+    ) -> Result<(), MeshError> {
+        let buffer = &self.passes.readback;
+        if batch.completes && self.pending.is_none() {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            buffer
+                .slice(..)
+                .map_async(wgpu::MapMode::Read, move |result| {
+                    let _delivery = sender.send(result);
+                });
+            self.pending = Some(Pending {
+                epoch: self.schedule.epoch(),
+                mapped: receiver,
+            });
+        }
+        let Some(pending) = &self.pending else {
+            return Ok(());
+        };
+        let poll = if wait {
+            wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(std::time::Duration::from_secs(60)),
+            }
+        } else {
+            wgpu::PollType::Poll
+        };
+        device
+            .poll(poll)
+            .map_err(|error| MeshError::Gpu(error.to_string()))?;
+        match pending.mapped.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return Ok(()),
+            Err(error) => return Err(MeshError::Gpu(error.to_string())),
+            Ok(result) => result.map_err(|error| MeshError::Gpu(error.to_string()))?,
+        }
+        let bytes: Vec<u8> = buffer
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|error| MeshError::Gpu(error.to_string()))?
+            .to_vec();
+        buffer.unmap();
+        let change = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        self.schedule.report(pending.epoch, change);
+        self.pending = None;
+        Ok(())
+    }
+}
+
+fn readback(device: &wgpu::Device) -> wgpu::Buffer {
+    buffer(
+        device,
+        "Probe change readback",
+        4,
+        wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+    )
 }
 
 impl Passes {
@@ -424,6 +524,15 @@ impl Passes {
                 uniform,
             ),
             batch: buffer(device, "Probe batch", BATCH_BYTES as u64, uniform),
+            change: buffer(
+                device,
+                "Probe change",
+                4,
+                wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_SRC
+                    | wgpu::BufferUsages::COPY_DST,
+            ),
+            readback: readback(device),
             color: target("Probe faces", COLOR, wgpu::TextureUsages::TEXTURE_BINDING),
             depth: target(
                 "Probe face depth",
