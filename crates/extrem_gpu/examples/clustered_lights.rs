@@ -551,6 +551,30 @@ fn atlas_shadows(renderer: &mut MeshRenderer) -> Result<(), String> {
     if again != shadowed {
         return Err("a repeated shadowed frame changed".into());
     }
+    // A cascade resolution that is not a power of two sizes the layer; the
+    // planner uses its power-of-two corner and lookups follow the layer.
+    renderer
+        .set_shadow_cascades(Some(extrem_gpu::ShadowCascades {
+            count: 1,
+            resolution: 1536,
+            contact: None,
+            ..Default::default()
+        }))
+        .map_err(err)?;
+    let wide = frame(
+        renderer,
+        vec![LocalLight {
+            shadow: Some(7),
+            ..lamp
+        }],
+    )?;
+    renderer.set_shadow_cascades(None).map_err(err)?;
+    if wide[umbra] * 6 > open[umbra] || wide[mirror] != open[mirror] {
+        return Err(format!(
+            "1536-texel layer: umbra {} mirror {}",
+            wide[umbra], wide[mirror]
+        ));
+    }
     // Twenty shadowed points ask for 120 views; the budget is 64.
     let crowd: Vec<LocalLight> = (0..20)
         .map(|i| LocalLight {

@@ -545,7 +545,9 @@ impl MeshRenderer {
         let Some((_, atlas)) = self.shadow_atlas.as_mut() else {
             return Ok(None);
         };
-        let planned_side = planned as f32;
+        // The layer is `side` texels wide even when the planner uses only
+        // its largest power-of-two corner: normalise against the layer.
+        let layer_side = side as f32;
         let mut plan = LocalShadowPlan {
             first: vec![None; lights.lights.len()],
             ..LocalShadowPlan::default()
@@ -563,12 +565,17 @@ impl MeshRenderer {
                 plan.tiles.push(t);
                 plan.matrices.push(m);
                 plan.rects.push([
-                    t.x as f32 / planned_side,
-                    t.y as f32 / planned_side,
-                    t.size as f32 / planned_side,
+                    t.x as f32 / layer_side,
+                    t.y as f32 / layer_side,
+                    t.size as f32 / layer_side,
                     2.0 / (focal * t.size as f32),
                 ]);
-                plan.clamps.push(view.uv);
+                plan.clamps.push([
+                    (t.x + 1) as f32 / layer_side,
+                    (t.y + 1) as f32 / layer_side,
+                    (t.x + t.size - 1) as f32 / layer_side,
+                    (t.y + t.size - 1) as f32 / layer_side,
+                ]);
             }
         }
         Ok((!plan.tiles.is_empty()).then_some(plan))

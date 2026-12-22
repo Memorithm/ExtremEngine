@@ -36,10 +36,17 @@ struct LocalShadows {
 // spheres pick the cube face of the major axis, in `CUBE_FACES` order.
 fn local_shadow(light:LocalLight,p:vec3f,n:vec3f,l:vec3f,d:f32)->f32{
     if light.up.w<0.0 {return 1.0;}
-    var slot=u32(light.up.w);
+    let first=u32(light.up.w);
+    if first>=local_shadows.header.y {return 1.0;}
+    let nl=max(dot(n,l),0.0);
+    // Offset along the normal by about one shadow texel at this distance.
+    // The six faces of a point light share one tile size.
+    let q=p+n*(1.5*d*local_shadows.slots[first].rect.w*(1.0-0.5*nl));
+    var slot=first;
     let kind=light.color.w;
     if kind==0.0 || kind==2.0 {
-        let a=p-light.position.xyz;
+        // Pick the face from the offset point, which is the one projected.
+        let a=q-light.position.xyz;
         let m=abs(a);
         if m.x>=m.y && m.x>=m.z {slot+=select(1u,0u,a.x>0.0);}
         else if m.y>=m.z {slot+=select(3u,2u,a.y>0.0);}
@@ -47,9 +54,6 @@ fn local_shadow(light:LocalLight,p:vec3f,n:vec3f,l:vec3f,d:f32)->f32{
     }
     if slot>=local_shadows.header.y {return 1.0;}
     let s=local_shadows.slots[slot];
-    let nl=max(dot(n,l),0.0);
-    // Offset along the normal by about one shadow texel at this distance.
-    let q=p+n*(1.5*d*s.rect.w*(1.0-0.5*nl));
     let clip=s.matrix*vec4f(q,1);
     if clip.w<=0.0 {return 1.0;}
     let ndc=clip.xyz/clip.w;
