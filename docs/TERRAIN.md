@@ -54,16 +54,42 @@ modifiés depuis sa dernière synchronisation. Si le journal ne remonte plus
 assez loin (plus de 1 024 entrées), tous les patches des régions modifiées
 sont reconstruits, comme avant.
 
-### Déplacement par carte de hauteurs sur GPU
+### Déplacement par carte de hauteurs sur GPU (opt-in)
 
-Ce mode n'est pas implémenté. Il demanderait soit d'étendre la disposition des
-instances du shader de maillage partagé, soit d'ajouter une texture de hauteurs
-adressée en coordonnées monde aux uniformes de frame. Les deux changent le
-contrat du pipeline vérifié par la qualification pixel. Les mesures ci-dessous
-montrent que le maillage CPU coûte environ 0,1 ms par patch. Le gain attendu
-porte surtout sur les éditions et les déplacements rapides de caméra ; il
-justifie une PR dédiée avec sa propre qualification, pas une modification
-opportuniste du shader commun.
+`extrem_engine::TerrainHeightmap` produit une `extrem_gpu::HeightmapLayer` à
+passer à `MeshRenderer::set_heightmap`. Chaque région devient une tuile GPU :
+texture de hauteurs `R32Float` avec une marge (apron) égale au plus grand pas
+des patches, couleurs déjà ombrées par la palette (`Rgba8UnormSrgb`) et masque
+de trous (`R8Uint`). Une grille de patch partagée (quads, diagonale du coin
+minimal au coin maximal, jupes) est déplacée dans le vertex shader ; les patches
+ne sont plus maillés sur le CPU. Les normales sont des différences centrales au
+pas du patch, comme dans le maillage CPU. Un quad troué ou auquel il manque un
+coin est retiré par le fragment shader.
+
+Le mode est strictement opt-in : aucun pipeline ni ressource n'est créé tant
+qu'une couche avec des patches n'a pas été fournie, et les passes existantes ne
+changent pas. Il est dessiné dans la passe opaque principale et dans la
+prépasse géométrique ; l'éclairage se limite au soleil et au remplissage
+ambiant hémisphérique (pas d'ombres portées ni reçues, pas de brouillard ni de
+météo). `TerrainRenderer` reste le chemin par défaut et complet ; on dessine un
+terrain par l'un ou l'autre, pas les deux.
+
+Qualification (`cargo run -p extrem_gpu --example heightmap_qualification`,
+lancée par le workflow de qualification pixel) :
+
+- images, profondeur et plans de la prépasse identiques bit à bit entre un
+  rendu qui n'a jamais utilisé le mode et un rendu où une couche a été fournie
+  puis retirée ;
+- profondeur identique à celle du même terrain maillé indépendamment sur le
+  CPU et dessiné par le chemin de maillage (pas mixtes, jupes et trous) ;
+- couleur de base, normales et mouvement nul à caméra fixe dans la prépasse.
+
+Côté CPU, une tuile n'est reconstruite que si une modification atteint ses
+échantillons (région, bord lointain et marge), grâce au journal des
+rectangles. Une tuile entière est alors reconstruite et renvoyée au GPU : après
+un coup de pinceau près d'un coin de région, quatre tuiles sont reconstruites,
+ce qui coûte plus cher que la reconstruction de patches du chemin maillé (voir
+les mesures). La mise à jour partielle des textures est la prochaine étape.
 
 ## Formats
 
@@ -95,29 +121,33 @@ chauffe, 21 mesures par cas ; le banc imprime chaque mesure, la médiane et le
 p95 au rang le plus proche (avec 21 mesures, le p95 est la 20e valeur triée).
 Ce banc mesure le CPU uniquement : il n'inclut ni l'envoi au GPU ni le rendu.
 
-Résultats au commit `cb2815e146270059de37fe15c70b62a657a6a7a1`, `rustc 1.97.0`,
+Résultats au commit `a59141ee1e74b5580934737e6687010fb854b5af`, `rustc 1.97.0`,
 conteneur Linux à 4 cœurs virtuels (Intel Xeon 2,30 GHz), build release :
 
 | Cas | Médiane | p95 |
 |-----|---------|-----|
-| `select_patches` | 0,73 ms | 0,75 ms |
-| `patch_mesh_32_stride1` | 0,098 ms | 0,111 ms |
-| `patch_mesh_32_stride4` | 0,108 ms | 0,133 ms |
-| `renderer_sync_cold` | 22,8 ms | 25,2 ms |
-| `renderer_sync_warm` | 0,76 ms | 0,79 ms |
-| `brush_dab_r6` | 0,007 ms | 0,007 ms |
-| `renderer_sync_after_dab` | 1,02 ms | 1,14 ms |
-| `region_encode_256` (786 460 octets) | 0,97 ms | 1,11 ms |
-| `region_decode_256` | 1,01 ms | 1,03 ms |
-| `region_heightfield_256` | 2,85 ms | 3,02 ms |
+| `select_patches` | 0,81 ms | 0,85 ms |
+| `patch_mesh_32_stride1` | 0,107 ms | 0,124 ms |
+| `patch_mesh_32_stride4` | 0,120 ms | 0,136 ms |
+| `renderer_sync_cold` | 28,0 ms | 32,6 ms |
+| `renderer_sync_warm` | 0,77 ms | 0,80 ms |
+| `brush_dab_r6` | 0,008 ms | 0,009 ms |
+| `renderer_sync_after_dab` | 1,06 ms | 1,13 ms |
+| `heightmap_layer_cold` (16 tuiles) | 71,2 ms | 91,2 ms |
+| `heightmap_layer_warm` | 0,88 ms | 0,91 ms |
+| `heightmap_layer_after_dab` (4 tuiles) | 18,0 ms | 22,7 ms |
+| `region_encode_256` (786 460 octets) | 1,16 ms | 1,70 ms |
+| `region_decode_256` | 1,24 ms | 1,31 ms |
+| `region_heightfield_256` | 3,57 ms | 5,43 ms |
 
 Ces chiffres valent pour cet environnement et ce commit ; ils ne décrivent pas
-un matériel de joueur. Après un coup de pinceau de rayon 6 au centre d'un
+un matériel de joueur. Les cas `heightmap_layer_*` mesurent seulement la
+construction des tuiles et des listes de patches sur le CPU, pas l'envoi des
+textures ni le dessin. Après un coup de pinceau de rayon 6 au centre d'un
 patch, le banc reconstruit 2 patches sur 160 (ligne `after_dab_rebuilt`). Au
 commit `0d9f574ad8869771096fab5a9cf83c31c1460b78`, qui reconstruisait tous
 les patches des régions modifiées, `renderer_sync_after_dab` valait 6,6 ms
-(médiane) dans un conteneur de même type, lors d'une autre session. Les écarts
-de 25 à 35 % sur `select_patches` et `renderer_sync_warm` entre les deux séries
-ne sont pas expliqués : ce commit ne touche pas à la sélection et n'ajoute
-qu'un appel à `changes_since` par synchronisation ; une comparaison des deux
-commits dans une même session reste à faire.
+(médiane) dans un conteneur de même type, lors d'une autre session. Les
+chemins inchangés (`select_patches`, encodage) varient de 10 à 40 % d'une
+session à l'autre dans ce conteneur partagé ; seules des séries mesurées dans
+une même session se comparent.
