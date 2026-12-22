@@ -173,6 +173,26 @@ formes.
   (sphère subdivisée), `from_mesh`, particules épinglées et déplaçables,
   volume, centre et corps touchés par particule.
 
+## Étape 8a : état et parallélisme (livrée)
+
+- **Sauvegarde d'état :** `save_state` écrit en octets tout ce qu'un pas
+  modifie (poses, vitesses, forces en attente, sommeil, impulsions de départ,
+  paires en contact, impulsions et moteurs des contraintes), avec les réglages
+  et les couches. `restore_state` relit cet état dans un monde construit par
+  les mêmes appels ; la suite est identique au bit près. Formes, masses,
+  matériaux et géométrie des contraintes n'y sont que par leurs empreintes. Un
+  état abîmé ou venant d'un autre monde, ou d'un terrain modifié depuis, est
+  refusé par `InvalidState` sans rien modifier. Deux rejeux se comparent par
+  leurs octets.
+- **Plusieurs fils d'exécution :** `set_threads(n)` (0 : un par cœur ; un seul
+  par défaut, toujours un seul en wasm). La phase étroite est répartie par
+  paires, la résolution par îlots de corps liés. Les îlots ne partagent que des
+  corps que le solveur ne déplace pas : le résultat est identique au bit près
+  quel que soit le nombre de fils. Sous un seuil de travail, tout reste sur le
+  fil appelant. Un seul grand tas forme un seul îlot, résolu par un seul fil.
+- **Mesure :** `cargo run --release -p extrem_physics --example rigid_threads`
+  compare les durées et vérifie l'identité des états.
+
 ## Étapes suivantes
 
 
@@ -188,10 +208,9 @@ formes.
 7b. **Corps mous, suite :** collisions des triangles et auto-collisions,
    ressorts de cisaillement anisotropes, déchirure, attaches aux corps
    rigides, couplage à l'animation (vêtements).
-8. **Échelle et intégration :** hiérarchie de boîtes dynamique pour la phase
-   large, formes mises à l'échelle, résolution parallèle des îlots en gardant
-   le déterminisme, sauvegarde et restauration d'état, pont ECS remplaçant le
-   pas historique, intégration au Studio, modification des contacts par
+8. **Échelle et intégration, suite :** pont ECS à côté du pas historique,
+   intégration au Studio, hiérarchie de boîtes dynamique pour la phase large
+   et les requêtes, formes mises à l'échelle, modification des contacts par
    rappel (matériaux par sous-forme, plateformes à sens unique).
 
 ## Contrôles

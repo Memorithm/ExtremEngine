@@ -92,7 +92,7 @@ impl Motor {
         }
     }
 
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         let target_ok = match self.mode {
             MotorMode::Off => true,
             MotorMode::Velocity(v) | MotorMode::Position(v) => v.is_finite(),

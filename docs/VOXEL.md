@@ -78,7 +78,9 @@ Le mode cubes accepte plusieurs niveaux, sans traitement particulier des raccord
 
 `voxel_material_draws` découpe le maillage d'un bloc en une géométrie texturée par matériau. Les coordonnées de texture sont projetées depuis la position monde selon l'axe le plus proche de la normale du triangle, divisées par `tile_size`. La texture se répète donc sans couture d'un bloc à l'autre, et les sommets partagés par des triangles projetés sur des axes différents sont dupliqués. Seule la position de l'origine du bloc dans une période de texture est conservée, ce qui garde des coordonnées petites loin de l'origine du monde. Les tangentes sont calculées pour les cartes de normales. `VoxelMaterialSync` garde les tracés de chaque bloc visible à jour (`TerrainUpdate` ou `LodUpdate`) et `draws()` renvoie la liste complète, dans un ordre de blocs stable, pour `MeshRenderer::set_imported_draws`.
 
-Limites : l'occlusion ambiante calculée par le mailleur blocky n'est pas transmise (l'occlusion vient de la texture du matériau), la frontière entre deux matériaux est franche (pas de mélange), et le rendu importé accepte au plus `MAX_IMPORTED_DRAWS` tracés.
+Fondu : quand les sommets d'un triangle portent des types dont les matériaux diffèrent (terrain lisse), le triangle garde son matériau et chaque autre matériau est posé par-dessus en copie mélangée (`AlphaMode::Blend`), avec une couleur de sommet dont l'alpha vaut 1 aux sommets de ce matériau et 0 ailleurs. Le shader interpole ce poids, si bien que les matériaux se fondent l'un dans l'autre au lieu de se toucher par une arête franche. `FadeLayers` garde une seule copie mélangée par matériau pour tous les blocs (`VoxelMaterialSync` s'en charge). `blend: false` rend la frontière franche. Les couleurs de sommet transmettent aussi l'occlusion ambiante calculée par le mailleur blocky.
+
+Limites : les couches de fondu passent dans la passe transparente, donc ni dans le G-buffer ni dans les ombres ; le fondu s'étend sur un triangle, soit environ un voxel ; le rendu importé accepte au plus `MAX_IMPORTED_DRAWS` tracés.
 
 ## Persistance
 
@@ -86,8 +88,8 @@ Limites : l'occlusion ambiante calculée par le mailleur blocky n'est pas transm
 
 ## Étapes suivantes
 
-1. Studio : brancher l'annulation par trait de `VoxelEditor` sur l'outil voxel de l'atelier, et ajouter le pinceau lisse.
-2. Mélange des matériaux dans le shader à partir des types portés par les sommets, et projection sur trois axes pondérée pour les pentes du terrain lisse.
+1. Studio : pinceau lisse et glisser pour poser plusieurs cubes en un geste ; l'outil en cubes de l'atelier annule déjà chaque clic dans l'historique de la scène.
+2. Projection sur trois axes pondérée pour les pentes du terrain lisse, et fondu plus large qu'un voxel.
 
 ## Vérification
 

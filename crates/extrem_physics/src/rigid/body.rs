@@ -227,6 +227,8 @@ impl BodySettings {
 pub struct Body {
     pub(crate) id: BodyId,
     pub(crate) shape: Shape,
+    /// Kept up to date with `shape`, so that saving a state does not read terrain again.
+    pub(crate) shape_fingerprint: u64,
     pub(crate) motion_type: MotionType,
     pub(crate) position: Vec3,
     pub(crate) rotation: Quat,
@@ -281,6 +283,7 @@ impl Body {
         Ok(Self {
             id,
             com_local: mass.center_of_mass,
+            shape_fingerprint: super::fingerprint::of_shape(&settings.shape),
             shape: settings.shape,
             motion_type: settings.motion_type,
             position: settings.position,
