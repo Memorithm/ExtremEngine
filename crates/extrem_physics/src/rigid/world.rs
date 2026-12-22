@@ -5,11 +5,21 @@ use super::body::{Body, BodyId, BodySettings, CollisionLayer, MotionQuality, Mot
 use super::collide::{
     ContactManifold, cast_convex, collide_shapes, convex_overlap, for_each_convex,
 };
-use super::joint::{Constraint, ConstraintId, ConstraintSettings, Motor, Pose, Row, SolverBody};
+use super::joint::{Constraint, ConstraintId, ConstraintSettings, Motor, Pose, SolverBody};
 use super::math::{Aabb, Mat3, integrate_rotation, orthonormal_basis};
 use super::shape::{Placed, Shape};
 use extrem_math::{Quat, Vec3};
 use std::collections::BTreeMap;
+
+mod islands;
+mod state;
+
+use islands::{PreparedJoint, find, for_each_island, ordered_map, partition, thread_count, union};
+
+/// Work below which a phase stays on the calling thread, since starting threads would cost
+/// more than it saves: contact points and constraint rows, then body pairs.
+const MIN_PARALLEL_ROWS: usize = 1024;
+const MIN_PARALLEL_PAIRS: usize = 256;
 
 /// Global simulation parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,31 +224,6 @@ struct ConstraintSlot {
     constraint: Option<Constraint>,
 }
 
-/// Rows of one constraint for the current step.
-struct PreparedJoint {
-    index: usize,
-    a: Option<usize>,
-    b: Option<usize>,
-    rows: Vec<Row>,
-}
-
-fn with_pair(
-    bodies: &mut [SolverBody],
-    a: Option<usize>,
-    b: Option<usize>,
-    f: impl FnOnce(&mut SolverBody, &mut SolverBody),
-) {
-    let mut sa = a.map_or(SolverBody::WORLD, |i| bodies[i]);
-    let mut sb = b.map_or(SolverBody::WORLD, |i| bodies[i]);
-    f(&mut sa, &mut sb);
-    if let Some(i) = a {
-        bodies[i] = sa;
-    }
-    if let Some(i) = b {
-        bodies[i] = sb;
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 struct SolverPoint {
     r_a: Vec3,
@@ -277,6 +262,8 @@ pub struct RigidWorld {
     free_joints: Vec<u32>,
     touching: BTreeMap<(BodyId, BodyId), bool>,
     events: Vec<ContactEvent>,
+    /// Threads used by a step; `0` and `1` both mean the calling thread only.
+    threads: usize,
 }
 
 impl RigidWorld {
@@ -304,6 +291,18 @@ impl RigidWorld {
 
     pub fn layers_mut(&mut self) -> &mut CollisionLayers {
         &mut self.layers
+    }
+
+    /// Lets [`Self::step`] use up to `threads` threads, `0` meaning one per available core.
+    /// A world starts on the calling thread only. The result of a step is bit-identical
+    /// whatever the number of threads. Threads help worlds with many separate groups of
+    /// bodies; a single pile is solved by one thread.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = thread_count(threads);
+    }
+
+    pub fn threads(&self) -> usize {
+        self.threads.max(1)
     }
 
     pub fn stats(&self) -> StepStats {
@@ -1128,7 +1127,13 @@ impl RigidWorld {
             let sa = a.map_or(SolverBody::WORLD, |i| bodies[i]);
             let sb = b.map_or(SolverBody::WORLD, |i| bodies[i]);
             let rows = c.rows(&sa, &sb, dt);
-            out.push(PreparedJoint { index, a, b, rows });
+            out.push(PreparedJoint {
+                index,
+                constraint: c.clone(),
+                a,
+                b,
+                rows,
+            });
         }
         out
     }
@@ -1181,58 +1186,39 @@ impl RigidWorld {
             })
             .collect();
 
-        let mut constraints = self.build_constraints(&manifolds, &solver_bodies, dt);
+        let constraints = self.build_constraints(&manifolds, &solver_bodies, dt);
+        let links: Vec<(usize, usize)> = constraints.iter().map(|c| (c.a, c.b)).collect();
         let joints = self.prepare_joints(&solver_bodies, dt);
-        if settings.warm_starting {
-            for j in &joints {
-                if let Some(c) = self.joints[j.index].constraint.as_ref() {
-                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
-                        c.warm_start(&j.rows, a, b)
-                    });
-                }
+        let mut islands = partition(&solver_bodies, joints, constraints);
+        let threads = self.threads();
+        for_each_island(&mut islands, threads, MIN_PARALLEL_ROWS, |island| {
+            island.solve_velocities(&settings)
+        });
+        let mut cached: Vec<Vec<CachedPoint>> = vec![Vec::new(); manifolds.len()];
+        for island in &islands {
+            island.store(&mut solver_bodies);
+            for j in &island.joints {
+                self.joints[j.index].constraint = Some(j.constraint.clone());
             }
-            for c in &constraints {
-                for p in &c.points {
-                    let impulse = c.normal * p.normal_impulse
-                        + c.tangents[0] * p.tangent_impulse[0]
-                        + c.tangents[1] * p.tangent_impulse[1];
-                    apply_impulse(&mut solver_bodies, c.a, c.b, p.r_a, p.r_b, impulse);
-                }
-            }
-        }
-        for _ in 0..settings.velocity_iterations {
-            for j in &joints {
-                if let Some(c) = self.joints[j.index].constraint.as_mut() {
-                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
-                        c.solve_velocity(&j.rows, a, b)
-                    });
-                }
-            }
-            for c in constraints.iter_mut() {
-                solve_velocity(&mut solver_bodies, c);
-            }
-        }
-        for j in &joints {
-            if let Some(c) = self.joints[j.index].constraint.as_mut() {
-                c.finish_step(&j.rows);
-            }
-        }
-
-        // Remember impulses for the next step.
-        let mut cache = BTreeMap::new();
-        for (c, (pair, _)) in constraints.iter().zip(manifolds.iter()) {
-            cache.insert(
-                *pair,
-                c.points
+            for (rank, c) in &island.contacts {
+                cached[*rank] = c
+                    .points
                     .iter()
                     .map(|p| CachedPoint {
                         local_a: p.local_a,
                         normal_impulse: p.normal_impulse,
                         tangent_impulse: p.tangent_impulse,
                     })
-                    .collect::<Vec<_>>(),
-            );
+                    .collect();
+            }
         }
+
+        // Remember impulses for the next step.
+        let cache: BTreeMap<PairKey, Vec<CachedPoint>> = manifolds
+            .iter()
+            .map(|(pair, _)| *pair)
+            .zip(cached)
+            .collect();
 
         // Integrate positions of moving bodies; fast swept bodies stop at their first impact.
         let swept = self.sweep_fast_bodies(&solver_bodies, dt);
@@ -1251,23 +1237,12 @@ impl RigidWorld {
                 sb.rotation = integrate_rotation(sb.rotation, sb.w, dt);
             }
         }
-        for _ in 0..settings.position_iterations {
-            for j in &joints {
-                if let Some(c) = self.joints[j.index].constraint.as_ref() {
-                    with_pair(&mut solver_bodies, j.a, j.b, |a, b| {
-                        c.solve_position(
-                            a,
-                            b,
-                            dt,
-                            settings.baumgarte,
-                            settings.max_penetration_correction,
-                        )
-                    });
-                }
-            }
-            for c in &constraints {
-                solve_position(&mut solver_bodies, c, &settings);
-            }
+        for_each_island(&mut islands, threads, MIN_PARALLEL_ROWS, |island| {
+            island.load(&solver_bodies);
+            island.solve_positions(&settings, dt);
+        });
+        for island in &islands {
+            island.store(&mut solver_bodies);
         }
 
         // Write back.
@@ -1280,7 +1255,7 @@ impl RigidWorld {
             }
         }
 
-        self.update_sleep(&constraints, dt);
+        self.update_sleep(links, dt);
 
         self.cache = cache;
         let mut stats = StepStats {
@@ -1516,14 +1491,20 @@ impl RigidWorld {
         let margin = self.settings.speculative_distance;
         let mut out = Vec::new();
         let mut wake: Vec<usize> = Vec::new();
-        for &(ia, ib) in pairs {
+        let slots = &self.slots;
+        let collisions = ordered_map(pairs, self.threads(), MIN_PARALLEL_PAIRS, |&(ia, ib)| {
+            let mut found = Vec::new();
+            if let (Some(a), Some(b)) = (&slots[ia].body, &slots[ib].body) {
+                let pa = Placed::new(&a.shape, a.position, a.rotation);
+                let pb = Placed::new(&b.shape, b.position, b.rotation);
+                collide_shapes(&pa, &pb, margin, &mut found);
+            }
+            found
+        });
+        for (&(ia, ib), found) in pairs.iter().zip(collisions) {
             let (Some(a), Some(b)) = (&self.slots[ia].body, &self.slots[ib].body) else {
                 continue;
             };
-            let pa = Placed::new(&a.shape, a.position, a.rotation);
-            let pb = Placed::new(&b.shape, b.position, b.rotation);
-            let mut found = Vec::new();
-            collide_shapes(&pa, &pb, margin, &mut found);
             if found.is_empty() {
                 continue;
             }
@@ -1638,7 +1619,7 @@ impl RigidWorld {
         out
     }
 
-    fn update_sleep(&mut self, constraints: &[SolverContact], dt: f32) {
+    fn update_sleep(&mut self, mut links: Vec<(usize, usize)>, dt: f32) {
         let s = self.settings;
         let lin_sq = s.sleep_linear_threshold * s.sleep_linear_threshold;
         let ang_sq = s.sleep_angular_threshold * s.sleep_angular_threshold;
@@ -1660,16 +1641,8 @@ impl RigidWorld {
         // Islands: dynamic bodies linked by contacts.
         let n = self.slots.len();
         let mut parent: Vec<usize> = (0..n).collect();
-        fn find(parent: &mut [usize], mut x: usize) -> usize {
-            while parent[x] != x {
-                parent[x] = parent[parent[x]];
-                x = parent[x];
-            }
-            x
-        }
         let dynamic =
             |slots: &[Slot], i: usize| slots[i].body.as_ref().is_some_and(|b| b.is_dynamic());
-        let mut links: Vec<(usize, usize)> = constraints.iter().map(|c| (c.a, c.b)).collect();
         for c in self.constraints().filter(|c| c.is_active()) {
             if let (Some(a), Some(b)) = (
                 self.slot_of(c.settings.body_a),
@@ -1680,10 +1653,7 @@ impl RigidWorld {
         }
         for (a, b) in links {
             if dynamic(&self.slots, a) && dynamic(&self.slots, b) {
-                let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
-                if ra != rb {
-                    parent[ra.max(rb)] = ra.min(rb);
-                }
+                union(&mut parent, a, b);
             }
         }
         // An island may sleep only if every member may.
