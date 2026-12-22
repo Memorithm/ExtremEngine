@@ -184,7 +184,9 @@ impl Geometry {
         })
     }
 
-    /// Allocates planes for a new extent and forgets motion history.
+    /// Allocates planes for a new extent. The previous camera is kept: a new
+    /// internal resolution does not move the camera, and the temporal resolve
+    /// still reprojects its history with it. Output resizes clear it.
     pub(crate) fn ensure_planes(
         &mut self,
         device: &wgpu::Device,
@@ -226,7 +228,6 @@ impl Geometry {
         };
         scope.check()?;
         self.planes = Some(planes);
-        self.history = None;
         Ok(())
     }
 

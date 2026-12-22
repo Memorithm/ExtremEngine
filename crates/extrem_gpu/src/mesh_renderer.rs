@@ -1093,6 +1093,9 @@ impl MeshRenderer {
         }
         self.color = color;
         self.objective = None;
+        if let Some(geometry) = &mut self.geometry {
+            geometry.history = None;
+        }
         self.depth = depth;
         self.width = width;
         self.height = height;

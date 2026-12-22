@@ -79,7 +79,9 @@ renderer.set_temporal(Some(TemporalSettings {
 ```
 
 Changer d'échelle conserve l'historique : il vit à la définition de sortie et
-il est reprojeté, non rééchantillonné. En dessous de l'échelle 1, la vue
+il est reprojeté, non rééchantillonné. La caméra précédente de la prépasse est
+elle aussi conservée (seul un redimensionnement de la sortie l'oublie), ce qui
+garde la reprojection juste quand l'échelle change pendant un mouvement. En dessous de l'échelle 1, la vue
 principale, sa profondeur, le reflet du bassin et le G-buffer passent à la
 définition interne ; `read_depth` renvoie alors `ReadbackUnavailable`,
 `read_geometry` relit les plans à la définition interne et les annotations
@@ -111,6 +113,7 @@ développement. Résultats sur le rastériseur logiciel Vulkan (llvmpipe),
 | Définition interne 96 × 72 (0,75) | 0,087 (agrandissement simple : 0,317) |
 | Définition interne 64 × 48 (0,5) | 0,142 (agrandissement simple : 0,403) |
 | Huit changements d'échelle successifs (pire trame) | 0,078 |
+| Les mêmes pendant un panoramique (pire trame) | 0,168 |
 
 Elle vérifie aussi : image identique au bit près avec le mode éteint, avant
 et après usage ; plan `GeometryPrepass → Opaque → TemporalResolve → Lens` ;

@@ -463,6 +463,39 @@ fn run() -> Result<(), String> {
         format!("history kept across eight scale changes: worst edge error {worst:.4}"),
     )?;
 
+    // The same controller while the camera pans: camera history survives
+    // each new internal extent, so the retained image stays aligned.
+    let mut moving_scale = Fixture::new()?;
+    moving_scale.temporal(settings())?;
+    let scales = [0.9f32, 0.8, 0.7, 0.6, 0.5, 0.6, 0.8, 1.0];
+    let mut worst_moving = 0.0f32;
+    for i in 0..FRAMES + scales.len() {
+        if i >= FRAMES {
+            moving_scale.temporal(TemporalSettings {
+                render_scale: scales[i - FRAMES],
+                ..settings()
+            })?;
+        }
+        let image = moving_scale.frame(pan(i), [0.0; 2], Some([0.0; 2]))?;
+        if i >= FRAMES {
+            let p = pan(i);
+            let e = measure(&decoder.image(&image), &coverage([-p[0], -p[1]]));
+            worst_moving = worst_moving.max(e.edge);
+            if e.outside > 0.1 || e.inside > 0.1 {
+                return Err(format!(
+                    "FAIL panning scale change {} leaks: outside {:.3}, inside {:.3}",
+                    i - FRAMES,
+                    e.outside,
+                    e.inside
+                ));
+            }
+        }
+    }
+    check(
+        worst_moving < 0.85 * baseline.edge,
+        format!("camera motion across eight scale changes: worst edge error {worst_moving:.4}"),
+    )?;
+
     // A jump with a reset leaves nothing of the previous position.
     let mut cut = Fixture::new()?;
     cut.temporal(settings())?;
