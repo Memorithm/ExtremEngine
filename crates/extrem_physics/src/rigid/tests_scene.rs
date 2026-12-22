@@ -190,6 +190,31 @@ fn unusable_actors_are_counted_and_do_not_stop_the_others() {
 }
 
 #[test]
+fn an_actor_that_becomes_invalid_leaves_the_simulation_until_repaired() {
+    let mut app = app();
+    let lost = crate_at(&mut app, Vec3::new(0.0, 0.5, 0.0));
+    let on_top = crate_at(&mut app, Vec3::new(0.0, 1.5, 0.0));
+    run(&mut app, 10);
+    assert!(position(&app, on_top).y > 1.4);
+    let bad = Velocity(Vec3::new(f32::NAN, 0.0, 0.0));
+    app.world_mut().insert(lost, bad).unwrap();
+    run(&mut app, 60);
+    // No body, the bad value is still there to see, and nothing holds the other crate.
+    assert_eq!(scene(&app).body_of(lost), None);
+    assert_eq!(scene(&app).stats().rejected, 1);
+    assert!(app.world().get::<Velocity>(lost).unwrap().0.x.is_nan());
+    assert!((position(&app, on_top).y - 0.5).abs() < 0.03);
+    app.world_mut()
+        .get_mut::<Transform>(lost)
+        .unwrap()
+        .translation = Vec3::new(5.0, 2.0, 0.0);
+    app.world_mut().insert(lost, Velocity::default()).unwrap();
+    run(&mut app, 10);
+    assert!(scene(&app).body_of(lost).is_some());
+    assert!(position(&app, lost).y < 2.0);
+}
+
+#[test]
 fn gravity_comes_from_the_shared_resource() {
     let mut app = app();
     app.world_mut().insert_resource(Gravity(Vec3::ZERO));

@@ -53,8 +53,9 @@ pub struct EntityContact {
 pub struct RigidSceneStats {
     /// Entities with a live body.
     pub bodies: usize,
-    /// Actors that could not be simulated: invalid settings or transform, a parent, or a body
-    /// of the other solver.
+    /// Actors that could not be simulated: invalid settings, transform or velocity, a parent,
+    /// or a body of the other solver. An actor that becomes invalid loses its body, and gets a
+    /// new one once repaired.
     pub rejected: usize,
     pub step: StepStats,
     /// Why the last step did not run.
@@ -202,8 +203,7 @@ impl RigidScene {
             if body.motion_type() == MotionType::Static {
                 continue;
             }
-            // An invalid transform is left for the game to repair.
-            if let Some(t) = world.get_mut::<Transform>(entity).filter(|t| t.is_valid()) {
+            if let Some(t) = world.get_mut::<Transform>(entity) {
                 t.translation = body.position();
                 t.rotation = body.rotation();
                 link.transform = *t;
@@ -257,6 +257,8 @@ impl RigidScene {
             let accepted =
                 transform.is_some_and(|t| self.pull(*entity, settings, t, velocity, dt).is_ok());
             if !accepted {
+                // Its body, if it had one, must not go on without it.
+                self.unlink(*entity);
                 self.stats.rejected += 1;
             }
         }
