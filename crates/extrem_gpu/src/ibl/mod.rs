@@ -282,8 +282,8 @@ impl EnvironmentCube {
                 for x in 0..self.size {
                     let w = f64::from(texel_solid_angle(self.size, x, y));
                     let c = self.texel(face, x, y);
-                    for k in 0..3 {
-                        sum[k] += f64::from(c[k]) * w;
+                    for (s, v) in sum.iter_mut().zip(c) {
+                        *s += f64::from(v) * w;
                     }
                     weight += w;
                 }
@@ -417,9 +417,9 @@ impl SphericalHarmonics {
                     let w = texel_solid_angle(n, x, y);
                     let basis = sh_basis(d);
                     let c = cube.texel(face, x, y);
-                    for k in 0..9 {
-                        for ch in 0..3 {
-                            sum[k][ch] += f64::from(c[ch] * basis[k] * w);
+                    for (coefficient, b) in sum.iter_mut().zip(basis) {
+                        for (s, v) in coefficient.iter_mut().zip(c) {
+                            *s += f64::from(v * b * w);
                         }
                     }
                     total += f64::from(w);
@@ -443,8 +443,8 @@ impl SphericalHarmonics {
         let basis = sh_basis(n);
         let c = self.convolved();
         let mut out = [0.0; 3];
-        for k in 0..9 {
-            out = add(out, scale(c[k], basis[k]));
+        for (coefficient, b) in c.iter().zip(basis) {
+            out = add(out, scale(*coefficient, b));
         }
         out.map(|v| v.max(0.0))
     }
@@ -571,8 +571,8 @@ fn prefilter_texel(
         let sample_angle = 1.0 / (samples as f32 * pdf + 1e-4);
         let lod = (0.5 * (sample_angle / texel_angle).log2() + 1.0).max(0.0);
         let c = sample_chain(chain, l, lod);
-        for k in 0..3 {
-            sum[k] += f64::from(c[k] * n_l);
+        for (s, v) in sum.iter_mut().zip(c) {
+            *s += f64::from(v * n_l);
         }
         weight += f64::from(n_l);
     }
@@ -636,17 +636,17 @@ impl ReflectionProbe {
         if self.weight(p) <= 0.0 {
             return d;
         }
-        let mut t = f32::INFINITY;
-        for i in 0..3 {
-            if d[i].abs() > 1e-8 {
+        let t = (0..3)
+            .filter(|&i| d[i].abs() > 1e-8)
+            .map(|i| {
                 let plane = if d[i] > 0.0 {
                     self.box_max[i]
                 } else {
                     self.box_min[i]
                 };
-                t = t.min((plane - p[i]) / d[i]);
-            }
-        }
+                (plane - p[i]) / d[i]
+            })
+            .fold(f32::INFINITY, f32::min);
         if !t.is_finite() {
             return d;
         }

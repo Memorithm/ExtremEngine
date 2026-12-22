@@ -130,8 +130,8 @@ fn harmonics_match_a_brute_force_cosine_integral() {
                     let d = cube_direction(face, (x as f32 + 0.5) / 32.0, (y as f32 + 0.5) / 32.0);
                     let w = texel_solid_angle(32, x, y) * dot(d, n).max(0.0) / PI;
                     let c = cube.texel(face, x, y);
-                    for k in 0..3 {
-                        e[k] += f64::from(c[k] * w);
+                    for (s, v) in e.iter_mut().zip(c) {
+                        *s += f64::from(v * w);
                     }
                 }
             }
@@ -285,8 +285,8 @@ fn gpu_bake_matches_the_cpu_reference() {
         assert_eq!(g.size(), c.size());
         let mut worst = 0.0f32;
         for (a, b) in g.texels().iter().zip(c.texels()) {
-            for i in 0..3 {
-                worst = worst.max((a[i] - b[i]).abs() / (0.05 + b[i]));
+            for (x, y) in a.iter().zip(b) {
+                worst = worst.max((x - y).abs() / (0.05 + y));
             }
         }
         assert!(worst < 0.03, "level {level}: worst relative error {worst}");

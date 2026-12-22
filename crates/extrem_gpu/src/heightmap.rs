@@ -806,7 +806,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
+            // The forward source it extends declares the environment cube array.
+            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));
