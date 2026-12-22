@@ -81,6 +81,20 @@ impl SoftBodySettings {
     }
 }
 
+/// Whether every edge is shared by exactly two triangles that run it in opposite
+/// directions: a closed, consistently wound surface.
+fn is_closed(triangles: &[[u32; 3]]) -> bool {
+    let mut directed: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for t in triangles {
+        for k in 0..3 {
+            *directed.entry((t[k], t[(k + 1) % 3])).or_default() += 1;
+        }
+    }
+    directed
+        .iter()
+        .all(|(&(a, b), &count)| count == 1 && directed.get(&(b, a)) == Some(&1))
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Link {
     a: usize,
@@ -162,7 +176,7 @@ impl SoftBody {
             contacts: vec![None; n],
         };
         body.rest_volume = body.volume();
-        if settings.pressure.is_some() && body.rest_volume.abs() <= 1.0e-9 {
+        if settings.pressure.is_some() && (!is_closed(triangles) || body.rest_volume <= 1.0e-9) {
             return Err(RigidError::InvalidShape);
         }
         Ok(body)
@@ -304,12 +318,14 @@ impl SoftBody {
         self.positions.len()
     }
 
-    /// Enclosed volume (meaningful for closed, outward-wound meshes).
+    /// Enclosed volume (meaningful for closed, outward-wound meshes). Measured from the
+    /// first particle so that it stays exact far from the world origin.
     pub fn volume(&self) -> f32 {
+        let origin = self.positions[0];
         self.triangles
             .iter()
             .map(|t| {
-                let [a, b, c] = t.map(|i| self.positions[i as usize]);
+                let [a, b, c] = t.map(|i| self.positions[i as usize] - origin);
                 a.dot(b.cross(c)) / 6.0
             })
             .sum()
@@ -444,9 +460,14 @@ impl SoftBody {
 
     fn solve_volume(&mut self, pressure: f32, alpha: f32) {
         let mut gradients = vec![Vec3::ZERO; self.positions.len()];
+        let origin = self.positions[0];
         for t in &self.triangles {
             let [a, b, c] = t.map(|i| i as usize);
-            let (pa, pb, pc) = (self.positions[a], self.positions[b], self.positions[c]);
+            let (pa, pb, pc) = (
+                self.positions[a] - origin,
+                self.positions[b] - origin,
+                self.positions[c] - origin,
+            );
             gradients[a] += pb.cross(pc) / 6.0;
             gradients[b] += pc.cross(pa) / 6.0;
             gradients[c] += pa.cross(pb) / 6.0;
