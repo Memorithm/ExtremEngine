@@ -223,7 +223,21 @@ fn floats<const N: usize>(value: &Value, key: &str) -> Result<Option<[f32; N]>, 
 struct Accessor {
     count: usize,
     width: usize,
+    component: usize,
+    normalized: bool,
     values: Vec<f32>,
+}
+
+impl Accessor {
+    /// Refuses floating-point or signed components where the format
+    /// requires unsigned integers.
+    fn unsigned(self, allowed: &[usize], what: &'static str) -> Result<Self, GltfError> {
+        if allowed.contains(&self.component) && !self.normalized {
+            Ok(self)
+        } else {
+            Err(GltfError::Invalid(what))
+        }
+    }
 }
 
 impl Accessor {
@@ -391,6 +405,8 @@ impl<'a> Document<'a> {
         Ok(Accessor {
             count,
             width,
+            component,
+            normalized,
             values,
         })
     }
@@ -549,6 +565,13 @@ impl<'a> Document<'a> {
             for &f in &folded[slot] {
                 prefix = Transform::combine(prefix, self.node_transform(f)?);
             }
+            // A non-uniform scale above a joint would shear its rotated
+            // children, which a joint transform cannot hold.
+            let s = prefix.scale;
+            let largest = s.x.abs().max(s.y.abs()).max(s.z.abs());
+            if (s.x - s.y).abs() > 1e-5 * largest || (s.x - s.z).abs() > 1e-5 * largest {
+                return Err(GltfError::Unsupported("non-uniform scale above a joint"));
+            }
             prefixes[slot] = prefix;
             let name = get(&self.nodes[node], "name")
                 .and_then(Value::as_str)
@@ -565,10 +588,16 @@ impl<'a> Document<'a> {
 
         let geometry = self.geometry(mesh, &new_of_slot)?;
         let target_names = morph_names(mesh, geometry.target_count)?;
-        let morph_weights = match get(mesh, "weights") {
+        // Weights on the node override the mesh's defaults.
+        let weights_owner = if get(&self.nodes[mesh_node], "weights").is_some() {
+            &self.nodes[mesh_node]
+        } else {
+            mesh
+        };
+        let morph_weights = match get(weights_owner, "weights") {
             None => vec![0.; geometry.target_count],
             Some(_) => {
-                let list = array(mesh, "weights")?;
+                let list = array(weights_owner, "weights")?;
                 if list.len() != geometry.target_count {
                     return Err(GltfError::Invalid("default morph weight count"));
                 }
@@ -671,10 +700,12 @@ impl<'a> Document<'a> {
                     Err(GltfError::Invalid("attribute count differs from POSITION"))
                 }
             };
-            let joints = self.accessor(
-                attr("JOINTS_0")?.ok_or(GltfError::Missing("JOINTS_0"))?,
-                &["VEC4"],
-            )?;
+            let joints = self
+                .accessor(
+                    attr("JOINTS_0")?.ok_or(GltfError::Missing("JOINTS_0"))?,
+                    &["VEC4"],
+                )?
+                .unsigned(&[5121, 5123], "joint component type")?;
             let weights = self.accessor(
                 attr("WEIGHTS_0")?.ok_or(GltfError::Missing("WEIGHTS_0"))?,
                 &["VEC4"],
@@ -691,12 +722,14 @@ impl<'a> Document<'a> {
             };
             let indices: Vec<u32> = match index(primitive, "indices")? {
                 Some(i) => {
-                    let a = self.accessor(i, &["SCALAR"])?;
+                    let a = self
+                        .accessor(i, &["SCALAR"])?
+                        .unsigned(&[5121, 5123, 5125], "index component type")?;
                     a.values
                         .iter()
                         .map(|&v| {
                             let v = v as usize;
-                            if v < count && v as f32 >= 0. {
+                            if v < count {
                                 Ok((base + v) as u32)
                             } else {
                                 Err(GltfError::Invalid("vertex index"))

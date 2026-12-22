@@ -347,6 +347,37 @@ fn rejects_malformed_or_unsupported_files() {
 }
 
 #[test]
+fn review_cases_are_handled() {
+    // Weights on the node override the mesh's.
+    let asset =
+        import_skinned_glb(&sample(|d, _| d["nodes"][0]["weights"] = json!([0.75]))).unwrap();
+    assert_eq!(asset.morph_weights, [0.75]);
+    // Floating-point indices are refused.
+    assert_eq!(
+        import_skinned_glb(&sample(|_, b| {
+            let bytes: Vec<u8> = [0f32, 1., 2., 1., 3., 2.5]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let i = b.push(&bytes, 5126, 6, "SCALAR");
+            b.accessors[3] = b.accessors[i].clone();
+        }))
+        .unwrap_err(),
+        GltfError::Invalid("index component type")
+    );
+    // A non-uniform scale above a joint cannot be folded without shear.
+    assert_eq!(
+        import_skinned_glb(&sample(|d, _| d["nodes"][3]["scale"] = json!([1., 2., 1.])))
+            .unwrap_err(),
+        GltfError::Unsupported("non-uniform scale above a joint")
+    );
+    // A uniform one can.
+    assert!(
+        import_skinned_glb(&sample(|d, _| d["nodes"][3]["scale"] = json!([2., 2., 2.]))).is_ok()
+    );
+}
+
+#[test]
 fn node_matrices_are_decomposed() {
     let asset = import_skinned_glb(&sample(|d, _| {
         d["nodes"][3]["translation"] = Value::Null;
