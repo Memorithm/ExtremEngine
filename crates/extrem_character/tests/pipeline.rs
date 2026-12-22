@@ -756,3 +756,127 @@ fn default_characters_fit_the_runtime_animation_budget() {
         );
     }
 }
+
+#[test]
+fn facial_expressions_are_morph_targets_driven_by_the_face_joints() {
+    use extrem_animation::LocalPose;
+    use extrem_animation::morph::BoundMorphDrivers;
+    let c = character_from_image(&figure(true), &CharacterOptions::default()).unwrap();
+    let m = &c.measurements;
+    let morphs = &c.face.morphs;
+    let names: Vec<&str> = morphs.targets().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, extrem_character::face::TARGETS);
+    assert_eq!(morphs.vertex_count(), c.mesh.vertex_count());
+    for t in morphs.targets() {
+        assert!(!t.vertices.is_empty(), "{} moves nothing", t.name);
+        let largest = t
+            .positions
+            .iter()
+            .map(|d| d.length())
+            .fold(0.0f32, f32::max);
+        assert!(
+            largest > 0.002 && largest < 0.3 * m.head_half_width,
+            "{}: {largest}",
+            t.name
+        );
+        // Only the face moves: nothing below the chin, which hangs a little
+        // under the neck line.
+        let chin = m.neck_y - 0.2 * (m.head_top_y - m.neck_y);
+        for (&v, d) in t.vertices.iter().zip(&t.positions) {
+            let y = c.mesh.positions[v as usize][1];
+            assert!(d.length() == 0.0 || y > chin, "{} at {y} < {chin}", t.name);
+        }
+    }
+    // A left smile lifts the left side of the mouth, not the right.
+    let smile = &morphs.targets()[morphs.index_of("mouth_smile.L").unwrap()];
+    let lift = |left: bool| -> f32 {
+        smile
+            .vertices
+            .iter()
+            .zip(&smile.positions)
+            .filter(|(v, _)| (c.mesh.positions[**v as usize][0] > 0.0) == left)
+            .map(|(_, d)| d.y)
+            .sum()
+    };
+    assert!(
+        lift(true) > 0.0 && lift(false).abs() < 1e-6,
+        "{} {}",
+        lift(true),
+        lift(false)
+    );
+
+    // Every preset resolves, and deforming keeps the vertex count.
+    assert!(c.face.expressions.len() >= 16);
+    let base: Vec<Vec3> = c
+        .mesh
+        .positions
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect();
+    let normals: Vec<Vec3> = c
+        .mesh
+        .normals
+        .iter()
+        .map(|n| Vec3::new(n[0], n[1], n[2]))
+        .collect();
+    for e in &c.face.expressions {
+        let w = morphs.expression_weights(e).unwrap();
+        let (mut p, mut n) = (Vec::new(), Vec::new());
+        morphs.apply(&w, &base, &normals, &mut p, &mut n).unwrap();
+        assert_eq!(p.len(), base.len());
+        assert!(n.iter().all(|n| (n.length() - 1.0).abs() < 1e-3));
+    }
+
+    // Opening the jaw half-way plays half of `mouth_open`.
+    let drivers = BoundMorphDrivers::new(&c.face.drivers, c.rig.skeleton(), morphs).unwrap();
+    let mut pose = LocalPose::from_bind_pose(c.rig.skeleton());
+    assert!(drivers.evaluate(&pose).unwrap().iter().all(|w| *w == 0.0));
+    let jaw = c.rig.joint("jaw").unwrap();
+    pose.transforms[jaw.0].rotation =
+        pose.transforms[jaw.0].rotation * Quat::from_axis_angle(Vec3::X, 0.25);
+    let w = drivers.evaluate(&pose).unwrap();
+    let open = morphs.index_of("mouth_open").unwrap();
+    assert!((w[open] - 0.5).abs() < 1e-4, "{}", w[open]);
+    assert_eq!(w.iter().filter(|w| **w > 0.0).count(), 1);
+
+    // The GLB carries them as sparse targets with names and presets.
+    let glb = c.to_glb("hero").unwrap();
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let mesh = &doc["meshes"][0];
+    let targets = mesh["primitives"][0]["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), names.len());
+    assert_eq!(mesh["weights"].as_array().unwrap().len(), names.len());
+    assert_eq!(mesh["extras"]["targetNames"][1], "mouth_smile.L");
+    let position = &doc["accessors"][targets[1]["POSITION"].as_u64().unwrap() as usize];
+    assert_eq!(
+        position["count"].as_u64().unwrap() as usize,
+        c.mesh.vertex_count()
+    );
+    assert_eq!(
+        position["sparse"]["count"].as_u64().unwrap() as usize,
+        smile.vertices.len()
+    );
+    assert!(position.get("bufferView").is_none() && position["max"].is_array());
+    let face = &doc["scenes"][0]["extras"]["extrem.face"];
+    assert_eq!(
+        face["expressions"].as_array().unwrap().len(),
+        c.face.expressions.len()
+    );
+    assert!(!face["drivers"].as_array().unwrap().is_empty());
+
+    // They can be turned off.
+    let plain = character_from_image(
+        &figure(true),
+        &CharacterOptions {
+            expressions: false,
+            ..CharacterOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(plain.face.morphs.is_empty());
+    let glb = plain.to_glb("plain").unwrap();
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    assert!(doc["meshes"][0]["primitives"][0].get("targets").is_none());
+}
