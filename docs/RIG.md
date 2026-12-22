@@ -121,6 +121,12 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 - `blend_with_physics` mélange l'animation et la pose physique pour les chutes et les relevés.
 - Les parties d'une poupée sont placées sur une couche de collision (1 par défaut) ; le monde doit désactiver les collisions de cette couche avec elle-même, les articulations maintenant les parties séparées.
 
+## Mouvement procédural
+
+- `procedural::Gait` fait marcher un nombre quelconque de pattes. Chaque patte a une chaîne, un point de repos au sol dans le repère du corps et un groupe. Un pied reste planté dans le monde jusqu'à ce qu'il soit trop loin de sa cible, puis décrit un arc jusqu'à un point en avance sur elle. Les groupes jouent à tour de rôle et un groupe ne décolle que lorsque tous les autres pieds sont posés : le corps garde toujours un appui (trépied alterné pour six pattes, diagonales pour quatre). Les pieds se posent sur le sol interrogé. `apply` résout chaque patte vers sa cible en respectant les limites.
+- `ChainDynamics` donne une inertie aux queues, tentacules, antennes et oreilles : les points de la chaîne suivent leur position animée par des ressorts amortis, gardent la longueur des os, subissent une gravité réglable et sont réécrits en rotations dans les limites. Au repos rien ne bouge ; un mouvement brusque fait traîner la pointe, qui revient ensuite.
+- `travelling_wave` fait onduler une chaîne (serpent, anguille, tentacule) : chaque articulation tourne autour d'un axe selon une sinusoïde dont la phase recule le long du corps. Les limites bornent les grandes amplitudes.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
@@ -130,4 +136,4 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique — livré.
-8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.
+8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques — livré.

@@ -541,3 +541,35 @@ pub fn place_feet(
         errors,
     })
 }
+
+/// Orients each joint of a chain so that the bone toward the next chain joint
+/// points at the matching entry of `points` (model space, one per chain
+/// joint; the first is ignored since the root does not move). With
+/// `respect_limits`, each joint is clamped after its turn.
+pub fn orient_chain_to_points(
+    rig: &Rig,
+    pose: &mut LocalPose,
+    chain: &[JointId],
+    points: &[Vec3],
+    respect_limits: bool,
+) -> Result<(), SolveError> {
+    validate_chain(rig, chain)?;
+    if points.len() != chain.len() {
+        return Err(SolveError::InvalidOption);
+    }
+    if points.iter().any(|p| !p.is_finite()) {
+        return Err(SolveError::NonFiniteTarget);
+    }
+    pose.validate_for_skeleton(rig.skeleton())?;
+    let skeleton = rig.skeleton();
+    for i in 0..chain.len().saturating_sub(1) {
+        let here = model_transform(skeleton, pose, chain[i])?.translation;
+        let next = model_transform(skeleton, pose, chain[i + 1])?.translation;
+        let (from, to) = (next - here, points[i + 1] - here);
+        if from.length_squared() < 1e-12 || to.length_squared() < 1e-12 {
+            continue;
+        }
+        rotate_in_model(rig, pose, chain[i], align(from, to)?, respect_limits)?;
+    }
+    Ok(())
+}
