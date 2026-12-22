@@ -58,6 +58,7 @@ impl Studio {
             Mode::Light(_) => Vec3::ONE * 0.30,
             Mode::Physical(BodyRole::Vehicle) => Vec3::new(1.8, 1.5, 4.),
             Mode::Physical(BodyRole::Ragdoll) => Vec3::new(0.55, 1.8, 0.4),
+            Mode::Physical(BodyRole::Crate) => Vec3::ONE * 0.8,
             Mode::Primitive(m) if m == olive::INDEX => olive::SIZE,
             Mode::Primitive(m) if m < MATERIALS.len() => Vec3::new(1.0, 1.0, 1.0),
             _ => return None,
@@ -109,10 +110,10 @@ impl Studio {
             }
             Mode::Physical(role) => {
                 let t = self.placement(w, p, size).ok_or("surface hors champ")?;
-                let label = if role == BodyRole::Vehicle {
-                    "Véhicule"
-                } else {
-                    "Mannequin"
+                let label = match role {
+                    BodyRole::Vehicle => "Véhicule",
+                    BodyRole::Crate => "Caisse",
+                    _ => "Mannequin",
                 };
                 if self.scene.roots.len() >= MAX {
                     return Err("limite".into());
@@ -130,6 +131,10 @@ impl Studio {
                 let id = self.scene.spawn_entity(w, name, t)?;
                 model::mesh(w, id, &self.cube, 0xd98036)?;
                 w.insert(id, role)?;
+                if role == BodyRole::Crate {
+                    let wood = lighting::preset(model::material("Bois"));
+                    w.insert(id, Appearance::Surface(wood))?;
+                }
                 self.clear_history(w);
                 self.editor.selection = Some(id);
                 self.scroll = self.scene.roots.len() - 1;

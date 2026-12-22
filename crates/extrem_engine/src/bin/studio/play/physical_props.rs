@@ -1,14 +1,26 @@
-//! Native rigid vehicles and articulated mannequins in the disposable preview.
-//! The existing walking/water solver is not replaced; fixed scene collision
-//! boxes are mirrored into the native rigid world.
+//! Native rigid vehicles, articulated mannequins and loose crates in the
+//! disposable preview. The existing walking/water solver is not replaced; fixed
+//! scene collision boxes are mirrored into the native rigid world. The other way
+//! round, crates block the walker through upright boxes, and the walker is a
+//! moving capsule in the rigid world.
 use super::*;
 use extrem_physics::rigid::{
-    BodyId, BodySettings, Ragdoll, RagdollSettings, RigidWorld, Shape, Vehicle, VehicleInput,
-    VehicleSettings, WorldSettings,
+    BodyId, BodySettings, CollisionLayer, Ragdoll, RagdollSettings, RigidWorld, Shape, Vehicle,
+    VehicleInput, VehicleSettings, WorldSettings,
 };
 
 const MAX_PROPS: usize = 8;
+const MAX_CRATES: usize = 64;
 const MAX_FIXED: usize = 512;
+/// A crate is a hollow box: share of its volume filled by its material.
+const CRATE_FILL: f32 = 0.1;
+/// Steady push of a walker, in newtons, and the speed at which it stops helping.
+const PUSH: f32 = 500.;
+const PUSH_SPEED: f32 = 1.6;
+const VEHICLE_LAYER: CollisionLayer = CollisionLayer(1);
+const WALKER_LAYER: CollisionLayer = CollisionLayer(2);
+/// Where the walker's capsule waits while they drive.
+const PARKED: Vec3 = Vec3::new(0., -50., 0.);
 
 #[derive(Clone)]
 struct Car {
@@ -17,10 +29,18 @@ struct Car {
     native: Vehicle,
 }
 #[derive(Clone)]
+struct Crate {
+    entity: Entity,
+    body: BodyId,
+    origin: Transform,
+}
+#[derive(Clone)]
 pub(super) struct Props {
     physics: RigidWorld,
     cars: Vec<Car>,
     parts: Vec<(Entity, BodyId)>,
+    crates: Vec<Crate>,
+    walker: BodyId,
     pub(super) driver: Option<usize>,
     pub(super) fault: bool,
 }
@@ -36,9 +56,13 @@ impl Props {
         if markers.is_empty() {
             return Ok(None);
         }
-        if markers.len() > MAX_PROPS || cover.len() > MAX_FIXED {
+        let loose = markers
+            .iter()
+            .filter(|(_, role, _)| *role == BodyRole::Crate)
+            .count();
+        if loose > MAX_CRATES || markers.len() - loose > MAX_PROPS || cover.len() > MAX_FIXED {
             return Err(
-                "Simulation véhicules/mannequins : 8 objets et 512 obstacles fixes au maximum"
+                "Objets physiques : 8 véhicules ou mannequins, 64 caisses et 512 obstacles fixes au maximum"
                     .into(),
             );
         }
@@ -52,8 +76,18 @@ impl Props {
             physics
                 .add_body(BodySettings::fixed(Shape::cuboid(b.half)?).with_position(b.center))?;
         }
+        // The walker cannot shove a vehicle around.
+        physics
+            .layers_mut()
+            .set_collides(VEHICLE_LAYER, WALKER_LAYER, false);
+        let walker = physics.add_body(
+            BodySettings::kinematic(Shape::capsule(HALF - 0.25, 0.25)?)
+                .with_position(PARKED)
+                .with_layer(WALKER_LAYER),
+        )?;
         let mut cars = Vec::new();
         let mut parts = Vec::new();
+        let mut crates = Vec::new();
         for &(id, role, t) in markers {
             let origin = t.translation - Vec3::Y * t.scale.y * 0.5;
             if role == BodyRole::Vehicle {
@@ -62,7 +96,8 @@ impl Props {
                     BodySettings::dynamic(Shape::cuboid(Vec3::new(0.9, 0.3, 2.0))?)
                         .with_position(position)
                         .with_rotation(t.rotation)
-                        .with_mass(1200.),
+                        .with_mass(1200.)
+                        .with_layer(VEHICLE_LAYER),
                 )?;
                 let native = Vehicle::new(
                     &physics,
@@ -83,6 +118,35 @@ impl Props {
                     wheel_meshes: wheels,
                     native,
                 });
+            } else if role == BodyRole::Crate {
+                let half = Vec3::new(
+                    t.scale.x.max(0.024),
+                    t.scale.y.max(0.024),
+                    t.scale.z.max(0.024),
+                ) * 0.5;
+                let density = w
+                    .get::<Material>(id)
+                    .ok_or("Matériau absent")?
+                    .density(false);
+                let volume = 8. * half.x * half.y * half.z;
+                let body = physics.add_body(
+                    BodySettings::dynamic(Shape::cuboid(half)?)
+                        .with_position(t.translation)
+                        .with_rotation(t.rotation)
+                        .with_mass(volume * density * 1000. * CRATE_FILL)
+                        .with_friction(0.5),
+                )?;
+                crates.push(Crate {
+                    entity: id,
+                    body,
+                    origin: t,
+                });
+                w.insert(
+                    id,
+                    BoxCollider {
+                        half_extents: bounds(t)?.half,
+                    },
+                )?;
             } else {
                 w.insert(id, Visibility(false))?;
                 let settings = RagdollSettings::humanoid(1.8, 70.)?;
@@ -110,6 +174,8 @@ impl Props {
             physics,
             cars,
             parts,
+            crates,
+            walker,
             driver: None,
             fault: false,
         };
@@ -174,16 +240,108 @@ impl Props {
         None
     }
 
-    pub(super) fn step(&mut self, w: &mut World, input: &Input, gravity: f32) {
+    /// `player` is the centre of the walker and `heading` the direction they want to go.
+    pub(super) fn step(
+        &mut self,
+        w: &mut World,
+        input: &Input,
+        gravity: f32,
+        player: Vec3,
+        heading: Vec3,
+    ) {
         if self.fault {
             return;
         }
-        if self.advance(w, input, gravity).is_err() {
+        if self.advance(w, input, gravity, player, heading).is_err() {
             self.fault = true;
         }
     }
 
-    fn advance(&mut self, w: &mut World, input: &Input, gravity: f32) -> Result<()> {
+    /// Puts the crates back where they were authored.
+    pub(super) fn drop_again(&mut self, w: &mut World) {
+        if self.fault {
+            return;
+        }
+        if self.reset_crates(w).is_err() {
+            self.fault = true;
+        }
+    }
+
+    fn reset_crates(&mut self, w: &mut World) -> Result<()> {
+        for c in &self.crates {
+            self.physics
+                .set_transform(c.body, c.origin.translation, c.origin.rotation)?;
+            self.physics.set_linear_velocity(c.body, Vec3::ZERO)?;
+            self.physics.set_angular_velocity(c.body, Vec3::ZERO)?;
+        }
+        self.sync(w)
+    }
+
+    /// Moves the walker's capsule and leans on the crates they walk into.
+    fn walk(&mut self, player: Vec3, heading: Vec3) -> Result<()> {
+        let target = if self.driver.is_some() {
+            PARKED
+        } else {
+            player
+        };
+        let from = self
+            .physics
+            .body(self.walker)
+            .ok_or("Marcheur absent")?
+            .position();
+        if (target - from).length() > 0.5 {
+            // Entering or leaving a vehicle is not a movement.
+            self.physics
+                .set_transform(self.walker, target, Quat::IDENTITY)?;
+            self.physics.set_linear_velocity(self.walker, Vec3::ZERO)?;
+        } else {
+            self.physics
+                .move_kinematic(self.walker, target, Quat::IDENTITY, STEP)?;
+        }
+        if self.driver.is_some() || heading == Vec3::ZERO {
+            return Ok(());
+        }
+        for c in &self.crates {
+            let body = self.physics.body(c.body).ok_or("Caisse absente")?;
+            let b = bounds(Transform {
+                translation: body.position(),
+                rotation: body.rotation(),
+                scale: c.origin.scale,
+            })?;
+            let d = b.center - player;
+            // Gaps between the two upright boxes. Standing on a crate does not push it.
+            let gap = Vec3::new(
+                d.x.abs() - b.half.x - 0.25,
+                d.y.abs() - b.half.y - HALF,
+                d.z.abs() - b.half.z - 0.25,
+            );
+            if gap.y > -0.05 {
+                continue;
+            }
+            let axis = if gap.x > gap.z {
+                Vec3::X * d.x.signum()
+            } else {
+                Vec3::Z * d.z.signum()
+            };
+            let effort = heading.dot(axis);
+            if gap.x.max(gap.z) < 0.04
+                && effort > 0.1
+                && body.linear_velocity().dot(axis) < PUSH_SPEED
+            {
+                self.physics.add_force(c.body, axis * (PUSH * effort))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn advance(
+        &mut self,
+        w: &mut World,
+        input: &Input,
+        gravity: f32,
+        player: Vec3,
+        heading: Vec3,
+    ) -> Result<()> {
         let mut settings = *self.physics.settings();
         let g = Vec3::Y * -gravity;
         if settings.gravity != g {
@@ -210,6 +368,7 @@ impl Props {
             });
             car.native.update(&mut self.physics, STEP)?;
         }
+        self.walk(player, heading)?;
         self.physics.step(STEP)?;
         self.sync(w)
     }
@@ -242,6 +401,14 @@ impl Props {
         for &(id, body) in &self.parts {
             let body = self.physics.body(body).ok_or("Membre articulé absent")?;
             sync_pose(w, id, body.position(), body.rotation())?;
+        }
+        for c in &self.crates {
+            let body = self.physics.body(c.body).ok_or("Caisse absente")?;
+            sync_pose(w, c.entity, body.position(), body.rotation())?;
+            let pose = *w.get::<Transform>(c.entity).ok_or("Caisse absente")?;
+            w.get_mut::<BoxCollider>(c.entity)
+                .ok_or("Caisse absente")?
+                .half_extents = bounds(pose)?.half;
         }
         Ok(())
     }
@@ -349,6 +516,146 @@ mod tests {
         assert!(play.physical.as_ref().and_then(Props::seat).is_none());
         assert!(!play.physical.as_ref().unwrap().fault);
         assert_eq!(lighting::encode(&studio, &reopened)?, bytes);
+        Ok(())
+    }
+
+    /// Ground, a wall at z = -6 and crates, all authored through the pointer.
+    fn crate_yard(spots: &[Vec3]) -> Result<(Studio, World, Vec<Entity>)> {
+        let mut w = World::new();
+        let mut scene = Scene::new("Studio 1");
+        for (name, translation, scale) in [
+            (
+                "Béton sol",
+                Vec3::new(0., -0.5, 0.),
+                Vec3::new(75., 1., 75.),
+            ),
+            (
+                "Béton mur",
+                Vec3::new(0., 1.5, -6.5),
+                Vec3::new(20., 3., 1.),
+            ),
+        ] {
+            scene.spawn_entity(
+                &mut w,
+                name,
+                Transform {
+                    translation,
+                    scale,
+                    ..Transform::IDENTITY
+                },
+            )?;
+        }
+        let start = scene.spawn_entity(
+            &mut w,
+            "Départ",
+            Transform::from_translation(Vec3::new(0., 0., 3.)),
+        )?;
+        w.insert(start, BodyRole::Start)?;
+        let mut studio = Studio::install(&mut w, scene, PathBuf::new())?;
+        let screen = Vec3::new(1440., 900., 48.);
+        let mut ids = Vec::new();
+        for &spot in spots {
+            studio.action(&mut w, Action::PlacePhysical(BodyRole::Crate))?;
+            let p = studio
+                .orbit
+                .project(Vec3::ZERO, screen)
+                .ok_or("projection")?;
+            let mode = pointer::Mode::Physical(BodyRole::Crate);
+            studio.pointer_click(&mut w, mode, p, screen, true)?;
+            let id = studio.editor.selection.ok_or("sélection")?;
+            assert_eq!(w.get::<BodyRole>(id), Some(&BodyRole::Crate));
+            w.get_mut::<Transform>(id).unwrap().translation = spot;
+            ids.push(id);
+        }
+        Ok((studio, w, ids))
+    }
+
+    fn crate_positions(play: &Session, sim: &World) -> Vec<Vec3> {
+        let crates = &play.physical.as_ref().unwrap().crates;
+        crates
+            .iter()
+            .map(|c| sim.get::<Transform>(c.entity).unwrap().translation)
+            .collect()
+    }
+
+    #[test]
+    fn crates_stack_are_pushed_and_hold_the_walker() -> Result<()> {
+        let (studio, authored, _) = crate_yard(&[
+            Vec3::new(0., 0.4, 1.),
+            Vec3::new(5., 0.4, 0.),
+            Vec3::new(5., 1.6, 0.),
+        ])?;
+        let bytes = lighting::encode(&studio, &authored)?;
+        let mut reopened = World::new();
+        let path = PathBuf::new();
+        let scene = lighting::decode(&mut reopened, &bytes, Default::default(), &path)?;
+        let studio = Studio::install(&mut reopened, scene, path)?;
+        studio.sync_lighting(&mut reopened)?;
+        let (mut play, mut sim) = Session::start(&studio, &reopened)?;
+        play.yaw = 0.;
+        let mut input = Input::default();
+        for _ in 0..120 {
+            play.update(&mut sim, &input, STEP, false);
+        }
+        let rest = crate_positions(&play, &sim);
+        assert!(
+            (rest[0] - Vec3::new(0., 0.4, 1.)).length() < 0.03,
+            "{rest:?}"
+        );
+        assert!((rest[2].y - 1.2).abs() < 0.03, "{rest:?}");
+
+        // Walking forward pushes the crate, then the wall stops both.
+        input.keys.press(KeyCode::W);
+        for _ in 0..180 {
+            play.update(&mut sim, &input, STEP, false);
+        }
+        let pushed = crate_positions(&play, &sim)[0];
+        assert!(pushed.z < 0.5, "{pushed:?}");
+        for _ in 0..1200 {
+            play.update(&mut sim, &input, STEP, false);
+        }
+        let blocked = crate_positions(&play, &sim)[0];
+        let player = sim.get::<Transform>(play.player).unwrap().translation;
+        assert!(blocked.z > -5.7 && blocked.z < -5.3, "{blocked:?}");
+        assert!(player.z > blocked.z + 0.5, "{player:?} {blocked:?}");
+        assert!(!play.physical.as_ref().unwrap().fault);
+
+        // The crates go back to where they were authored.
+        input.keys.release(KeyCode::W);
+        play.drop_again(&mut sim);
+        let back = crate_positions(&play, &sim);
+        assert!((back[0] - Vec3::new(0., 0.4, 1.)).length() < 1e-4);
+        assert!((back[2].y - 1.6).abs() < 1e-4);
+
+        // A walker dropped on a crate stands on it without moving it.
+        sim.get_mut::<Transform>(play.player).unwrap().translation = Vec3::new(0., 2.2, 1.);
+        for _ in 0..120 {
+            play.update(&mut sim, &input, STEP, false);
+        }
+        let player = sim.get::<Transform>(play.player).unwrap().translation;
+        assert!((player.y - 0.8 - HALF).abs() < 0.03, "{player:?}");
+        assert!(play.grounded);
+        let held = crate_positions(&play, &sim)[0];
+        assert!((held - Vec3::new(0., 0.4, 1.)).length() < 0.03, "{held:?}");
+        assert_eq!(lighting::encode(&studio, &reopened)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn crates_have_their_own_limit() -> Result<()> {
+        let spot = |i: usize| Vec3::new((i % 10) as f32, 0.4, (i / 10) as f32);
+        let spots: Vec<Vec3> = (0..MAX_CRATES).map(spot).collect();
+        let (studio, mut authored, ids) = crate_yard(&spots)?;
+        studio.sync_lighting(&mut authored)?;
+        let (_, sim) = Session::start(&studio, &authored)?;
+        assert!(sim.iter::<BoxCollider>().count() >= ids.len());
+        let markers: Vec<_> = ids
+            .iter()
+            .chain(&ids[..1])
+            .map(|&id| (id, BodyRole::Crate, Transform::IDENTITY))
+            .collect();
+        let mut w = World::new();
+        assert!(Props::spawn(&mut w, &[], &markers, &studio.cube, &studio.cube).is_err());
         Ok(())
     }
 }
