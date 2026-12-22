@@ -75,6 +75,9 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
     réflexions écran avec repli sur les sondes, débruitage temporel.
 11. **Éclairage global dynamique.** Grille de sondes d'irradiance avec
     visibilité, mise à jour progressive, intégration au terrain et aux voxels.
+    *Grille livrée pour les maillages, voir
+    [ECLAIRAGE_GLOBAL.md](ECLAIRAGE_GLOBAL.md) ; terrain et modèles importés à
+    venir.*
 12. **Nuages et brouillard volumétriques.** Nuages raymarchés éclairés par
     l'atmosphère, brouillard en froxels avec ombres et lumières locales.
 13. **Eau et océan.** Spectre de vagues par FFT, écume, caustiques,
