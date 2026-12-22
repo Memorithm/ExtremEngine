@@ -1,7 +1,9 @@
 //! Non-destructive preview of a project's exported native rig.
+mod face_view;
 mod native_mesh;
 mod preview_clips;
 
+pub(crate) use face_view::GRID as FACE_GRID;
 pub(crate) use preview_clips::{ClipSlot, Command};
 
 use super::{Result, projects::plain_project_entry};
@@ -24,6 +26,8 @@ pub(super) struct Preview {
     custom_invalid: bool,
     selection: ClipSlot,
     mesh: Option<native_mesh::Mesh>,
+    face: Option<face_view::Face>,
+    expression: usize,
     pub source: String,
     pub time: f32,
     pub playing: bool,
@@ -166,6 +170,8 @@ impl Preview {
             custom_invalid: false,
             selection: ClipSlot::Walk,
             mesh: None,
+            face: None,
+            expression: 0,
             source,
             time: 0.,
             playing: true,
@@ -206,6 +212,11 @@ impl Preview {
                 self.time = self.duration() * f32::from(percent.min(100)) / 100.;
                 self.playing = false;
             }
+            Command::Expression(i) => {
+                if usize::from(i) < self.expressions().len() {
+                    self.expression = usize::from(i);
+                }
+            }
         }
     }
 
@@ -223,10 +234,39 @@ impl Preview {
     }
 
     fn ingest_mesh(&mut self, glb: &[u8]) -> Result<()> {
-        self.mesh = Some(
-            native_mesh::Source::decode(glb, self.rig.definition(), self.rig.skeleton())?.sample(),
-        );
+        let source = native_mesh::Source::decode(glb, self.rig.definition(), self.rig.skeleton())?;
+        let face = match &source.face {
+            Some(data) => Some(face_view::Face::new(&source, data, &self.rig)?),
+            None => None,
+        };
+        self.mesh = Some(source.sample());
+        self.face = face;
+        self.expression = 0;
         Ok(())
+    }
+
+    /// Expressions of the exported face, neutral first; empty without one.
+    pub fn expressions(&self) -> &[String] {
+        self.face.as_ref().map_or(&[], |face| face.names())
+    }
+
+    pub fn expression(&self) -> usize {
+        self.expression
+    }
+
+    /// Shaded face close-up (`FACE_GRID`² cells, 0 = empty) with the chosen
+    /// expression and the shapes driven by the current clip.
+    pub fn face_cells(&self) -> Result<Option<Vec<u8>>> {
+        let Some(face) = &self.face else {
+            return Ok(None);
+        };
+        let pose = self.pose()?;
+        let palette = AffinePalette::from_local_pose(self.rig.skeleton(), &pose)?;
+        Ok(Some(face.cells(
+            palette.skin_matrices(),
+            &pose,
+            self.expression,
+        )?))
     }
 
     pub fn mesh_triangles(&self) -> Result<Option<MeshFrame>> {
@@ -430,6 +470,110 @@ mod tests {
         preview.advance(0.1);
         assert_eq!(preview.points()?, paused);
         assert!(Preview::decode(b"{}", "défectueux".into()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rig_preview_shows_the_exported_facial_expressions() -> Result<()> {
+        use extrem_character::{CharacterOptions, RgbaImage, character_from_image};
+        let mut image = RgbaImage::filled(192, 224, [248, 248, 248, 255])?;
+        for (x0, x1, y0, y1) in [
+            (83, 109, 16, 44),
+            (90, 102, 43, 61),
+            (72, 120, 55, 121),
+            (20, 72, 61, 76),
+            (120, 172, 61, 76),
+            (72, 91, 119, 197),
+            (101, 120, 119, 197),
+        ] {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    image.set_pixel(x, y, [43, 76, 130, 255]);
+                }
+            }
+        }
+        let character = character_from_image(&image, &CharacterOptions::default())?;
+        let glb = character.to_glb("Personnage")?;
+        let mut preview = Preview::decode(character.rig_json()?.as_bytes(), "Export-001".into())?;
+        assert!(preview.expressions().is_empty());
+        preview.ingest_mesh(&glb)?;
+        let names = preview.expressions().to_vec();
+        assert_eq!(names[0], "neutre");
+        let joy = names
+            .iter()
+            .position(|n| n == "joy")
+            .ok_or("joie absente")?;
+        let blink = names
+            .iter()
+            .position(|n| n == "blink")
+            .ok_or("clignement absent")?;
+        preview.playing = false;
+        let neutral = preview.face_cells()?.ok_or("visage requis")?;
+        assert_eq!(neutral.len(), FACE_GRID * FACE_GRID);
+        assert!(neutral.iter().filter(|c| **c > 0).count() > FACE_GRID * FACE_GRID / 8);
+
+        // The buttons of the face panel choose the expression.
+        let size = Vec3::new(1000., 640., 0.);
+        let (x, y) = ((size.x - 798.) * 0.5 + 548., (size.y - 570.) * 0.5);
+        let mouse = Vec3::new(
+            x + 17. + (joy % 2) as f32 * 110. + 50.,
+            y + 290. + (joy / 2) as f32 * 23. + 10.,
+            0.,
+        );
+        let mut ui = crate::ui::Ui::new();
+        ui.rig_preview(&preview, size);
+        let Some(crate::Action::RigPreview(command)) = ui.hit(mouse) else {
+            return Err("Bouton d’expression inaccessible".into());
+        };
+        preview.command(command);
+        assert_eq!(preview.expression(), joy);
+        let smiling = preview.face_cells()?.ok_or("visage requis")?;
+        assert_ne!(smiling, neutral);
+        preview.command(Command::Expression(blink as u8));
+        assert_ne!(preview.face_cells()?.ok_or("visage requis")?, smiling);
+        preview.command(Command::Expression(200));
+        assert_eq!(preview.expression(), blink);
+
+        // A clip that opens the jaw plays the matching shape on the face.
+        preview.command(Command::Expression(0));
+        let jaw = preview
+            .rig
+            .skeleton()
+            .joints()
+            .iter()
+            .position(|j| j.name == "jaw");
+        let jaw = jaw.ok_or("mâchoire absente")?;
+        let open = AnimationClip::new(
+            "Bouche",
+            1.,
+            Vec::new(),
+            vec![extrem_animation::Track {
+                joint: extrem_animation::JointId(jaw),
+                interpolation: extrem_animation::InterpolationMode::Linear,
+                keyframes: vec![extrem_animation::Keyframe {
+                    time: 0.,
+                    value: preview.rig.skeleton().joints()[jaw].bind_pose.rotation
+                        * extrem_math::Quat::from_axis_angle(Vec3::X, 0.45),
+                }],
+            }],
+            Vec::new(),
+        )?;
+        preview.custom = Some(open);
+        preview.command(Command::Choose(ClipSlot::Custom));
+        assert_ne!(preview.face_cells()?.ok_or("visage requis")?, neutral);
+
+        // A broken sparse index is refused.
+        let json_len = u32::from_le_bytes(glb[12..16].try_into()?) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len])?;
+        let target = &json["meshes"][0]["primitives"][0]["targets"][1]["POSITION"];
+        let sparse = &json["accessors"][target.as_u64().ok_or("cible")? as usize]["sparse"];
+        let view = sparse["indices"]["bufferView"].as_u64().ok_or("vue")? as usize;
+        let offset = json["bufferViews"][view]["byteOffset"]
+            .as_u64()
+            .ok_or("position")? as usize;
+        let mut corrupted = glb.clone();
+        corrupted[28 + json_len + offset..][..4].fill(0xff);
+        assert!(preview.ingest_mesh(&corrupted).is_err());
         Ok(())
     }
 }

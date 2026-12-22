@@ -16,11 +16,15 @@
 //!    the result along the mesh surface.
 //!
 //! The scene owns the update rate and calls [`Crowd::update`] with a fixed
-//! step. Neighbour search compares every pair of agents, which suits crowds
-//! of a few hundred; no throughput is claimed.
+//! step. Neighbours are looked up in a grid of cells as wide as the largest
+//! query range. Path searches run when a target is requested or, with
+//! [`Crowd::set_path_budget`], a bounded number of search steps per update,
+//! oldest request first. No throughput is claimed.
 
 use crate::NavMesh;
-use crate::query::{CornerKind, NavMeshQuery, PolyRef, QueryFilter};
+use std::collections::VecDeque;
+
+use crate::query::{CornerKind, NavMeshQuery, PathSearch, PolyPath, PolyRef, QueryFilter};
 
 /// Neighbours considered by each agent.
 pub const MAX_NEIGHBORS: usize = 6;
@@ -180,6 +184,18 @@ pub enum MoveState {
     Partial,
     /// Crossing an off-mesh link; see [`Agent::link`].
     OffMesh,
+    /// A path to the new target is being searched over several updates; the
+    /// agent keeps following its previous corridor meanwhile.
+    Waiting,
+}
+
+/// A target waiting for search time.
+#[derive(Clone, Debug)]
+struct PathRequest {
+    id: AgentId,
+    end: PolyRef,
+    end_pos: [f32; 3],
+    search: Option<PathSearch>,
 }
 
 /// An off-mesh link being crossed.
@@ -569,6 +585,77 @@ impl Avoidance<'_> {
     }
 }
 
+/// Agents bucketed by square cells at least as wide as the largest
+/// collision query range, so that every neighbour of an agent lies in the
+/// 3 × 3 cells around it.
+struct NeighborGrid {
+    cell: f32,
+    buckets: std::collections::BTreeMap<(i64, i64), Vec<usize>>,
+}
+
+impl NeighborGrid {
+    fn new(snapshot: &[Snapshot], cell: f32) -> Self {
+        let mut grid = Self {
+            cell: cell.max(0.01),
+            buckets: std::collections::BTreeMap::new(),
+        };
+        for (k, s) in snapshot.iter().enumerate() {
+            let key = grid.key(s.position);
+            grid.buckets.entry(key).or_default().push(k);
+        }
+        grid
+    }
+
+    fn key(&self, p: [f32; 3]) -> (i64, i64) {
+        (
+            (p[0] / self.cell).floor() as i64,
+            (p[2] / self.cell).floor() as i64,
+        )
+    }
+
+    /// Snapshot indices of the agents in the 3 × 3 cells around `p`.
+    fn around(&self, p: [f32; 3]) -> impl Iterator<Item = usize> + '_ {
+        let (cx, cz) = self.key(p);
+        (cz - 1..=cz + 1).flat_map(move |z| {
+            (cx - 1..=cx + 1).flat_map(move |x| {
+                self.buckets
+                    .get(&(x, z))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+            })
+        })
+    }
+}
+
+/// The nearest agents within `range` horizontally and half the height
+/// vertically, closest first, ties by id, at most [`MAX_NEIGHBORS`].
+fn nearest_neighbors(
+    candidates: impl Iterator<Item = usize>,
+    snapshot: &[Snapshot],
+    id: AgentId,
+    position: [f32; 3],
+    height: f32,
+    range: f32,
+) -> Vec<(AgentId, f32)> {
+    let mut neighbors: Vec<(AgentId, f32)> = candidates
+        .map(|k| &snapshot[k])
+        .filter(|other| other.id != id)
+        .filter_map(|other| {
+            let d = sub(other.position, position);
+            if d[1].abs() >= (height + 0.01) * 0.5 + 0.01 {
+                return None;
+            }
+            let dist = d[0] * d[0] + d[2] * d[2];
+            (dist <= range * range).then_some((other.id, dist))
+        })
+        .collect();
+    neighbors.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    neighbors.truncate(MAX_NEIGHBORS);
+    neighbors
+}
+
 /// Agent state read by others during one update.
 struct Snapshot {
     id: AgentId,
@@ -582,6 +669,7 @@ struct Snapshot {
 #[derive(Clone, Debug)]
 pub struct DetachedCrowd {
     max_nodes: usize,
+    path_budget: Option<usize>,
     filters: Vec<QueryFilter>,
     agents: Vec<Option<Agent>>,
     max_agents: usize,
@@ -598,6 +686,8 @@ impl DetachedCrowd {
             filters: self.filters,
             agents: self.agents,
             max_agents: self.max_agents,
+            path_budget: self.path_budget,
+            requests: VecDeque::new(),
         };
         let mut lost = Vec::new();
         for id in 0..crowd.agents.len() {
@@ -649,6 +739,8 @@ pub struct Crowd<'a> {
     filters: Vec<QueryFilter>,
     agents: Vec<Option<Agent>>,
     max_agents: usize,
+    path_budget: Option<usize>,
+    requests: VecDeque<PathRequest>,
 }
 
 impl<'a> Crowd<'a> {
@@ -659,7 +751,22 @@ impl<'a> Crowd<'a> {
             filters: vec![QueryFilter::default()],
             agents: Vec::new(),
             max_agents,
+            path_budget: None,
+            requests: VecDeque::new(),
         }
+    }
+
+    /// Spreads path searches over updates: each [`Self::update`] closes at
+    /// most `steps` search nodes, serving requests oldest first, and
+    /// [`Self::request_move_target`] answers [`MoveState::Waiting`]. `None`
+    /// (the default) searches at once. A budget of zero counts as one.
+    pub fn set_path_budget(&mut self, steps: Option<usize>) {
+        self.path_budget = steps.map(|s| s.max(1));
+    }
+
+    /// Requests still waiting for search time.
+    pub fn pending_paths(&self) -> usize {
+        self.requests.len()
     }
 
     pub fn query(&self) -> &NavMeshQuery<'a> {
@@ -733,6 +840,7 @@ impl<'a> Crowd<'a> {
     }
 
     pub fn remove_agent(&mut self, id: AgentId) -> Result<Agent, CrowdError> {
+        self.requests.retain(|r| r.id != id);
         self.agents
             .get_mut(id)
             .and_then(Option::take)
@@ -752,6 +860,8 @@ impl<'a> Crowd<'a> {
     }
 
     /// Plans a corridor from the agent to the polygon nearest to `target`.
+    /// With a path budget the search is queued and the answer is
+    /// [`MoveState::Waiting`]; a new request replaces a waiting one.
     pub fn request_move_target(
         &mut self,
         id: AgentId,
@@ -768,19 +878,65 @@ impl<'a> Crowd<'a> {
             .query
             .find_nearest_polygon(target, extents, &filter)
             .ok_or(CrowdError::OffMesh)?;
-        // While crossing a link, plan from its exit and keep the link.
-        let (start, start_pos, prefix) = match agent.traversal {
-            Some(t) => (t.exit, t.to, vec![agent.polygon(), t.link]),
-            None => (agent.polygon(), agent.position, Vec::new()),
-        };
-        let mut path = self
+        self.requests.retain(|r| r.id != id);
+        if self.path_budget.is_some() {
+            self.requests.push_back(PathRequest {
+                id,
+                end,
+                end_pos,
+                search: None,
+            });
+            let agent = self.agents[id].as_mut().ok_or(CrowdError::UnknownAgent)?;
+            agent.corridor.requested = target;
+            match agent.traversal.as_mut() {
+                Some(t) => t.resume = MoveState::Waiting,
+                None => agent.state = MoveState::Waiting,
+            }
+            return Ok(MoveState::Waiting);
+        }
+        let (start, start_pos) = self.path_start(id).ok_or(CrowdError::UnknownAgent)?;
+        let path = self
             .query
             .find_path(start, end, start_pos, end_pos, &filter)
             .ok_or(CrowdError::UnknownAgent)?;
-        if !prefix.is_empty() {
-            path.polygons.splice(0..0, prefix);
+        self.apply_path(id, target, end_pos, path)
+            .ok_or(CrowdError::UnknownAgent)
+    }
+
+    /// Where a new corridor of the agent starts: its polygon, or the exit
+    /// of the link it is crossing.
+    fn path_start(&self, id: AgentId) -> Option<(PolyRef, [f32; 3])> {
+        let agent = self.agent(id)?;
+        Some(match agent.traversal {
+            Some(t) => (t.exit, t.to),
+            None => (agent.polygon(), agent.position),
+        })
+    }
+
+    /// Makes `path` the agent's corridor. `None` when the path no longer
+    /// starts where the agent is (it moved on during a spread search).
+    fn apply_path(
+        &mut self,
+        id: AgentId,
+        requested: [f32; 3],
+        end_pos: [f32; 3],
+        mut path: PolyPath,
+    ) -> Option<MoveState> {
+        let agent = self.agent(id)?;
+        match agent.traversal {
+            // While crossing a link, plan from its exit and keep the link.
+            Some(t) => {
+                if path.polygons.first() != Some(&t.exit) {
+                    return None;
+                }
+                path.polygons.splice(0..0, [agent.polygon(), t.link]);
+            }
+            None => {
+                let k = path.polygons.iter().position(|&p| p == agent.polygon())?;
+                path.polygons.drain(..k);
+            }
         }
-        let last = *path.polygons.last().unwrap_or(&start);
+        let last = *path.polygons.last()?;
         let reached_target = if path.complete {
             end_pos
         } else {
@@ -793,15 +949,73 @@ impl<'a> Crowd<'a> {
         } else {
             MoveState::Partial
         };
-        let agent = self.agents[id].as_mut().ok_or(CrowdError::UnknownAgent)?;
+        let agent = self.agents[id].as_mut()?;
         agent.corridor.path = path.polygons;
         agent.corridor.target = reached_target;
-        agent.corridor.requested = target;
+        agent.corridor.requested = requested;
         match agent.traversal.as_mut() {
             Some(t) => t.resume = state,
             None => agent.state = state,
         }
-        Ok(state)
+        Some(state)
+    }
+
+    /// Spends the path budget on waiting requests, oldest first.
+    fn serve_requests(&mut self) {
+        let mut left = self.path_budget.unwrap_or(usize::MAX);
+        // A request whose agent moved off the found path starts again,
+        // at most once per request and update.
+        let mut restarts = self.requests.len();
+        while left > 0 {
+            let Some(request) = self.requests.front_mut() else {
+                break;
+            };
+            let id = request.id;
+            let Some(agent) = self.agents.get(id).and_then(Option::as_ref) else {
+                self.requests.pop_front();
+                continue;
+            };
+            if request.search.is_none() {
+                let filter = &self.filters[agent.params.filter];
+                let (start, start_pos) = match agent.traversal {
+                    Some(t) => (t.exit, t.to),
+                    None => (agent.polygon(), agent.position),
+                };
+                request.search =
+                    self.query
+                        .begin_path(start, request.end, start_pos, request.end_pos, filter);
+            }
+            let Some(search) = request.search.as_mut() else {
+                self.requests.pop_front();
+                continue;
+            };
+            left -= self.query.continue_path(search, left).min(left);
+            if !search.is_done() {
+                break;
+            }
+            let path = self.query.finish_path(search);
+            let request = self.requests.pop_front().expect("front checked above");
+            let requested = self.agents[id]
+                .as_ref()
+                .map_or(request.end_pos, |a| a.corridor.requested);
+            if self
+                .apply_path(id, requested, request.end_pos, path)
+                .is_none()
+            {
+                if restarts == 0 {
+                    self.requests.push_front(PathRequest {
+                        search: None,
+                        ..request
+                    });
+                    break;
+                }
+                restarts -= 1;
+                self.requests.push_back(PathRequest {
+                    search: None,
+                    ..request
+                });
+            }
+        }
     }
 
     /// Releases the mesh, keeping the agents and filters, so that the mesh
@@ -811,6 +1025,7 @@ impl<'a> Crowd<'a> {
     pub fn detach(self) -> DetachedCrowd {
         DetachedCrowd {
             max_nodes: self.query.max_nodes(),
+            path_budget: self.path_budget,
             filters: self.filters,
             agents: self.agents,
             max_agents: self.max_agents,
@@ -819,6 +1034,7 @@ impl<'a> Crowd<'a> {
 
     /// Stops the agent where it stands.
     pub fn reset_move_target(&mut self, id: AgentId) -> Result<(), CrowdError> {
+        self.requests.retain(|r| r.id != id);
         let agent = self
             .agents
             .get_mut(id)
@@ -844,6 +1060,7 @@ impl<'a> Crowd<'a> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(CrowdError::InvalidStep);
         }
+        self.serve_requests();
         let ids: Vec<AgentId> = self.agents().map(|(i, _)| i).collect();
         let snapshot: Vec<Snapshot> = ids
             .iter()
@@ -858,26 +1075,36 @@ impl<'a> Crowd<'a> {
                 }
             })
             .collect();
+        // Snapshot index of each agent id.
+        let mut slot = vec![usize::MAX; self.agents.len()];
+        for (k, s) in snapshot.iter().enumerate() {
+            slot[s.id] = k;
+        }
+        let widest = ids
+            .iter()
+            .map(|&i| {
+                self.agents[i]
+                    .as_ref()
+                    .expect("live agent")
+                    .params
+                    .collision_query_range
+            })
+            .fold(0.0f32, f32::max);
+        let grid = NeighborGrid::new(&snapshot, widest);
 
         // Neighbours, walls, corners and steering.
         for &id in &ids {
             let mut agent = self.agents[id].take().expect("live agent");
             let filter = self.filters[agent.params.filter].clone();
             let range = agent.params.collision_query_range;
-            let mut neighbors: Vec<(AgentId, f32)> = snapshot
-                .iter()
-                .filter(|other| other.id != id)
-                .filter_map(|other| {
-                    let d = sub(other.position, agent.position);
-                    if d[1].abs() >= (agent.params.height + 0.01) * 0.5 + 0.01 {
-                        return None;
-                    }
-                    let dist = d[0] * d[0] + d[2] * d[2];
-                    (dist <= range * range).then_some((other.id, dist))
-                })
-                .collect();
-            neighbors.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-            neighbors.truncate(MAX_NEIGHBORS);
+            let neighbors = nearest_neighbors(
+                grid.around(agent.position),
+                &snapshot,
+                id,
+                agent.position,
+                agent.params.height,
+                range,
+            );
             agent.neighbors = neighbors;
             if agent.traversal.is_some() {
                 self.agents[id] = Some(agent);
@@ -910,7 +1137,7 @@ impl<'a> Crowd<'a> {
                 let mut push = [0.0f32; 3];
                 let mut weight = 0.0f32;
                 for &(other, _) in &agent.neighbors {
-                    let o = snapshot.iter().find(|s| s.id == other).expect("neighbour");
+                    let o = &snapshot[slot[other]];
                     let mut diff = sub(agent.position, o.position);
                     diff[1] = 0.0;
                     let d2 = dot2d(diff, diff);
@@ -941,7 +1168,7 @@ impl<'a> Crowd<'a> {
                         .neighbors
                         .iter()
                         .map(|&(other, _)| {
-                            let o = snapshot.iter().find(|s| s.id == other).expect("neighbour");
+                            let o = &snapshot[slot[other]];
                             let dvel_rel = sub(o.desired, agent.desired_velocity);
                             let mut dp = sub(o.position, agent.position);
                             dp[1] = 0.0;
@@ -1026,9 +1253,7 @@ impl<'a> Crowd<'a> {
                 let mut disp = [0.0f32; 3];
                 let mut weight = 0.0f32;
                 for &(other, _) in &agent.neighbors {
-                    let Some(j) = ids.iter().position(|&i| i == other) else {
-                        continue;
-                    };
+                    let j = slot[other];
                     let nei = self.agents[other].as_ref().expect("live agent");
                     let mut diff = sub(positions[k], positions[j]);
                     diff[1] = 0.0;
@@ -1275,6 +1500,47 @@ impl<'a> Crowd<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_neighbours_match_a_full_scan() {
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f32 / (1u64 << 31) as f32
+        };
+        let snapshot: Vec<Snapshot> = (0..400)
+            .map(|id| Snapshot {
+                id,
+                position: [next() * 60.0 - 30.0, next() * 3.0, next() * 60.0 - 30.0],
+                velocity: [0.0; 3],
+                desired: [0.0; 3],
+                radius: 0.4,
+            })
+            .collect();
+        let ranges: Vec<f32> = (0..400).map(|_| 0.5 + next() * 4.5).collect();
+        let grid = NeighborGrid::new(&snapshot, 5.0);
+        for (k, s) in snapshot.iter().enumerate() {
+            let fast = nearest_neighbors(
+                grid.around(s.position),
+                &snapshot,
+                s.id,
+                s.position,
+                1.8,
+                ranges[k],
+            );
+            let full = nearest_neighbors(
+                0..snapshot.len(),
+                &snapshot,
+                s.id,
+                s.position,
+                1.8,
+                ranges[k],
+            );
+            assert_eq!(fast, full, "agent {k}");
+        }
+    }
 
     #[test]
     fn moved_corridor_keeps_the_rest_of_the_path() {

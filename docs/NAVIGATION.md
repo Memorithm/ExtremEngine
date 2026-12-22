@@ -98,7 +98,11 @@ par une recherche.
   entre milieux d'arêtes multipliée par le coût de la surface traversée. Si le
   but est hors d'atteinte ou si le budget de nœuds est épuisé, le couloir
   s'arrête au polygone exploré le plus proche du but. `complete` et
-  `out_of_nodes` le signalent.
+  `out_of_nodes` le signalent. La même recherche peut s'étaler sur plusieurs
+  images : `begin_path` la prépare, `continue_path` ferme au plus un nombre
+  donné de polygones par appel, et `finish_path` rend le couloir, identique à
+  celui de `find_path`. La recherche garde son état et une copie du filtre ;
+  continuée sur un autre maillage, elle s'arrête avec ce qu'elle a.
 - `find_straight_path` tend un fil à travers les arêtes partagées du couloir
   (entonnoir). Il rend les coins de départ, de virage et d'arrivée avec leur
   polygone.
@@ -140,7 +144,13 @@ polygones. `Crowd::update(dt)` avance ensuite tous les agents d'un pas :
    hauteur se cale sur le maillage de détail.
 
 Un but hors d'atteinte donne l'état `Partial` : l'agent va au bout du couloir
-partiel. `reset_move_target` l'arrête. Les erreurs sont typées : paramètres
+partiel. Avec `set_path_budget(Some(n))`, `request_move_target` met la demande
+en file et répond `Waiting`. Chaque `update` consacre alors au plus `n` pas de
+recherche aux demandes, de la plus ancienne à la plus récente. Pendant
+l'attente, l'agent suit son couloir précédent. Si le couloir trouvé ne passe
+plus par son polygone, la recherche repart de sa nouvelle position. Une
+nouvelle demande, `reset_move_target` ou `remove_agent` retirent la demande
+en attente. `reset_move_target` l'arrête. Les erreurs sont typées : paramètres
 invalides, point hors maillage, foule pleine, agent ou filtre inconnu, pas de
 temps non fini ou négatif. Le calcul est séquentiel et reproductible.
 
@@ -191,6 +201,37 @@ gardant agents et filtres, et `DetachedCrowd::attach` replace chaque agent sur
 le nouveau maillage puis replanifie son but. Un agent dont le sol a disparu
 dans un rayon de quelques rayons est retiré et rendu à l'appelant.
 
+### Sauvegarde
+
+`NavMesh::to_bytes` et `NavMesh::from_bytes` écrivent et relisent un maillage
+complet : sommets, polygones, voisins, détail, liens et rapport. Le format est
+versionné, en petit-boutiste. La lecture vérifie chaque nombre d'éléments
+contre les octets restants, chaque indice et chaque flottant, et refuse tout
+octet en trop. Elle renvoie `NavDataError` sans jamais paniquer.
+
+`TiledNavMesh::save` enregistre en plus la grille, les obstacles, les
+changements en attente, et pour chaque tuile ses polygones et son détail.
+`TiledNavMesh::load(octets, géométrie)` reprend ces tuiles sans voxeliser,
+après avoir vérifié que la géométrie fournie a la même empreinte que celle de
+la sauvegarde. Une tuile n'est revoxelisée que lorsqu'un obstacle ou une
+nouvelle géométrie la touche.
+
+### Chargement par zones
+
+Pour ne garder que les zones proches du joueur, `unload_tile(tx, tz)` retire
+une tuile du maillage et libère son sol, ses polygones et son détail. Elle
+rend ces données en octets. `load_tile(octets)` les remet en place sans
+voxeliser, et `update` assemble le maillage. `tiles_overlapping` liste les
+tuiles d'un rectangle, `is_tile_loaded` et `is_up_to_date` donnent l'état.
+Une tuile rechargée est reconstruite si la géométrie ou les obstacles posés
+sur elle ont changé pendant son absence. C'est aussi le cas si elle avait des
+changements en attente au moment du retrait. Une donnée d'une autre grille
+est refusée.
+
+Chaque tuile garde le détail de ses polygones non recousus. Une tuile sans
+sol, rechargée ou relue, dont un voisin change, insère les nouveaux sommets de
+côté dans ce détail, sans revoxeliser.
+
 ## Intégration au moteur
 
 `extrem_engine::navigation` relie la navigation aux mondes du moteur :
@@ -201,7 +242,14 @@ dans un rayon de quelques rayons est retiré et rendu à l'appelant.
   personnages. Les trous ne produisent rien. `add_voxel_terrain` prend les
   blocs maillés d'un terrain voxel, placés à leur origine. Avec le maillage
   par cubes, seuls les modèles solides comptent, comme pour les collisions.
-  `add_voxel_mesh` et `add_triangles` acceptent toute autre source. `build`
+  `add_voxel_mesh` et `add_triangles` acceptent toute autre source.
+  `add_scene_meshes` prend chaque `MeshInstance` d'un monde, dans l'ordre des
+  entités, placée par sa transformation globale. Les maillages cachés
+  comptent : un mur invisible bloque toujours. `NavExclude` écarte un décor,
+  et `NavArea` donne une autre surface, par exemple `NULL_AREA` pour un
+  maillage qui bloque sans porter. Comme pour tout rebord, une dalle moins
+  haute qu'une marche prend la surface du sol en dessous. `add_mesh` place un
+  seul maillage et garde ses faces vers le haut sous une symétrie. `build`
   construit le maillage, avec des volumes de zones si besoin.
 - `NpcMovers` fait marcher les personnages pilotés par
   `npc::routine::Routine`. Chaque activité a un lieu. `follow` transforme
@@ -210,6 +258,10 @@ dans un rayon de quelques rayons est retiré et rendu à l'appelant.
   `arrived` exige une distance horizontale et un écart de hauteur à l’intérieur
   de leurs seuils respectifs (0,5 m chacun par défaut), afin de ne pas confondre
   deux étages superposés. La scène renvoie cette observation à la routine.
+- `mesh_debug_lines` et `crowd_debug_lines` produisent les segments de
+  débogage : arêtes partagées, bords, arcs des liens hors maillage, chemin
+  restant et vitesse de chaque personnage. `NavDebugKind::color` donne leur
+  couleur.
 
 ## Contrats
 
@@ -305,7 +357,41 @@ lien. La descente prend le saut, puis l'échelle quand le saut est exclu, et
 plus rien quand les deux le sont. Un agent grimpe l'échelle et arrive sur la
 terrasse. Un ordre d'arrêt pendant un saut l'arrête à la sortie. Les tests
 couvrent aussi les liens sans sol, les liens invalides et les tuiles. Côté
-moteur, un personnage passe d'un sol à un autre par un lien. Aucune mesure de performance n'est
+moteur, un personnage passe d'un sol à un autre par un lien. Les segments de
+débogage comptent chaque arête partagée une fois, chaque bord, huit segments
+par lien, ainsi que le chemin et la vitesse d'un personnage en marche.
+
+Les tests de sauvegarde relisent un maillage à l'identique, octet pour octet,
+avec le même chemin. Ils refusent une sauvegarde tronquée, d'une autre
+version, avec un octet en trop ou faite pour une autre géométrie. Toutes les
+troncatures et des centaines d'octets altérés sont lus sans panique. Des
+tuiles rechargées donnent le même maillage que l'original.
+
+Côté moteur, une cour faite de cubes de la scène impose le détour attendu
+autour d'un mur. Une caisse cachée bloque toujours, une dalle `NULL_AREA` ne
+porte personne, une dalle de boue garde sa surface 5, et un décor `NavExclude`
+ou une entité sans transformation est ignoré. Un sol symétrisé reste
+praticable.
+
+La recherche étalée, par pas de trois polygones, rend exactement le couloir de
+`find_path` pour 36 trajets dans un labyrinthe. Une foule avec un budget de
+huit pas par mise à jour sert six demandes sur plus de six mises à jour. Les
+six agents arrivent. Un agent qui attend son nouveau chemin continue
+d'avancer, puis tourne et arrive.
+
+Pour les zones, une cour de 4 × 4 tuiles réduite aux quatre tuiles du départ
+ne garde que leurs polygones et ne relie plus le départ à l'arrivée. Toutes les
+tuiles rechargées redonnent les mêmes sommets, polygones et chemin, sans
+reconstruction. Un pilier posé pendant l'absence d'une tuile la fait
+reconstruire seule à son retour. Le résultat est celui d'une construction avec
+le pilier. Après une relecture, retirer un obstacle ne reconstruit que sa
+tuile. Les voisines recousent leur détail, et les hauteurs restent à 5 cm près
+de celles d'une construction sans sauvegarde. Un test vérifie le recousage : chaque
+sommet inséré coupe l'arête de bord qui le porte, et la surface ne change pas.
+
+Pour la foule, les voisins sont cherchés dans une grille de cellules de la
+taille du plus grand rayon de recherche. Un test compare, pour 400 agents
+aléatoires, les voisins de la grille à ceux d'un parcours complet. Aucune mesure de performance n'est
 revendiquée.
 
 ## Étapes suivantes
@@ -313,25 +399,24 @@ revendiquée.
 1. ~~Partition par bassins de distance et par couches, contours avec trous,
    volumes de zones et filtre médian.~~ Livré.
 2. ~~Maillage de détail.~~ Livré.
-3. ~~Requêtes.~~ Livré. Reste à ajouter la recherche fractionnée sur
-   plusieurs images.
-4. ~~Groupes de personnages et liens hors maillage.~~ Livré. Reste la
-   recherche de voisins par grille pour les grandes foules.
-5. ~~Tuiles et obstacles dynamiques.~~ Livré. Restent la sérialisation des
-   tuiles et le chargement par zones.
-6. **Intégration au moteur et au Studio** : terrains par carte de hauteur et
-   voxel, et branchement de `npc::routine` sur les déplacements réels, livrés.
-   Restent la génération depuis les maillages de la scène et l'affichage de
-   débogage dans le Studio.
+3. ~~Requêtes.~~ Livré, avec la recherche étalée sur plusieurs images.
+4. ~~Groupes de personnages et liens hors maillage.~~ Livré, avec la
+   recherche de voisins par grille et le budget de recherche.
+5. ~~Tuiles et obstacles dynamiques.~~ Livré, avec la sauvegarde des tuiles
+   et le chargement par zones.
+6. ~~Intégration au moteur et au Studio.~~ Livré : terrains par carte de
+   hauteur et voxel, maillages de la scène, branchement de `npc::routine` et
+   affichage de débogage.
 
 ### Diagnostic dans Studio
 
 Placez un PNJ et son objectif sur du sol praticable, lancez **F5**, puis
 activez **Navigation PNJ**. La vue d’ensemble est accessible avec **V**.
 Le vert représente les arêtes internes du maillage réellement utilisé, l’orange
-ses frontières (dont les bords autour des obstacles) et le bleu le trajet initial
-calculé jusqu’au but. Cette vue ne modifie ni la scène ni la simulation ;
-elle n’affiche pas le chemin réactualisé ni un outil de patrouille.
+ses frontières (dont les bords autour des obstacles), le violet les sauts et
+échelles, et le bleu le trajet initial puis le chemin restant de chaque PNJ.
+Un trait blanc montre sa vitesse. Cette vue ne modifie ni la scène ni la
+simulation.
 
 ### Faire patrouiller un PNJ
 

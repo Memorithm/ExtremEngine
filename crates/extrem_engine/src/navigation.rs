@@ -1,7 +1,8 @@
 //! Navigation for the engine's worlds and characters.
 //!
 //! [`NavGeometry`] gathers walkable geometry from height-map terrain, voxel
-//! terrain and plain triangle lists, then builds an [`extrem_nav::NavMesh`].
+//! terrain, the scene's [`MeshInstance`] entities and plain triangle lists,
+//! then builds an [`extrem_nav::NavMesh`].
 //! Height-map triangles not flagged navigable keep their volume but get
 //! [`NULL_AREA`], so they block characters instead of carrying them.
 //!
@@ -20,7 +21,36 @@ use extrem_nav::{
 use extrem_terrain::{GeometryRequest, Terrain, TerrainError};
 use extrem_voxel::{MesherKind, VoxelGenerator, VoxelMesh, VoxelTerrain};
 
+use extrem_ecs::{Entity, World};
+use extrem_math::Transform;
+use extrem_scene::GlobalTransform;
+
 use crate::npc::routine::Order;
+use crate::{MeshData, MeshInstance};
+
+/// Area id given to the triangles of a scene mesh by
+/// [`NavGeometry::add_scene_meshes`] instead of [`WALKABLE_AREA`].
+/// [`NULL_AREA`] makes the mesh block characters without carrying them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavArea(pub u8);
+
+/// Leaves a mesh entity out of [`NavGeometry::add_scene_meshes`], for
+/// decoration, foliage, characters or anything that moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NavExclude;
+
+/// What [`NavGeometry::add_scene_meshes`] took from a world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneMeshStats {
+    /// Mesh entities added.
+    pub meshes: usize,
+    /// Triangles added.
+    pub triangles: usize,
+    /// Entities carrying [`NavExclude`].
+    pub excluded: usize,
+    /// Entities without a transform, or with a non-finite one.
+    pub skipped: usize,
+}
 
 /// Triangle soup with one area id per triangle, ready for
 /// [`extrem_nav::build_nav_mesh`].
@@ -78,6 +108,75 @@ impl NavGeometry {
         area: u8,
     ) -> usize {
         self.add_with(positions, triangles.iter().map(|t| (*t, area)))
+    }
+
+    /// Appends `mesh` placed by `transform`. A mirroring transform (odd
+    /// number of negative scale factors) keeps faces pointing the same way.
+    /// Returns the number of triangles added, zero for a non-finite
+    /// transform.
+    pub fn add_mesh(&mut self, mesh: &MeshData, transform: &Transform, area: u8) -> usize {
+        if !transform.is_valid() {
+            return 0;
+        }
+        let positions: Vec<[f32; 3]> = mesh
+            .vertices()
+            .iter()
+            .map(|v| {
+                let p = transform.transform_point(extrem_math::Vec3::new(
+                    v.position[0],
+                    v.position[1],
+                    v.position[2],
+                ));
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        if positions.iter().flatten().any(|c| !c.is_finite()) {
+            return 0;
+        }
+        let s = transform.scale;
+        let mirrored = s.x * s.y * s.z < 0.0;
+        let triangles = mesh.indices().chunks_exact(3).map(|t| {
+            if mirrored {
+                ([t[0], t[2], t[1]], area)
+            } else {
+                ([t[0], t[1], t[2]], area)
+            }
+        });
+        self.add_with(&positions, triangles)
+    }
+
+    /// Appends every [`MeshInstance`] of `world`, in entity order, placed by
+    /// its [`GlobalTransform`] or else its [`Transform`]. Hidden meshes count:
+    /// visibility is a rendering choice and a hidden wall still blocks.
+    /// [`NavExclude`] leaves an entity out and [`NavArea`] replaces
+    /// [`WALKABLE_AREA`].
+    pub fn add_scene_meshes(&mut self, world: &World) -> SceneMeshStats {
+        let mut stats = SceneMeshStats::default();
+        let mut entities: Vec<Entity> = world.iter::<MeshInstance>().map(|(e, _)| e).collect();
+        entities.sort_unstable();
+        for entity in entities {
+            if world.get::<NavExclude>(entity).is_some() {
+                stats.excluded += 1;
+                continue;
+            }
+            let Some(instance) = world.get::<MeshInstance>(entity) else {
+                continue;
+            };
+            let transform = world
+                .get::<GlobalTransform>(entity)
+                .map(|global| global.0)
+                .or_else(|| world.get::<Transform>(entity).copied());
+            let Some(transform) = transform.filter(Transform::is_valid) else {
+                stats.skipped += 1;
+                continue;
+            };
+            let area = world
+                .get::<NavArea>(entity)
+                .map_or(WALKABLE_AREA, |area| area.0);
+            stats.triangles += self.add_mesh(&instance.geometry, &transform, area);
+            stats.meshes += 1;
+        }
+        stats
     }
 
     /// Appends height-map terrain triangles. Navigable triangles get
@@ -341,6 +440,113 @@ impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
     pub fn update(&mut self, dt: f32) -> Result<(), NpcMoveError> {
         self.crowd.update(dt)?;
         Ok(())
+    }
+}
+
+/// What a debug line shows, with a colour per kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavDebugKind {
+    /// Polygon edge shared with a neighbour.
+    SharedEdge,
+    /// Polygon edge along a wall or a drop.
+    BoundaryEdge,
+    /// Arc of an off-mesh link (jump, ladder).
+    Link,
+    /// Remaining straight path of a character.
+    Path,
+    /// Current velocity of a character.
+    Velocity,
+}
+
+impl NavDebugKind {
+    /// `0xRRGGBB` colour.
+    pub fn color(self) -> u32 {
+        match self {
+            Self::SharedEdge => 0x42c6a0,
+            Self::BoundaryEdge => 0xffae5a,
+            Self::Link => 0xc678ff,
+            Self::Path => 0x72bcff,
+            Self::Velocity => 0xf2f2f2,
+        }
+    }
+}
+
+/// One segment of the navigation overlay, in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavDebugLine {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub kind: NavDebugKind,
+}
+
+fn lifted(p: [f32; 3], lift: f32) -> [f32; 3] {
+    [p[0], p[1] + lift, p[2]]
+}
+
+/// Polygon edges and link arcs of `mesh`, raised by `lift` so that they
+/// draw above the floor. Each shared edge is emitted once.
+pub fn mesh_debug_lines(mesh: &NavMesh, lift: f32, out: &mut Vec<NavDebugLine>) {
+    let vertices = mesh.vertices();
+    for (p, poly) in mesh.polygons().iter().enumerate() {
+        let n = poly.vertices.len();
+        for i in 0..n {
+            let kind = match poly.neighbors[i] {
+                // The neighbour with the lower index draws the shared edge.
+                Some(other) if (other as usize) < p => continue,
+                Some(_) => NavDebugKind::SharedEdge,
+                None => NavDebugKind::BoundaryEdge,
+            };
+            out.push(NavDebugLine {
+                from: lifted(vertices[poly.vertices[i] as usize], lift),
+                to: lifted(vertices[poly.vertices[(i + 1) % n] as usize], lift),
+                kind,
+            });
+        }
+    }
+    const ARC_SEGMENTS: usize = 8;
+    for link in mesh.links() {
+        let (a, b) = (link.start, link.end);
+        let span = ((b[0] - a[0]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let rise = 0.25 * span + 0.2;
+        let point = |t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t + rise * 4.0 * t * (1.0 - t) + lift,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        for k in 0..ARC_SEGMENTS {
+            out.push(NavDebugLine {
+                from: point(k as f32 / ARC_SEGMENTS as f32),
+                to: point((k + 1) as f32 / ARC_SEGMENTS as f32),
+                kind: NavDebugKind::Link,
+            });
+        }
+    }
+}
+
+/// Remaining path and velocity of every character in `crowd`.
+pub fn crowd_debug_lines(crowd: &Crowd<'_>, lift: f32, out: &mut Vec<NavDebugLine>) {
+    for (_, agent) in crowd.agents() {
+        let mut from = lifted(agent.position(), lift);
+        for corner in agent.corners() {
+            let to = lifted(corner, lift);
+            out.push(NavDebugLine {
+                from,
+                to,
+                kind: NavDebugKind::Path,
+            });
+            from = to;
+        }
+        let v = agent.velocity();
+        if v[0] * v[0] + v[2] * v[2] > 1e-4 {
+            let p = lifted(agent.position(), lift * 2.0);
+            out.push(NavDebugLine {
+                from: p,
+                to: [p[0] + v[0] * 0.5, p[1] + v[1] * 0.5, p[2] + v[2] * 0.5],
+                kind: NavDebugKind::Velocity,
+            });
+        }
     }
 }
 

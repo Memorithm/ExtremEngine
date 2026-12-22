@@ -1,5 +1,5 @@
 use super::*;
-use crate::rig_preview::{ClipSlot, Command, Preview};
+use crate::rig_preview::{ClipSlot, Command, FACE_GRID, Preview};
 const MINT: u32 = 0x5ce8c0;
 const SKY: u32 = 0x71bcff;
 
@@ -9,7 +9,8 @@ impl Ui {
         self.rect(dim, 0x080d16);
         self.rects.last_mut().unwrap().rgba[3] = 228;
         self.hits.push((dim, Action::Idle));
-        let x = (size.x - 540.) * 0.5;
+        let has_face = !preview.expressions().is_empty();
+        let x = (size.x - if has_face { 798. } else { 540. }) * 0.5;
         let y = (size.y - 570.) * 0.5;
         self.rect([x, y, 540., 570.], PANEL);
         self.rect([x, y, 540., 3.], BLUE);
@@ -148,5 +149,103 @@ impl Ui {
             Action::RigPreviewClose,
             false,
         );
+        if has_face {
+            self.face_panel(preview, x + 548., y);
+        }
+    }
+
+    fn face_panel(&mut self, preview: &Preview, x: f32, y: f32) {
+        self.rect([x, y, 250., 570.], PANEL);
+        self.rect([x, y, 250., 3.], BLUE);
+        self.text(x + 17., y + 23., "Expressions", INK);
+        const CELL: f32 = 3.;
+        let top = y + 58.;
+        self.rect(
+            [
+                x + 17.,
+                top,
+                FACE_GRID as f32 * CELL,
+                FACE_GRID as f32 * CELL,
+            ],
+            0x0d1420,
+        );
+        match preview.face_cells() {
+            Ok(Some(cells)) => {
+                // One rectangle per run of equal shades along a row.
+                for (row, line) in cells.chunks_exact(FACE_GRID).enumerate() {
+                    let mut start = 0;
+                    while start < FACE_GRID {
+                        let shade = line[start];
+                        let mut end = start + 1;
+                        while end < FACE_GRID && line[end] == shade {
+                            end += 1;
+                        }
+                        if shade > 0 {
+                            let v = u32::from(shade);
+                            self.rect(
+                                [
+                                    x + 17. + start as f32 * CELL,
+                                    top + row as f32 * CELL,
+                                    (end - start) as f32 * CELL,
+                                    CELL,
+                                ],
+                                (v << 16) | (v << 8) | (v * 15 / 16),
+                            );
+                        }
+                        start = end;
+                    }
+                }
+            }
+            Ok(None) => (),
+            Err(_) => self.text(x + 24., top + 100., "Visage hors limites", DIM),
+        }
+        for (i, name) in preview.expressions().iter().enumerate().take(22) {
+            let (col, row) = ((i % 2) as f32, (i / 2) as f32);
+            self.button(
+                [x + 17. + col * 110., y + 290. + row * 23., 106., 21.],
+                &expression_label(name),
+                Action::RigPreview(Command::Expression(i as u8)),
+                preview.expression() == i,
+            );
+        }
+    }
+}
+
+fn expression_label(name: &str) -> String {
+    let known = [
+        ("joy", "Joie"),
+        ("sadness", "Tristesse"),
+        ("anger", "Colère"),
+        ("surprise", "Surprise"),
+        ("fear", "Peur"),
+        ("disgust", "Dégoût"),
+        ("blink", "Clignement"),
+        ("neutre", "Neutre"),
+    ];
+    if let Some((_, label)) = known.iter().find(|(k, _)| *k == name) {
+        return (*label).to_owned();
+    }
+    let sounds = [
+        ("open_a", "A"),
+        ("mid_e", "E"),
+        ("close_i", "I"),
+        ("round_o", "O"),
+        ("round_u", "OU"),
+        ("bilabial", "M B P"),
+        ("labiodental", "F V"),
+        ("dental", "TH"),
+        ("alveolar", "T D"),
+        ("velar", "K G"),
+        ("postalveolar", "CH J"),
+        ("sibilant", "S Z"),
+        ("nasal", "N L"),
+        ("rhotic", "R"),
+    ];
+    match name.strip_prefix("viseme:") {
+        Some(shape) => match sounds.iter().find(|(k, _)| *k == shape) {
+            Some((_, sound)) => format!("Son {sound}"),
+            None => shape.chars().take(12).collect(),
+        },
+        None => name.chars().take(12).collect(),
     }
 }

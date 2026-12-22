@@ -15,6 +15,8 @@ jpeg-decoder = { version = "0.3.2", default-features = false }
 png = { version = "0.18", default-features = false }
 
 [dev-dependencies]
+extrem_animation = { path = "../extrem_animation" }
+extrem_math = { path = "../extrem_math" }
 extrem_reference = { path = "../extrem_reference" }
 
 [lints]
