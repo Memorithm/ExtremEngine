@@ -207,9 +207,11 @@ pub(crate) fn ring_frames(rings: &[Ring], reference: Vec3) -> Vec<(Vec3, Vec3, V
 pub enum MeshStyle {
     /// Separate closed tubes per body part, overlapping at the joints.
     Tubes,
-    /// One welded surface for trunk, head and limbs; hands stay as tubes.
-    /// `cell` and `blend` are fractions of the body height: the sampling
-    /// step and the radius of the smooth union between parts.
+    /// Welded surfaces: one for trunk and limbs, a finer one for the head
+    /// and face, and a finer still one for each hand. `cell` and `blend` are
+    /// fractions of the body height for the trunk: the sampling step and the
+    /// radius of the smooth union between parts. The head uses about half
+    /// of them; the hands use a step of at most half a finger radius.
     Welded { cell: f32, blend: f32 },
 }
 
@@ -222,16 +224,39 @@ impl Default for MeshStyle {
     }
 }
 
+/// Surfaces welded separately, each with its own sampling step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Body,
+    Head,
+    LeftHand,
+    RightHand,
+}
+
+impl Group {
+    const ALL: [Group; 4] = [Group::Body, Group::Head, Group::LeftHand, Group::RightHand];
+
+    /// Sampling step and blend radius, as factors of the trunk's.
+    fn scale(self) -> (f32, f32) {
+        match self {
+            Group::Body => (1.0, 1.0),
+            Group::Head => (0.5, 0.4),
+            Group::LeftHand | Group::RightHand => (0.3, 0.25),
+        }
+    }
+}
+
 struct PartSpec {
     rings: Vec<Ring>,
     reference: Vec3,
     chain: Chain,
-    weld: bool,
+    group: Group,
+    subtract: bool,
 }
 
 struct TubeBuilder {
     parts: Vec<PartSpec>,
-    weld: bool,
+    group: Group,
 }
 
 impl TubeBuilder {
@@ -241,9 +266,37 @@ impl TubeBuilder {
             rings: rings.to_vec(),
             reference,
             chain,
-            weld: self.weld,
+            group: self.group,
+            subtract: false,
         });
     }
+
+    /// Record a hollow carved out of the current group (welded style only).
+    fn carve(&mut self, rings: &[Ring], reference: Vec3, chain: Chain) {
+        self.parts.push(PartSpec {
+            rings: rings.to_vec(),
+            reference,
+            chain,
+            group: self.group,
+            subtract: true,
+        });
+    }
+}
+
+/// Rings of an ellipsoid with semi-axes `rx` (along X), `ry` (along Y) and
+/// `rz` (along Z), stacked along Y.
+fn ellipsoid(center: Vec3, rx: f32, ry: f32, rz: f32, count: usize) -> Vec<Ring> {
+    (0..=count)
+        .map(|i| {
+            let phi = std::f32::consts::PI * (0.04 + 0.92 * i as f32 / count as f32);
+            let s = phi.sin();
+            Ring {
+                center: center + Vec3::Y * (-ry * phi.cos()),
+                radius_ref: rx * s,
+                radius_cross: rz * s,
+            }
+        })
+        .collect()
 }
 
 /// Emit a closed tube with `n` vertices per ring.
@@ -366,8 +419,10 @@ pub fn build_body_mesh(
     let segments = segments.max(6);
     let mut tb = TubeBuilder {
         parts: Vec::new(),
-        weld: true,
+        group: Group::Body,
     };
+    // Finger radius per hand (left, right): it sets the hands' grid.
+    let mut hand_radius = [0.0f32; 2];
     let h = m.height;
     let pos = |name: &str| rig.position(name).expect("rig joint");
     let tip = |name: &str| rig.bone_tips[rig.joint(name).expect("rig joint").0];
@@ -445,11 +500,121 @@ pub fn build_body_mesh(
             }
         })
         .collect();
-    let head_only = Chain::new(rig, &["head".to_string()], tip("head"));
-    tb.tube(&head_rings, Vec3::X, head_only);
+    let head_chain = || Chain::new(rig, &["head".to_string()], tip("head"));
+    tb.group = Group::Head;
+    tb.tube(&head_rings, Vec3::X, head_chain());
+
+    // Face, placed on the head ellipsoid: the front of the face is at
+    // `front`, the eyes at the head's mid-height.
+    let (head_z, head_depth) = side_depth(m, head_c.y, head_c.z, head_rz);
+    let front = head_z + head_depth;
+    let (rx, ry) = (head_rx, head_ry);
+    let eye_y = head_c.y + 0.02 * ry;
+    // Nose: from the bridge between the eyes to the tip.
+    let bridge = Vec3::new(0.0, eye_y - 0.08 * ry, front - 0.12 * head_depth);
+    let nose_tip = Vec3::new(0.0, eye_y - 0.42 * ry, front + 0.14 * head_depth);
+    tb.tube(
+        &rings_along(
+            &[bridge, nose_tip],
+            &[(0.1 * rx, 0.08 * rx), (0.2 * rx, 0.16 * rx)],
+            3,
+        ),
+        Vec3::X,
+        head_chain(),
+    );
+    // Brow ridge across the forehead.
+    let brow_y = eye_y + 0.2 * ry;
+    let brow_z = front - 0.2 * head_depth;
+    tb.tube(
+        &rings_along(
+            &[
+                Vec3::new(-0.62 * rx, brow_y, brow_z - 0.12 * head_depth),
+                Vec3::new(0.0, brow_y + 0.03 * ry, brow_z),
+                Vec3::new(0.62 * rx, brow_y, brow_z - 0.12 * head_depth),
+            ],
+            &[
+                (0.08 * ry, 0.1 * ry),
+                (0.09 * ry, 0.11 * ry),
+                (0.08 * ry, 0.1 * ry),
+            ],
+            3,
+        ),
+        Vec3::Y,
+        head_chain(),
+    );
+    // Eye sockets carved under the brow.
+    for sx in [-1.0f32, 1.0] {
+        tb.carve(
+            &ellipsoid(
+                Vec3::new(sx * 0.36 * rx, eye_y, front + 0.04 * head_depth),
+                0.2 * rx,
+                0.13 * ry,
+                0.16 * head_depth,
+                6,
+            ),
+            Vec3::X,
+            head_chain(),
+        );
+    }
+    // Chin and jaw follow the jaw joint when there is one.
+    let jaw_name = "jaw".to_string();
+    let has_jaw = rig.joint(&jaw_name).is_some();
+    let chin = Vec3::new(0.0, head_c.y - 0.8 * ry, head_z + 0.55 * head_depth);
+    let jaw_chain = |tip_point: Vec3| {
+        if has_jaw {
+            Chain::new(rig, &["head".to_string(), jaw_name.clone()], tip_point)
+        } else {
+            head_chain()
+        }
+    };
+    tb.tube(
+        &ellipsoid(chin, 0.34 * rx, 0.2 * ry, 0.3 * head_depth, 6),
+        Vec3::X,
+        if has_jaw {
+            Chain::new(rig, std::slice::from_ref(&jaw_name), chin)
+        } else {
+            head_chain()
+        },
+    );
+    for sx in [-1.0f32, 1.0] {
+        let angle = Vec3::new(
+            sx * 0.78 * rx,
+            head_c.y - 0.35 * ry,
+            head_z - 0.05 * head_depth,
+        );
+        tb.tube(
+            &rings_along(
+                &[angle, chin],
+                &[(0.2 * rx, 0.2 * rx), (0.22 * rx, 0.2 * rx)],
+                4,
+            ),
+            Vec3::Y,
+            jaw_chain(chin),
+        );
+    }
+    // Ears on the sides of the head, flat across X.
+    for sx in [-1.0f32, 1.0] {
+        tb.tube(
+            &ellipsoid(
+                Vec3::new(
+                    sx * 0.97 * rx,
+                    eye_y - 0.08 * ry,
+                    head_z - 0.08 * head_depth,
+                ),
+                0.1 * rx,
+                0.3 * ry,
+                0.2 * head_depth,
+                6,
+            ),
+            Vec3::X,
+            head_chain(),
+        );
+    }
+    tb.group = Group::Body;
 
     // Arms with twist joints, palms and fingers.
     for side in Side::BOTH {
+        tb.group = Group::Body;
         let n = |base: &str| side.name(base);
         let shoulder = pos(&n("upper_arm"));
         let elbow = pos(&n("forearm"));
@@ -486,8 +651,11 @@ pub fn build_body_mesh(
             arm_chain,
         );
 
-        // Palms and fingers are thinner than the welding grid: keep tubes.
-        tb.weld = false;
+        // Palms and fingers are welded on their own, finer grid.
+        tb.group = match side {
+            Side::Left => Group::LeftHand,
+            Side::Right => Group::RightHand,
+        };
         let index_base = pos(&n("index.0"));
         let little_base = pos(&n("little.0"));
         let knuckles = index_base.lerp(little_base, 0.5);
@@ -515,7 +683,9 @@ pub fn build_body_mesh(
             let mut pts = vec![base - first * 0.3];
             pts.extend(joints.iter().map(|j| pos(j)));
             pts.push(tip_pos);
-            let fr = first.length() * if finger == "thumb" { 0.32 } else { 0.27 };
+            // Thin enough to leave a clear gap between neighbouring fingers.
+            let fr = first.length() * if finger == "thumb" { 0.26 } else { 0.2 };
+            hand_radius[usize::from(side == Side::Right)] = first.length() * 0.2;
             let radii: Vec<(f32, f32)> = (0..pts.len())
                 .map(|i| {
                     let k = 1.0 - 0.25 * i as f32 / (pts.len() - 1) as f32;
@@ -526,7 +696,7 @@ pub fn build_body_mesh(
         }
     }
 
-    tb.weld = true;
+    tb.group = Group::Body;
 
     // Legs and feet.
     for side in Side::BOTH {
@@ -581,7 +751,7 @@ pub fn build_body_mesh(
     // Separate tubes first (face normals), then the welded surface, whose
     // vertices carry normals from the distance field.
     for part in &tb.parts {
-        if !part.weld || style == MeshStyle::Tubes {
+        if style == MeshStyle::Tubes && !part.subtract {
             emit_tube(
                 &mut mesh,
                 segments,
@@ -593,13 +763,29 @@ pub fn build_body_mesh(
     }
     mesh.finish_normals();
     if let MeshStyle::Welded { cell, blend } = style {
-        let parts: Vec<crate::weld::Part<'_>> = tb
-            .parts
-            .iter()
-            .filter(|p| p.weld)
-            .map(|p| crate::weld::Part::new(&p.rings, p.reference, &p.chain))
-            .collect();
-        crate::weld::weld(&parts, cell.max(0.002) * h, blend.max(0.0) * h, &mut mesh);
+        for group in Group::ALL {
+            let parts: Vec<crate::weld::Part<'_>> = tb
+                .parts
+                .iter()
+                .filter(|p| p.group == group)
+                .map(|p| crate::weld::Part::new(&p.rings, p.reference, &p.chain, p.subtract))
+                .collect();
+            let (cell_k, blend_k) = group.scale();
+            let mut step = (cell * cell_k).max(0.002) * h;
+            let mut radius = (blend * blend_k).max(0.0) * h;
+            // Hands: sample each finger with at least four cells across and
+            // keep the blend well under the gap between fingers.
+            let finger = match group {
+                Group::LeftHand => hand_radius[0],
+                Group::RightHand => hand_radius[1],
+                _ => 0.0,
+            };
+            if finger > 0.0 {
+                step = step.min(finger * 0.5).max(0.0005 * h);
+                radius = radius.min(finger * 0.3);
+            }
+            crate::weld::weld(&parts, step, radius, &mut mesh);
+        }
     }
     let uvs: Vec<[f32; 2]> = mesh
         .positions

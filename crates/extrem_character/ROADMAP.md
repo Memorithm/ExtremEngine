@@ -60,6 +60,17 @@ keypoints, depth), never as a hard dependency.
   picture it faces and seam vertices are duplicated.
 - Example: `--side side.png [--side-faces-left] --back back.png`.
 
+## Step 5: face and hands
+
+- The head is welded on its own, finer grid with facial relief: nose,
+  brow ridge, carved eye sockets, chin and jaw line, ears. The chin and the
+  jaw line are skinned to the jaw joint, so opening the jaw opens the face.
+- Each hand (palm and three-phalanx fingers) is welded on a grid sized
+  from its finger radius; fingers are thin enough to keep clear gaps.
+- Body, head and hands are separate closed, consistently wound surfaces
+  that overlap at the neck and wrists. Very thin places may share a few
+  edges between two sheets of a surface.
+
 ## Known limits
 
 - Without a side view, depths come from fixed width ratios; without a back
@@ -72,9 +83,10 @@ keypoints, depth), never as a hard dependency.
 
 ## Next steps
 
-1. Mesh quality: adaptive sampling for hands, face detail, decimation.
-2. Corrective blend shapes and face geometry driven by the face joints;
-   retargeting of clips onto the fitted rig through anatomical roles.
+1. Mesh quality: one adaptive grid instead of three, decimation, lips
+   and eyelids geometry.
+2. Corrective blend shapes driven by the face joints; retargeting of
+   clips onto the fitted rig through anatomical roles.
 3. Optional learned reconstruction backend behind a feature flag, with the
    parametric fit kept as fail-closed fallback.
 4. Studio integration: drop an image, preview, export.
