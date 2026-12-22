@@ -6,7 +6,9 @@
 //!    terrain meshed on the CPU (same triangulation, mixed strides, skirts and holes, a hole
 //!    in a coarse patch removing its whole coarse quad) and drawn through the regular mesh
 //!    path.
-//! 3. Prepass: base colour, normals and static-camera motion of the heightmap draws.
+//! 3. Partial updates: a dirty-rectangle upload gives the same frame as a full upload, and
+//!    a dirty rectangle against a tile the GPU no longer holds falls back to a full upload.
+//! 4. Prepass: base colour, normals and static-camera motion of the heightmap draws.
 //!
 //! A missing adapter is an error.
 use extrem_gpu::{
@@ -406,7 +408,87 @@ fn main() -> Result<(), String> {
         format!("holes open the surface ({opened} px see past them, {hole_pixels} empty px)"),
     )?;
 
-    // 3. Prepass planes.
+    // 3. Partial texture updates give the same frame as a full upload.
+    let side = (SIZE + 1 + 2 * APRON) as usize;
+    let edited = |base: &HeightmapTile, rect: [u32; 4], lift: f32, hole: bool| {
+        let mut heights = base.heights().to_vec();
+        for z in rect[1]..=rect[3] {
+            for x in rect[0]..=rect[2] {
+                heights[z as usize * side + x as usize] += lift;
+            }
+        }
+        let mut holes = base.holes().to_vec();
+        holes[(10 * SIZE + 10) as usize] = u8::from(hole);
+        HeightmapTile::new(
+            base.origin(),
+            base.spacing(),
+            SIZE,
+            APRON,
+            heights,
+            base.colors().to_vec(),
+            holes,
+        )
+        .expect("edited tile")
+        .with_identity(7)
+    };
+    let with_tile = |tile: &Arc<HeightmapTile>| {
+        let mut layer = layer();
+        layer.tiles = vec![Arc::clone(tile)];
+        layer
+    };
+    let first = Arc::new(tile().with_identity(7));
+    let rect = [12, 8, 20, 14];
+    let second = Arc::new(
+        edited(&first, rect, 0.8, true)
+            .with_dirty(&first, rect)
+            .expect("dirty"),
+    );
+    let mut partial = renderer();
+    partial
+        .set_heightmap(Some(&with_tile(&first)))
+        .map_err(|e| e.to_string())?;
+    render(&mut partial, eye, &[]);
+    partial
+        .set_heightmap(Some(&with_tile(&second)))
+        .map_err(|e| e.to_string())?;
+    let patched = render(&mut partial, eye, &[]);
+    let mut whole = renderer();
+    whole
+        .set_heightmap(Some(&with_tile(&second)))
+        .map_err(|e| e.to_string())?;
+    let uploaded = render(&mut whole, eye, &[]);
+    let changed = patched
+        .depth
+        .iter()
+        .zip(&terrain.depth)
+        .filter(|(a, b)| a != b)
+        .count();
+    check(
+        changed > 0 && patched.rgba == uploaded.rgba && patched.depth == uploaded.depth,
+        format!("a dirty-rectangle update matches a full upload ({changed} px moved)"),
+    )?;
+    // A dirty rectangle relative to a tile the GPU no longer holds falls back to a full
+    // upload instead of applying a partial diff to the wrong base.
+    let third = Arc::new(
+        edited(&first, [0, 0, 4, 4], -0.5, false)
+            .with_dirty(&first, [0, 0, 4, 4])
+            .expect("dirty"),
+    );
+    partial
+        .set_heightmap(Some(&with_tile(&third)))
+        .map_err(|e| e.to_string())?;
+    let stale = render(&mut partial, eye, &[]);
+    let mut fresh = renderer();
+    fresh
+        .set_heightmap(Some(&with_tile(&third)))
+        .map_err(|e| e.to_string())?;
+    let reference_third = render(&mut fresh, eye, &[]);
+    check(
+        stale.rgba == reference_third.rgba && stale.depth == reference_third.depth,
+        "a stale dirty rectangle is uploaded whole".into(),
+    )?;
+
+    // 4. Prepass planes.
     let expected = [200.0f32, 150.0, 100.0].map(|c| {
         let c = c / 255.0;
         ((c + 0.055) / 1.055).powf(2.4)

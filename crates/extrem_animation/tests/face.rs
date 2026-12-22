@@ -1,7 +1,7 @@
 use extrem_animation::face::{
-    Expression, FaceError, JointOffset, MorphSet, MorphTarget, Viseme, VisemeTrack,
-    mix_expressions, standard_expressions,
+    Expression, FaceError, JointOffset, Viseme, VisemeTrack, mix_expressions, standard_expressions,
 };
+use extrem_animation::morph::{self, MorphSet, MorphTarget};
 use extrem_animation::rig::Rig;
 use extrem_animation::rig::limits::angle_between;
 use extrem_animation::rig::templates::{HumanoidOptions, humanoid};
@@ -14,14 +14,15 @@ fn morphs() -> MorphSet {
         vec![
             MorphTarget {
                 name: "open".into(),
-                deltas: vec![
-                    (1, Vec3::new(0., -1., 0.), Vec3::ZERO),
-                    (3, Vec3::Y, Vec3::ZERO),
-                ],
+                vertices: vec![1, 3],
+                positions: vec![Vec3::new(0., -1., 0.), Vec3::Y],
+                normals: vec![Vec3::ZERO, Vec3::ZERO],
             },
             MorphTarget {
                 name: "pucker".into(),
-                deltas: vec![(1, Vec3::Z, Vec3::new(0., 0., 1.))],
+                vertices: vec![1],
+                positions: vec![Vec3::Z],
+                normals: vec![Vec3::new(0., 0., 1.)],
             },
         ],
     )
@@ -29,51 +30,38 @@ fn morphs() -> MorphSet {
 }
 
 #[test]
-fn morph_targets_add_weighted_deltas() {
+fn mixed_expressions_deform_through_the_shared_morph_set() {
     let set = morphs();
-    let mut p = vec![Vec3::ZERO; 4];
-    let mut n = vec![Vec3::Y; 4];
-    set.apply(&mut p, &mut n, &[0.5, 1.]).unwrap();
+    let expressions = vec![
+        Expression::from(morph::Expression::new("half_open", &[("open", 0.5)])),
+        Expression {
+            name: "pucker".into(),
+            morphs: vec![("pucker".into(), 1.)],
+            joints: Vec::new(),
+        },
+    ];
+    assert!(expressions[0].joints.is_empty());
+    let face = mix_expressions(&expressions, &[(0, 1.), (1, 1.)], Some(&set)).unwrap();
+    assert_eq!(face.morph_weights, vec![0.5, 1.]);
+    let (mut p, mut n) = (Vec::new(), Vec::new());
+    set.apply(
+        &face.morph_weights,
+        &[Vec3::ZERO; 4],
+        &[Vec3::Y; 4],
+        &mut p,
+        &mut n,
+    )
+    .unwrap();
     assert_eq!(p[1], Vec3::new(0., -0.5, 1.));
     assert_eq!(p[3], Vec3::new(0., 0.5, 0.));
     assert_eq!(p[0], Vec3::ZERO);
     assert!((n[1].length() - 1.).abs() < 1e-6);
     assert_eq!(n[0], Vec3::Y);
+    let unknown = Expression::from(morph::Expression::new("x", &[("blink", 1.)]));
     assert_eq!(
-        set.apply(&mut p, &mut n, &[2., 0.]),
-        Err(FaceError::InvalidWeight)
+        mix_expressions(&[unknown], &[(0, 1.)], Some(&set)),
+        Err(FaceError::UnknownTarget("blink".into()))
     );
-    assert_eq!(
-        set.apply(&mut p, &mut n, &[0.]),
-        Err(FaceError::WeightCount {
-            expected: 2,
-            actual: 1
-        })
-    );
-    let bad = |deltas| {
-        MorphSet::new(
-            4,
-            vec![MorphTarget {
-                name: "x".into(),
-                deltas,
-            }],
-        )
-    };
-    assert!(matches!(
-        bad(vec![(9, Vec3::ZERO, Vec3::ZERO)]),
-        Err(FaceError::VertexOutOfRange { .. })
-    ));
-    assert!(matches!(
-        bad(vec![
-            (2, Vec3::ZERO, Vec3::ZERO),
-            (1, Vec3::ZERO, Vec3::ZERO)
-        ]),
-        Err(FaceError::UnsortedDeltas(_))
-    ));
-    assert!(matches!(
-        bad(vec![(1, Vec3::new(f32::NAN, 0., 0.), Vec3::ZERO)]),
-        Err(FaceError::NonFinite(_))
-    ));
 }
 
 #[test]

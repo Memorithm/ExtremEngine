@@ -105,10 +105,25 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 - `extrem_gpu::skinning::GpuSkin` exécute le skinning dans une passe de calcul. Les sommets de repos (position, normale, quatre articulations et poids) sont validés puis téléversés une fois. À chaque image, `upload` reçoit soit des matrices (`modèle × inverse de liaison`, colonnes d'abord) soit des quaternions duaux (`[réel.xyzw, dual.xyzw]`), et `encode` enregistre la passe. La sortie contient deux `vec4` par sommet (position, normale) et sert aussi de tampon de sommets. Une palette refusée laisse la précédente en place. Jusqu'à 1 024 articulations et 1 048 576 sommets.
 - `skin_cpu` effectue exactement les mêmes calculs sur le processeur, avec les mêmes contrôles, pour les comparaisons et les hôtes sans carte graphique. Les tests comparent la passe GPU, `skin_cpu` et les références d'`extrem_animation`.
 
+## Cibles de déformation du visage
+
+`morph::MorphSet` regroupe les cibles d'un maillage : chaque `MorphTarget` liste ses sommets (strictement croissants) avec un décalage de position et de normale pour un poids de 1. `apply` ajoute la somme pondérée des décalages au maillage de liaison, avant le skinning, et renormalise les normales touchées. La construction refuse les noms dupliqués, les sommets hors maillage ou désordonnés et les valeurs non finies.
+
+Les poids viennent de trois sources compatibles avec l'animation des articulations :
+
+- `MorphClip` : pistes de poids par cible nommée, avec la même interpolation et le même temps (boucle ou arrêt) que les clips d'articulations ; `bind` résout les noms une fois, `sample` donne les poids. `MorphClip::pulse` passe du neutre à une expression puis revient.
+- `Expression` : mélange nommé de cibles (émotion, clignement, visème) ; `MorphSet::expression_weights` le traduit en poids.
+- `MorphDriver` : une articulation du visage pilote une cible selon sa rotation autour d'un axe, relative à la pose de liaison (0 au premier angle, 1 au second, borné). Une piste qui ouvre la mâchoire joue donc aussi la bouche ouverte. Plusieurs pilotes sur une même cible gardent la valeur la plus forte.
+
+`blend_morph_weights` mélange des listes de poids comme un mélange de poses (poids normalisés) et `add_morph_weights` ajoute une couche additive bornée à [0, 1].
+
+Une `morph::Expression` (poids nommés seuls) se convertit en `face::Expression` sans décalage d'articulation.
+
 ## Visage
 
-- `face::MorphSet` regroupe des cibles de déformation creuses (indice de sommet, écart de position, écart de normale). Les indices doivent être strictement croissants et dans le maillage ; 256 cibles au plus. `apply` ajoute les écarts pondérés (poids dans [-1, 1], les poids négatifs servent aux formes correctives) et renormalise les normales touchées.
-- `Expression` combine des poids de cibles et des décalages d'articulations du visage (rotation appliquée après la rotation locale, translation ajoutée). `mix_expressions` additionne les cibles (bornées à [-1, 1]) et compose les décalages pondérés. `FacePose::apply_joints` les applique à une pose et, avec un rig, ramène les articulations du visage dans leurs limites.
+Le visage s'appuie sur les cibles de `morph` ci-dessus : il n'existe qu'un seul jeu de cibles par maillage.
+
+- `face::Expression` est le type d'expression unique. Il combine des poids de cibles et des décalages d'articulations du visage (rotation appliquée après la rotation locale, translation ajoutée). `mix_expressions` additionne les poids des cibles d'un `MorphSet` (bornés à [-1, 1], les poids négatifs servent aux formes correctives) et compose les décalages pondérés. `FacePose::apply_joints` les applique à une pose et, avec un rig, ramène les articulations du visage dans leurs limites.
 - `standard_expressions` fournit, pour tout rig doté des rôles du visage (mâchoire, paupières, sourcils, commissures), clignement, sourire, froncement, surprise, colère et une expression par visème (`viseme:open_a`…). Les articulations absentes sont ignorées.
 - `Viseme` décrit 15 formes de bouche (silence, bilabiale, labiodentale, dentale, alvéolaire, vélaire, postalvéolaire, sifflante, nasale, roulée, a, e, i, o, u). `VisemeTrack::weights` mélange chaque forme avec la suivante sur une durée de co-articulation ; les poids sont positifs et de somme 1.
 
@@ -134,6 +149,6 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
-6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré.
+6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré (module `morph` pour les cibles, clips de poids et pilotes, `face` pour les expressions mêlant cibles et articulations et pour les visèmes) ; les personnages créés depuis une image ont 19 cibles.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique — livré.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques — livré.

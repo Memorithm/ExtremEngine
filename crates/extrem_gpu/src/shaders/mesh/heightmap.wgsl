@@ -2,7 +2,13 @@
 // per-tile height texture, in the main opaque pass and the geometry prepass.
 // Appended after the forward source; group 1 bindings start at 16 so they
 // never collide with the forward declarations.
-@group(0) @binding(1) var<uniform> heightmap_previous_view_projection: mat4x4f;
+// Motion compares the previous view with the current one without the
+// sub-pixel jitter of temporal anti-aliasing; rasterization stays jittered.
+struct HeightmapMotionCameras {
+    previous: mat4x4f,
+    current: mat4x4f,
+}
+@group(0) @binding(1) var<uniform> heightmap_motion_cameras: HeightmapMotionCameras;
 
 struct HeightmapTileUniforms {
     // World X/Z of sample (0, 0), vertex spacing, skirt depth.
@@ -69,8 +75,8 @@ fn vs_heightmap(
     out.world_position = world;
     out.world_normal = normal;
     out.color = textureLoad(heightmap_colors, vec2i(x, z), 0).rgb;
-    out.current = out.clip_position;
-    out.previous = heightmap_previous_view_projection * vec4f(world, 1.0);
+    out.current = heightmap_motion_cameras.current * vec4f(world, 1.0);
+    out.previous = heightmap_motion_cameras.previous * vec4f(world, 1.0);
     out.level = firstTrailingBit(placement.z);
     return out;
 }

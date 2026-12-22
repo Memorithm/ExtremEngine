@@ -54,7 +54,7 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
 
 ### Vague 2 — lumière
 
-6. **Éclairage basé image.** Capture du ciel en cubemap, préfiltrage
+6. **Éclairage basé image** *(livré, voir [ECLAIRAGE_IBL.md](ECLAIRAGE_IBL.md))*. Capture du ciel en cubemap, préfiltrage
    spéculaire par échantillonnage d'importance GGX, irradiance en harmoniques
    sphériques, table BRDF, sondes de réflexion locales avec correction de
    parallaxe.
@@ -67,7 +67,8 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
 9. **Anti-crénelage temporel et mise à l'échelle.** Gigue sous-pixel,
    reprojection par vecteurs de mouvement (y compris skinning), rejet par
    voisinage, netteté adaptative ; résolution dynamique pilotée par la qualité
-   adaptative.
+   adaptative. *Livré (opt-in), voir [ANTICRENELAGE_TEMPOREL.md](ANTICRENELAGE_TEMPOREL.md) ;
+   le mouvement des sommets déformés (skinning, vent) reste à faire.*
 
 ### Vague 3 — monde
 

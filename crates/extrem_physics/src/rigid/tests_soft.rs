@@ -184,3 +184,31 @@ fn soft_bodies_reject_bad_input() {
     assert!(cloth.set_pinned(9, true).is_err());
     assert!(cloth.step(&mut world_with_floor(), 0.0).is_err());
 }
+
+#[test]
+fn pressure_needs_a_closed_mesh_and_works_far_from_the_origin() {
+    let pressure = SoftBodySettings {
+        pressure: Some(1.0),
+        ..SoftBodySettings::default()
+    };
+    // An open triangle away from the origin has a non-zero apparent volume.
+    let open = [
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(1.0, 1.0, 0.0),
+        Vec3::new(0.0, 1.0, 1.0),
+    ];
+    assert!(SoftBody::from_mesh(&open, &[[0, 1, 2]], 1.0, pressure).is_err());
+    // A tetrahedron with one face flipped is not consistently wound.
+    let tet = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::Z];
+    let good = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]];
+    assert!(SoftBody::from_mesh(&tet, &good, 1.0, pressure).is_ok());
+    let flipped = [[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 3, 2]];
+    assert!(SoftBody::from_mesh(&tet, &flipped, 1.0, pressure).is_err());
+    // Inside-out winding is refused too.
+    let inverted = good.map(|[a, b, c]| [a, c, b]);
+    assert!(SoftBody::from_mesh(&tet, &inverted, 1.0, pressure).is_err());
+
+    let near = SoftBody::sphere(Vec3::ZERO, 0.5, 0, 1.0, pressure).unwrap();
+    let far = SoftBody::sphere(Vec3::new(1000.0, 1000.0, 1000.0), 0.5, 0, 1.0, pressure).unwrap();
+    assert!((far.rest_volume() - near.rest_volume()).abs() < 1.0e-3 * near.rest_volume());
+}

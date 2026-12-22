@@ -2,6 +2,10 @@
 mod atmosphere;
 pub mod sky;
 pub use sky::{AtmosphereModel, Exposure, PhysicalSky, SkyState};
+pub mod ibl;
+pub use ibl::{
+    EnvironmentBaker, EnvironmentCube, EnvironmentLighting, EnvironmentSource, ReflectionProbe,
+};
 mod develop;
 pub use develop::{
     MAX_GLOW_LEVELS, METERING_RANGE, Metering, PostProcess, SCENE_FORMAT, glow_levels,
@@ -41,6 +45,11 @@ pub use shadow_atlas::{
     ShadowView,
 };
 mod geometry;
+mod temporal;
+pub use temporal::{
+    MAX_JITTER_PHASES, MIN_RENDER_SCALE, TemporalSettings, jitter as temporal_jitter,
+    radical_inverse,
+};
 mod mesh_renderer;
 mod mesh_shader;
 pub use extrem_render::{FramePass, FramePassPlan, FramePassRequest};

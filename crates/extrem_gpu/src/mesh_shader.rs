@@ -15,6 +15,7 @@
 //! | `surface` | Weathering and the shaded surface model |
 //! | `forward` | Forward fragment entry point `fs_main` |
 //! | `sky/common`, `sky/sample` | Physical sky and aerial perspective lookups |
+//! | `ibl/sample` | Image-based lighting: harmonics, prefiltered cubes, probes |
 //! | `gbuffer` | Geometry prepass entry points, appended only to its own module |
 
 /// Forward shading source, used by the opaque, reflection and submerged
@@ -32,6 +33,7 @@ pub(crate) const FORWARD: &str = concat!(
     include_str!("shaders/mesh/forward.wgsl"),
     include_str!("sky/common.wgsl"),
     include_str!("sky/sample.wgsl"),
+    include_str!("ibl/sample.wgsl"),
 );
 
 /// Geometry prepass source. The forward source is reused unchanged so both
@@ -49,6 +51,7 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("shaders/mesh/forward.wgsl"),
     include_str!("sky/common.wgsl"),
     include_str!("sky/sample.wgsl"),
+    include_str!("ibl/sample.wgsl"),
     include_str!("shaders/mesh/gbuffer.wgsl"),
 );
 

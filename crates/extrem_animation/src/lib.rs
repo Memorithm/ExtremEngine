@@ -11,6 +11,7 @@ pub mod dual_quat;
 pub mod face;
 pub mod ik;
 pub mod layers;
+pub mod morph;
 pub mod procedural;
 pub mod retarget;
 pub mod rig;

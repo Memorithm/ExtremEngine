@@ -29,7 +29,9 @@ const PATCH_STRIDE: u64 = 16;
 const TILE_UNIFORM_BYTES: u64 = 32;
 
 /// One square block of terrain samples, normally one terrain region plus its far edge.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Equality compares layout, samples and identity, not versions or dirty rectangles.
+#[derive(Clone, Debug)]
 pub struct HeightmapTile {
     origin: [f32; 2],
     spacing: f32,
@@ -38,7 +40,24 @@ pub struct HeightmapTile {
     heights: Vec<f32>,
     colors: Vec<[u8; 4]>,
     holes: Vec<u8>,
+    identity: Option<u64>,
+    /// Unique per constructed tile; lets the GPU check a dirty rectangle's base.
+    version: u64,
+    /// Changed texels relative to the tile of version `.0`.
+    dirty: Option<(u64, [u32; 4])>,
 }
+
+impl PartialEq for HeightmapTile {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_layout(other)
+            && self.identity == other.identity
+            && self.heights == other.heights
+            && self.colors == other.colors
+            && self.holes == other.holes
+    }
+}
+
+static NEXT_TILE_VERSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl HeightmapTile {
     /// Validates a tile.
@@ -85,7 +104,47 @@ impl HeightmapTile {
             heights,
             colors,
             holes,
+            identity: None,
+            version: NEXT_TILE_VERSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            dirty: None,
         })
+    }
+
+    /// Gives the tile a stable identity, for example its region. A later tile with the same
+    /// identity replaces this one on the GPU; with [`Self::with_dirty`] only the changed
+    /// texels are uploaded.
+    pub fn with_identity(mut self, identity: u64) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Declares that this tile differs from `base` only inside `[x0, z0, x1, z1]`
+    /// (inclusive) of the height texture, apron included. When the GPU still holds `base`
+    /// under the same identity, colours are re-uploaded over the same samples, heights over
+    /// the rectangle and the hole mask as a whole; otherwise the tile is uploaded whole.
+    pub fn with_dirty(mut self, base: &HeightmapTile, rect: [u32; 4]) -> Result<Self, MeshError> {
+        let last = self.side() - 1;
+        if rect[0] > rect[2] || rect[1] > rect[3] || rect[2] > last || rect[3] > last {
+            return Err(MeshError::IndexOutOfBounds);
+        }
+        self.dirty = Some((base.version, rect));
+        Ok(self)
+    }
+
+    pub fn identity(&self) -> Option<u64> {
+        self.identity
+    }
+
+    /// Changed rectangle of the height texture, if this tile was declared as an update.
+    pub fn dirty(&self) -> Option<[u32; 4]> {
+        self.dirty.map(|(_, rect)| rect)
+    }
+
+    fn same_layout(&self, other: &HeightmapTile) -> bool {
+        self.origin == other.origin
+            && self.spacing == other.spacing
+            && self.size == other.size
+            && self.apron == other.apron
     }
 
     pub fn origin(&self) -> [f32; 2] {
@@ -158,6 +217,11 @@ impl HeightmapLayer {
         }
         if self.patches.is_empty() {
             return Ok(());
+        }
+        let mut identities: Vec<u64> = self.tiles.iter().filter_map(|t| t.identity).collect();
+        identities.sort_unstable();
+        if identities.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(MeshError::InvalidExtent);
         }
         if self.cells == 0 || self.cells > MAX_HEIGHTMAP_PATCH_CELLS {
             return Err(MeshError::InvalidExtent);
@@ -343,8 +407,8 @@ impl Heightmap {
             ],
         );
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Heightmap previous view projection"),
-            size: 64,
+            label: Some("Heightmap previous and unjittered view projections"),
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -392,17 +456,43 @@ impl Heightmap {
     ) -> Result<(), MeshError> {
         layer.validate()?;
         let scope = GpuScopes::new(device);
-        self.tiles
-            .retain(|t| layer.tiles.iter().any(|s| Arc::ptr_eq(s, &t.source)));
+        let same_identity =
+            |a: &HeightmapTile, b: &HeightmapTile| a.identity.is_some() && a.identity == b.identity;
+        self.tiles.retain(|t| {
+            layer
+                .tiles
+                .iter()
+                .any(|s| Arc::ptr_eq(s, &t.source) || same_identity(s, &t.source))
+        });
         let mut resident = Vec::with_capacity(layer.tiles.len());
         for tile in &layer.tiles {
-            let index = match self.tiles.iter().position(|t| Arc::ptr_eq(&t.source, tile)) {
-                Some(i) => i,
-                None => {
-                    self.tiles
-                        .push(upload_tile(device, queue, &self.tile_layout, tile, layer)?);
-                    self.tiles.len() - 1
+            let index = if let Some(i) =
+                self.tiles.iter().position(|t| Arc::ptr_eq(&t.source, tile))
+            {
+                i
+            } else if let Some(i) = self
+                .tiles
+                .iter()
+                .position(|t| same_identity(&t.source, tile))
+            {
+                let held = &self.tiles[i].source;
+                let partial = tile
+                    .dirty
+                    .filter(|(base, _)| *base == held.version && tile.same_layout(held));
+                match partial {
+                    Some((_, rect)) => {
+                        write_dirty(queue, &self.tiles[i]._textures, tile, rect);
+                        self.tiles[i].source = Arc::clone(tile);
+                    }
+                    None => {
+                        self.tiles[i] = upload_tile(device, queue, &self.tile_layout, tile, layer)?;
+                    }
                 }
+                i
+            } else {
+                self.tiles
+                    .push(upload_tile(device, queue, &self.tile_layout, tile, layer)?);
+                self.tiles.len() - 1
             };
             resident.push(index);
         }
@@ -449,12 +539,19 @@ impl Heightmap {
     }
 
     /// Writes the previous camera used for motion in the geometry prepass.
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, previous_camera: &[f32; 16]) {
+    /// `current_camera` is the unjittered view, so motion ignores jitter.
+    pub(crate) fn prepare(
+        &self,
+        queue: &wgpu::Queue,
+        previous_camera: &[f32; 16],
+        current_camera: &[f32; 16],
+    ) {
         if self.batches.is_empty() {
             return;
         }
         let camera: Vec<u8> = previous_camera
             .iter()
+            .chain(current_camera)
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.previous_camera, 0, &camera);
@@ -610,6 +707,90 @@ fn upload_tile(
         _uniforms: uniforms,
         _textures: textures,
     })
+}
+
+/// Uploads the dirty rectangle of heights and colours and the whole hole mask.
+fn write_dirty(
+    queue: &wgpu::Queue,
+    textures: &[wgpu::Texture; 3],
+    tile: &HeightmapTile,
+    rect: [u32; 4],
+) {
+    let write = |texture: &wgpu::Texture,
+                 origin: [u32; 2],
+                 extent: [u32; 2],
+                 bytes: &[u8],
+                 texel: u32,
+                 mip: u32| {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture,
+                mip_level: mip,
+                origin: wgpu::Origin3d {
+                    x: origin[0],
+                    y: origin[1],
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(extent[0] * texel),
+                rows_per_image: Some(extent[1]),
+            },
+            wgpu::Extent3d {
+                width: extent[0],
+                height: extent[1],
+                depth_or_array_layers: 1,
+            },
+        );
+    };
+    let side = tile.side() as usize;
+    let [x0, z0, x1, z1] = rect;
+    let mut heights = Vec::with_capacity(((x1 - x0 + 1) * (z1 - z0 + 1) * 4) as usize);
+    for z in z0..=z1 {
+        let row = z as usize * side;
+        for h in &tile.heights[row + x0 as usize..=row + x1 as usize] {
+            heights.extend_from_slice(&h.to_le_bytes());
+        }
+    }
+    write(
+        &textures[0],
+        [x0, z0],
+        [x1 - x0 + 1, z1 - z0 + 1],
+        &heights,
+        4,
+        0,
+    );
+
+    // Colour samples are the height texels shifted by the apron.
+    let a = tile.apron;
+    let clamp = |v: u32| v.saturating_sub(a).min(tile.size);
+    let (cx0, cz0, cx1, cz1) = (clamp(x0), clamp(z0), clamp(x1), clamp(z1));
+    if x1 >= a && z1 >= a && x0 <= a + tile.size && z0 <= a + tile.size {
+        let samples = tile.size as usize + 1;
+        let mut colors = Vec::with_capacity(((cx1 - cx0 + 1) * (cz1 - cz0 + 1) * 4) as usize);
+        for z in cz0..=cz1 {
+            let row = z as usize * samples;
+            for c in &tile.colors[row + cx0 as usize..=row + cx1 as usize] {
+                colors.extend_from_slice(c);
+            }
+        }
+        write(
+            &textures[1],
+            [cx0, cz0],
+            [cx1 - cx0 + 1, cz1 - cz0 + 1],
+            &colors,
+            4,
+            0,
+        );
+    }
+
+    for (mip, level) in hole_levels(tile.size, &tile.holes).iter().enumerate() {
+        let side = (tile.size >> mip).max(1);
+        write(&textures[2], [0, 0], [side, side], level, 1, mip as u32);
+    }
 }
 
 /// Hole mip chain: texel `(x, z)` of level `k` is non-zero when any quad of the aligned
@@ -806,7 +987,8 @@ mod tests {
             .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            naga::valid::Capabilities::empty(),
+            // The forward source it extends declares the environment cube array.
+            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));

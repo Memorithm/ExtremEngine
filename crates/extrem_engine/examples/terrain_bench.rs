@@ -176,10 +176,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             black_box(heightmap.layer(&edited, camera).expect("layer"));
         })
     });
+    edited
+        .apply_brush([500.0, 500.0], &brush, BrushOp::Raise)
+        .expect("brush");
     let (_, stats) = heightmap.layer(&edited, camera)?;
     println!(
-        "# heightmap_tiles={} patches={}",
-        stats.tiles, stats.patches
+        "# heightmap_tiles={} patches={} after_dab_patched={} after_dab_rebuilt={}",
+        stats.tiles, stats.patches, stats.patched_tiles, stats.rebuilt_tiles
     );
 
     let region = terrain.region(RegionCoord::new(1, 1)).expect("region");

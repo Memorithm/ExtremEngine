@@ -1,49 +1,34 @@
-//! Facial animation: sparse morph targets, expressions combining morphs and
-//! face joints, and viseme tracks for speech.
+//! Facial animation: expressions combining morph weights and face joints,
+//! and viseme tracks for speech. Morph targets themselves live in
+//! [`crate::morph`].
+use crate::morph::{MorphError, MorphSet};
 use crate::rig::{BodyPart, Rig, Side};
 use crate::{AnimationError, JointId, LocalPose};
 use extrem_math::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
 
-/// Largest number of morph targets in one set.
-pub const MAX_MORPH_TARGETS: usize = 256;
-
-/// Sparse displacement of some vertices of a mesh.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MorphTarget {
-    pub name: String,
-    /// `(vertex, position delta, normal delta)`, strictly increasing vertex indices.
-    pub deltas: Vec<(u32, Vec3, Vec3)>,
-}
-
 /// Reason face data is refused.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FaceError {
-    TooManyTargets(usize),
-    DuplicateName(String),
-    /// Target name and the offending vertex.
-    VertexOutOfRange {
-        target: String,
-        vertex: u32,
-    },
-    UnsortedDeltas(String),
+    /// A value is NaN or infinite; names the target or expression.
     NonFinite(String),
+    /// A target or expression the face does not have.
     UnknownTarget(String),
-    WeightCount {
-        expected: usize,
-        actual: usize,
-    },
+    /// An expression weight outside `[0, 1]`.
     InvalidWeight,
-    MeshLength {
-        expected: usize,
-        actual: usize,
-    },
+    Morph(MorphError),
     Animation(AnimationError),
 }
 
 impl From<AnimationError> for FaceError {
     fn from(e: AnimationError) -> Self {
         Self::Animation(e)
+    }
+}
+
+impl From<MorphError> for FaceError {
+    fn from(e: MorphError) -> Self {
+        Self::Morph(e)
     }
 }
 
@@ -54,100 +39,6 @@ impl std::fmt::Display for FaceError {
 }
 
 impl std::error::Error for FaceError {}
-
-/// Validated morph targets of one mesh.
-#[derive(Clone, Debug, PartialEq)]
-pub struct MorphSet {
-    vertex_count: usize,
-    targets: Vec<MorphTarget>,
-}
-
-impl MorphSet {
-    pub fn new(vertex_count: usize, targets: Vec<MorphTarget>) -> Result<Self, FaceError> {
-        if targets.len() > MAX_MORPH_TARGETS {
-            return Err(FaceError::TooManyTargets(targets.len()));
-        }
-        for (i, t) in targets.iter().enumerate() {
-            if targets[..i].iter().any(|o| o.name == t.name) {
-                return Err(FaceError::DuplicateName(t.name.clone()));
-            }
-            let mut previous: Option<u32> = None;
-            for &(v, dp, dn) in &t.deltas {
-                if v as usize >= vertex_count {
-                    return Err(FaceError::VertexOutOfRange {
-                        target: t.name.clone(),
-                        vertex: v,
-                    });
-                }
-                if previous.is_some_and(|p| p >= v) {
-                    return Err(FaceError::UnsortedDeltas(t.name.clone()));
-                }
-                if !dp.is_finite() || !dn.is_finite() {
-                    return Err(FaceError::NonFinite(t.name.clone()));
-                }
-                previous = Some(v);
-            }
-        }
-        Ok(Self {
-            vertex_count,
-            targets,
-        })
-    }
-
-    pub fn targets(&self) -> &[MorphTarget] {
-        &self.targets
-    }
-
-    pub fn index(&self, name: &str) -> Option<usize> {
-        self.targets.iter().position(|t| t.name == name)
-    }
-
-    /// Adds weighted deltas to positions and normals; normals are renormalised.
-    /// Weights lie in `[-1, 1]`; negative weights allow corrective shapes.
-    pub fn apply(
-        &self,
-        positions: &mut [Vec3],
-        normals: &mut [Vec3],
-        weights: &[f32],
-    ) -> Result<(), FaceError> {
-        if positions.len() != self.vertex_count || normals.len() != self.vertex_count {
-            return Err(FaceError::MeshLength {
-                expected: self.vertex_count,
-                actual: positions.len().min(normals.len()),
-            });
-        }
-        if weights.len() != self.targets.len() {
-            return Err(FaceError::WeightCount {
-                expected: self.targets.len(),
-                actual: weights.len(),
-            });
-        }
-        if weights.iter().any(|w| !(-1.0..=1.0).contains(w)) {
-            return Err(FaceError::InvalidWeight);
-        }
-        let mut touched = vec![false; self.vertex_count];
-        for (t, &w) in self.targets.iter().zip(weights) {
-            if w == 0. {
-                continue;
-            }
-            for &(v, dp, dn) in &t.deltas {
-                let v = v as usize;
-                positions[v] += dp * w;
-                normals[v] += dn * w;
-                touched[v] = true;
-            }
-        }
-        for (n, t) in normals.iter_mut().zip(touched) {
-            if t {
-                let unit = n.normalized();
-                if unit != Vec3::ZERO {
-                    *n = unit;
-                }
-            }
-        }
-        Ok(())
-    }
-}
 
 /// Offset of one face joint at full expression weight, applied after the
 /// joint's current local rotation and added to its translation.
@@ -168,6 +59,17 @@ pub struct Expression {
     pub joints: Vec<JointOffset>,
 }
 
+impl From<crate::morph::Expression> for Expression {
+    /// A morph-only expression: same weights, no joint offsets.
+    fn from(e: crate::morph::Expression) -> Self {
+        Self {
+            name: e.name,
+            morphs: e.weights,
+            joints: Vec::new(),
+        }
+    }
+}
+
 /// Evaluated face: morph weights per target and joint offsets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FacePose {
@@ -183,7 +85,7 @@ pub fn mix_expressions(
     weights: &[(usize, f32)],
     morphs: Option<&MorphSet>,
 ) -> Result<FacePose, FaceError> {
-    let count = morphs.map_or(0, |m| m.targets.len());
+    let count = morphs.map_or(0, MorphSet::len);
     let mut morph_weights = vec![0f32; count];
     let mut joints: Vec<JointOffset> = Vec::new();
     for &(index, w) in weights {
@@ -199,7 +101,7 @@ pub fn mix_expressions(
         for (name, amount) in &e.morphs {
             let set = morphs.ok_or_else(|| FaceError::UnknownTarget(name.clone()))?;
             let i = set
-                .index(name)
+                .index_of(name)
                 .ok_or_else(|| FaceError::UnknownTarget(name.clone()))?;
             if !amount.is_finite() {
                 return Err(FaceError::NonFinite(name.clone()));

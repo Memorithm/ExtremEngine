@@ -22,8 +22,10 @@ use crate::TerrainRenderError;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TerrainHeightmapStats {
     pub tiles: usize,
-    /// Tiles rebuilt this call because their region or a neighbour changed.
+    /// Tiles rebuilt whole this call (new, removed neighbour, apron change, log overflow).
     pub rebuilt_tiles: usize,
+    /// Tiles updated in place over the rectangle an edit touched.
+    pub patched_tiles: usize,
     pub patches: usize,
 }
 
@@ -96,27 +98,75 @@ impl TerrainHeightmap {
                 None => {
                     let dependencies = neighbourhood(terrain, patch.region);
                     let read = tile_rect(patch.region, size, apron);
-                    let fresh = match self.tiles.get_mut(&patch.region) {
+                    // Vertex rectangles reaching this tile since the last call, or `None` when
+                    // it must be rebuilt whole.
+                    let touched: Option<Vec<VertexRect>> = match self.tiles.get(&patch.region) {
                         // A tile built for a smaller apron cannot serve coarser patches.
                         Some(cached) if cached.tile.apron() != apron => None,
-                        Some(cached) if cached.dependencies == dependencies => {
-                            Some(Arc::clone(&cached.tile))
-                        }
-                        Some(cached)
-                            if changes.as_ref().is_some_and(|changes| {
-                                !changes.iter().any(|rect| rect.intersects(&read))
-                            }) =>
-                        {
+                        Some(cached) if cached.dependencies == dependencies => Some(Vec::new()),
+                        Some(_) => changes.as_ref().map(|changes| {
+                            changes
+                                .iter()
+                                .filter(|rect| rect.intersects(&read))
+                                .copied()
+                                .collect()
+                        }),
+                        None => None,
+                    };
+                    let (rx, rz) = region_origin(patch.region, size);
+                    let fresh = match (touched, self.tiles.get_mut(&patch.region)) {
+                        (Some(touched), Some(cached)) if touched.is_empty() => {
                             cached.dependencies = dependencies.clone();
                             Some(Arc::clone(&cached.tile))
+                        }
+                        (Some(touched), Some(cached)) => {
+                            // One margin sample around the edits for normals and corners.
+                            let union = touched.iter().skip(1).fold(touched[0], |u, r| u.union(r));
+                            let mut rect = [
+                                union.min.0 - rx - 1,
+                                union.min.1 - rz - 1,
+                                union.max.0 - rx + 1,
+                                union.max.1 - rz + 1,
+                            ];
+                            // Apron and far-edge samples without a neighbour repeat the
+                            // nearest border sample: an edit on the border reaches them all.
+                            let (last, a) = (i64::from(size) - 1, i64::from(apron));
+                            if rect[0] <= 0 {
+                                rect[0] = -a;
+                            }
+                            if rect[1] <= 0 {
+                                rect[1] = -a;
+                            }
+                            if rect[2] >= last {
+                                rect[2] = last + 1 + a;
+                            }
+                            if rect[3] >= last {
+                                rect[3] = last + 1 + a;
+                            }
+                            let tile = Arc::new(build_tile(
+                                terrain,
+                                &self.palette,
+                                patch.region,
+                                apron,
+                                Some((&cached.tile, rect)),
+                            )?);
+                            stats.patched_tiles += 1;
+                            cached.dependencies = dependencies.clone();
+                            cached.tile = Arc::clone(&tile);
+                            Some(tile)
                         }
                         _ => None,
                     };
                     let tile = match fresh {
                         Some(tile) => tile,
                         None => {
-                            let tile =
-                                Arc::new(build_tile(terrain, &self.palette, patch.region, apron)?);
+                            let tile = Arc::new(build_tile(
+                                terrain,
+                                &self.palette,
+                                patch.region,
+                                apron,
+                                None,
+                            )?);
                             stats.rebuilt_tiles += 1;
                             self.tiles.insert(
                                 patch.region,
@@ -239,45 +289,72 @@ impl<'a> Neighbourhood<'a> {
     }
 }
 
+/// Local sample rectangle `[x0, z0, x1, z1]`, inclusive, apron allowed.
+type LocalRect = [i64; 4];
+
 /// One tile per region: `(size + 1)²` samples (the far edge comes from the neighbours) with
 /// an apron of `apron` samples. Samples outside existing regions repeat the nearest sample of
 /// the region itself; quads with a missing corner become holes, as in the CPU mesher.
+///
+/// With `base`, only the samples of `rect` are recomputed and the tile is marked dirty there,
+/// so the GPU uploads that rectangle alone. `rect` must already include the one-sample margin
+/// that colours (through normals) and holes (through corners) read around an edited vertex.
 fn build_tile(
     terrain: &Terrain,
     palette: &TerrainPalette,
     coord: RegionCoord,
     apron: u32,
+    base: Option<(&HeightmapTile, LocalRect)>,
 ) -> Result<HeightmapTile, TerrainRenderError> {
     let config = terrain.config();
     let size = i64::from(config.region_size());
     let spacing = config.vertex_spacing();
     let around = Neighbourhood::new(terrain, coord);
     let last = size - 1;
+    let a = i64::from(apron);
+    let side = size + 1 + 2 * a;
+    let samples = size + 1;
+
+    let full: LocalRect = [-a, -a, size + a, size + a];
+    let (mut heights, mut colors, mut holes, rect) = match base {
+        Some((tile, rect)) => (
+            tile.heights().to_vec(),
+            tile.colors().to_vec(),
+            tile.holes().to_vec(),
+            [
+                rect[0].max(-a),
+                rect[1].max(-a),
+                rect[2].min(size + a),
+                rect[3].min(size + a),
+            ],
+        ),
+        None => (
+            vec![0.0; (side * side) as usize],
+            vec![[0, 0, 0, 255]; (samples * samples) as usize],
+            vec![0; (size * size) as usize],
+            full,
+        ),
+    };
+
     let height = |x: i64, z: i64| {
         around
             .height(x, z)
             .or_else(|| around.height(x.clamp(0, last), z.clamp(0, last)))
             .unwrap_or(0.0)
     };
-
-    let a = i64::from(apron);
-    let side = size + 1 + 2 * a;
-    let mut heights = Vec::with_capacity((side * side) as usize);
-    for z in -a..side - a {
-        for x in -a..side - a {
-            heights.push(height(x, z));
+    for z in rect[1]..=rect[3] {
+        for x in rect[0]..=rect[2] {
+            heights[((z + a) * side + x + a) as usize] = height(x, z);
         }
     }
     let at = |x: i64, z: i64| heights[((z + a) * side + x + a) as usize];
 
-    let samples = size + 1;
-    let mut colors = Vec::with_capacity((samples * samples) as usize);
-    for z in 0..samples {
-        for x in 0..samples {
+    for z in rect[1].max(0)..=rect[3].min(size) {
+        for x in rect[0].max(0)..=rect[2].min(size) {
             let found = around
                 .locate(x, z)
                 .or_else(|| around.locate(x.min(last), z.min(last)));
-            let color = match found {
+            colors[(z * samples + x) as usize] = match found {
                 Some((region, i)) => {
                     let normal = Vec3::new(
                         at(x - 1, z) - at(x + 1, z),
@@ -295,13 +372,11 @@ fn build_tile(
                 }
                 None => [0, 0, 0, 255],
             };
-            colors.push(color);
         }
     }
 
-    let mut holes = Vec::with_capacity((size * size) as usize);
-    for z in 0..size {
-        for x in 0..size {
+    for z in rect[1].max(0)..=rect[3].min(last) {
+        for x in rect[0].max(0)..=rect[2].min(last) {
             let corners = [(x + 1, z), (x, z + 1), (x + 1, z + 1)];
             let open = around
                 .locate(x, z)
@@ -309,12 +384,12 @@ fn build_tile(
                 || corners
                     .iter()
                     .any(|&(cx, cz)| around.locate(cx, cz).is_none());
-            holes.push(u8::from(open));
+            holes[(z * size + x) as usize] = u8::from(open);
         }
     }
 
     let (ox, oz) = around.origin;
-    Ok(HeightmapTile::new(
+    let tile = HeightmapTile::new(
         [ox as f32 * spacing, oz as f32 * spacing],
         spacing,
         size as u32,
@@ -322,7 +397,25 @@ fn build_tile(
         heights,
         colors,
         holes,
-    )?)
+    )?
+    .with_identity(identity(coord));
+    Ok(match base {
+        Some((previous, _)) => tile.with_dirty(
+            previous,
+            [
+                (rect[0] + a) as u32,
+                (rect[1] + a) as u32,
+                (rect[2] + a) as u32,
+                (rect[3] + a) as u32,
+            ],
+        )?,
+        None => tile,
+    })
+}
+
+/// Stable GPU identity of a region's tile.
+fn identity(coord: RegionCoord) -> u64 {
+    (u64::from(coord.x as u32) << 32) | u64::from(coord.z as u32)
 }
 
 #[cfg(test)]
@@ -382,18 +475,18 @@ mod tests {
         heightmap.settings = settings();
         heightmap.layer(&terrain, camera).unwrap();
 
-        // An edit in the middle of region (0, 0) rebuilds that tile only.
+        // An edit in the middle of region (0, 0) updates that tile only, in place.
         terrain
             .apply_brush([30.0, 30.0], &Brush::default(), BrushOp::Raise)
             .unwrap();
         let (_, stats) = heightmap.layer(&terrain, camera).unwrap();
-        assert_eq!(stats.rebuilt_tiles, 1);
-        // Near the shared border, the neighbour's far edge and apron are rebuilt too.
+        assert_eq!((stats.rebuilt_tiles, stats.patched_tiles), (0, 1));
+        // Near the shared border, the neighbour's far edge and apron are updated too.
         terrain
             .apply_brush([62.0, 30.0], &Brush::default(), BrushOp::Raise)
             .unwrap();
         let (_, stats) = heightmap.layer(&terrain, camera).unwrap();
-        assert_eq!(stats.rebuilt_tiles, 2);
+        assert_eq!((stats.rebuilt_tiles, stats.patched_tiles), (0, 2));
     }
 
     #[test]
@@ -406,6 +499,7 @@ mod tests {
             &TerrainPalette::default(),
             RegionCoord::new(1, 0),
             2,
+            None,
         )
         .unwrap();
         let side = 64 + 1 + 4;
@@ -423,5 +517,41 @@ mod tests {
             assert!(tile.holes()[z * 64..z * 64 + 63].iter().all(|h| *h == 0));
         }
         assert_eq!(tile.colors().len(), 65 * 65);
+    }
+
+    #[test]
+    fn patched_tiles_match_tiles_built_from_scratch() {
+        let mut terrain = terrain();
+        let palette = TerrainPalette::default();
+        let mut heightmap = TerrainHeightmap::new(settings(), palette.clone());
+        let camera = Vec3::new(32.0, 5.0, 32.0);
+        heightmap.layer(&terrain, camera).unwrap();
+        let brush = Brush {
+            radius: 4.0,
+            ..Brush::default()
+        };
+        for (center, op) in [
+            ([20.0, 40.0], BrushOp::Raise),
+            ([63.0, 10.0], BrushOp::Lower),
+            ([66.0, 62.0], BrushOp::SetHole(true)),
+            ([1.0, 1.0], BrushOp::PaintBase { texture: 3 }),
+            // Borders without neighbours: the repeated apron and far-edge samples follow.
+            ([0.0, 30.0], BrushOp::Raise),
+            ([30.0, 63.0], BrushOp::Lower),
+            ([127.0, 20.0], BrushOp::Raise),
+        ] {
+            terrain.apply_brush(center, &brush, op).unwrap();
+            let (layer, stats) = heightmap.layer(&terrain, camera).unwrap();
+            assert_eq!(stats.rebuilt_tiles, 0);
+            assert!(stats.patched_tiles > 0);
+            for tile in &layer.tiles {
+                let id = tile.identity().unwrap();
+                let coord = RegionCoord::new((id >> 32) as u32 as i32, id as u32 as i32);
+                let scratch = build_tile(&terrain, &palette, coord, tile.apron(), None).unwrap();
+                assert_eq!(tile.heights(), scratch.heights(), "{coord:?}");
+                assert_eq!(tile.colors(), scratch.colors(), "{coord:?}");
+                assert_eq!(tile.holes(), scratch.holes(), "{coord:?}");
+            }
+        }
     }
 }

@@ -11,8 +11,9 @@
 //!    joints, three phalanges per finger, legs, feet and toes) with an
 //!    anatomical limit, role and mirror for every joint.
 //! 4. [`mesh`] builds the body from elliptical tubes around the bones and,
-//!    by default, welds trunk, head and limbs into one closed surface through
-//!    a smoothly blended distance field. Skin weights are continuous across
+//!    by default, welds them through smoothly blended distance fields: one
+//!    surface for trunk and limbs, a finer one for the head with its face
+//!    (nose, brows, eye sockets, chin and jaw, ears) and one per hand. Skin weights are continuous across
 //!    joints and part junctions; texture coordinates are projected on the
 //!    image.
 //! 5. [`gltf`] writes a binary glTF file with the skeleton, the skin and the
@@ -31,6 +32,7 @@ use extrem_animation::rig::RigError;
 use std::fmt;
 
 pub mod autoskin;
+pub mod face;
 pub mod gltf;
 pub mod image;
 pub mod mesh;
@@ -41,6 +43,7 @@ pub mod texture;
 pub mod views;
 mod weld;
 
+pub use face::FaceShapes;
 pub use image::RgbaImage;
 pub use mesh::{MeshStyle, SkinnedMesh};
 pub use rig::{CharacterRig, Side};
@@ -102,6 +105,8 @@ pub struct CharacterOptions {
     pub max_texture_side: u32,
     /// Joint positions known in the picture, overriding the estimates.
     pub keypoints: Option<Keypoints>,
+    /// Build facial expression shapes (morph targets).
+    pub expressions: bool,
 }
 
 impl Default for CharacterOptions {
@@ -113,6 +118,7 @@ impl Default for CharacterOptions {
             mesh_style: MeshStyle::default(),
             max_texture_side: 1024,
             keypoints: None,
+            expressions: true,
         }
     }
 }
@@ -124,12 +130,14 @@ pub struct Character {
     pub rig: CharacterRig,
     pub mesh: SkinnedMesh,
     pub texture: RgbaImage,
+    /// Expression shapes, presets and joint drivers; empty when disabled.
+    pub face: FaceShapes,
 }
 
 impl Character {
     /// Binary glTF bytes for this character.
     pub fn to_glb(&self, name: &str) -> Result<Vec<u8>, CharacterError> {
-        gltf::export_glb(&self.rig, &self.mesh, &self.texture, name)
+        gltf::export_glb(&self.rig, &self.mesh, &self.face, &self.texture, name)
     }
 
     /// The fitted rig in the `extrem.rig` exchange format, as JSON.
@@ -221,10 +229,16 @@ pub fn character_from_views(
                 .downscaled(options.max_texture_side.saturating_mul(2))
         }
     };
+    let face = if options.expressions {
+        face::build_face_shapes(&measurements, &rig, &mesh)
+    } else {
+        FaceShapes::default()
+    };
     Ok(Character {
         measurements,
         rig,
         mesh,
         texture,
+        face,
     })
 }
