@@ -1313,6 +1313,7 @@ impl App {
             gpu.set_surface_history(&run.surface_marks(), &contacts)?;
             gpu.set_atmosphere(run.climate.sky.atmosphere(run.climate.front()))?;
             gpu.set_physical_sky(run.climate.sky.physical())?;
+            gpu.set_volumetrics(run.climate.sky.volumetrics())?;
             run.climate.upload(gpu)?;
             gpu.set_flame_column(run.climate.flame_column(), run.climate.afterglow())?;
             gpu.set_material_maps(
@@ -1462,6 +1463,7 @@ impl App {
         )?;
         gpu.set_weather(None, &[], &[])?;
         gpu.set_physical_sky(None)?;
+        gpu.set_volumetrics(None)?;
         gpu.resize(width, height)?;
         gpu.set_overlay(&self.ui.rects)?;
         Ok(())

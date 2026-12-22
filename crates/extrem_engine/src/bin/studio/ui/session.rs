@@ -17,7 +17,7 @@ impl Ui {
     fn atmosphere(&mut self, s: &Session, left: f32) {
         use extrem_physics::climate::{Regime::*, Season::*};
         use play::sky::Control as C;
-        self.glass([left, 83., 224., 590.]);
+        self.glass([left, 83., 224., 624.]);
         self.rect([left, 83., 224., 2.], SKY);
         let x = left + 15.;
         let a = &s.climate.sky;
@@ -52,11 +52,13 @@ impl Ui {
             ("Sécheresse", C::Regime(Drought), f.regime == Drought),
             ("Rayons", C::Shafts, a.shafts),
             ("Éclairs", C::Lightning, a.lightning),
+            ("Nuages 3D", C::Clouds, a.physical && a.clouds),
+            ("Brouillard", C::Mist, a.mist),
         ]
         .into_iter()
         .enumerate()
         {
-            let y = [172., 206., 240., 299., 333., 393., 427., 545.][i / 2];
+            let y = [172., 206., 240., 299., 333., 393., 427., 545., 579.][i / 2];
             self.button(
                 [x + 100. * (i % 2) as f32, y, 94., 29.],
                 label,
@@ -93,18 +95,18 @@ impl Ui {
         }
         self.text(
             x,
-            588.,
+            622.,
             &format!("Humidité du sol   {:.0} %", a.ground.moisture * 100.),
             DIM,
         );
-        self.meter(x, 611., a.ground.moisture, MINT);
+        self.meter(x, 645., a.ground.moisture, MINT);
         self.text(
             x,
-            621.,
+            655.,
             &format!("Enneigement   {:.0} %", a.ground.snow * 100.),
             DIM,
         );
-        self.meter(x, 646., a.ground.snow, SKY);
+        self.meter(x, 680., a.ground.snow, SKY);
     }
     pub fn simulation(
         &mut self,
