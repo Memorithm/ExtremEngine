@@ -289,3 +289,182 @@ fn neighbours_do_not_hold_agents_short_of_their_goals() {
         assert!(d < 0.3, "agent {id} stopped {d} m from its goal");
     }
 }
+
+/// A maze of staggered walls, so that paths cross many polygons.
+fn maze() -> NavMesh {
+    let mut level = Level::default();
+    level.floor(0.0, 0.0, 30.0, 30.0);
+    for k in 0..5 {
+        let x = 4.0 + k as f32 * 5.0;
+        let (z0, z1) = if k % 2 == 0 { (0.0, 24.0) } else { (6.0, 30.0) };
+        level.cuboid([x, 0.0, z0], [x + 1.0, 3.0, z1]);
+    }
+    build(&level)
+}
+
+#[test]
+fn spread_searches_find_the_same_corridors() {
+    let nav = maze();
+    let query = NavMeshQuery::new(&nav, 4096);
+    let filter = QueryFilter::default();
+    let extents = [0.5, 1.0, 0.5];
+    let points = [
+        [1.0, 0.0, 1.0],
+        [28.0, 0.0, 28.0],
+        [12.0, 0.0, 3.0],
+        [22.0, 0.0, 27.0],
+        [2.0, 0.0, 29.0],
+        [17.0, 0.0, 15.0],
+    ];
+    let mut spread_over_frames = 0;
+    for &from in &points {
+        for &to in &points {
+            let (s, sp) = query.find_nearest_polygon(from, extents, &filter).unwrap();
+            let (e, ep) = query.find_nearest_polygon(to, extents, &filter).unwrap();
+            let whole = query.find_path(s, e, sp, ep, &filter).unwrap();
+            let mut search = query.begin_path(s, e, sp, ep, &filter).unwrap();
+            let mut calls = 0;
+            while !search.is_done() {
+                let steps = query.continue_path(&mut search, 3);
+                assert!(steps <= 3);
+                calls += 1;
+                assert!(calls < 10_000);
+            }
+            assert_eq!(query.continue_path(&mut search, 3), 0);
+            assert_eq!(query.finish_path(&search), whole, "{from:?} -> {to:?}");
+            assert_eq!(search.reached_end(), whole.complete);
+            if calls > 1 {
+                spread_over_frames += 1;
+            }
+        }
+    }
+    assert!(spread_over_frames >= 20, "{spread_over_frames}");
+
+    // A search begun on another mesh stops with what it has.
+    let other = build(&{
+        let mut level = Level::default();
+        level.floor(0.0, 0.0, 4.0, 4.0);
+        level
+    });
+    let other_query = NavMeshQuery::new(&other, 64);
+    let (s, sp) = query
+        .find_nearest_polygon(points[0], extents, &filter)
+        .unwrap();
+    let (e, ep) = query
+        .find_nearest_polygon(points[1], extents, &filter)
+        .unwrap();
+    let mut search = query.begin_path(s, e, sp, ep, &filter).unwrap();
+    assert_eq!(other_query.continue_path(&mut search, 100), 0);
+    assert!(search.is_done() && !search.reached_end());
+    assert!(query.begin_path(s, 1_000_000, sp, ep, &filter).is_none());
+}
+
+#[test]
+fn a_path_budget_spreads_requests_over_updates() {
+    let nav = maze();
+    let target = [28.0, 0.0, 28.0];
+    let starts: Vec<[f32; 3]> = (0..6).map(|i| [1.5, 0.0, 1.0 + i as f32 * 1.2]).collect();
+    let mut immediate = Crowd::new(NavMeshQuery::new(&nav, 4096), 8);
+    let mut spread = Crowd::new(NavMeshQuery::new(&nav, 4096), 8);
+    spread.set_path_budget(Some(8));
+    let mut ids = Vec::new();
+    for &p in &starts {
+        let a = immediate.add_agent(p, params()).unwrap();
+        let b = spread.add_agent(p, params()).unwrap();
+        assert_eq!(a, b);
+        ids.push(a);
+        assert_eq!(
+            immediate.request_move_target(a, target).unwrap(),
+            MoveState::Moving
+        );
+        assert_eq!(
+            spread.request_move_target(b, target).unwrap(),
+            MoveState::Waiting
+        );
+    }
+    assert_eq!(spread.pending_paths(), 6);
+    // Two agents out of the way: one request is dropped by removal, the
+    // other by reset.
+    let removed = spread.add_agent([7.0, 0.0, 28.0], params()).unwrap();
+    spread.request_move_target(removed, target).unwrap();
+    spread.remove_agent(removed).unwrap();
+    let reset = spread.add_agent([7.0, 0.0, 25.0], params()).unwrap();
+    spread.request_move_target(reset, target).unwrap();
+    spread.reset_move_target(reset).unwrap();
+    assert_eq!(spread.agent(reset).unwrap().state(), MoveState::Idle);
+    assert_eq!(spread.pending_paths(), 6);
+
+    let mut updates = 0;
+    while spread.pending_paths() > 0 {
+        // Waiting agents keep their previous corridor: here, none.
+        for &id in &ids {
+            let agent = spread.agent(id).unwrap();
+            if agent.state() == MoveState::Waiting {
+                assert_eq!(agent.corridor().len(), 1);
+            }
+        }
+        spread.update(DT).unwrap();
+        updates += 1;
+        assert!(updates < 1000);
+    }
+    assert!(updates > 6, "{updates} updates");
+    assert_eq!(spread.agent(ids[0]).unwrap().state(), MoveState::Moving);
+    for &id in &ids {
+        assert_ne!(spread.agent(id).unwrap().state(), MoveState::Waiting);
+    }
+    let mut arrived = 0;
+    for _ in 0..3000 {
+        spread.update(DT).unwrap();
+        immediate.update(DT).unwrap();
+        arrived = ids
+            .iter()
+            .filter(|&&i| dist2d(spread.agent(i).unwrap().position(), target) < 2.5)
+            .count();
+        if arrived == ids.len() {
+            break;
+        }
+    }
+    assert_eq!(arrived, ids.len());
+}
+
+#[test]
+fn a_waiting_agent_keeps_walking_and_then_turns() {
+    let nav = maze();
+    let mut crowd = Crowd::new(NavMeshQuery::new(&nav, 4096), 4);
+    crowd.set_path_budget(Some(2));
+    let id = crowd.add_agent([1.5, 0.0, 2.0], params()).unwrap();
+    crowd.request_move_target(id, [2.0, 0.0, 22.0]).unwrap();
+    while crowd.pending_paths() > 0 {
+        crowd.update(DT).unwrap();
+    }
+    for _ in 0..60 {
+        crowd.update(DT).unwrap();
+    }
+    let before = crowd.agent(id).unwrap().position();
+    assert!(before[2] > 3.0, "{before:?}");
+    // The new search takes many updates; the agent goes on meanwhile.
+    let target = [28.0, 0.0, 28.0];
+    assert_eq!(
+        crowd.request_move_target(id, target).unwrap(),
+        MoveState::Waiting
+    );
+    let mut waited = 0;
+    while crowd.pending_paths() > 0 {
+        crowd.update(DT).unwrap();
+        waited += 1;
+        assert!(waited < 2000);
+    }
+    let after = crowd.agent(id).unwrap();
+    assert!(waited > 3, "{waited}");
+    assert!(after.position()[2] > before[2] + 0.1);
+    assert_eq!(after.state(), MoveState::Moving);
+    let mut arrived = false;
+    for _ in 0..3000 {
+        crowd.update(DT).unwrap();
+        if dist2d(crowd.agent(id).unwrap().position(), target) < 0.3 {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived);
+}

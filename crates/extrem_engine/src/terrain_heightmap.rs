@@ -6,8 +6,10 @@
 //! built on the CPU at all; a brush edit re-uploads the tiles of the touched regions only.
 //!
 //! This is an alternative to [`crate::TerrainRenderer`], not a complement: draw a terrain
-//! through one of them. The mesh path keeps the full forward shading (shadows, sky, weather);
-//! the heightmap path shades with the sun and ambient fill only.
+//! through one of them. Both are drawn by the same mesh pipelines: with a
+//! [`TerrainHeightmap::material`], heightmap terrain casts and receives sun shadows (cascades
+//! included) and takes image-based and clustered local lighting like a mesh instance carrying
+//! that [`extrem_gpu::PbrMaterial`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -40,6 +42,11 @@ pub struct TerrainHeightmap {
     pub palette: TerrainPalette,
     /// Depth of the crack-hiding skirts, in world units.
     pub skirt_depth: f32,
+    /// Material of the whole terrain, as the component of a mesh instance; `None` keeps the
+    /// vertex-colour model without sun shadows.
+    pub material: Option<extrem_gpu::PbrMaterial>,
+    /// Shininess used without material, as [`crate::TerrainRenderer::shininess`].
+    pub shininess: f32,
     tiles: HashMap<RegionCoord, CachedTile>,
     /// Terrain revision at the end of the last successful call.
     synced_revision: Option<u64>,
@@ -57,6 +64,8 @@ impl TerrainHeightmap {
             settings,
             palette,
             skirt_depth: 2.0,
+            material: None,
+            shininess: 0.0,
             tiles: HashMap::new(),
             synced_revision: None,
         }
@@ -85,6 +94,8 @@ impl TerrainHeightmap {
             patches: Vec::with_capacity(patches.len()),
             cells: self.settings.patch_cells,
             skirt_depth: self.skirt_depth,
+            material: self.material,
+            shininess: self.shininess,
         };
         // Rectangles edited since the last call: a tile whose neighbourhood changed is still
         // fresh when no edit reaches the samples it holds.

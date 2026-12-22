@@ -167,15 +167,40 @@ fn tiles_load_without_rebuilding_and_keep_working() {
     assert_eq!(loaded.save(), bytes);
     assert_eq!(loaded.obstacles().count(), 1);
 
-    // Removing the saved obstacle rebuilds its tile and the neighbours whose
-    // sides it shares, and gives the same mesh as without saving.
+    // Removing the saved obstacle rebuilds only its tile. The neighbours
+    // restored without their floor take the new side vertices into their
+    // saved detail, so polygons and paths are those built without saving.
     assert!(loaded.remove_obstacle(pillar));
     assert!(tiled.remove_obstacle(pillar));
-    let rebuilt = loaded.update().unwrap();
-    assert!(rebuilt.len() > 1, "{rebuilt:?}");
-    tiled.update().unwrap();
-    assert_eq!(loaded.mesh(), tiled.mesh());
+    assert_eq!(loaded.update().unwrap(), tiled.update().unwrap());
+    assert_eq!(loaded.mesh().vertices(), tiled.mesh().vertices());
+    assert_eq!(loaded.mesh().polygons(), tiled.mesh().polygons());
     assert_eq!(path_polygons(loaded.mesh()), path_polygons(tiled.mesh()));
+    assert_close_heights(loaded.mesh(), tiled.mesh());
+}
+
+/// Floor heights of `a` and `b` agree within 5 cm on a 0.5 m grid.
+fn assert_close_heights(a: &NavMesh, b: &NavMesh) {
+    let qa = NavMeshQuery::new(a, 64);
+    let qb = NavMeshQuery::new(b, 64);
+    let filter = QueryFilter::default();
+    let mut compared = 0;
+    for i in 0..60 {
+        for j in 0..60 {
+            let p = [i as f32 * 0.5, 0.5, j as f32 * 0.5];
+            let extents = [0.05, 1.0, 0.05];
+            let (Some((pa, ha)), Some((pb, hb))) = (
+                qa.find_nearest_polygon(p, extents, &filter),
+                qb.find_nearest_polygon(p, extents, &filter),
+            ) else {
+                continue;
+            };
+            assert_eq!(pa, pb, "{p:?}");
+            assert!((ha[1] - hb[1]).abs() < 0.05, "{p:?}: {ha:?} {hb:?}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 1000, "{compared}");
 }
 
 #[test]

@@ -436,7 +436,7 @@ impl MeshRenderer {
         let mirror = reflection::Mirror::new(device, &pipeline, scene_format, &clusters);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
-            size: (MAX_FRAME_DRAWS * INSTANCE_STRIDE) as u64,
+            size: ((MAX_FRAME_DRAWS + 1) * INSTANCE_STRIDE) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1116,10 +1116,13 @@ impl MeshRenderer {
         Ok(())
     }
 
-    /// Opt-in heightmap terrain drawn in every following frame, after the regular and
-    /// imported draws of the main opaque pass, and into the geometry prepass when it is
-    /// enabled. `None` or a layer without patches stops drawing it; GPU resources are created
-    /// on first use only, so renderers that never call this keep their exact frames. Tiles stay
+    /// Opt-in heightmap terrain drawn in every following frame. A compute pass expands the
+    /// selected patches into a regular vertex and index buffer, drawn as one more instance by
+    /// the mesh pipelines of every pass: main, reflected and submerged views, geometry
+    /// prepass, sun and spot shadow maps. With a material it is lit like a draw carrying that
+    /// material (cascaded shadows cast and received, image-based and clustered local light).
+    /// `None` or a layer without patches stops drawing it; GPU resources are created on first
+    /// use only, so renderers that never call this keep their exact frames. Tiles stay
     /// resident while a later layer still references the same `Arc`.
     pub fn set_heightmap(
         &mut self,
@@ -1136,11 +1139,7 @@ impl MeshRenderer {
             if layer.patches.is_empty() {
                 return Ok(());
             }
-            self.heightmap = Some(crate::heightmap::Heightmap::new(
-                self.context.device(),
-                &self.frame_uniforms,
-                self.scene_format,
-            )?);
+            self.heightmap = Some(crate::heightmap::Heightmap::new(self.context.device())?);
         }
         if let Some(heightmap) = &mut self.heightmap {
             heightmap.set_layer(self.context.device(), self.context.queue(), layer)?;
@@ -1616,6 +1615,12 @@ impl MeshRenderer {
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
+        let terrain = self.heightmap.as_ref().filter(|h| !h.is_empty());
+        let terrain_values = terrain.map(|h| *h.instance());
+        // Heightmap terrain with a material casts and receives shadows like a draw.
+        let terrain_caster = terrain
+            .filter(|h| h.material().is_some())
+            .and_then(|h| h.bounds());
         // Probes capture surfaces the camera does not see.
         let grid = self.probes.active.is_some();
         let casts = |i: &usize| {
@@ -1626,11 +1631,12 @@ impl MeshRenderer {
                 .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
         };
         let shadows = self.maps.shadows
-            && if grid {
-                (0..draws.len()).any(|i| casts(&i))
-            } else {
-                kept_indices.iter().any(casts)
-            };
+            && (terrain_caster.is_some()
+                || if grid {
+                    (0..draws.len()).any(|i| casts(&i))
+                } else {
+                    kept_indices.iter().any(casts)
+                });
         let pool_index = kept_indices.iter().copied().find(|&i| {
             materials
                 .get(i)
@@ -1685,7 +1691,12 @@ impl MeshRenderer {
             }
         }
         let sun_matrix = if shadows {
-            crate::surface_light::projection(draws, materials, light.direction_to_light)?
+            crate::surface_light::projection(
+                draws,
+                materials,
+                terrain_caster,
+                light.direction_to_light,
+            )?
         } else {
             IDENTITY
         };
@@ -1694,7 +1705,12 @@ impl MeshRenderer {
                 settings,
                 &camera,
                 camera_position,
-                &crate::surface_light::light_frame(draws, materials, light.direction_to_light)?,
+                &crate::surface_light::light_frame(
+                    draws,
+                    materials,
+                    terrain_caster,
+                    light.direction_to_light,
+                )?,
             ),
             _ => None,
         };
@@ -1799,6 +1815,13 @@ impl MeshRenderer {
                 self.instance_bytes.extend_from_slice(&value.to_le_bytes());
             }
         }
+        // Heightmap terrain is one more instance after every regular one.
+        let terrain_instance = terrain_values.map(|values| {
+            for value in values {
+                self.instance_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            slots.len() as u32
+        });
         let mut frame_bytes = [0_u8; FRAME_UNIFORM_BYTES];
         for (chunk, value) in frame_bytes[..64].chunks_exact_mut(4).zip(camera) {
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -1963,7 +1986,7 @@ impl MeshRenderer {
                 .queue()
                 .write_buffer(&self.optics.camera, 0, &bytes);
         }
-        if !kept.is_empty() || !probe_batch.probes.is_empty() {
+        if !self.instance_bytes.is_empty() {
             self.context
                 .queue()
                 .write_buffer(&self.instances, 0, &self.instance_bytes);
@@ -2011,10 +2034,14 @@ impl MeshRenderer {
         self.cascades.last = cascade_frame;
         if let Some(geometry) = &mut self.geometry {
             geometry.ensure_planes(self.context.device(), extent.0, extent.1)?;
-            let previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
+            let mut previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
                 .iter()
                 .map(|&i| previous_models.get(i).copied().unwrap_or(draws[i].model))
                 .collect();
+            // Static terrain: its previous model is its current, identity model.
+            if let Some(index) = terrain_instance {
+                previous.resize(index as usize + 1, IDENTITY);
+            }
             geometry.upload(self.context.queue(), &unjittered, &previous);
         }
         let history = self
@@ -2024,14 +2051,6 @@ impl MeshRenderer {
             .unwrap_or(unjittered);
         if let Some(imported) = &mut self.imported {
             imported.prepare(self.context.queue(), &history, &unjittered, camera_position);
-        }
-        if let Some(heightmap) = &self.heightmap {
-            let history = self
-                .geometry
-                .as_ref()
-                .and_then(|g| g.history)
-                .unwrap_or(unjittered);
-            heightmap.prepare(self.context.queue(), &history, &unjittered);
         }
         let mut encoder =
             self.context
@@ -2082,10 +2101,11 @@ impl MeshRenderer {
                                     instances,
                                 );
                             });
+                            self.draw_terrain(pass, terrain_instance);
                         });
                 }
                 FramePass::SunShadow => {
-                    self.encode_sun(&mut encoder, &slots);
+                    self.encode_sun(&mut encoder, &slots, terrain_instance);
                     if let Some(frame) = &cascade_frame {
                         self.cascades
                             .encode(&mut encoder, frame.count, &self.instances, |pass| {
@@ -2102,6 +2122,7 @@ impl MeshRenderer {
                                         instances,
                                     );
                                 });
+                                self.draw_terrain(pass, terrain_instance);
                             });
                     }
                 }
@@ -2119,6 +2140,7 @@ impl MeshRenderer {
                             groups: [&self.mirror.blank.group, &self.optics.blank.group],
                             slots: &slots,
                             camera: SceneCamera::Reflection,
+                            terrain: terrain_instance,
                         };
                         self.encode_scene(&mut encoder, view, layers);
                     }
@@ -2133,6 +2155,7 @@ impl MeshRenderer {
                             groups: [&self.mirror.blank.group, &self.optics.blank.group],
                             slots: &slots,
                             camera: SceneCamera::Submerged,
+                            terrain: terrain_instance,
                         };
                         self.encode_scene(&mut encoder, view, layers);
                     }
@@ -2158,11 +2181,11 @@ impl MeshRenderer {
                                         range,
                                     );
                                 });
+                                // Terrain uses the regular pipeline state, which the
+                                // imported draws replace: draw it first.
+                                self.draw_terrain(pass, terrain_instance);
                                 if let Some(imported) = &self.imported {
                                     imported.draw_geometry(pass);
-                                }
-                                if let Some(heightmap) = &self.heightmap {
-                                    heightmap.draw_geometry(pass);
                                 }
                             },
                         );
@@ -2216,6 +2239,7 @@ impl MeshRenderer {
                         ],
                         slots: &slots[..kept.len()],
                         camera: SceneCamera::Main,
+                        terrain: terrain_instance,
                     };
                     encoded_draw_calls = self.encode_scene(&mut encoder, view, layers);
                     // Every intermediate and offscreen target is sampleable; a presented frame
@@ -2399,7 +2423,20 @@ impl MeshRenderer {
         failure.map_or(Ok(()), Err)
     }
 
-    fn encode_sun(&self, encoder: &mut wgpu::CommandEncoder, slots: &[usize]) {
+    /// Draws heightmap terrain, if any, with the pipeline bound in `pass`.
+    fn draw_terrain(&self, pass: &mut wgpu::RenderPass<'_>, instance: Option<u32>) -> usize {
+        match (self.heightmap.as_ref(), instance) {
+            (Some(heightmap), Some(instance)) => heightmap.draw(pass, instance),
+            _ => 0,
+        }
+    }
+
+    fn encode_sun(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        slots: &[usize],
+        terrain: Option<u32>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Directional shadow map"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2432,6 +2469,7 @@ impl MeshRenderer {
             pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
         });
+        self.draw_terrain(&mut pass, terrain);
     }
 
     /// Encodes one forward-shaded camera view and returns its mesh draw calls.
@@ -2479,12 +2517,10 @@ impl MeshRenderer {
             pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
         });
         let main = view.camera == SceneCamera::Main;
-        let mut calls = calls;
+        // Terrain uses the regular pipeline state, which the imported draws replace.
+        let mut calls = calls + self.draw_terrain(&mut pass, view.terrain);
         if let Some(imported) = self.imported.as_ref().filter(|i| main && !i.is_empty()) {
             calls += imported.draw_forward(&mut pass);
-        }
-        if let Some(heightmap) = self.heightmap.as_ref().filter(|h| main && !h.is_empty()) {
-            calls += heightmap.draw_forward(&mut pass);
         }
         if let Some(arcs) = self
             .arcs
@@ -2724,6 +2760,8 @@ struct SceneView<'a> {
     groups: [&'a wgpu::BindGroup; 2],
     slots: &'a [usize],
     camera: SceneCamera,
+    /// Instance index of heightmap terrain drawn after the regular meshes.
+    terrain: Option<u32>,
 }
 
 /// Visits maximal consecutive runs with the same uploaded mesh slot.
