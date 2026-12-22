@@ -96,7 +96,10 @@ pub struct LocalLight {
     pub range: f32,
     pub color: LightColor,
     pub power: LightPower,
-    /// Use the only active shadow view, slot 0, on a spotlight.
+    /// Casts shadows through the local shadow atlas when set. The value is
+    /// a stable identity, unique within the frame, that keeps the light's
+    /// atlas tiles from one frame to the next. Spots and rectangles use one
+    /// view, points and spheres six cube faces.
     pub shadow: Option<u16>,
 }
 
@@ -172,11 +175,11 @@ impl LocalLight {
                 }
             }
         }
-        if self.shadow.is_some()
-            && (self.shadow != Some(0)
-                || self.range < 0.05
-                || !matches!(self.kind, LocalLightKind::Spot { outer, .. } if (0.01..=1.45).contains(&outer)))
-        {
+        let shadow_cone = match self.kind {
+            LocalLightKind::Spot { outer, .. } => (0.01..=1.45).contains(&outer),
+            _ => true,
+        };
+        if self.shadow.is_some() && !(self.range >= 0.05 && shadow_cone) {
             return Err(MeshError::InvalidLight);
         }
         Ok(())
@@ -210,11 +213,36 @@ impl LocalLight {
         }
     }
 
+    /// How the shadow atlas projects this light.
+    pub(crate) fn shadow_kind(&self) -> crate::LocalShadowKind {
+        match self.kind {
+            LocalLightKind::Spot { axis, outer, .. } => crate::LocalShadowKind::Spot {
+                direction: normalize(axis),
+                outer,
+            },
+            // A one-sided rectangle lights a hemisphere around its normal.
+            LocalLightKind::Rect { right, up, .. } => {
+                let r = normalize(right);
+                let u = normalize(sub(up, scale(r, dot(up, r))));
+                crate::LocalShadowKind::Spot {
+                    direction: cross(r, u),
+                    outer: 1.45,
+                }
+            }
+            LocalLightKind::Point | LocalLightKind::Sphere { .. } => crate::LocalShadowKind::Point,
+        }
+    }
+
     /// Five `vec4<f32>` in the layout read by the binning and shading shaders.
     pub fn packed(&self) -> [f32; 20] {
+        self.packed_with_shadow(None)
+    }
+
+    /// Packed light whose first shadow view in the atlas is `first_view`.
+    pub(crate) fn packed_with_shadow(&self, first_view: Option<u32>) -> [f32; 20] {
         let c = self.chromaticity().map(|v| v * self.photometric_scale());
         let p = self.position;
-        let shadow = self.shadow.map_or(-1.0, f32::from);
+        let shadow = first_view.map_or(-1.0, |v| v as f32);
         let (kind, axis, a, right, b, up) = match self.kind {
             LocalLightKind::Point => (0.0, [0.0; 3], 0.0, [0.0; 3], 0.0, [0.0; 3]),
             LocalLightKind::Spot { axis, inner, outer } => (
@@ -276,7 +304,13 @@ impl LocalLights {
         if !(crate::sky::EV100_RANGE.contains(&self.ev100) && valid_depth) {
             return Err(MeshError::InvalidLight);
         }
-        if self.lights.iter().filter(|l| l.shadow.is_some()).count() > 1 {
+        let mut ids = std::collections::HashSet::new();
+        if !self
+            .lights
+            .iter()
+            .filter_map(|l| l.shadow)
+            .all(|id| ids.insert(id))
+        {
             return Err(MeshError::InvalidLight);
         }
         self.lights.iter().try_for_each(LocalLight::validate)

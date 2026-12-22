@@ -418,7 +418,7 @@ fn spot_shadow(renderer: &mut MeshRenderer) -> Result<(), String> {
     lamp.shadow = Some(0);
     let shadowed = frame(renderer, lamp)?;
     let plan = renderer.last_frame_passes();
-    if !plan.contains(&extrem_gpu::FramePass::SpotShadow)
+    if !plan.contains(&extrem_gpu::FramePass::LocalShadows)
         || plan.contains(&extrem_gpu::FramePass::SunShadow)
     {
         return Err(format!("invalid spot-shadow plan: {plan:?}"));
@@ -455,6 +455,157 @@ fn spot_shadow(renderer: &mut MeshRenderer) -> Result<(), String> {
     Ok(())
 }
 
+/// A point light shadows through a cube face other than the one facing the
+/// receiver, several shadowed lights share the atlas, and an over-budget set
+/// degrades to unshadowed lights instead of failing.
+fn atlas_shadows(renderer: &mut MeshRenderer) -> Result<(), String> {
+    let grey = [ALBEDO; 3];
+    let receiver = quad(
+        [
+            [-1., -1., 0.5],
+            [1., -1., 0.5],
+            [1., 1., 0.5],
+            [-1., 1., 0.5],
+        ],
+        [0., 0., -1.],
+        grey,
+    );
+    // Seen from the light at z = 0.1 the blocker doubles on the receiver,
+    // around (0.5, 0), where the +X cube face carries the shadow.
+    let blocker = quad(
+        [
+            [0.2, -0.05, 0.3],
+            [0.3, -0.05, 0.3],
+            [0.3, 0.05, 0.3],
+            [0.2, 0.05, 0.3],
+        ],
+        [0., 0., -1.],
+        grey,
+    );
+    let draws = [draw(receiver, IDENTITY), draw(blocker, IDENTITY)];
+    let material = PbrMaterial {
+        roughness: 1.,
+        metallic: 0.,
+        repeat: 1.,
+        pattern: SurfacePattern::Plain,
+    };
+    renderer.set_material_maps(None, None, false).map_err(err)?;
+    let frame = |renderer: &mut MeshRenderer, lights: Vec<LocalLight>| {
+        renderer
+            .set_local_lights(Some(LocalLights {
+                lights,
+                ev100: 0.,
+                ..Default::default()
+            }))
+            .map_err(err)?;
+        renderer
+            .render_materials(
+                Some(IDENTITY),
+                [0., 0., -10.],
+                dark(),
+                &draws,
+                &[Some(material); 2],
+            )
+            .map_err(err)?;
+        renderer.read_rgba().map_err(err)
+    };
+    let lamp = LocalLight::point([0., 0., 0.1], 15.0, 3.);
+    let open = frame(renderer, vec![lamp])?;
+    let shadowed = frame(
+        renderer,
+        vec![LocalLight {
+            shadow: Some(7),
+            ..lamp
+        }],
+    )?;
+    if !renderer
+        .last_frame_passes()
+        .contains(&extrem_gpu::FramePass::LocalShadows)
+    {
+        return Err(format!("no atlas pass: {:?}", renderer.last_frame_passes()));
+    }
+    let px = |x: usize, y: usize| (SIZE as usize * y + x) * 4 + 1;
+    let (umbra, mirror) = (px(72, 48), px(23, 48));
+    if open[umbra] < 40
+        || open[umbra].abs_diff(open[mirror]) > 1
+        || shadowed[umbra] * 6 > open[umbra]
+        || shadowed[mirror] != open[mirror]
+    {
+        return Err(format!(
+            "point shadow: umbra {} -> {}, mirror {} -> {}",
+            open[umbra], shadowed[umbra], open[mirror], shadowed[mirror]
+        ));
+    }
+    println!(
+        "point light shadow through the +X face: umbra {} -> {}, mirror pixel unchanged at {}",
+        open[umbra], shadowed[umbra], open[mirror]
+    );
+    // Tiles stay put from frame to frame: the same image again.
+    let again = frame(
+        renderer,
+        vec![LocalLight {
+            shadow: Some(7),
+            ..lamp
+        }],
+    )?;
+    if again != shadowed {
+        return Err("a repeated shadowed frame changed".into());
+    }
+    // A cascade resolution that is not a power of two sizes the layer; the
+    // planner uses its power-of-two corner and lookups follow the layer.
+    renderer
+        .set_shadow_cascades(Some(extrem_gpu::ShadowCascades {
+            count: 1,
+            resolution: 1536,
+            contact: None,
+            ..Default::default()
+        }))
+        .map_err(err)?;
+    let wide = frame(
+        renderer,
+        vec![LocalLight {
+            shadow: Some(7),
+            ..lamp
+        }],
+    )?;
+    renderer.set_shadow_cascades(None).map_err(err)?;
+    if wide[umbra] * 6 > open[umbra] || wide[mirror] != open[mirror] {
+        return Err(format!(
+            "1536-texel layer: umbra {} mirror {}",
+            wide[umbra], wide[mirror]
+        ));
+    }
+    // Twenty shadowed points ask for 120 views; the budget is 64.
+    let crowd: Vec<LocalLight> = (0..20)
+        .map(|i| LocalLight {
+            shadow: Some(i as u16),
+            position: [-0.9 + 0.09 * i as f32, 0.6, 0.1],
+            power: LightPower::Lumens(1.0),
+            ..lamp
+        })
+        .collect();
+    let crowded = frame(renderer, crowd)?;
+    if crowded.iter().all(|&b| b == 0) {
+        return Err("over-budget shadowed lights produced a black frame".into());
+    }
+    let duplicate = LocalLights {
+        lights: vec![
+            LocalLight {
+                shadow: Some(1),
+                ..lamp
+            };
+            2
+        ],
+        ..Default::default()
+    };
+    if renderer.set_local_lights(Some(duplicate)).is_ok() {
+        return Err("duplicate shadow identities were accepted".into());
+    }
+    renderer.set_local_lights(None).map_err(err)?;
+    println!("PASS local shadow atlas: cube faces, stable tiles, view budget, unique identities");
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let out = std::env::args().nth(1).map(std::path::PathBuf::from);
     if let Some(dir) = &out {
@@ -464,6 +615,7 @@ fn run() -> Result<(), String> {
     println!("adapter: {}", renderer.adapter_description());
     photometry(&mut renderer)?;
     spot_shadow(&mut renderer)?;
+    atlas_shadows(&mut renderer)?;
 
     let (w, h) = (480, 270);
     let mut renderer = MeshRenderer::headless_developed(w, h, fixed()).map_err(err)?;
@@ -541,6 +693,85 @@ fn run() -> Result<(), String> {
         return Err("frame without lights changed after disabling them".into());
     }
     println!("lights off: frame identical to the frame before any light");
+
+    // 5. Pillars cast shadows from the nearest lights through the atlas; the
+    // clustered and unclustered shadowed frames still agree byte for byte.
+    // One warm lamp a metre behind each of the eight nearest pillars, so
+    // their shadows fall towards the camera.
+    let mut lit_hall = scene.lights.clone();
+    let mut shadowed_hall = scene.lights.clone();
+    for row in 0..4 {
+        for side in [-1.0f32, 1.0] {
+            let lamp = LocalLight {
+                color: LightColor::Kelvin(3000.0),
+                ..LocalLight::point([side * 5.0, 1.2, -5.2 - 7.0 * row as f32], 900.0, 7.0)
+            };
+            lit_hall.lights.push(lamp);
+            shadowed_hall.lights.push(LocalLight {
+                shadow: Some(shadowed_hall.lights.len() as u16),
+                ..lamp
+            });
+        }
+    }
+    let materials: Vec<Option<PbrMaterial>> = scene
+        .materials
+        .iter()
+        .map(|m| {
+            m.or(Some(PbrMaterial {
+                roughness: 0.6,
+                metallic: 0.0,
+                repeat: 1.0,
+                pattern: SurfacePattern::Plain,
+            }))
+        })
+        .collect();
+    let shadow_frame = |renderer: &mut MeshRenderer, lights: LocalLights| {
+        renderer.set_local_lights(Some(lights)).map_err(err)?;
+        renderer
+            .render_materials(
+                Some(scene.camera),
+                scene.eye,
+                dark(),
+                &scene.draws,
+                &materials,
+            )
+            .map_err(err)?;
+        renderer.read_rgba().map_err(err)
+    };
+    let unshadowed = shadow_frame(&mut renderer, lit_hall)?;
+    let shadows = shadow_frame(&mut renderer, shadowed_hall.clone())?;
+    let brute = shadow_frame(
+        &mut renderer,
+        LocalLights {
+            depth: [1000.0, 2000.0],
+            ..shadowed_hall
+        },
+    )?;
+    let darker = shadows
+        .chunks_exact(4)
+        .zip(unshadowed.chunks_exact(4))
+        .filter(|(a, b)| u16::from(a[1]) + 8 < u16::from(b[1]))
+        .count();
+    let brighter = shadows
+        .chunks_exact(4)
+        .zip(unshadowed.chunks_exact(4))
+        .filter(|(a, b)| a[1] > b[1])
+        .count();
+    if let Some(dir) = &out {
+        write_ppm(&dir.join("hall-unshadowed.ppm"), w, h, &unshadowed)?;
+        write_ppm(&dir.join("hall-shadows.ppm"), w, h, &shadows)?;
+    }
+    if shadows != brute || darker < 500 || brighter != 0 {
+        return Err(format!(
+            "shadowed hall: clustered == unclustered {}, {darker} darker, {brighter} brighter",
+            shadows == brute
+        ));
+    }
+    println!(
+        "shadowed hall: 8 shadowed lamps behind pillars, {darker} pixels visibly darker, none brighter, \
+         clustered == unclustered"
+    );
+    renderer.set_local_lights(None).map_err(err)?;
 
     if let Some(dir) = &out {
         write_ppm(&dir.join("hall-unlit.ppm"), w, h, &unlit)?;

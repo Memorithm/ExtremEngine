@@ -65,8 +65,9 @@ entre `min_tile` et `max_tile`) ; une lumière garde ses tuiles tant que sa
 taille demandée ne change pas ; quand l'atlas est plein, les lumières les
 moins importantes reçoivent des tuiles plus petites, puis aucune. Chaque vue
 fournit sa matrice monde vers tuile (profondeur dans `[0, 1]`) et un
-rectangle UV rentré d'un texel. Le rendu des projeteurs dans l'atlas et son
-échantillonnage appartiennent à l'éclairage local par grappes.
+rectangle UV rentré d'un texel. L'atlas occupe une couche supplémentaire du
+tableau de profondeur des cascades ; son rendu et son échantillonnage sont
+décrits dans RENDU_LUMIERES.md (section Ombres).
 
 ## Contrat GPU
 
@@ -74,7 +75,9 @@ rectangle UV rentré d'un texel. Le rendu des projeteurs dans l'atlas et son
   tableau de profondeur, échantillonneur de comparaison, profondeur de contact
   (tampon de stockage, afin de rester dans la limite de 16 textures
   échantillonnées par étage).
-- Groupe 0, binding 15 : matrice du projeteur pour la passe de cascades.
+- Groupe 0, binding 15 : matrice du projeteur pour la passe de cascades et
+  pour chaque vue de l'atlas des lumières locales.
+- Groupe 1, binding 16 : vues de l'atlas des lumières locales.
 - Cascades désactivées : couche de 1 texel et uniformes nuls ; le shader
   reprend exactement le chemin de la carte ajustée.
 
