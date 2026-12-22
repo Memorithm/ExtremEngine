@@ -115,8 +115,15 @@ impl FadeLayers {
             .layers
             .entry(Arc::as_ptr(material) as usize)
             .or_insert_with(|| {
+                // An opaque source ignores its alpha: keep the factor at 1 so that the
+                // layer's coverage is the vertex weight alone.
+                let mut base_color_factor = material.base_color_factor;
+                if material.alpha_mode == AlphaMode::Opaque {
+                    base_color_factor[3] = 1.0;
+                }
                 let copy = GltfMaterial {
                     alpha_mode: AlphaMode::Blend,
+                    base_color_factor,
                     ..(**material).clone()
                 };
                 (Arc::clone(material), Arc::new(copy))
@@ -716,5 +723,25 @@ mod tests {
             .collect();
         assert!(colors.iter().any(|c| c[0] < 1.0));
         assert!(colors.iter().all(|c| c[3] == 1.0));
+    }
+
+    #[test]
+    fn fade_layers_of_opaque_materials_ignore_their_alpha_factor() {
+        let mut layers = FadeLayers::default();
+        let opaque = Arc::new(GltfMaterial {
+            base_color_factor: [0.4, 0.5, 0.6, 0.0],
+            ..GltfMaterial::default()
+        });
+        let layer = layers.layer(&opaque);
+        assert_eq!(layer.alpha_mode, AlphaMode::Blend);
+        assert_eq!(layer.base_color_factor, [0.4, 0.5, 0.6, 1.0]);
+        assert!(Arc::ptr_eq(&layer, &layers.layer(&opaque)));
+        let masked = Arc::new(GltfMaterial {
+            base_color_factor: [1.0, 1.0, 1.0, 0.5],
+            alpha_mode: AlphaMode::Mask { cutoff: 0.3 },
+            ..GltfMaterial::default()
+        });
+        assert_eq!(layers.layer(&masked).base_color_factor[3], 0.5);
+        assert_eq!(layers.len(), 2);
     }
 }
