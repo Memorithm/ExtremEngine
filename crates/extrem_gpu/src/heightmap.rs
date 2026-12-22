@@ -710,11 +710,29 @@ fn seen_runs(
     runs
 }
 
+/// Fingerprint of a square of samples that adds up: the squares of any
+/// subdivision sum to the fingerprint of the whole, other areas differ.
+fn area_fingerprint(origin: [u32; 2], span: u32) -> u64 {
+    // A scrambled primitive per axis; the area is the product of its differences.
+    let mix = |axis: u64, at: u32| {
+        let mut v = (u64::from(at) + (axis << 32)).wrapping_add(1);
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        v ^ (v >> 31)
+    };
+    let side = |axis: usize| {
+        let start = origin[axis];
+        mix(axis as u64, start + span).wrapping_sub(mix(axis as u64, start))
+    };
+    side(0).wrapping_mul(side(1))
+}
+
 fn surface_signature(layer: &HeightmapLayer, instance: &[f32; 24]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut tiles: Vec<(u64, u64)> = layer.tiles.iter().map(|t| (t.version, 0)).collect();
     for patch in &layer.patches {
-        tiles[patch.tile].1 += (u64::from(patch.stride) * u64::from(layer.cells)).pow(2);
+        let area = &mut tiles[patch.tile].1;
+        *area = area.wrapping_add(area_fingerprint(patch.origin, patch.stride * layer.cells));
     }
     tiles.retain(|(_, covered)| *covered > 0);
     tiles.sort_unstable();
@@ -1070,7 +1088,12 @@ mod tests {
         assert_eq!(surface_signature(&layer, &[0.0; 24]), fine);
         assert_ne!(surface_signature(&layer, &[1.0; 24]), fine);
         layer.patches[0].stride = 1;
-        assert_ne!(surface_signature(&layer, &[0.0; 24]), fine);
+        let corner = surface_signature(&layer, &[0.0; 24]);
+        assert_ne!(corner, fine);
+        // The same area elsewhere in the tile is another surface.
+        layer.patches[0].origin = [4, 0];
+        assert_ne!(surface_signature(&layer, &[0.0; 24]), corner);
+        layer.patches[0].origin = [0, 0];
         layer.patches[0].stride = 2;
         layer.tiles = vec![Arc::new(tile(8, 2))];
         assert_ne!(surface_signature(&layer, &[0.0; 24]), fine);
