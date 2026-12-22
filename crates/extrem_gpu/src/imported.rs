@@ -289,7 +289,7 @@ impl Imported {
         );
         let reactive = pipeline(
             "ExtremEngine imported transparent reactivity",
-            "fs_imported_transparent",
+            "fs_imported_reactive",
             depth.map(|d| wgpu::DepthStencilState {
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
