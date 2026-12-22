@@ -64,6 +64,13 @@ Meshes and materials stay resident while later lists reference the same `Arc`s. 
 removes them, and a frame without imported draws is pixel-identical to one rendered before they
 were ever set.
 
+`TexturedGeometry::with_vertex_colors` adds an optional linear RGBA multiplier per vertex, every
+component in `[0, 1]`. The shading multiplies the material's base colour by RGB and its alpha by A
+before the mask test and before blending; geometry without colours behaves as white. A blended
+material drawn over identical opaque geometry with a vertex alpha that goes from 0 to 1 therefore
+fades in across the surface: the transparent pass tests depth with less-or-equal so that such a
+coplanar layer is not rejected.
+
 ## Transparency
 
 Materials with `AlphaMode::Mask` stay in the opaque pass and discard fragments below the cutoff.
@@ -96,7 +103,10 @@ The qualification example checks that the blended frame is identical for both li
 the nearer blended sphere dominates the overlap while the farther one still shows, that a glass
 sphere moves part of the backdrop at index of refraction 1.5 and none at 1 while keeping its
 light, that the geometry planes are untouched behind it, and that removing the transparent draw
-restores the opaque frame exactly.
+restores the opaque frame exactly. It also renders a quad at half vertex colour (darker than the
+plain quad) and a blended blue layer over an opaque red quad with alpha 0 on the left corners and 1
+on the right ones: red must dominate on the left, blue on the right, and the blue share must grow
+from left to middle to right.
 
 ## Limits
 

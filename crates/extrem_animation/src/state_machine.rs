@@ -126,8 +126,33 @@ impl std::fmt::Display for StateMachineError {
 
 impl std::error::Error for StateMachineError {}
 
-/// Validated, shareable machine definition.
+#[derive(Deserialize)]
+struct MachineData {
+    states: Vec<State>,
+    transitions: Vec<Transition>,
+    parameters: BTreeMap<String, Parameter>,
+    #[serde(default)]
+    entry: usize,
+}
+
+impl TryFrom<MachineData> for StateMachine {
+    type Error = StateMachineError;
+    fn try_from(raw: MachineData) -> Result<Self, Self::Error> {
+        // The clip library is unknown here; sampling checks clip indices.
+        let mut machine = Self::new(raw.states, raw.transitions, raw.parameters, usize::MAX)?;
+        if raw.entry >= machine.states.len() {
+            return Err(StateMachineError::InvalidValue("entry".into()));
+        }
+        machine.entry = raw.entry;
+        Ok(machine)
+    }
+}
+
+/// Validated, shareable machine definition. Deserialized machines pass the
+/// same checks as [`StateMachine::new`], except clip indices, which sampling
+/// verifies against the library it receives.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "MachineData")]
 pub struct StateMachine {
     states: Vec<State>,
     transitions: Vec<Transition>,
@@ -447,6 +472,15 @@ impl StateMachinePlayer {
         }
 
         let phase = wrap(state, self.current.phase);
+        // A looping state may cross its exit phase without landing past it:
+        // compare the unwrapped interval of this update.
+        let reached = |exit: f32| {
+            if state.looping {
+                phase >= exit || (to - exit).floor() > (from - exit).floor()
+            } else {
+                phase >= exit
+            }
+        };
         let leaving = machine
             .transitions
             .iter()
@@ -457,7 +491,7 @@ impl StateMachinePlayer {
                     .iter()
                     .filter(|t| t.from.is_none() && t.to != state.name),
             )
-            .find(|t| t.exit_phase.is_none_or(|p| phase >= p) && self.conditions_hold(t))
+            .find(|t| t.exit_phase.is_none_or(reached) && self.conditions_hold(t))
             .cloned();
         if let Some(t) = leaving {
             for c in &t.conditions {

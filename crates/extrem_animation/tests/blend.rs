@@ -459,3 +459,55 @@ fn state_machine_rejects_inconsistent_definitions() {
         Err(StateMachineError::UnknownParameter("nope".into()))
     );
 }
+
+#[test]
+fn deserialized_definitions_are_validated() {
+    let (machine, _) = locomotion();
+    let json = serde_json::to_string(&machine).unwrap();
+    let back: StateMachine = serde_json::from_str(&json).unwrap();
+    assert_eq!(back, machine);
+    let empty = r#"{"states":[],"transitions":[],"parameters":{},"entry":0}"#;
+    assert!(serde_json::from_str::<StateMachine>(empty).is_err());
+    let bad_entry = json.replace(r#""entry":0"#, r#""entry":9"#);
+    assert!(serde_json::from_str::<StateMachine>(&bad_entry).is_err());
+    assert!(serde_json::from_str::<BlendSpace1D>(r#"{"points":[]}"#).is_err());
+    assert!(serde_json::from_str::<BlendSpace1D>(r#"{"points":[[1.0,0],[1.0,1]]}"#).is_err());
+    let sorted: BlendSpace1D = serde_json::from_str(r#"{"points":[[2.0,1],[0.0,0]]}"#).unwrap();
+    assert_eq!(sorted.points(), &[(0., 0), (2., 1)]);
+    assert!(serde_json::from_str::<BlendSpace2D>(r#"{"points":[]}"#).is_err());
+}
+
+#[test]
+fn looping_exit_phase_is_detected_when_crossed() {
+    let clips = vec![ramp(1., 1.), ramp(1., 1.)];
+    let looping = |name: &str, clip| State {
+        name: name.into(),
+        motion: StateMotion::Clip { clip },
+        speed: 1.,
+        looping: true,
+        events: vec![],
+    };
+    for exit in [0.9, 1.] {
+        let machine = StateMachine::new(
+            vec![looping("a", 0), looping("b", 1)],
+            vec![Transition {
+                from: Some("a".into()),
+                to: "b".into(),
+                conditions: vec![],
+                duration: 0.,
+                exit_phase: Some(exit),
+                sync_phase: false,
+            }],
+            BTreeMap::new(),
+            clips.len(),
+        )
+        .unwrap();
+        let mut player = machine.player();
+        // Steps of 0.25 land on 0.25, 0.5, 0.75 and 0 again.
+        let mut entered = Vec::new();
+        for _ in 0..4 {
+            entered.extend(player.update(&machine, &clips, 0.25).unwrap().entered);
+        }
+        assert_eq!(entered, ["b"], "exit phase {exit}");
+    }
+}

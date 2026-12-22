@@ -82,6 +82,29 @@ Une limite s'exprime dans le repère de repos de l'articulation. La rotation loc
 
 Chaque personnage possède un `StateMachinePlayer`. `update` avance les phases, évalue les transitions dans l'ordre de déclaration (celles qui quittent l'état courant, puis celles depuis tout état) et déclenche au plus une transition par pas. Un déclencheur est consommé quand sa transition part. Pendant un fondu, aucune nouvelle transition n'est évaluée et seul l'état de destination émet ses événements. Le fondu suit une courbe à pente nulle aux deux extrémités. `sample` ne modifie rien ; deux exécutions avec les mêmes entrées donnent des poses identiques au bit près.
 
+## Cinématique inverse généralisée
+
+`ik::solver` travaille dans le repère du personnage et modifie les rotations locales d'une pose.
+
+- `solve_chain` et `solve_goals` tournent chaque articulation d'une chaîne, de l'extrémité vers la racine, pour rapprocher l'effecteur de sa cible. Chaque articulation est ramenée dans sa limite à chaque passage. Le pas par articulation est borné (`max_step`) pour éviter les retournements. `solve_goals` traite plusieurs chaînes à la fois, qui peuvent partager des articulations. Le rapport donne le nombre de passages, l'erreur restante et l'atteinte de la cible.
+- `fabrik` résout une chaîne de positions sans limites en conservant la longueur des segments. La racine reste fixe ; une cible hors de portée tend la chaîne vers elle.
+- `look_at` oriente une suite d'articulations (colonne, cou, tête, ou un œil seul) vers un point. Chaque articulation prend une part de la correction restante et reste dans sa limite. La fonction renvoie l'angle qui reste quand la cible est hors d'atteinte.
+- `place_feet` adapte les jambes au sol. La pose de repos définit la hauteur des chevilles au-dessus d'un sol plat en `y = 0`. Le sol est interrogé sous chaque cheville ; le bassin descend pour que le pied le plus bas puisse l'atteindre, chaque jambe est résolue analytiquement dans son plan de flexion, puis le pied s'incline vers la normale du sol dans sa limite. Une jambe sans sol garde sa pose.
+
+## Déplacement racine et reciblage
+
+- `root_motion::extract_root_motion` retire d'un clip la translation horizontale (X, Z) et le lacet d'une articulation, relativement à ses premières clés. Le mouvement vertical, le tangage et le roulis restent dans le clip. Le déplacement extrait (`RootMotion`) donne `delta(de, à, boucle)` dans le repère du personnage à l'instant de départ, y compris sur plusieurs cycles. `apply` l'applique à la transformation monde du personnage. Intégrer de petits pas donne le même résultat qu'un seul grand pas.
+- `retarget::RetargetMap` associe les articulations de deux rigs par rôle anatomique, puis par nom. Une articulation associée reproduit le changement de rotation en repère modèle de sa source par rapport à la pose de repos ; une articulation sans source garde sa rotation de repos. La translation du bassin est mise à l'échelle par le rapport des hauteurs de bassin au repos. `RetargetMap::clip` rééchantillonne un clip à une fréquence donnée et peut appliquer les limites du rig cible.
+- `retarget::mirror_pose` échange les côtés gauche et droit d'une pose à l'aide des paires de symétrie. Appliqué deux fois, il rend la pose d'origine.
+
+Dans les rôles, `segment` numérote les articulations successives d'une même partie (vertèbres, phalanges, queue) et `limb` les membres répétés (paires de pattes). Deux parties différentes d'une jambe ont chacune `segment = 0`, ce qui permet d'associer les pattes d'un quadrupède aux membres d'un humanoïde.
+
+## Skinning sur la carte graphique
+
+- `dual_quat` fournit la référence CPU du skinning par quaternions duaux : `DualQuat::from_matrix` convertit une matrice de skinning rigide et refuse l'échelle, le cisaillement et la réflexion (`SkinError::NonRigid`). `dual_quaternion_palette` construit la palette d'une pose. `SkinVertex::deform_dual_quaternion` aligne les influences sur l'hémisphère de la première, mélange puis normalise par la partie réelle. Contrairement au mélange linéaire, une torsion d'un demi-tour conserve le rayon d'un membre.
+- `extrem_gpu::skinning::GpuSkin` exécute le skinning dans une passe de calcul. Les sommets de repos (position, normale, quatre articulations et poids) sont validés puis téléversés une fois. À chaque image, `upload` reçoit soit des matrices (`modèle × inverse de liaison`, colonnes d'abord) soit des quaternions duaux (`[réel.xyzw, dual.xyzw]`), et `encode` enregistre la passe. La sortie contient deux `vec4` par sommet (position, normale) et sert aussi de tampon de sommets. Une palette refusée laisse la précédente en place. Jusqu'à 1 024 articulations et 1 048 576 sommets.
+- `skin_cpu` effectue exactement les mêmes calculs sur le processeur, avec les mêmes contrôles, pour les comparaisons et les hôtes sans carte graphique. Les tests comparent la passe GPU, `skin_cpu` et les références d'`extrem_animation`.
+
 ## Cibles de déformation du visage
 
 `morph::MorphSet` regroupe les cibles d'un maillage : chaque `MorphTarget` liste ses sommets (strictement croissants) avec un décalage de position et de normale pour un poids de 1. `apply` ajoute la somme pondérée des décalages au maillage de liaison, avant le skinning, et renormalise les normales touchées. La construction refuse les noms dupliqués, les sommets hors maillage ou désordonnés et les valeurs non finies.
@@ -94,13 +117,38 @@ Les poids viennent de trois sources compatibles avec l'animation des articulatio
 
 `blend_morph_weights` mélange des listes de poids comme un mélange de poses (poids normalisés) et `add_morph_weights` ajoute une couche additive bornée à [0, 1].
 
+Une `morph::Expression` (poids nommés seuls) se convertit en `face::Expression` sans décalage d'articulation.
+
+## Visage
+
+Le visage s'appuie sur les cibles de `morph` ci-dessus : il n'existe qu'un seul jeu de cibles par maillage.
+
+- `face::Expression` est le type d'expression unique. Il combine des poids de cibles et des décalages d'articulations du visage (rotation appliquée après la rotation locale, translation ajoutée). `mix_expressions` additionne les poids des cibles d'un `MorphSet` (bornés à [-1, 1], les poids négatifs servent aux formes correctives) et compose les décalages pondérés. `FacePose::apply_joints` les applique à une pose et, avec un rig, ramène les articulations du visage dans leurs limites.
+- `standard_expressions` fournit, pour tout rig doté des rôles du visage (mâchoire, paupières, sourcils, commissures), clignement, sourire, froncement, surprise, colère et une expression par visème (`viseme:open_a`…). Les articulations absentes sont ignorées.
+- `Viseme` décrit 15 formes de bouche (silence, bilabiale, labiodentale, dentale, alvéolaire, vélaire, postalvéolaire, sifflante, nasale, roulée, a, e, i, o, u). `VisemeTrack::weights` mélange chaque forme avec la suivante sur une durée de co-articulation ; les poids sont positifs et de somme 1.
+
+## Corps physique
+
+`extrem_engine::ragdoll_rig` relie les rigs au moteur de corps rigides.
+
+- `RigRagdoll::build` dérive une poupée de n'importe quel rig validé. Les articulations dont le rôle porte le poids (bassin, colonne, thorax, cou, tête, membres, pattes, queue, ailes, tentacules) reçoivent une capsule, de même que les os assez longs sans rôle. La capsule va de l'articulation à son enfant principal (le premier enfant retenu du même côté, sinon le premier enfant retenu) ; un os terminal s'étend jusqu'à son descendant le plus éloigné. La masse totale est répartie selon le volume des os. Chaque limite devient son équivalent physique : charnière, rotule (cône circulaire égal au plus grand demi-axe du cône elliptique, torsion identique) ou attache fixe. Une articulation libre devient une rotule sans butée utile.
+- `body_targets` calcule la pose monde des corps pour une pose d'animation, à passer à `Ragdoll::set_pose` ou `drive_to_pose`. `pose_from_bodies` fait l'inverse : les articulations portant un corps prennent son orientation, le premier corps donne aussi la position du bassin, les autres articulations gardent la pose de base. L'aller-retour est exact.
+- `blend_with_physics` mélange l'animation et la pose physique pour les chutes et les relevés.
+- Les parties d'une poupée sont placées sur une couche de collision (1 par défaut) ; le monde doit désactiver les collisions de cette couche avec elle-même, les articulations maintenant les parties séparées.
+
+## Mouvement procédural
+
+- `procedural::Gait` fait marcher un nombre quelconque de pattes. Chaque patte a une chaîne, un point de repos au sol dans le repère du corps et un groupe. Un pied reste planté dans le monde jusqu'à ce qu'il soit trop loin de sa cible, puis décrit un arc jusqu'à un point en avance sur elle. Les groupes jouent à tour de rôle et un groupe ne décolle que lorsque tous les autres pieds sont posés : le corps garde toujours un appui (trépied alterné pour six pattes, diagonales pour quatre). Les pieds se posent sur le sol interrogé. `apply` résout chaque patte vers sa cible en respectant les limites.
+- `ChainDynamics` donne une inertie aux queues, tentacules, antennes et oreilles : les points de la chaîne suivent leur position animée par des ressorts amortis, gardent la longueur des os, subissent une gravité réglable et sont réécrits en rotations dans les limites. Au repos rien ne bouge ; un mouvement brusque fait traîner la pointe, qui revient ensuite.
+- `travelling_wave` fait onduler une chaîne (serpent, anguille, tentacule) : chaque articulation tourne autour d'un axe selon une sinusoïde dont la phase recule le long du corps. Les limites bornent les grandes amplitudes.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
 2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
-3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs.
-4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques.
-5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU, import des peaux et animations glTF.
-6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — module `morph` livré (cibles creuses, clips de poids, mélange et couche additive, pilotes articulation → cible) ; les personnages créés depuis une image en ont 19.
-7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.
-8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.
+3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
+4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
+5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
+6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré (module `morph` pour les cibles, clips de poids et pilotes, `face` pour les expressions mêlant cibles et articulations et pour les visèmes) ; les personnages créés depuis une image ont 19 cibles.
+7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique — livré.
+8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques — livré.

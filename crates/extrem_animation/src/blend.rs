@@ -91,8 +91,42 @@ pub enum BlendSpaceError {
     ClipOutOfRange { clip: usize, library: usize },
 }
 
-/// Clips placed along one parameter (for example speed).
+impl std::fmt::Display for BlendSpaceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for BlendSpaceError {}
+
+#[derive(Deserialize)]
+struct Points1D {
+    points: Vec<(f32, usize)>,
+}
+
+impl TryFrom<Points1D> for BlendSpace1D {
+    type Error = BlendSpaceError;
+    fn try_from(raw: Points1D) -> Result<Self, Self::Error> {
+        Self::new(raw.points)
+    }
+}
+
+#[derive(Deserialize)]
+struct Points2D {
+    points: Vec<([f32; 2], usize)>,
+}
+
+impl TryFrom<Points2D> for BlendSpace2D {
+    type Error = BlendSpaceError;
+    fn try_from(raw: Points2D) -> Result<Self, Self::Error> {
+        Self::new(raw.points)
+    }
+}
+
+/// Clips placed along one parameter (for example speed). Deserialization
+/// goes through [`BlendSpace1D::new`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Points1D")]
 pub struct BlendSpace1D {
     /// `(parameter, clip index)`, sorted by parameter on construction.
     points: Vec<(f32, usize)>,
@@ -145,7 +179,9 @@ impl BlendSpace1D {
 /// speed). Weights use gradient-band interpolation: each sample's influence
 /// falls linearly toward every other sample, and the minimum over those
 /// bands is normalised. A sample's own position gives it full weight.
+/// Deserialization goes through [`BlendSpace2D::new`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "Points2D")]
 pub struct BlendSpace2D {
     points: Vec<([f32; 2], usize)>,
 }
