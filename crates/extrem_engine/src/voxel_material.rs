@@ -10,13 +10,19 @@
 //! of every visible block in step with terrain updates and hands the whole list to
 //! `MeshRenderer::set_imported_draws`.
 //!
-//! The ambient occlusion baked into blocky vertex colours is not carried by this path:
-//! occlusion comes from the material's own occlusion texture.
+//! Where the vertices of one triangle carry voxel types with different materials (smooth
+//! terrain), the triangle keeps its own material and each other material is laid over it
+//! as a blended copy whose vertex alpha is 1 at the vertices of that material and 0
+//! elsewhere: the shader interpolates the weight, so materials fade into each other
+//! instead of meeting at a hard edge. Vertex colours also carry the ambient occlusion
+//! baked by the blocky mesher.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use extrem_gpu::{GltfMaterial, ImportedDraw, TextureError, TexturedGeometry, generate_tangents};
+use extrem_gpu::{
+    AlphaMode, GltfMaterial, ImportedDraw, TextureError, TexturedGeometry, generate_tangents,
+};
 use extrem_voxel::lod::{LodKey, LodUpdate, VoxelLodTerrain};
 use extrem_voxel::{TerrainUpdate, VoxelGenerator, VoxelMesh, VoxelTerrain};
 
@@ -33,6 +39,8 @@ pub struct VoxelMaterials {
     pub fallback: Arc<GltfMaterial>,
     /// World distance covered by one repetition of a texture. Must be finite and positive.
     pub tile_size: f32,
+    /// Fade between materials that meet inside a triangle.
+    pub blend: bool,
 }
 
 impl VoxelMaterials {
@@ -43,6 +51,7 @@ impl VoxelMaterials {
             by_type: HashMap::new(),
             fallback,
             tile_size: 1.0,
+            blend: true,
         }
     }
 
@@ -87,12 +96,55 @@ impl std::fmt::Display for VoxelMaterialError {
 
 impl std::error::Error for VoxelMaterialError {}
 
+/// Blended copies of materials used for fades, kept so that every block shares one copy
+/// (the renderer keeps one resident material per distinct `Arc`).
+#[derive(Debug, Default)]
+pub struct FadeLayers {
+    /// Address of the source material -> (source, blended copy). Holding the source keeps
+    /// its address from being reused while the entry exists.
+    layers: HashMap<usize, (Arc<GltfMaterial>, Arc<GltfMaterial>)>,
+}
+
+impl FadeLayers {
+    /// Blended copy of `material`; a material that already blends is used as is.
+    pub fn layer(&mut self, material: &Arc<GltfMaterial>) -> Arc<GltfMaterial> {
+        if material.alpha_mode == AlphaMode::Blend {
+            return Arc::clone(material);
+        }
+        let entry = self
+            .layers
+            .entry(Arc::as_ptr(material) as usize)
+            .or_insert_with(|| {
+                let copy = GltfMaterial {
+                    alpha_mode: AlphaMode::Blend,
+                    ..(**material).clone()
+                };
+                (Arc::clone(material), Arc::new(copy))
+            });
+        Arc::clone(&entry.1)
+    }
+
+    /// Number of blended copies.
+    pub fn len(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.layers.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.layers.clear();
+    }
+}
+
 /// Geometry of one material inside one block.
 #[derive(Default)]
 struct Group {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 4]>,
     indices: Vec<u32>,
     /// (surface, source vertex, projection axis) -> output vertex.
     remap: HashMap<(u32, u32, u8), u32>,
@@ -144,13 +196,25 @@ fn triangle_type(types: [u16; 3]) -> u16 {
     }
 }
 
-/// Splits a block mesh into one draw per material. `origin` is the block's world origin
-/// (texture coordinates follow world space so they continue across blocks); the draws are
-/// placed with a translation to it. Empty meshes produce no draw.
+/// Splits a block mesh into one draw per material, plus one blended draw per material that
+/// fades in over another. `origin` is the block's world origin (texture coordinates follow
+/// world space so they continue across blocks); the draws are placed with a translation to
+/// it. Empty meshes produce no draw. Use [`voxel_material_draws_with`] to share blended
+/// copies between blocks.
 pub fn voxel_material_draws(
     mesh: &VoxelMesh,
     materials: &VoxelMaterials,
     origin: [f32; 3],
+) -> Result<Vec<ImportedDraw>, VoxelMaterialError> {
+    voxel_material_draws_with(mesh, materials, origin, &mut FadeLayers::default())
+}
+
+/// [`voxel_material_draws`] taking blended copies from `layers`.
+pub fn voxel_material_draws_with(
+    mesh: &VoxelMesh,
+    materials: &VoxelMaterials,
+    origin: [f32; 3],
+    layers: &mut FadeLayers,
 ) -> Result<Vec<ImportedDraw>, VoxelMaterialError> {
     let tile = materials.tile_size;
     if !(tile.is_finite() && tile > 0.0) {
@@ -160,7 +224,16 @@ pub fn voxel_material_draws(
     // coordinates small far from the world origin.
     let shift = origin.map(|o| o.rem_euclid(tile));
     let mut order: Vec<Arc<GltfMaterial>> = Vec::new();
-    let mut groups: BTreeMap<usize, Group> = BTreeMap::new();
+    let mut slot_of =
+        |material: &Arc<GltfMaterial>| match order.iter().position(|m| Arc::ptr_eq(m, material)) {
+            Some(slot) => slot,
+            None => {
+                order.push(Arc::clone(material));
+                order.len() - 1
+            }
+        };
+    // Key: (material slot, fade layer); opaque groups come before their layers.
+    let mut groups: BTreeMap<(usize, bool), Group> = BTreeMap::new();
     for (&surface_id, surface) in &mesh.surfaces {
         for tri in surface.indices.chunks_exact(3) {
             let ids = [tri[0], tri[1], tri[2]];
@@ -171,33 +244,50 @@ pub fn voxel_material_draws(
                 normal = surface.normals[ids[0] as usize];
             }
             let axis = projection_axis(normal);
-            let material = materials.resolve(surface_id, triangle_type(types));
-            let slot = match order.iter().position(|m| Arc::ptr_eq(m, material)) {
-                Some(slot) => slot,
-                None => {
-                    order.push(Arc::clone(material));
-                    order.len() - 1
+            let base = materials.resolve(surface_id, triangle_type(types));
+            let corner_materials = types.map(|t| materials.resolve(surface_id, t));
+            let mut targets = vec![((slot_of(base), false), None)];
+            if materials.blend {
+                for m in &corner_materials {
+                    let slot = slot_of(m);
+                    let target = ((slot, true), Some(m));
+                    if !Arc::ptr_eq(m, base) && !targets.iter().any(|t| t.0 == target.0) {
+                        targets.push(target);
+                    }
                 }
-            };
-            let group = groups.entry(slot).or_default();
-            for &i in &ids {
-                let next = group.positions.len() as u32;
-                let out = *group.remap.entry((surface_id, i, axis)).or_insert(next);
-                if out == next {
-                    let p = surface.positions[i as usize];
-                    let uv = project(
-                        [
-                            (p[0] + shift[0]) / tile,
-                            (p[1] + shift[1]) / tile,
-                            (p[2] + shift[2]) / tile,
-                        ],
-                        axis,
-                    );
-                    group.positions.push(p);
-                    group.normals.push(surface.normals[i as usize]);
-                    group.uvs.push(uv);
+            }
+            for (key, layer) in targets {
+                let group = groups.entry(key).or_default();
+                for (k, &i) in ids.iter().enumerate() {
+                    let next = group.positions.len() as u32;
+                    let out = *group.remap.entry((surface_id, i, axis)).or_insert(next);
+                    if out == next {
+                        let p = surface.positions[i as usize];
+                        let uv = project(
+                            [
+                                (p[0] + shift[0]) / tile,
+                                (p[1] + shift[1]) / tile,
+                                (p[2] + shift[2]) / tile,
+                            ],
+                            axis,
+                        );
+                        let shade = surface.colors[i as usize];
+                        let weight = match layer {
+                            Some(m) => f32::from(u8::from(Arc::ptr_eq(corner_materials[k], m))),
+                            None => 1.0,
+                        };
+                        group.positions.push(p);
+                        group.normals.push(surface.normals[i as usize]);
+                        group.uvs.push(uv);
+                        group.colors.push([
+                            shade[0].clamp(0.0, 1.0),
+                            shade[1].clamp(0.0, 1.0),
+                            shade[2].clamp(0.0, 1.0),
+                            weight,
+                        ]);
+                    }
+                    group.indices.push(out);
                 }
-                group.indices.push(out);
             }
         }
     }
@@ -208,7 +298,7 @@ pub fn voxel_material_draws(
         origin[0], origin[1], origin[2], 1.0,
     ];
     let mut draws = Vec::with_capacity(groups.len());
-    for (slot, group) in groups {
+    for ((slot, fade), group) in groups {
         let tangents =
             generate_tangents(&group.positions, &group.normals, &group.uvs, &group.indices)
                 .map_err(VoxelMaterialError::Texture)?;
@@ -222,11 +312,22 @@ pub fn voxel_material_draws(
             .collect();
         let data = MeshData::new_with_normals(vertices, group.normals, group.indices)
             .map_err(VoxelMaterialError::Mesh)?;
-        let geometry = TexturedGeometry::with_channels(data, group.uvs, None, Some(tangents))
-            .map_err(VoxelMaterialError::Texture)?;
+        let geometry = TexturedGeometry::with_vertex_colors(
+            data,
+            group.uvs,
+            None,
+            Some(tangents),
+            Some(group.colors),
+        )
+        .map_err(VoxelMaterialError::Texture)?;
+        let material = if fade {
+            layers.layer(&order[slot])
+        } else {
+            Arc::clone(&order[slot])
+        };
         draws.push(ImportedDraw {
             geometry,
-            material: Arc::clone(&order[slot]),
+            material,
             model,
         });
     }
@@ -236,6 +337,7 @@ pub fn voxel_material_draws(
 /// Material draws mirroring the visible blocks of a voxel terrain.
 pub struct VoxelMaterialSync {
     blocks: BTreeMap<LodKey, Vec<ImportedDraw>>,
+    layers: FadeLayers,
     pub materials: VoxelMaterials,
 }
 
@@ -243,6 +345,7 @@ impl VoxelMaterialSync {
     pub fn new(materials: VoxelMaterials) -> Self {
         Self {
             blocks: BTreeMap::new(),
+            layers: FadeLayers::default(),
             materials,
         }
     }
@@ -271,6 +374,12 @@ impl VoxelMaterialSync {
     /// Drops every block; call after changing [`Self::materials`] and resynchronise.
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.layers.clear();
+    }
+
+    /// Blended copies shared by the blocks.
+    pub fn fade_layers(&self) -> &FadeLayers {
+        &self.layers
     }
 
     /// Applies a single-level terrain update.
@@ -322,7 +431,9 @@ impl VoxelMaterialSync {
     ) -> Vec<(LodKey, VoxelMaterialError)> {
         let mut errors = Vec::new();
         for (key, mesh, origin) in changed {
-            let draws = match mesh.map(|mesh| voxel_material_draws(mesh, &self.materials, origin)) {
+            let draws = match mesh.map(|mesh| {
+                voxel_material_draws_with(mesh, &self.materials, origin, &mut self.layers)
+            }) {
                 Some(Ok(draws)) => draws,
                 Some(Err(error)) => {
                     errors.push((key, error));
@@ -508,5 +619,102 @@ mod tests {
             voxel_material_draws(&VoxelMesh::default(), &materials, [0.0; 3]),
             Err(VoxelMaterialError::InvalidTileSize)
         ));
+    }
+
+    #[test]
+    fn materials_meeting_inside_triangles_fade_through_shared_blended_layers() {
+        let (mut terrain, grass, rock) = terrain(MesherKind::Smooth);
+        terrain.update(extrem_math::Vec3::ZERO);
+        terrain
+            .tool()
+            .aabb([-8, -8, -8], [0, 15, 15], EditMode::Paint(rock));
+        let update = terrain.update(extrem_math::Vec3::ZERO);
+        let grass_material = material("grass");
+        let rock_material = material("rock");
+        let materials = VoxelMaterials::new(material("ground"))
+            .with_type(grass, Arc::clone(&grass_material))
+            .with_type(rock, Arc::clone(&rock_material));
+        let mut sync = VoxelMaterialSync::new(materials.clone());
+        assert!(sync.sync(&terrain, &update).is_empty());
+        let draws = sync.draws();
+        let layers: Vec<_> = draws
+            .iter()
+            .filter(|d| d.material.alpha_mode == AlphaMode::Blend)
+            .collect();
+        assert!(!layers.is_empty());
+        // One blended copy per faded material, shared by every block.
+        assert!(sync.fade_layers().len() <= 2);
+        for layer in &layers {
+            let source = if layer.material.name.as_deref() == Some("grass") {
+                &grass_material
+            } else {
+                &rock_material
+            };
+            assert_eq!(layer.material.base_color_factor, source.base_color_factor);
+            assert!(
+                layers
+                    .iter()
+                    .filter(|other| other.material.name == layer.material.name)
+                    .all(|other| Arc::ptr_eq(&other.material, &layer.material))
+            );
+            let alphas: Vec<f32> = layer
+                .geometry
+                .colors()
+                .unwrap()
+                .iter()
+                .map(|c| c[3])
+                .collect();
+            assert!(alphas.contains(&0.0) && alphas.contains(&1.0), "{alphas:?}");
+        }
+        for draw in draws
+            .iter()
+            .filter(|d| d.material.alpha_mode != AlphaMode::Blend)
+        {
+            assert!(draw.geometry.colors().unwrap().iter().all(|c| c[3] == 1.0));
+        }
+
+        let hard = VoxelMaterials {
+            blend: false,
+            ..materials
+        };
+        let mesh = terrain.mesh([0, 0, 0]).unwrap();
+        let draws = voxel_material_draws(mesh, &hard, [0.0; 3]).unwrap();
+        assert!(
+            draws
+                .iter()
+                .all(|d| d.material.alpha_mode != AlphaMode::Blend)
+        );
+        let triangles: usize = draws
+            .iter()
+            .map(|d| d.geometry.mesh().indices().len() / 3)
+            .sum();
+        assert_eq!(triangles, mesh.triangle_count());
+    }
+
+    #[test]
+    fn blocky_ambient_occlusion_reaches_vertex_colours() {
+        let (mut terrain, grass, rock) = terrain(MesherKind::Blocky);
+        terrain.update(extrem_math::Vec3::ZERO);
+        // A step on the flat ground darkens the corners at its foot.
+        terrain
+            .tool()
+            .aabb([2, 4, 2], [3, 4, 3], EditMode::Add(rock));
+        let update = terrain.update(extrem_math::Vec3::ZERO);
+        let mut sync = VoxelMaterialSync::new(
+            VoxelMaterials::new(material("ground")).with_type(grass, material("grass")),
+        );
+        assert!(sync.sync(&terrain, &update).is_empty());
+        let draws = sync.draws();
+        assert!(
+            draws
+                .iter()
+                .all(|d| d.material.alpha_mode != AlphaMode::Blend)
+        );
+        let colors: Vec<[f32; 4]> = draws
+            .iter()
+            .flat_map(|d| d.geometry.colors().unwrap().to_vec())
+            .collect();
+        assert!(colors.iter().any(|c| c[0] < 1.0));
+        assert!(colors.iter().all(|c| c[3] == 1.0));
     }
 }

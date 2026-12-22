@@ -12,6 +12,7 @@ pub struct TexturedGeometry {
     uv0: Vec<[f32; 2]>,
     uv1: Option<Vec<[f32; 2]>>,
     tangents: Option<Vec<[f32; 4]>>,
+    colors: Option<Vec<[f32; 4]>>,
 }
 
 impl TexturedGeometry {
@@ -49,6 +50,7 @@ impl TexturedGeometry {
             uv0,
             uv1: None,
             tangents: None,
+            colors: None,
         }))
     }
 
@@ -60,6 +62,21 @@ impl TexturedGeometry {
         uv0: Vec<[f32; 2]>,
         uv1: Option<Vec<[f32; 2]>>,
         tangents: Option<Vec<[f32; 4]>>,
+    ) -> Result<Arc<Self>, TextureError> {
+        Self::with_vertex_colors(mesh, uv0, uv1, tangents, None)
+    }
+
+    /// Like [`Self::with_channels`], plus an optional linear RGBA multiplier per vertex.
+    ///
+    /// The imported shading multiplies the material's base colour by RGB and its alpha by A,
+    /// so a blended material fades with the interpolated vertex alpha. Every component must
+    /// lie in `[0, 1]`.
+    pub fn with_vertex_colors(
+        mesh: Arc<MeshData>,
+        uv0: Vec<[f32; 2]>,
+        uv1: Option<Vec<[f32; 2]>>,
+        tangents: Option<Vec<[f32; 4]>>,
+        colors: Option<Vec<[f32; 4]>>,
     ) -> Result<Arc<Self>, TextureError> {
         let count = mesh.vertices().len();
         let finite =
@@ -76,11 +93,17 @@ impl TexturedGeometry {
                 return Err(TextureError::InvalidUv);
             }
         }
+        if let Some(colors) = &colors {
+            if colors.len() != count || !colors.iter().flatten().all(|c| (0.0..=1.0).contains(c)) {
+                return Err(TextureError::InvalidUv);
+            }
+        }
         Ok(Arc::new(Self {
             mesh,
             uv0,
             uv1,
             tangents,
+            colors,
         }))
     }
 
@@ -92,6 +115,11 @@ impl TexturedGeometry {
     /// Per-vertex tangent frames, imported or generated for normal-mapped materials.
     pub fn tangents(&self) -> Option<&[[f32; 4]]> {
         self.tangents.as_deref()
+    }
+
+    /// Per-vertex linear RGBA multiplier, when one was given.
+    pub fn colors(&self) -> Option<&[[f32; 4]]> {
+        self.colors.as_deref()
     }
 
     pub fn mesh(&self) -> &Arc<MeshData> {
@@ -107,13 +135,14 @@ impl TexturedGeometry {
         self.uv0.len() * std::mem::size_of::<[f32; 2]>()
     }
 
-    /// Geometry plus UV and tangent payload bytes; excludes material/texture and allocator/driver
+    /// Geometry plus UV, tangent and colour payload bytes; excludes material/texture and allocator/driver
     /// overhead.
     pub fn payload_bytes(&self) -> usize {
         self.mesh.payload_bytes()
             + self.uv_payload_bytes()
             + self.uv1.as_ref().map_or(0, |uv| uv.len() * 8)
             + self.tangents.as_ref().map_or(0, |t| t.len() * 16)
+            + self.colors.as_ref().map_or(0, |c| c.len() * 16)
     }
 }
 
@@ -181,6 +210,44 @@ mod tests {
                     Err(TextureError::InvalidUv)
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn vertex_colors_must_match_and_stay_in_unit_range() {
+        let mesh = MeshData::new(
+            vec![
+                MeshVertex {
+                    position: [0.0, 0.0, 0.0],
+                    color: [1.0; 3],
+                },
+                MeshVertex {
+                    position: [1.0, 0.0, 0.0],
+                    color: [1.0; 3],
+                },
+                MeshVertex {
+                    position: [0.0, 1.0, 0.0],
+                    color: [1.0; 3],
+                },
+            ],
+            vec![0, 1, 2],
+        )
+        .unwrap();
+        let uv = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let make = |colors| {
+            TexturedGeometry::with_vertex_colors(Arc::clone(&mesh), uv.clone(), None, None, colors)
+        };
+        let plain = make(None).unwrap();
+        assert_eq!(plain.colors(), None);
+        let faded = make(Some(vec![[1.0, 1.0, 1.0, 0.0], [0.5; 4], [1.0; 4]])).unwrap();
+        assert_eq!(faded.colors().unwrap()[0][3], 0.0);
+        assert_eq!(faded.payload_bytes(), plain.payload_bytes() + 48);
+        for bad in [
+            vec![[1.0; 4]; 2],
+            vec![[1.0; 4], [1.0; 4], [1.5, 1.0, 1.0, 1.0]],
+            vec![[1.0; 4], [1.0; 4], [f32::NAN, 1.0, 1.0, 1.0]],
+        ] {
+            assert!(matches!(make(Some(bad)), Err(TextureError::InvalidUv)));
         }
     }
 }
