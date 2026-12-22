@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use extrem_gpu::{HeightmapLayer, HeightmapPatch, HeightmapTile};
 use extrem_math::Vec3;
-use extrem_terrain::{LodSettings, RegionCoord, Terrain, TerrainPalette};
+use extrem_terrain::{LodSettings, RegionCoord, Terrain, TerrainPalette, VertexRect};
 
 use crate::TerrainRenderError;
 
@@ -39,6 +39,8 @@ pub struct TerrainHeightmap {
     /// Depth of the crack-hiding skirts, in world units.
     pub skirt_depth: f32,
     tiles: HashMap<RegionCoord, CachedTile>,
+    /// Terrain revision at the end of the last successful call.
+    synced_revision: Option<u64>,
 }
 
 impl Default for TerrainHeightmap {
@@ -54,12 +56,14 @@ impl TerrainHeightmap {
             palette,
             skirt_depth: 2.0,
             tiles: HashMap::new(),
+            synced_revision: None,
         }
     }
 
     /// Drops every cached tile, for example after changing the palette.
     pub fn invalidate(&mut self) {
         self.tiles.clear();
+        self.synced_revision = None;
     }
 
     /// Selects patches around `camera` and returns the layer to draw, with statistics.
@@ -80,17 +84,32 @@ impl TerrainHeightmap {
             cells: self.settings.patch_cells,
             skirt_depth: self.skirt_depth,
         };
+        // Rectangles edited since the last call: a tile whose neighbourhood changed is still
+        // fresh when no edit reaches the samples it holds.
+        let changes = self
+            .synced_revision
+            .and_then(|revision| terrain.changes_since(revision));
         let mut indices: HashMap<RegionCoord, usize> = HashMap::new();
         for patch in patches {
             let index = match indices.get(&patch.region) {
                 Some(&index) => index,
                 None => {
                     let dependencies = neighbourhood(terrain, patch.region);
-                    let fresh = self
-                        .tiles
-                        .get(&patch.region)
-                        .filter(|cached| cached.dependencies == dependencies)
-                        .map(|cached| Arc::clone(&cached.tile));
+                    let read = tile_rect(patch.region, size, apron);
+                    let fresh = match self.tiles.get_mut(&patch.region) {
+                        Some(cached) if cached.dependencies == dependencies => {
+                            Some(Arc::clone(&cached.tile))
+                        }
+                        Some(cached)
+                            if changes.as_ref().is_some_and(|changes| {
+                                !changes.iter().any(|rect| rect.intersects(&read))
+                            }) =>
+                        {
+                            cached.dependencies = dependencies.clone();
+                            Some(Arc::clone(&cached.tile))
+                        }
+                        _ => None,
+                    };
                     let tile = match fresh {
                         Some(tile) => tile,
                         None => {
@@ -126,6 +145,7 @@ impl TerrainHeightmap {
         stats.tiles = layer.tiles.len();
         stats.patches = layer.patches.len();
         layer.validate()?;
+        self.synced_revision = Some(terrain.revision());
         Ok((layer, stats))
     }
 }
@@ -135,6 +155,13 @@ fn region_origin(coord: RegionCoord, size: u32) -> (i64, i64) {
         i64::from(coord.x) * i64::from(size),
         i64::from(coord.z) * i64::from(size),
     )
+}
+
+/// Vertices a tile holds: the region, its far edge and the apron.
+fn tile_rect(coord: RegionCoord, size: u32, apron: u32) -> VertexRect {
+    let (x, z) = region_origin(coord, size);
+    let (size, apron) = (i64::from(size), i64::from(apron));
+    VertexRect::new((x - apron, z - apron), (x + size + apron, z + size + apron))
 }
 
 /// Revisions of the region and its eight neighbours, whose vertices the tile's far edge,
@@ -345,9 +372,15 @@ mod tests {
         assert_eq!(stats.rebuilt_tiles, 0);
         assert!(Arc::ptr_eq(&again.tiles[0], &layer.tiles[0]));
 
-        // Editing region (0, 0) rebuilds it and its neighbour (1, 0), not the far region.
+        // An edit in the middle of region (0, 0) rebuilds that tile only.
         terrain
-            .apply_brush([10.0, 10.0], &Brush::default(), BrushOp::Raise)
+            .apply_brush([30.0, 30.0], &Brush::default(), BrushOp::Raise)
+            .unwrap();
+        let (_, stats) = heightmap.layer(&terrain, camera).unwrap();
+        assert_eq!(stats.rebuilt_tiles, 1);
+        // Near the shared border, the neighbour's far edge and apron are rebuilt too.
+        terrain
+            .apply_brush([62.0, 30.0], &Brush::default(), BrushOp::Raise)
             .unwrap();
         let (_, stats) = heightmap.layer(&terrain, camera).unwrap();
         assert_eq!(stats.rebuilt_tiles, 2);
