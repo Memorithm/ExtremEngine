@@ -118,7 +118,7 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 ### Image de référence
 
 `reference_compare --environment [--occlusion] [--reflections]`, 320×180,
-512 échantillons par pixel, llvmpipe :
+512 échantillons par pixel, rendu logiciel :
 
 | Mode | `terrasse` SSIM | ΔE moyen | ΔE p95 | PSNR | `alcove` SSIM | ΔE moyen | ΔE p95 | PSNR |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
