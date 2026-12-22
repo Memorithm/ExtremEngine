@@ -12,12 +12,14 @@
 //! 5. Full lighting: with a material, the heightmap terrain goes through the same pipelines
 //!    as any draw, so cascaded sun shadows (cast and received), clustered local lights and
 //!    the material model give the frame of the CPU mesh drawn with the same material.
+//! 6. Imported glTF draws in the same frame leave the terrain unchanged where they do not
+//!    cover it, in the opaque pass and in the prepass.
 //!
 //! A missing adapter is an error.
 use extrem_gpu::{
-    GeometryPlane, HeightmapLayer, HeightmapPatch, HeightmapTile, LocalLight, LocalLights,
-    MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, ShadowCascades,
-    SurfacePattern,
+    GeometryPlane, GltfMaterial, HeightmapLayer, HeightmapPatch, HeightmapTile, ImportedDraw,
+    LocalLight, LocalLights, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial,
+    ShadowCascades, SurfacePattern, TexturedGeometry,
 };
 use std::sync::Arc;
 
@@ -538,6 +540,7 @@ fn main() -> Result<(), String> {
         format!("a static camera gives zero motion ({motion})"),
     )?;
     lighting()?;
+    imported(&terrain)?;
     println!("heightmap qualification passed");
     Ok(())
 }
@@ -724,4 +727,44 @@ fn lighting() -> Result<(), String> {
         ),
     )?;
     Ok(())
+}
+
+/// Section 6: terrain drawn in a frame that also holds an imported glTF draw.
+fn imported(terrain: &Frame) -> Result<(), String> {
+    let eye = [0.0, 3.0, 2.0];
+    let mesh = cube();
+    let uvs = vec![[0.0, 0.0]; mesh.vertices().len()];
+    let geometry = TexturedGeometry::new(mesh, uvs).map_err(|e| e.to_string())?;
+    let mut renderer = renderer();
+    renderer
+        .set_heightmap(Some(&layer()))
+        .map_err(|e| e.to_string())?;
+    renderer
+        .set_imported_draws(&[ImportedDraw {
+            geometry,
+            material: Arc::new(GltfMaterial::default()),
+            model: [
+                0.6, 0., 0., 0., 0., 0.6, 0., 0., 0., 0., 0.6, 0., 1.5, 0.0, -5.0, 1.,
+            ],
+        }])
+        .map_err(|e| e.to_string())?;
+    let mixed = render(&mut renderer, eye, &[]);
+    let pixels = (W * H) as usize;
+    let covered = (0..pixels)
+        .filter(|&i| mixed.depth[i] < terrain.depth[i])
+        .count();
+    let moved = (0..pixels)
+        .filter(|&i| mixed.depth[i] >= terrain.depth[i])
+        .filter(|&i| {
+            mixed.depth[i] != terrain.depth[i]
+                || mixed.rgba[i * 4..i * 4 + 4] != terrain.rgba[i * 4..i * 4 + 4]
+                || mixed.normal[i * 4..i * 4 + 4] != terrain.normal[i * 4..i * 4 + 4]
+        })
+        .count();
+    check(
+        covered > 50 && moved == 0,
+        format!(
+            "an imported draw covers {covered} px and leaves every other terrain pixel unchanged ({moved} differ)"
+        ),
+    )
 }

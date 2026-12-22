@@ -1785,10 +1785,12 @@ impl MeshRenderer {
                                         range,
                                     );
                                 });
+                                // Terrain uses the regular pipeline state, which the
+                                // imported draws replace: draw it first.
+                                self.draw_terrain(pass, terrain_instance);
                                 if let Some(imported) = &self.imported {
                                     imported.draw_geometry(pass);
                                 }
-                                self.draw_terrain(pass, terrain_instance);
                             },
                         );
                         if let (true, Some(planes)) = (contact, geometry.planes()) {
@@ -2021,11 +2023,11 @@ impl MeshRenderer {
             pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
         });
         let main = view.camera == SceneCamera::Main;
-        let mut calls = calls;
+        // Terrain uses the regular pipeline state, which the imported draws replace.
+        let mut calls = calls + self.draw_terrain(&mut pass, view.terrain);
         if let Some(imported) = self.imported.as_ref().filter(|i| main && !i.is_empty()) {
             calls += imported.draw_forward(&mut pass);
         }
-        calls += self.draw_terrain(&mut pass, view.terrain);
         if let Some(arcs) = self
             .arcs
             .as_ref()
