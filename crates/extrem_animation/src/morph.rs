@@ -75,11 +75,27 @@ pub struct MorphTarget {
     pub normals: Vec<Vec3>,
 }
 
-/// The morph targets of one mesh.
+/// The morph targets of one mesh. Deserialisation runs the same checks as
+/// [`MorphSet::new`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "MorphSetData")]
 pub struct MorphSet {
     vertex_count: usize,
     targets: Vec<MorphTarget>,
+}
+
+#[derive(Deserialize)]
+struct MorphSetData {
+    vertex_count: usize,
+    targets: Vec<MorphTarget>,
+}
+
+impl TryFrom<MorphSetData> for MorphSet {
+    type Error = MorphError;
+
+    fn try_from(data: MorphSetData) -> Result<Self, MorphError> {
+        Self::new(data.vertex_count, data.targets)
+    }
 }
 
 impl MorphSet {
@@ -576,6 +592,18 @@ mod tests {
             MorphSet::new(2, vec![t(vec![0]), t(vec![1])]),
             Err(MorphError::DuplicateTarget("t".into()))
         );
+    }
+
+    #[test]
+    fn deserialisation_is_validated() {
+        let json = serde_json::to_string(&set()).expect("serialise");
+        assert_eq!(
+            serde_json::from_str::<MorphSet>(&json).expect("valid"),
+            set()
+        );
+        let bad = json.replace("[0,2]", "[0,3]");
+        assert_ne!(bad, json);
+        assert!(serde_json::from_str::<MorphSet>(&bad).is_err());
     }
 
     #[test]

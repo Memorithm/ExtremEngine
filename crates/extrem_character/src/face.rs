@@ -280,9 +280,18 @@ pub fn build_face_shapes(
                 any[i] = true;
             }
         }
-        // Re-shade every vertex next to a moved one.
+        // Re-shade every vertex of a triangle that moved, over all of its
+        // triangles, so boundary normals see their whole neighbourhood.
+        let mut affected = vec![false; positions.len()];
+        for i in (0..positions.len()).filter(|&i| any[i]) {
+            for &t in &vertex_tris[i] {
+                for k in 0..3 {
+                    affected[mesh.indices[t * 3 + k] as usize] = true;
+                }
+            }
+        }
         let mut tris: Vec<usize> = (0..positions.len())
-            .filter(|&i| any[i])
+            .filter(|&i| affected[i])
             .flat_map(|i| vertex_tris[i].iter().copied())
             .collect();
         tris.sort_unstable();
@@ -298,7 +307,7 @@ pub fn build_face_shapes(
             normals: Vec::new(),
         };
         for i in 0..positions.len() {
-            let dn = if before[i] == Vec3::ZERO {
+            let dn = if !affected[i] || before[i] == Vec3::ZERO {
                 Vec3::ZERO
             } else {
                 normalized_or_zero(after[i]) - normalized_or_zero(before[i])
