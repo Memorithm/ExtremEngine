@@ -406,7 +406,7 @@ impl NavMesh {
             w.len(p.vertices.len());
             for (&v, n) in p.vertices.iter().zip(&p.neighbors) {
                 w.u32(v);
-                w.u32(n.map_or(u32::MAX, |n| n));
+                w.u32(n.unwrap_or(u32::MAX));
             }
             w.u16(p.region);
             w.u8(p.area);
