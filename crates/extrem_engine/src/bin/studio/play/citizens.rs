@@ -1,7 +1,9 @@
 //! Connects authored PNJ roles to the same fixed-step play world as the camera.
 use super::*;
 use extrem_engine::nav::{AgentParams, NavMeshConfig, NavMeshQuery, QueryFilter, WALKABLE_AREA};
-use extrem_engine::navigation::{NavGeometry, NpcMovers};
+use extrem_engine::navigation::{
+    NavDebugKind, NavGeometry, NpcMovers, crowd_debug_lines, mesh_debug_lines,
+};
 use extrem_engine::npc::routine::{Activity, Book, Character, Order, Routine};
 use extrem_engine::npc::{Condition, Facts};
 
@@ -208,26 +210,22 @@ impl Preview {
     }
 
     pub(super) fn for_debug_line(&self, mut emit: impl FnMut(Vec3, Vec3, u32)) {
-        let mesh = self.movers.crowd().query().mesh();
-        let lift = Vec3::Y * 0.045;
-        for poly in mesh.polygons().iter().take(1024) {
-            for (i, &from) in poly.vertices.iter().enumerate() {
-                let to = poly.vertices[(i + 1) % poly.vertices.len()];
-                let color = if poly.neighbors[i].is_some() {
-                    0x42c6a0
-                } else {
-                    0xffae5a
-                };
-                emit(
-                    vec(mesh.vertices()[from as usize]) + lift,
-                    vec(mesh.vertices()[to as usize]) + lift,
-                    color,
-                );
-            }
+        let crowd = self.movers.crowd();
+        let mut lines = Vec::new();
+        mesh_debug_lines(crowd.query().mesh(), 0.045, &mut lines);
+        lines.truncate(4096);
+        crowd_debug_lines(crowd, 0.09, &mut lines);
+        for line in lines {
+            emit(vec(line.from), vec(line.to), line.kind.color());
         }
         for route in self.routes.iter() {
             for pair in route.windows(2).take(128) {
-                emit(vec(pair[0]) + lift * 2., vec(pair[1]) + lift * 2., 0x72bcff);
+                let lift = Vec3::Y * 0.09;
+                emit(
+                    vec(pair[0]) + lift,
+                    vec(pair[1]) + lift,
+                    NavDebugKind::Path.color(),
+                );
             }
         }
     }

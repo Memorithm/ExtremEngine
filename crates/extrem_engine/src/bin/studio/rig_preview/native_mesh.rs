@@ -202,10 +202,18 @@ impl Source {
             return Err(INVALID.into());
         }
         let prim = &json["meshes"][0]["primitives"][0];
-        if prim.get("mode").is_some()
-            || prim.get("targets").is_some()
-            || prim.get("extensions").is_some()
-        {
+        // Expression morph targets are allowed; the skinning preview shows
+        // the neutral shape and ignores them.
+        let targets_ok = match prim.get("targets") {
+            None => true,
+            Some(targets) => targets.as_array().is_some_and(|list| {
+                list.iter().all(|t| {
+                    t.as_object()
+                        .is_some_and(|o| o.keys().all(|k| k == "POSITION" || k == "NORMAL"))
+                })
+            }),
+        };
+        if prim.get("mode").is_some() || !targets_ok || prim.get("extensions").is_some() {
             return Err(INVALID.into());
         }
         let attrs = &prim["attributes"];

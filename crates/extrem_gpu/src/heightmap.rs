@@ -453,8 +453,8 @@ impl Heightmap {
             ],
         );
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Heightmap previous view projection"),
-            size: 64,
+            label: Some("Heightmap previous and unjittered view projections"),
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -574,12 +574,19 @@ impl Heightmap {
     }
 
     /// Writes the previous camera used for motion in the geometry prepass.
-    pub(crate) fn prepare(&self, queue: &wgpu::Queue, previous_camera: &[f32; 16]) {
+    /// `current_camera` is the unjittered view, so motion ignores jitter.
+    pub(crate) fn prepare(
+        &self,
+        queue: &wgpu::Queue,
+        previous_camera: &[f32; 16],
+        current_camera: &[f32; 16],
+    ) {
         if self.batches.is_empty() {
             return;
         }
         let camera: Vec<u8> = previous_camera
             .iter()
+            .chain(current_camera)
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.previous_camera, 0, &camera);

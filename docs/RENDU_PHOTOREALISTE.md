@@ -67,7 +67,8 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
 9. **Anti-crénelage temporel et mise à l'échelle.** Gigue sous-pixel,
    reprojection par vecteurs de mouvement (y compris skinning), rejet par
    voisinage, netteté adaptative ; résolution dynamique pilotée par la qualité
-   adaptative.
+   adaptative. *Livré (opt-in), voir [ANTICRENELAGE_TEMPOREL.md](ANTICRENELAGE_TEMPOREL.md) ;
+   le mouvement des sommets déformés (skinning, vent) reste à faire.*
 
 ### Vague 3 — monde
 

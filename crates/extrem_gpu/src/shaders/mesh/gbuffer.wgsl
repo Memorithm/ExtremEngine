@@ -2,7 +2,13 @@
 // Geometry prepass. Positions follow vs_main exactly, including water
 // displacement and foliage wind; motion covers rigid model and camera
 // changes only, so deformation offsets are applied to both frames alike.
-@group(0) @binding(1) var<uniform> previous_view_projection: mat4x4f;
+// Motion compares the previous view with the current one without the
+// sub-pixel jitter of temporal anti-aliasing; rasterization stays jittered.
+struct MotionCameras {
+    previous: mat4x4f,
+    current: mat4x4f,
+}
+@group(0) @binding(1) var<uniform> motion_cameras: MotionCameras;
 
 struct GeometryVertex {
     @builtin(position) clip_position: vec4f,
@@ -53,8 +59,8 @@ fn vs_geometry(
     let previous_world = previous_model * vec4f(position, 1.0) + (world_position - rest);
     var output: GeometryVertex;
     output.clip_position = frame.view_projection * world_position;
-    output.current = output.clip_position;
-    output.previous = previous_view_projection * previous_world;
+    output.current = motion_cameras.current * world_position;
+    output.previous = motion_cameras.previous * previous_world;
     output.base = vec4f(color * tint.rgb, 0.0);
     if material.w==8. {output.base.a=consumed(model_3.xyz,position,color);}
     output.world_normal = normal_matrix * normal;

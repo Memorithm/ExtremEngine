@@ -569,6 +569,77 @@ impl Avoidance<'_> {
     }
 }
 
+/// Agents bucketed by square cells at least as wide as the largest
+/// collision query range, so that every neighbour of an agent lies in the
+/// 3 × 3 cells around it.
+struct NeighborGrid {
+    cell: f32,
+    buckets: std::collections::BTreeMap<(i64, i64), Vec<usize>>,
+}
+
+impl NeighborGrid {
+    fn new(snapshot: &[Snapshot], cell: f32) -> Self {
+        let mut grid = Self {
+            cell: cell.max(0.01),
+            buckets: std::collections::BTreeMap::new(),
+        };
+        for (k, s) in snapshot.iter().enumerate() {
+            let key = grid.key(s.position);
+            grid.buckets.entry(key).or_default().push(k);
+        }
+        grid
+    }
+
+    fn key(&self, p: [f32; 3]) -> (i64, i64) {
+        (
+            (p[0] / self.cell).floor() as i64,
+            (p[2] / self.cell).floor() as i64,
+        )
+    }
+
+    /// Snapshot indices of the agents in the 3 × 3 cells around `p`.
+    fn around(&self, p: [f32; 3]) -> impl Iterator<Item = usize> + '_ {
+        let (cx, cz) = self.key(p);
+        (cz - 1..=cz + 1).flat_map(move |z| {
+            (cx - 1..=cx + 1).flat_map(move |x| {
+                self.buckets
+                    .get(&(x, z))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+            })
+        })
+    }
+}
+
+/// The nearest agents within `range` horizontally and half the height
+/// vertically, closest first, ties by id, at most [`MAX_NEIGHBORS`].
+fn nearest_neighbors(
+    candidates: impl Iterator<Item = usize>,
+    snapshot: &[Snapshot],
+    id: AgentId,
+    position: [f32; 3],
+    height: f32,
+    range: f32,
+) -> Vec<(AgentId, f32)> {
+    let mut neighbors: Vec<(AgentId, f32)> = candidates
+        .map(|k| &snapshot[k])
+        .filter(|other| other.id != id)
+        .filter_map(|other| {
+            let d = sub(other.position, position);
+            if d[1].abs() >= (height + 0.01) * 0.5 + 0.01 {
+                return None;
+            }
+            let dist = d[0] * d[0] + d[2] * d[2];
+            (dist <= range * range).then_some((other.id, dist))
+        })
+        .collect();
+    neighbors.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    neighbors.truncate(MAX_NEIGHBORS);
+    neighbors
+}
+
 /// Agent state read by others during one update.
 struct Snapshot {
     id: AgentId,
@@ -858,26 +929,36 @@ impl<'a> Crowd<'a> {
                 }
             })
             .collect();
+        // Snapshot index of each agent id.
+        let mut slot = vec![usize::MAX; self.agents.len()];
+        for (k, s) in snapshot.iter().enumerate() {
+            slot[s.id] = k;
+        }
+        let widest = ids
+            .iter()
+            .map(|&i| {
+                self.agents[i]
+                    .as_ref()
+                    .expect("live agent")
+                    .params
+                    .collision_query_range
+            })
+            .fold(0.0f32, f32::max);
+        let grid = NeighborGrid::new(&snapshot, widest);
 
         // Neighbours, walls, corners and steering.
         for &id in &ids {
             let mut agent = self.agents[id].take().expect("live agent");
             let filter = self.filters[agent.params.filter].clone();
             let range = agent.params.collision_query_range;
-            let mut neighbors: Vec<(AgentId, f32)> = snapshot
-                .iter()
-                .filter(|other| other.id != id)
-                .filter_map(|other| {
-                    let d = sub(other.position, agent.position);
-                    if d[1].abs() >= (agent.params.height + 0.01) * 0.5 + 0.01 {
-                        return None;
-                    }
-                    let dist = d[0] * d[0] + d[2] * d[2];
-                    (dist <= range * range).then_some((other.id, dist))
-                })
-                .collect();
-            neighbors.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-            neighbors.truncate(MAX_NEIGHBORS);
+            let neighbors = nearest_neighbors(
+                grid.around(agent.position),
+                &snapshot,
+                id,
+                agent.position,
+                agent.params.height,
+                range,
+            );
             agent.neighbors = neighbors;
             if agent.traversal.is_some() {
                 self.agents[id] = Some(agent);
@@ -910,7 +991,7 @@ impl<'a> Crowd<'a> {
                 let mut push = [0.0f32; 3];
                 let mut weight = 0.0f32;
                 for &(other, _) in &agent.neighbors {
-                    let o = snapshot.iter().find(|s| s.id == other).expect("neighbour");
+                    let o = &snapshot[slot[other]];
                     let mut diff = sub(agent.position, o.position);
                     diff[1] = 0.0;
                     let d2 = dot2d(diff, diff);
@@ -941,7 +1022,7 @@ impl<'a> Crowd<'a> {
                         .neighbors
                         .iter()
                         .map(|&(other, _)| {
-                            let o = snapshot.iter().find(|s| s.id == other).expect("neighbour");
+                            let o = &snapshot[slot[other]];
                             let dvel_rel = sub(o.desired, agent.desired_velocity);
                             let mut dp = sub(o.position, agent.position);
                             dp[1] = 0.0;
@@ -1026,9 +1107,7 @@ impl<'a> Crowd<'a> {
                 let mut disp = [0.0f32; 3];
                 let mut weight = 0.0f32;
                 for &(other, _) in &agent.neighbors {
-                    let Some(j) = ids.iter().position(|&i| i == other) else {
-                        continue;
-                    };
+                    let j = slot[other];
                     let nei = self.agents[other].as_ref().expect("live agent");
                     let mut diff = sub(positions[k], positions[j]);
                     diff[1] = 0.0;
@@ -1275,6 +1354,47 @@ impl<'a> Crowd<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_neighbours_match_a_full_scan() {
+        let mut state = 7u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as f32 / (1u64 << 31) as f32
+        };
+        let snapshot: Vec<Snapshot> = (0..400)
+            .map(|id| Snapshot {
+                id,
+                position: [next() * 60.0 - 30.0, next() * 3.0, next() * 60.0 - 30.0],
+                velocity: [0.0; 3],
+                desired: [0.0; 3],
+                radius: 0.4,
+            })
+            .collect();
+        let ranges: Vec<f32> = (0..400).map(|_| 0.5 + next() * 4.5).collect();
+        let grid = NeighborGrid::new(&snapshot, 5.0);
+        for (k, s) in snapshot.iter().enumerate() {
+            let fast = nearest_neighbors(
+                grid.around(s.position),
+                &snapshot,
+                s.id,
+                s.position,
+                1.8,
+                ranges[k],
+            );
+            let full = nearest_neighbors(
+                0..snapshot.len(),
+                &snapshot,
+                s.id,
+                s.position,
+                1.8,
+                ranges[k],
+            );
+            assert_eq!(fast, full, "agent {k}");
+        }
+    }
 
     #[test]
     fn moved_corridor_keeps_the_rest_of_the_path() {
