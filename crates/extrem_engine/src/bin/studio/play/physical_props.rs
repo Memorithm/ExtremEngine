@@ -99,11 +99,10 @@ impl Props {
                         .with_mass(1200.)
                         .with_layer(VEHICLE_LAYER),
                 )?;
-                let native = Vehicle::new(
-                    &physics,
-                    chassis,
-                    VehicleSettings::four_wheels(0.8, 1.4, -0.1),
-                )?;
+                let mut settings = VehicleSettings::four_wheels(0.8, 1.4, -0.1);
+                // Suspension rays do not follow the layer matrix.
+                settings.layer_mask &= !(1 << WALKER_LAYER.0);
+                let native = Vehicle::new(&physics, chassis, settings)?;
                 *w.get_mut::<Transform>(id).ok_or("Châssis absent")? = Transform {
                     translation: position,
                     scale: Vec3::new(1.8, 0.6, 4.),
@@ -638,6 +637,33 @@ mod tests {
         let held = crate_positions(&play, &sim)[0];
         assert!((held - Vec3::new(0., 0.4, 1.)).length() < 0.03, "{held:?}");
         assert_eq!(lighting::encode(&studio, &reopened)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn a_walker_inside_a_vehicle_does_not_disturb_it() -> Result<()> {
+        // Rest pose of the chassis with a walker standing at `player`.
+        let settle = |player: Vec3| -> Result<(Vec3, Quat)> {
+            let (studio, _, _) = crate_yard(&[])?;
+            let mut w = World::new();
+            let marker = Transform {
+                translation: Vec3::Y * 0.75,
+                scale: Vec3::new(1.8, 1.5, 4.),
+                ..Transform::IDENTITY
+            };
+            let id = w.try_spawn(marker)?;
+            let markers = [(id, BodyRole::Vehicle, marker)];
+            let mut props = Props::spawn(&mut w, &[], &markers, &studio.cube, &studio.cube)?
+                .ok_or("véhicule absent")?;
+            for _ in 0..240 {
+                props.step(&mut w, &Input::default(), 9.81, player, Vec3::ZERO);
+            }
+            assert!(!props.fault);
+            let pose = w.get::<Transform>(id).ok_or("châssis")?;
+            Ok((pose.translation, pose.rotation))
+        };
+        let away = settle(Vec3::new(10., HALF, 0.))?;
+        assert_eq!(settle(Vec3::new(0.8, HALF, 1.4))?, away);
         Ok(())
     }
 
