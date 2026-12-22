@@ -2561,6 +2561,24 @@ impl MeshRenderer {
         self.read_texels(texture, aspect, 4, consume)
     }
 
+    /// Transmittance texels of the cloud shadow map.
+    #[cfg(test)]
+    pub(crate) fn cloud_shadow_map(&self) -> Result<Vec<f32>, MeshError> {
+        let mut values = Vec::new();
+        self.read_texels(
+            self.media.shadow_texture(),
+            wgpu::TextureAspect::All,
+            8,
+            |row| {
+                values.extend(
+                    row.chunks_exact(8)
+                        .map(|t| crate::geometry::half_to_f32(u16::from_le_bytes([t[0], t[1]]))),
+                );
+            },
+        )?;
+        Ok(values)
+    }
+
     fn read_texels(
         &self,
         texture: &wgpu::Texture,

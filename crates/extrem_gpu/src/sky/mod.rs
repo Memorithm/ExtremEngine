@@ -163,7 +163,7 @@ impl PhysicalSky {
             // Even without a moon, airglow and starlight leave a trace.
             sun_illuminance_lux: FULL_MOON_LUX * illuminated.clamp(0.0, 1.0).max(0.02),
             sun_angular_radius: 0.004_52,
-            exposure: Exposure::Manual { ev100: -1.5 },
+            exposure: Exposure::Manual { ev100: -2.5 },
             star_luminance: 0.12,
             ..Self::earth(moon_direction)
         }

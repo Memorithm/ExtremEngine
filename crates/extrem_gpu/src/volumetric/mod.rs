@@ -147,7 +147,7 @@ pub struct CloudLayer {
     /// Altitude of the cloud base above the ground sphere, in metres.
     pub base_m: f32,
     pub thickness_m: f32,
-    /// Approximate fraction of the sky covered; 1 is a closed deck.
+    /// Fraction of the ground shaded under a high sun; 1 is a closed deck.
     pub coverage: f32,
     /// Extinction inside the densest cloud, per metre.
     pub extinction: f32,
@@ -221,15 +221,26 @@ impl CloudLayer {
         }
     }
 
-    /// Noise level above which there is cloud, fitted so that the shadow of
-    /// the default layer covers about `coverage` of the ground.
+    /// Noise level above which there is cloud, fitted so that the mean shadow
+    /// of the layer under a high sun is `coverage` (checked by the tests).
     fn threshold(&self) -> f32 {
         const FIT: [f32; 11] = [
-            1.00, 0.74, 0.67, 0.61, 0.56, 0.51, 0.46, 0.40, 0.33, 0.20, -1.60,
+            0.79, 0.646, 0.595, 0.559, 0.529, 0.5015, 0.4735, 0.4445, 0.4095, 0.3615, 0.25,
         ];
         let x = self.coverage * 10.0;
         let i = (x as usize).min(9);
-        FIT[i] + (FIT[i + 1] - FIT[i]) * (x - i as f32)
+        let fit = FIT[i] + (FIT[i + 1] - FIT[i]) * (x - i as f32);
+        // Flat clouds keep their width up to the top, erosion and thin layers
+        // let more light through.
+        let flat = 0.08 * (1.0 - 1.25 * self.cumuliform).max(0.0).powf(1.6);
+        let eroded = 0.067 * (self.detail - 0.35);
+        let thin = 0.037
+            * (72.0 / (self.extinction * self.thickness_m))
+                .ln()
+                .clamp(0.0, 2.0);
+        // The last twentieth fills the remaining gaps into a solid deck.
+        let closing = ((self.coverage - 0.95) * 20.0).max(0.0);
+        fit + flat - eroded - thin - 1.8 * closing * closing
     }
 
     /// Mean fraction of direct sunlight crossing the layer.

@@ -3,18 +3,20 @@
 //! 1. A lit fog in front of a plane of known radiance matches the closed
 //!    form of the CPU reference, inside and beyond the froxel volume.
 //! 2. Sun shafts and a spotlight cone appear in the fog and follow shadows.
-//! 3. A closed cloud deck casts the shadow its optical depth predicts, and
-//!    partial coverage shades the matching fraction of the ground.
+//! 3. A closed cloud deck darkens the ground, and partial coverage shades
+//!    the matching fraction of it.
 //! 4. Clouds reach the sky, the environment lighting and the exposure.
 //! 5. Removing the media restores the frame byte for byte.
 //!
-//! An optional directory argument receives the showcase frames as PPM.
+//! An optional directory argument receives the showcase frames as PPM; a
+//! second one restricts them to a comma-separated list of names.
 use extrem_gpu::{
-    CloudLayer, EnvironmentLighting, EnvironmentSource, Exposure, FramePass, HeightFog, LightColor,
+    CloudLayer, EnvironmentLighting, EnvironmentSource, Exposure, HeightFog, LightColor,
     LightPower, LocalLight, LocalLightKind, LocalLights, MeshData, MeshDraw, MeshLight,
     MeshRenderer, MeshVertex, Metering, PbrMaterial, PhysicalSky, PostProcess, ShadowCascades,
     SurfacePattern, Volumetrics,
 };
+use std::f32::consts::PI;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -195,8 +197,7 @@ fn sun(elevation: f32, azimuth: f32) -> [f32; 3] {
     [e.cos() * a.sin(), e.sin(), e.cos() * a.cos()]
 }
 
-fn save(dir: Option<&str>, name: &str, r: &MeshRenderer, w: u32, h: u32) -> Outcome {
-    let Some(dir) = dir else { return Ok(()) };
+fn save(dir: &str, name: &str, r: &MeshRenderer, w: u32, h: u32) -> Outcome {
     std::fs::create_dir_all(dir).map_err(err)?;
     let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
     for p in r.read_rgba().map_err(err)?.chunks_exact(4) {
@@ -247,7 +248,7 @@ fn hall() -> Outcome<Scene> {
     Ok(s)
 }
 
-fn showcase(dir: Option<&str>, which: &str) -> Outcome {
+fn showcase(dir: &str, which: &str) -> Outcome {
     let automatic = develop(Metering::Automatic {
         min_log2: -10.0,
         max_log2: 10.0,
@@ -358,7 +359,7 @@ fn showcase(dir: Option<&str>, which: &str) -> Outcome {
             // Night photograph: metering would turn it into day.
             PostProcess {
                 saturation: 0.5,
-                ..develop(Metering::Manual { stops: 1.0 })
+                ..develop(Metering::Manual { stops: 0.0 })
             }
         } else {
             automatic
@@ -459,11 +460,340 @@ fn spot(position: [f32; 3], axis: [f32; 3], kelvin: f32, id: u16) -> LocalLight 
     }
 }
 
+const N: u32 = 128;
+
+fn pixel(image: &[[f32; 4]], x: u32, y: u32) -> [f32; 3] {
+    let p = image[(y * N + x) as usize];
+    [p[0], p[1], p[2]]
+}
+
+/// Direction through a pixel centre of the square view along -Z.
+fn view_ray(x: u32, y: u32, fov: f32) -> [f32; 3] {
+    let k = (0.5 * fov).tan();
+    let ndc = |v: u32| (v as f32 + 0.5) / N as f32 * 2.0 - 1.0;
+    unit([ndc(x) * k, -ndc(y) * k, -1.0])
+}
+
+fn phase(g: f32, c: f32) -> f32 {
+    (1.0 - g * g) / (4.0 * PI * (1.0 + g * g - 2.0 * g * c).powf(1.5))
+}
+
+/// A wall facing the camera, `distance` metres away.
+fn wall(distance: f32, color: [f32; 3]) -> Outcome<Scene> {
+    let mut s = Scene::default();
+    s.push(
+        block([900.0, 900.0, 1.0], [0.0, 0.0, -distance - 0.5], color)?,
+        material(SurfacePattern::Plain, 1.0),
+    );
+    Ok(s)
+}
+
+fn radiance(
+    r: &mut MeshRenderer,
+    scene: &Scene,
+    eye: [f32; 3],
+    light: MeshLight,
+) -> Outcome<Vec<[f32; 4]>> {
+    scene.render(r, eye, [0.0, 0.0, -1.0], 1.0, 1.0, light)?;
+    r.read_radiance().map_err(err)
+}
+
+/// Check 1.
+fn analytic_fog(r: &mut MeshRenderer) -> Outcome {
+    let direction = unit([0.3, 0.5, -0.8]);
+    let sunlit = MeshLight {
+        direction_to_light: direction,
+        intensity: 2.0,
+        ..no_light()
+    };
+    let hazy = MeshLight {
+        ambient: 0.4,
+        ..no_light()
+    };
+    let uniform = HeightFog {
+        visibility_m: 150.0,
+        falloff_m: 0.0,
+        range_m: 60.0,
+        ..HeightFog::default()
+    };
+    let layered = HeightFog {
+        visibility_m: 80.0,
+        base_m: 1.0,
+        falloff_m: 6.0,
+        ..uniform
+    };
+    let mut worst = 0.0f32;
+    for (name, fog, light, distance) in [
+        ("uniform, sun", uniform, sunlit, 40.0),
+        ("uniform, sun, beyond the froxels", uniform, sunlit, 140.0),
+        ("layered, ambient", layered, hazy, 40.0),
+        ("layered, ambient, beyond the froxels", layered, hazy, 140.0),
+    ] {
+        let eye = [0.0, 5.0, 0.0];
+        let scene = wall(distance, [0.5; 3])?;
+        r.set_volumetrics(None).map_err(err)?;
+        let clear = radiance(r, &scene, eye, light)?;
+        r.set_volumetrics(Some(Volumetrics {
+            fog: Some(fog),
+            ..Volumetrics::default()
+        }))
+        .map_err(err)?;
+        let foggy = radiance(r, &scene, eye, light)?;
+        for (x, y) in [(12, 20), (64, 64), (100, 40), (30, 90), (70, 118)] {
+            let ray = view_ray(x, y, 1.0);
+            let span = distance / -ray[2];
+            let end = std::array::from_fn(|i| eye[i] + ray[i] * span);
+            let t = (-fog.optical_depth(eye, end)).exp();
+            let tint = [0.75, 0.88, 1.0].map(|t| t * light.ambient);
+            for c in 0..3 {
+                // Sky above, a ground reflecting a fifth of its light below.
+                let lit = light.intensity * direction[1] / PI + tint[c];
+                let mist = 0.5 * (tint[c] + 0.2 * lit);
+                let beam = light.intensity * phase(fog.anisotropy, dot(ray, direction));
+                let source = fog.albedo[c] * (beam + mist);
+                let expected = pixel(&clear, x, y)[c] * t + source * (1.0 - t);
+                let measured = pixel(&foggy, x, y)[c];
+                let error = (measured / expected - 1.0).abs();
+                worst = worst.max(error);
+                ensure(error < 0.03, || {
+                    format!("{name}, pixel {x},{y},{c}: {measured} instead of {expected}")
+                })?;
+            }
+        }
+    }
+    println!(
+        "PASS fog radiance and transmittance match the closed form (worst error {:.2} %)",
+        worst * 100.0
+    );
+    Ok(())
+}
+
+/// Check 2.
+fn light_shapes(r: &mut MeshRenderer) -> Outcome {
+    let black = [0.0; 3];
+    let fog = HeightFog {
+        visibility_m: 120.0,
+        falloff_m: 0.0,
+        ambient: 0.0,
+        anisotropy: 0.0,
+        range_m: 60.0,
+        samples: 4,
+        ..HeightFog::default()
+    };
+    let media = Some(Volumetrics {
+        fog: Some(fog),
+        ..Volumetrics::default()
+    });
+    r.set_volumetrics(media).map_err(err)?;
+    // A roof over the left half keeps the sun out of the air below it.
+    let mut scene = wall(40.0, black)?;
+    let plain = material(SurfacePattern::Plain, 1.0);
+    scene.push(ground(60.0, black)?, plain);
+    scene.push(
+        block([40.0, 0.5, 80.0], [-20.0, 25.0, -10.0], black)?,
+        plain,
+    );
+    let sun = MeshLight {
+        intensity: 3.0,
+        ..no_light()
+    };
+    let eye = [0.0, 6.0, 0.0];
+    r.set_surface_maps(None, true).map_err(err)?;
+    let image = radiance(r, &scene, eye, sun)?;
+    let (dark, lit) = (pixel(&image, 24, 64)[1], pixel(&image, 104, 64)[1]);
+    let ray = view_ray(104, 64, 1.0);
+    let t = (-fog.extinction() * 40.0 / -ray[2]).exp();
+    let expected = fog.albedo[1] * sun.intensity / (4.0 * PI) * (1.0 - t);
+    ensure((lit / expected - 1.0).abs() < 0.05, || {
+        format!("sunlit air: {lit} instead of {expected}")
+    })?;
+    ensure(dark < 0.05 * lit, || {
+        format!("shaded air: {dark} against {lit}")
+    })?;
+    println!("PASS sunlight in the fog stops at the shadow (lit {lit:.4}, shaded {dark:.4})");
+
+    // A lamp above the view shining down, then a box in its beam.
+    let lamp = |shadow| LocalLights {
+        lights: vec![LocalLight {
+            shadow,
+            ..spot([0.0, 14.0, -15.0], [0.0, -1.0, 0.0], 6500.0, 1)
+        }],
+        ev100: 5.0,
+        ..LocalLights::default()
+    };
+    let mut scene = wall(40.0, black)?;
+    scene.push(block([3.0, 0.4, 3.0], [0.0, 9.5, -15.0], black)?, plain);
+    let mut below = [0.0; 2];
+    let mut beside = 0.0;
+    for (i, shadow) in [None, Some(1)].into_iter().enumerate() {
+        r.set_local_lights(Some(lamp(shadow))).map_err(err)?;
+        let image = radiance(r, &scene, eye, no_light())?;
+        below[i] = pixel(&image, 64, 58)[1];
+        beside = pixel(&image, 110, 58)[1];
+    }
+    r.set_local_lights(None).map_err(err)?;
+    r.set_surface_maps(None, false).map_err(err)?;
+    let [open, blocked] = below;
+    ensure(open > 1e-3 && beside < 0.02 * open, || {
+        format!("spot cone: {open} inside, {beside} outside")
+    })?;
+    ensure(blocked < 0.1 * open, || {
+        format!("spot cone under the box: {blocked} against {open}")
+    })?;
+    println!("PASS the spotlight cone shows in the fog and stops at the box");
+    Ok(())
+}
+
+/// Checks 3 and 4.
+fn clouds(r: &mut MeshRenderer) -> Outcome {
+    // One world unit is ten metres: the view spans several clouds.
+    let sky = PhysicalSky {
+        metres_per_unit: 10.0,
+        exposure: Exposure::Manual { ev100: 14.0 },
+        ..PhysicalSky::earth(sun(80.0, 0.0))
+    };
+    let layer = |coverage| CloudLayer {
+        coverage,
+        base_m: 9000.0,
+        shadow_extent_m: 12_000.0,
+        ..CloudLayer::default()
+    };
+    let media = |coverage| {
+        Some(Volumetrics {
+            clouds: Some(layer(coverage)),
+            ..Volumetrics::default()
+        })
+    };
+    r.set_physical_sky(Some(sky)).map_err(err)?;
+    let mut plain = Scene::default();
+    plain.push(
+        ground(850.0, [0.5; 3])?,
+        material(SurfacePattern::Plain, 1.0),
+    );
+    let mean = |r: &mut MeshRenderer, coverage: Option<f32>| -> Outcome<f32> {
+        r.set_volumetrics(coverage.and_then(media)).map_err(err)?;
+        let light = no_light();
+        plain.render(r, [0.0, 800.0, 0.0], [0.0, -1.0, -1e-3], 1.4, 1.0, light)?;
+        let image = r.read_radiance().map_err(err)?;
+        Ok(image.iter().map(|p| p[1]).sum::<f32>() / image.len() as f32)
+    };
+    let clear = mean(r, None)?;
+    let closed = mean(r, Some(1.0))?;
+    ensure(closed < 0.6 * clear, || {
+        format!("closed deck: {closed} against {clear}")
+    })?;
+    let mut previous = clear;
+    let mut shares = Vec::new();
+    for coverage in [0.25, 0.5, 0.75] {
+        let value = mean(r, Some(coverage))?;
+        // The view holds a few clouds only, hence the wide tolerance.
+        let share = (clear - value) / (clear - closed);
+        ensure(value < previous && (share - coverage).abs() < 0.2, || {
+            format!("coverage {coverage}: {share} of the ground is shaded")
+        })?;
+        previous = value;
+        shares.push(format!("{share:.2}"));
+    }
+    println!(
+        "PASS cloud shadows darken the ground with coverage (0.25, 0.50, 0.75 -> {})",
+        shares.join(", ")
+    );
+
+    // The same ground under image-based lighting only: the closed deck
+    // replaces a blue sky by a grey one, and the exposure opens up.
+    r.set_environment_lighting(Some(EnvironmentLighting {
+        source: EnvironmentSource::PhysicalSky,
+        intensity: 1.0,
+        probes: Vec::new(),
+    }))
+    .map_err(err)?;
+    r.set_physical_sky(Some(PhysicalSky {
+        exposure: Exposure::Auto { compensation: 0.0 },
+        ..PhysicalSky::earth(sun(35.0, 180.0))
+    }))
+    .map_err(err)?;
+    let mut scene = wall(30.0, [0.5; 3])?;
+    scene.push(dome(900.0)?, material(SurfacePattern::Sky, 1.0));
+    let mut tints = Vec::new();
+    let mut skies = Vec::new();
+    let mut stops = Vec::new();
+    for coverage in [None, Some(1.0)] {
+        r.set_volumetrics(coverage.map(|c| Volumetrics {
+            clouds: Some(CloudLayer {
+                coverage: c,
+                ..CloudLayer::default()
+            }),
+            ..Volumetrics::default()
+        }))
+        .map_err(err)?;
+        // The wall turns its back to the sun.
+        scene.render(r, [0.0; 3], [0.0, 0.0, -1.0], 1.0, 1.0, no_light())?;
+        let p = pixel(&r.read_radiance().map_err(err)?, 64, 64);
+        tints.push(p[2] / p[0]);
+        scene.render(r, [0.0; 3], [0.0, 1.0, 1.0], 1.0, 1.0, no_light())?;
+        let p = pixel(&r.read_radiance().map_err(err)?, 64, 64);
+        skies.push(p[2] / p[0]);
+        stops.push(r.physical_sky_state(0.0).map_or(0.0, |s| s.ev100));
+    }
+    ensure(skies[1] < 0.7 * skies[0], || format!("sky tint {skies:?}"))?;
+    ensure(tints[1] < 0.8 * tints[0], || {
+        format!("image-based light tint {tints:?}")
+    })?;
+    ensure(stops[1] < stops[0] - 0.5, || format!("exposure {stops:?}"))?;
+    println!(
+        "PASS clouds reach the sky (blue/red {:.2} -> {:.2}), its image-based light ({:.2} -> {:.2}) and the exposure (EV {:.1} -> {:.1})",
+        skies[0], skies[1], tints[0], tints[1], stops[0], stops[1]
+    );
+    r.set_volumetrics(None).map_err(err)?;
+    r.set_environment_lighting(None).map_err(err)?;
+    r.set_physical_sky(None).map_err(err)
+}
+
+/// Check 5.
+fn restoration(r: &mut MeshRenderer) -> Outcome {
+    let mut scene = wall(40.0, [0.4, 0.5, 0.6])?;
+    scene.push(dome(900.0)?, material(SurfacePattern::Sky, 1.0));
+    let light = MeshLight::default();
+    let mut frames = Vec::new();
+    for physical in [None, Some(PhysicalSky::earth(sun(30.0, 40.0)))] {
+        r.set_physical_sky(physical).map_err(err)?;
+        for media in [
+            None,
+            Some(Volumetrics {
+                fog: Some(HeightFog::default()),
+                clouds: Some(CloudLayer::default()),
+                time_s: 5.0,
+            }),
+            None,
+        ] {
+            r.set_volumetrics(media).map_err(err)?;
+            scene.render(r, [0.0; 3], [0.4, 0.5, -1.0], 1.2, 1.0, light)?;
+            frames.push(r.read_rgba().map_err(err)?);
+        }
+    }
+    for set in frames.chunks_exact(3) {
+        ensure(set[0] != set[1], || "the media changed nothing".into())?;
+        ensure(set[0] == set[2], || {
+            "a frame differs after the media were removed".into()
+        })?;
+    }
+    println!("PASS removing the media restores every byte");
+    Ok(())
+}
+
 fn run() -> Outcome {
+    let mut r = MeshRenderer::headless_developed(N, N, develop(Metering::Manual { stops: 0.0 }))
+        .map_err(err)?;
+    analytic_fog(&mut r)?;
+    light_shapes(&mut r)?;
+    restoration(&mut r)?;
+    clouds(&mut r)?;
     let mut args = std::env::args().skip(1);
-    let dir = args.next();
+    let Some(dir) = args.next() else {
+        return Ok(());
+    };
     let which = args.next().unwrap_or_default();
-    showcase(dir.as_deref(), &which)
+    showcase(&dir, &which)
 }
 
 fn main() -> ExitCode {

@@ -72,7 +72,9 @@ fn texture(
             wgpu::TextureDimension::D2
         },
         format,
-        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC,
         view_formats: &[],
     })
 }
@@ -249,6 +251,11 @@ impl MediaResources {
     /// Environment map binding for image-based lighting captures.
     pub fn environment(&self) -> &wgpu::TextureView {
         &self.environment
+    }
+
+    #[cfg(test)]
+    pub fn shadow_texture(&self) -> &wgpu::Texture {
+        self.shadow.texture()
     }
 
     /// Stops every contribution; textures stay allocated for the next use.
