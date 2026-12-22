@@ -11,8 +11,9 @@
 //!    joints, three phalanges per finger, legs, feet and toes) with an
 //!    anatomical limit, role and mirror for every joint.
 //! 4. [`mesh`] builds the body from elliptical tubes around the bones and,
-//!    by default, welds trunk, head and limbs into one closed surface through
-//!    a smoothly blended distance field. Skin weights are continuous across
+//!    by default, welds them through smoothly blended distance fields: one
+//!    surface for trunk and limbs, a finer one for the head with its face
+//!    (nose, brows, eye sockets, chin and jaw, ears) and one per hand. Skin weights are continuous across
 //!    joints and part junctions; texture coordinates are projected on the
 //!    image.
 //! 5. [`gltf`] writes a binary glTF file with the skeleton, the skin and the
