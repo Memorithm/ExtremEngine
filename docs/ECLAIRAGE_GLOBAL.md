@@ -103,9 +103,9 @@ après sur llvmpipe, mêmes SHA-256 (hors `studio.versions.ppm`, horodaté).
 | Scène | Variante | SSIM | ΔE moyen | ΔE p95 |
 |---|---|---|---|---|
 | alcove | environnement seul | 0,948 | 4,27 | 11,73 |
-| alcove | environnement et sondes | 0,965 | 1,49 | 4,78 |
+| alcove | environnement et sondes | 0,964 | 1,47 | 4,66 |
 | terrasse | environnement seul | 0,975 | 1,60 | 7,59 |
-| terrasse | environnement et sondes | 0,979 | 0,96 | 3,28 |
+| terrasse | environnement et sondes | 0,979 | 0,89 | 3,27 |
 
 L'écart restant se concentre sur les reflets des métaux. Le flux « Reference
 Image » exécute cette variante avec son propre plancher (SSIM ≥ 0,94, ΔE moyen

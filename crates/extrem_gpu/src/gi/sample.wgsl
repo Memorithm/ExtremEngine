@@ -51,7 +51,7 @@ fn gi_seen_texel(index:u32,at:vec2i)->vec2f{
     else if t.x>=GI_VIS {t=vec2i(2*GI_VIS-1-t.x,GI_VIS-1-t.y);}
     if t.y<0 {t=vec2i(GI_VIS-1-t.x,-1-t.y);}
     else if t.y>=GI_VIS {t=vec2i(GI_VIS-1-t.x,2*GI_VIS-1-t.y);}
-    return unpack2x16float(gi.probes[index].seen[u32(t.y*GI_VIS+t.x)]);
+    return unpack2x16unorm(gi.probes[index].seen[u32(t.y*GI_VIS+t.x)]);
 }
 fn gi_seen(index:u32,d:vec3f)->vec2f{
     let p=gi_oct(d)*f32(GI_VIS)-0.5;

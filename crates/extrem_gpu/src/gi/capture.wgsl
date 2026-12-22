@@ -185,5 +185,5 @@ fn gi_measure(@builtin(global_invocation_id) id:vec3u){
         sum+=vec2f(d,d*d)*w;
         total+=w;
     }
-    gi_store.probes[index].seen[id.y*u32(GI_VIS)+id.x]=pack2x16float(sum/total);
+    gi_store.probes[index].seen[id.y*u32(GI_VIS)+id.x]=pack2x16unorm(sum/total);
 }
