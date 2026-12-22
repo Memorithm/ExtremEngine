@@ -1,6 +1,8 @@
 //! Analytic two-link inverse kinematics in model space.
 use extrem_math::{Quat, Vec3};
 
+pub mod solver;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IkError {
     NonFinite,

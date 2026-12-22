@@ -463,7 +463,7 @@ pub fn humanoid(options: HumanoidOptions) -> RigDefinition {
         "foot",
         "shin*",
         v(0., -0.245, 0.),
-        socket(Vec3::Z, Vec3::X, 0.35, 0.8, 0.3),
+        socket(Vec3::Z, Vec3::X, 0.8, 0.35, 0.3),
         role(BodyPart::Foot),
     );
     b.pair(

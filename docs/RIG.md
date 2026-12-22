@@ -82,11 +82,20 @@ Une limite s'exprime dans le repère de repos de l'articulation. La rotation loc
 
 Chaque personnage possède un `StateMachinePlayer`. `update` avance les phases, évalue les transitions dans l'ordre de déclaration (celles qui quittent l'état courant, puis celles depuis tout état) et déclenche au plus une transition par pas. Un déclencheur est consommé quand sa transition part. Pendant un fondu, aucune nouvelle transition n'est évaluée et seul l'état de destination émet ses événements. Le fondu suit une courbe à pente nulle aux deux extrémités. `sample` ne modifie rien ; deux exécutions avec les mêmes entrées donnent des poses identiques au bit près.
 
+## Cinématique inverse généralisée
+
+`ik::solver` travaille dans le repère du personnage et modifie les rotations locales d'une pose.
+
+- `solve_chain` et `solve_goals` tournent chaque articulation d'une chaîne, de l'extrémité vers la racine, pour rapprocher l'effecteur de sa cible. Chaque articulation est ramenée dans sa limite à chaque passage. Le pas par articulation est borné (`max_step`) pour éviter les retournements. `solve_goals` traite plusieurs chaînes à la fois, qui peuvent partager des articulations. Le rapport donne le nombre de passages, l'erreur restante et l'atteinte de la cible.
+- `fabrik` résout une chaîne de positions sans limites en conservant la longueur des segments. La racine reste fixe ; une cible hors de portée tend la chaîne vers elle.
+- `look_at` oriente une suite d'articulations (colonne, cou, tête, ou un œil seul) vers un point. Chaque articulation prend une part de la correction restante et reste dans sa limite. La fonction renvoie l'angle qui reste quand la cible est hors d'atteinte.
+- `place_feet` adapte les jambes au sol. La pose de repos définit la hauteur des chevilles au-dessus d'un sol plat en `y = 0`. Le sol est interrogé sous chaque cheville ; le bassin descend pour que le pied le plus bas puisse l'atteindre, chaque jambe est résolue analytiquement dans son plan de flexion, puis le pied s'incline vers la normale du sol dans sa limite. Une jambe sans sol garde sa pose.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
 2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
-3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs.
+3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques.
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU, import des peaux et animations glTF.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage.
