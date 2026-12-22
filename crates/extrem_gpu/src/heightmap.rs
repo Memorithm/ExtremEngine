@@ -315,6 +315,10 @@ pub(crate) struct Heightmap {
     instance: [f32; 24],
     material: Option<crate::PbrMaterial>,
     bounds: Option<crate::frustum::Aabb>,
+    /// World bounds of every patch in slot order, `indices_per_patch` indices each.
+    patch_bounds: Vec<crate::frustum::Aabb>,
+    indices_per_patch: u32,
+    signature: u64,
 }
 
 /// WGSL of the expansion pass.
@@ -411,6 +415,9 @@ impl Heightmap {
             instance: [0.0; 24],
             material: None,
             bounds: None,
+            patch_bounds: Vec::new(),
+            indices_per_patch: 0,
+            signature: 0,
         })
     }
 
@@ -471,6 +478,7 @@ impl Heightmap {
         // `(resident tile, first slot, patch count)` in slot order.
         let mut batches: Vec<(usize, u32, u32)> = Vec::new();
         let mut bounds: Option<crate::frustum::Aabb> = None;
+        let mut patch_bounds = Vec::with_capacity(order.len());
         for (slot, &i) in order.iter().enumerate() {
             let patch = &layer.patches[i];
             for value in [patch.origin[0], patch.origin[1], patch.stride, 0] {
@@ -491,6 +499,7 @@ impl Heightmap {
                 source.origin[1] + patch.origin[1] as f32 * source.spacing,
             ];
             let max = [min[0] + span, high, min[2] + span];
+            patch_bounds.push(crate::frustum::Aabb { min, max });
             bounds = Some(match bounds {
                 Some(b) => crate::frustum::Aabb {
                     min: std::array::from_fn(|k| b.min[k].min(min[k])),
@@ -610,6 +619,8 @@ impl Heightmap {
         scope.check()?;
         self.index_count = indices as u32;
         self.bounds = bounds;
+        self.patch_bounds = patch_bounds;
+        self.indices_per_patch = layer.indices_per_patch() as u32;
         self.material = layer.material;
         let packed = layer
             .material
@@ -622,6 +633,7 @@ impl Heightmap {
             16..20 => 1.0,
             _ => packed[i - 20],
         });
+        self.signature = surface_signature(layer, &self.instance);
         Ok(())
     }
 
@@ -643,6 +655,33 @@ impl Heightmap {
         self.bounds
     }
 
+    /// Changes with the surface itself: samples, covered area or material, not with the level
+    /// of detail a camera selects.
+    pub(crate) fn signature(&self) -> u64 {
+        self.signature
+    }
+
+    /// Like [`Self::draw`], for the patches whose world bounds pass `seen` only.
+    pub(crate) fn draw_seen(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        instance: u32,
+        seen: impl Fn(&crate::frustum::Aabb) -> bool,
+    ) {
+        let Some(expanded) = self.expanded.as_ref().filter(|_| self.index_count > 0) else {
+            return;
+        };
+        pass.set_vertex_buffer(0, expanded.vertices.slice(..));
+        pass.set_index_buffer(expanded.indices.slice(..), wgpu::IndexFormat::Uint32);
+        for run in seen_runs(&self.patch_bounds, seen) {
+            pass.draw_indexed(
+                run.start * self.indices_per_patch..run.end * self.indices_per_patch,
+                0,
+                instance..instance + 1,
+            );
+        }
+    }
+
     /// Draws the expanded terrain with whatever mesh pipeline the pass has bound, as
     /// instance `instance` of the pass's instance buffer. Returns the draw calls encoded.
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, instance: u32) -> usize {
@@ -654,6 +693,37 @@ impl Heightmap {
         pass.draw_indexed(0..self.index_count, 0, instance..instance + 1);
         1
     }
+}
+
+/// Consecutive patches passing `seen`, as ranges of slots.
+fn seen_runs(
+    bounds: &[crate::frustum::Aabb],
+    seen: impl Fn(&crate::frustum::Aabb) -> bool,
+) -> Vec<std::ops::Range<u32>> {
+    let mut runs: Vec<std::ops::Range<u32>> = Vec::new();
+    for (slot, _) in (0u32..).zip(bounds).filter(|(_, b)| seen(b)) {
+        match runs.last_mut() {
+            Some(run) if run.end == slot => run.end += 1,
+            _ => runs.push(slot..slot + 1),
+        }
+    }
+    runs
+}
+
+fn surface_signature(layer: &HeightmapLayer, instance: &[f32; 24]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut tiles: Vec<(u64, u64)> = layer.tiles.iter().map(|t| (t.version, 0)).collect();
+    for patch in &layer.patches {
+        tiles[patch.tile].1 += (u64::from(patch.stride) * u64::from(layer.cells)).pow(2);
+    }
+    tiles.retain(|(_, covered)| *covered > 0);
+    tiles.sort_unstable();
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    tiles.hash(&mut hash);
+    for value in instance {
+        value.to_bits().hash(&mut hash);
+    }
+    hash.finish()
 }
 
 fn height_range(tile: &HeightmapTile) -> (f32, f32) {
@@ -964,6 +1034,46 @@ mod tests {
             stride: 1,
         };
         assert_eq!(layer.validate(), Err(MeshError::IndexOutOfBounds));
+    }
+
+    #[test]
+    fn seen_patches_merge_into_slot_runs() {
+        let at = |x: f32| crate::frustum::Aabb {
+            min: [x; 3],
+            max: [x + 1.0; 3],
+        };
+        let bounds = [at(0.0), at(1.0), at(-5.0), at(2.0)];
+        assert_eq!(seen_runs(&bounds, |b| b.min[0] >= 0.0), vec![0..2, 3..4]);
+        assert!(seen_runs(&bounds, |_| false).is_empty());
+    }
+
+    #[test]
+    fn surface_signature_ignores_the_level_of_detail() {
+        let quarter = |x, z| HeightmapPatch {
+            tile: 0,
+            origin: [x, z],
+            stride: 1,
+        };
+        let mut layer = HeightmapLayer {
+            tiles: vec![Arc::new(tile(8, 2))],
+            patches: vec![quarter(0, 0), quarter(4, 0), quarter(0, 4), quarter(4, 4)],
+            cells: 4,
+            skirt_depth: 1.0,
+            material: None,
+            shininess: 0.0,
+        };
+        let fine = surface_signature(&layer, &[0.0; 24]);
+        layer.patches = vec![HeightmapPatch {
+            stride: 2,
+            ..quarter(0, 0)
+        }];
+        assert_eq!(surface_signature(&layer, &[0.0; 24]), fine);
+        assert_ne!(surface_signature(&layer, &[1.0; 24]), fine);
+        layer.patches[0].stride = 1;
+        assert_ne!(surface_signature(&layer, &[0.0; 24]), fine);
+        layer.patches[0].stride = 2;
+        layer.tiles = vec![Arc::new(tile(8, 2))];
+        assert_ne!(surface_signature(&layer, &[0.0; 24]), fine);
     }
 
     #[test]

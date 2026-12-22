@@ -67,8 +67,11 @@ ombrées.
 
 ## Limites
 
-- Les surfaces glTF importées et le terrain heightmap ont leurs propres
-  pipelines : ils ne reçoivent pas encore la grille et n'y apparaissent pas.
+- Les surfaces glTF importées ont leur propre pipeline : elles ne reçoivent
+  pas encore la grille et n'y apparaissent pas.
+- Le terrain heightmap est capturé au niveau de détail choisi pour la caméra.
+  Changer ce niveau seul ne relance pas la grille ; changer ses échantillons,
+  son étendue ou son matériau la relance.
 - La grille est fixe dans le monde ; elle ne suit pas la caméra.
 - L'éclairage indirect a la résolution du pas. Les contacts fins relèvent de
   l'occlusion écran, et les reflets nets des sondes de réflexion ou des
@@ -92,7 +95,10 @@ ombrées.
 4. deux pièces fermées séparées par une cloison de 15 cm, une seule éclairée :
    radiance nulle dans l'autre (seuil du contrôle : 1 %) ;
 5. cloison retirée : la grille suit en 528 images (528 sondes, 16 par image),
-   puis la passe disparaît.
+   puis la passe disparaît ;
+6. terrain heightmap : mêmes sondes (écart relatif 1e-6) que devant le même sol
+   donné comme maillage, et aucun passage après un changement de niveau de
+   détail seul.
 
 Images inchangées hors mode : 59 images de `mesh_qualification`, `mesh_scene`,
 `relay`, `studio --headless`, `geometry_prepass`, `pbr_qualification`,

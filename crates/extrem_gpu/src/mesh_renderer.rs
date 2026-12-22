@@ -1409,6 +1409,11 @@ impl MeshRenderer {
         )
             .hash(&mut hash);
         self.physical.is_some().hash(&mut hash);
+        self.heightmap
+            .as_ref()
+            .filter(|h| !h.is_empty())
+            .map(|h| h.signature())
+            .hash(&mut hash);
         hash.finish()
     }
 
@@ -2128,7 +2133,13 @@ impl MeshRenderer {
                 }
                 FramePass::LightTransport => self.maps.transport.gather(&mut encoder),
                 FramePass::IrradianceProbes => {
-                    self.encode_probes(&mut encoder, &probe_batch, &slots, &probe_bounds)?;
+                    self.encode_probes(
+                        &mut encoder,
+                        &probe_batch,
+                        &slots,
+                        &probe_bounds,
+                        terrain_instance,
+                    )?;
                 }
                 FramePass::PoolReflection => {
                     if let Some(t) = mirror {
@@ -2364,6 +2375,7 @@ impl MeshRenderer {
         batch: &crate::gi::Batch,
         slots: &[usize],
         bounds: &[crate::Aabb],
+        terrain: Option<u32>,
     ) -> Result<(), MeshError> {
         let Some(grid) = &self.probes.active else {
             return Ok(());
@@ -2392,12 +2404,16 @@ impl MeshRenderer {
                 };
                 // The probe may stand anywhere within `reach` of its lattice
                 // point: widen the bounds instead of moving the frustum.
-                let seen = |i: usize| {
+                let reached = |b: &crate::Aabb| {
                     frustum.intersects_aabb(crate::Aabb {
-                        min: std::array::from_fn(|c| bounds[i].min[c] - reach[c]),
-                        max: std::array::from_fn(|c| bounds[i].max[c] + reach[c]),
+                        min: std::array::from_fn(|c| b.min[c] - reach[c]),
+                        max: std::array::from_fn(|c| b.max[c] + reach[c]),
                     })
                 };
+                let seen = |i: usize| reached(&bounds[i]);
+                if let (Some(heightmap), Some(instance)) = (&self.heightmap, terrain) {
+                    heightmap.draw_seen(pass, instance, reached);
+                }
                 let mut start = 0;
                 while start < slots.len() {
                     if !seen(start) {

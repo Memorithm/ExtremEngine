@@ -7,12 +7,14 @@
 //! 4. Two closed rooms share a thin wall, one is lit: the other stays dark.
 //! 5. The wall is removed: the grid follows over a bounded number of frames,
 //!    then stops costing a pass.
+//! 6. Heightmap terrain lights the probes like the same ground given as a
+//!    regular mesh, and a change of its level of detail costs nothing.
 //!
 //! Usage: `cargo run -p extrem_gpu --example irradiance_probes -- [out-dir]`
 use extrem_gpu::{
-    FramePass, IrradianceProbes, LightPower, LocalLight, LocalLights, MeshData, MeshDraw,
-    MeshLight, MeshRenderer, MeshVertex, Metering, PbrMaterial, PostProcess, ProbeState,
-    SurfacePattern,
+    FramePass, HeightmapLayer, HeightmapPatch, HeightmapTile, IrradianceProbes, LightPower,
+    LocalLight, LocalLights, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, Metering,
+    PbrMaterial, PostProcess, ProbeState, SurfacePattern,
 };
 use extrem_reference::{Camera, Shape};
 use std::error::Error;
@@ -310,6 +312,149 @@ fn two_rooms(gpu: &mut MeshRenderer, out: Option<&PathBuf>) -> Result<()> {
     Ok(())
 }
 
+const QUADS: u32 = 16;
+/// Linear value of the sRGB-encoded terrain colour, exact at both ends.
+const GROUND: [f32; 3] = [1.0, 0.0, 1.0];
+
+/// Gentle bumps, half a metre between samples, centred on the origin.
+fn hill(x: i32, z: i32) -> f32 {
+    0.3 * ((x as f32) * 0.7).sin() * ((z as f32) * 0.5).cos()
+}
+
+fn heightmap(stride: u32) -> Result<HeightmapLayer> {
+    let apron = 4;
+    let side = QUADS + 1 + 2 * apron;
+    let at = |i: u32| (i % side) as i32 - apron as i32;
+    let heights = (0..side * side)
+        .map(|i| hill(at(i), at(i / side)))
+        .collect();
+    let samples = ((QUADS + 1) * (QUADS + 1)) as usize;
+    let tile = HeightmapTile::new(
+        [-4.0; 2],
+        0.5,
+        QUADS,
+        apron,
+        heights,
+        vec![[255, 0, 255, 255]; samples],
+        vec![0; (QUADS * QUADS) as usize],
+    )?;
+    let cells = 4;
+    let per_side = QUADS / (cells * stride);
+    Ok(HeightmapLayer {
+        tiles: vec![Arc::new(tile)],
+        patches: (0..per_side * per_side)
+            .map(|i| HeightmapPatch {
+                tile: 0,
+                origin: [i % per_side, i / per_side].map(|p| p * cells * stride),
+                stride,
+            })
+            .collect(),
+        cells,
+        skirt_depth: 0.0,
+        material: Some(PbrMaterial {
+            roughness: 1.0,
+            metallic: 0.0,
+            repeat: 1.0,
+            pattern: SurfacePattern::Plain,
+        }),
+        shininess: 0.0,
+    })
+}
+
+/// The ground of [`heightmap`] as an indexed mesh.
+fn ground() -> Result<Arc<MeshData>> {
+    let side = QUADS + 1;
+    let (mut vertices, mut normals, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    for i in 0..side * side {
+        let (x, z) = ((i % side) as i32, (i / side) as i32);
+        vertices.push(MeshVertex {
+            position: [x as f32 * 0.5 - 4.0, hill(x, z), z as f32 * 0.5 - 4.0],
+            color: [1.0; 3],
+        });
+        let n = [
+            hill(x - 1, z) - hill(x + 1, z),
+            1.0,
+            hill(x, z - 1) - hill(x, z + 1),
+        ];
+        let length = n.iter().map(|c| c * c).sum::<f32>().sqrt();
+        normals.push(n.map(|c| c / length));
+        if x < QUADS as i32 && z < QUADS as i32 {
+            let far = i + side + 1;
+            indices.extend([i, i + side, far, i, far, i + 1]);
+        }
+    }
+    Ok(MeshData::new_with_normals(vertices, normals, indices)?)
+}
+
+fn terrain(gpu: &mut MeshRenderer) -> Result<()> {
+    let camera = Camera {
+        position: [0.0, 2.0, 3.5],
+        target: [0.0, 0.0, -1.0],
+        up: [0.0, 1.0, 0.0],
+        fov_y: 60f32.to_radians(),
+    };
+    gpu.set_local_lights(Some(LocalLights {
+        lights: vec![LocalLight::point([1.0, 2.5, 0.0], 1600.0, 12.0)],
+        ev100: EV100,
+        ..LocalLights::default()
+    }))?;
+    let settings = IrradianceProbes::covering([-3.0, 0.6, -3.0], [3.0, 2.6, 3.0], 1.0)?;
+    let mut world = World::new();
+    world.add(ground()?, [0.0; 3], GROUND);
+    gpu.set_irradiance_probes(Some(settings))?;
+    settle(gpu, &camera, 0.05, &world)?;
+    let expected = gpu.read_irradiance_probes()?;
+
+    // A new grid, so nothing of the previous scene can remain.
+    gpu.set_irradiance_probes(None)?;
+    gpu.set_irradiance_probes(Some(settings))?;
+    let mut layer = heightmap(1)?;
+    gpu.set_heightmap(Some(&layer))?;
+    let empty = World::new();
+    settle(gpu, &camera, 0.05, &empty)?;
+    let found = gpu.read_irradiance_probes()?;
+    let scale = expected
+        .iter()
+        .flat_map(|p| p.harmonics[0])
+        .fold(0.0f32, f32::max);
+    let mut worst = 0.0f32;
+    for (a, b) in expected.iter().zip(&found) {
+        for (a, b) in a.harmonics.iter().zip(&b.harmonics) {
+            for (a, b) in a.iter().zip(b) {
+                worst = worst.max((a - b).abs() / scale);
+            }
+        }
+    }
+    // Red bounces off the ground; green only comes from the sky.
+    let bounce = found
+        .iter()
+        .map(|p| p.harmonics[0][0] / p.harmonics[0][1].max(1e-6))
+        .fold(0.0f32, f32::max);
+    println!(
+        "terrain: probes within {worst:.6} of the same mesh, red over green up to {bounce:.2}"
+    );
+    if worst > 0.01 || bounce < 1.2 {
+        return Err("terrain: missing from the captures".into());
+    }
+    let tile = Arc::clone(&layer.tiles[0]);
+    layer = heightmap(2)?;
+    layer.tiles = vec![tile];
+    gpu.set_heightmap(Some(&layer))?;
+    frame(gpu, &camera, 0.05, &empty)?;
+    if !gpu.irradiance_probes_settled() {
+        return Err("terrain: a level of detail change restarts the grid".into());
+    }
+    gpu.set_heightmap(Some(&heightmap(2)?))?;
+    frame(gpu, &camera, 0.05, &empty)?;
+    if gpu.irradiance_probes_settled() {
+        return Err("terrain: replaced samples leave the grid settled".into());
+    }
+    gpu.set_heightmap(None)?;
+    gpu.set_local_lights(None)?;
+    gpu.set_irradiance_probes(None)?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let out = std::env::args().nth(1).map(PathBuf::from);
     if let Some(dir) = &out {
@@ -336,6 +481,7 @@ fn main() -> Result<()> {
     };
     open_sky(&mut gpu, &centre)?;
     integrating_sphere(&mut gpu, &centre)?;
+    terrain(&mut gpu)?;
     two_rooms(&mut gpu, out.as_ref())?;
     println!("irradiance probe qualification passed");
     Ok(())
