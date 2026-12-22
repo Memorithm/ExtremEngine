@@ -14,6 +14,7 @@
 mod body;
 mod character;
 mod collide;
+mod fingerprint;
 mod heightfield;
 mod joint;
 mod math;

@@ -429,6 +429,7 @@ impl RigidWorld {
         if body.motion_type == MotionType::Dynamic {
             return Err(RigidError::WrongMotionType);
         }
+        body.shape_fingerprint = super::fingerprint::of_shape(&shape);
         body.shape = shape;
         let after = self.region_of(id)?;
         self.forget_contacts(id, &[before, after]);
@@ -453,6 +454,7 @@ impl RigidWorld {
             return Err(RigidError::InvalidShape);
         };
         std::sync::Arc::make_mut(field).update_region(x0, z0, width, depth, heights, holes)?;
+        body.shape_fingerprint = super::fingerprint::of_shape(&body.shape);
         let after = self.region_of(id)?;
         self.forget_contacts(id, &[before, after]);
         Ok(())

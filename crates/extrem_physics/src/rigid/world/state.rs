@@ -1,14 +1,16 @@
 //! Saving and restoring the moving state of a world as bytes.
 //!
 //! A state holds everything a step changes: poses, velocities, pending forces, sleep timers,
-//! warm-start impulses, touching pairs, constraint impulses and motors. It does not hold
-//! what the game builds: shapes, masses, materials, layers and world settings. Restoring
-//! therefore needs a world built the same way, and is refused otherwise.
+//! warm-start impulses, touching pairs, constraint impulses and motors, plus the world
+//! settings and layer matrix. It does not hold what the game builds: the shapes, masses and
+//! materials of bodies and the geometry of constraints. It holds their fingerprints instead:
+//! restoring needs a world built the same way, and is refused otherwise.
 
 use super::super::RigidError;
-use super::super::body::{BodyId, MotionType};
+use super::super::body::BodyId;
+use super::super::fingerprint;
 use super::super::joint::{ConstraintKind, Motor, MotorMode, Spring};
-use super::{CachedPoint, PairKey, RigidWorld, StepStats};
+use super::{CachedPoint, CollisionLayers, PairKey, RigidWorld, StepStats, WorldSettings};
 use extrem_math::{Quat, Vec3};
 use std::collections::BTreeMap;
 
@@ -107,26 +109,6 @@ impl Reader<'_> {
     }
 }
 
-fn motion_tag(motion: MotionType) -> u8 {
-    match motion {
-        MotionType::Static => 0,
-        MotionType::Kinematic => 1,
-        MotionType::Dynamic => 2,
-    }
-}
-
-fn kind_tag(kind: &ConstraintKind) -> u8 {
-    match kind {
-        ConstraintKind::Fixed { .. } => 0,
-        ConstraintKind::Point { .. } => 1,
-        ConstraintKind::Distance { .. } => 2,
-        ConstraintKind::Hinge { .. } => 3,
-        ConstraintKind::Slider { .. } => 4,
-        ConstraintKind::Cone { .. } => 5,
-        ConstraintKind::SwingTwist { .. } => 6,
-    }
-}
-
 fn motor_of(kind: &mut ConstraintKind) -> Option<&mut Motor> {
     match kind {
         ConstraintKind::Hinge { motor, .. } | ConstraintKind::Slider { motor, .. } => Some(motor),
@@ -168,22 +150,65 @@ fn read_motor(r: &mut Reader<'_>) -> Result<Motor, RigidError> {
     }
 }
 
+fn write_settings(w: &mut Writer, s: &WorldSettings) {
+    w.vec3(s.gravity);
+    w.u32(s.velocity_iterations);
+    w.u32(s.position_iterations);
+    for v in [
+        s.baumgarte,
+        s.penetration_slop,
+        s.max_penetration_correction,
+        s.speculative_distance,
+        s.restitution_threshold,
+        s.contact_match_distance,
+        s.sleep_linear_threshold,
+        s.sleep_angular_threshold,
+        s.time_before_sleep,
+    ] {
+        w.f32(v);
+    }
+    w.u8(u8::from(s.warm_starting));
+}
+
+fn read_settings(r: &mut Reader<'_>) -> Result<WorldSettings, RigidError> {
+    let settings = WorldSettings {
+        gravity: r.vec3()?,
+        velocity_iterations: r.u32()?,
+        position_iterations: r.u32()?,
+        baumgarte: r.f32()?,
+        penetration_slop: r.f32()?,
+        max_penetration_correction: r.f32()?,
+        speculative_distance: r.f32()?,
+        restitution_threshold: r.f32()?,
+        contact_match_distance: r.f32()?,
+        sleep_linear_threshold: r.f32()?,
+        sleep_angular_threshold: r.f32()?,
+        time_before_sleep: r.f32()?,
+        warm_starting: r.bool()?,
+    };
+    settings.validate().map_err(|_| RigidError::InvalidState)?;
+    Ok(settings)
+}
+
 impl RigidWorld {
-    /// Serializes the moving state. Two worlds built and stepped identically produce the same
-    /// bytes, so the result also serves to compare replays.
+    /// Serializes the moving state and the world settings. Two worlds built and stepped
+    /// identically produce the same bytes, so the result also serves to compare replays.
     ///
-    /// Shapes, masses, materials, layers and settings are not part of the state.
+    /// The shapes, masses and materials of bodies are not part of the state.
     pub fn save_state(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.0.extend_from_slice(MAGIC);
         w.u32(VERSION);
+        write_settings(&mut w, &self.settings);
+        for mask in self.layers.masks {
+            w.u32(mask);
+        }
         w.u32(self.slots.len() as u32);
         for slot in &self.slots {
             w.u32(slot.generation);
             w.u8(u8::from(slot.body.is_some()));
             let Some(b) = &slot.body else { continue };
-            w.u8(motion_tag(b.motion_type));
-            w.f32(b.inv_mass);
+            w.u64(fingerprint::of_body(b));
             w.vec3(b.position);
             for x in [b.rotation.x, b.rotation.y, b.rotation.z, b.rotation.w] {
                 w.f32(x);
@@ -204,7 +229,7 @@ impl RigidWorld {
             w.u8(u8::from(slot.constraint.is_some()));
             let Some(c) = &slot.constraint else { continue };
             let mut kind = c.settings.kind;
-            w.u8(kind_tag(&kind));
+            w.u64(fingerprint::of_constraint(c));
             if let Some(motor) = motor_of(&mut kind) {
                 write_motor(&mut w, motor);
             }
@@ -246,7 +271,7 @@ impl RigidWorld {
     /// to those that followed the save.
     ///
     /// The world must hold the same bodies and constraints as when the state was saved, or be
-    /// rebuilt by the same calls. On error the world is left untouched. Contacts, events and
+    /// rebuilt by the same calls, terrain edits included. On error the world is left untouched. Contacts, events and
     /// statistics describe the last step only and are cleared.
     pub fn restore_state(&mut self, state: &[u8]) -> Result<(), RigidError> {
         let (content, sum) = state
@@ -260,6 +285,11 @@ impl RigidWorld {
             return Err(RigidError::InvalidState);
         }
         r.expect_u32(VERSION)?;
+        let settings = read_settings(&mut r)?;
+        let mut layers = CollisionLayers::default();
+        for mask in &mut layers.masks {
+            *mask = r.u32()?;
+        }
 
         let count = self.slots.len();
         r.expect_u32(count as u32)?;
@@ -270,10 +300,7 @@ impl RigidWorld {
             let Some(b) = slot.body.as_mut() else {
                 continue;
             };
-            if r.take::<1>()? != [motion_tag(b.motion_type)] {
-                return Err(RigidError::InvalidState);
-            }
-            r.expect_u32(b.inv_mass.to_bits())?;
+            r.expect(Reader::u64, fingerprint::of_body(b))?;
             b.position = r.vec3()?;
             b.rotation = Quat::new(r.f32()?, r.f32()?, r.f32()?, r.f32()?);
             if !b.rotation.is_normalized(1.0e-3) {
@@ -299,9 +326,7 @@ impl RigidWorld {
             let Some(c) = slot.constraint.as_mut() else {
                 continue;
             };
-            if r.take::<1>()? != [kind_tag(&c.settings.kind)] {
-                return Err(RigidError::InvalidState);
-            }
+            r.expect(Reader::u64, fingerprint::of_constraint(c))?;
             if let Some(motor) = motor_of(&mut c.settings.kind) {
                 *motor = read_motor(&mut r)?;
             }
@@ -338,6 +363,8 @@ impl RigidWorld {
             return Err(RigidError::InvalidState);
         }
 
+        self.settings = settings;
+        self.layers = layers;
         self.slots = slots;
         self.joints = joints;
         self.cache = cache;

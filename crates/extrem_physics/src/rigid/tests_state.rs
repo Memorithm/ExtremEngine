@@ -148,6 +148,32 @@ fn motors_and_pending_forces_are_part_of_the_state() {
 }
 
 #[test]
+fn settings_layers_and_terrain_edits_are_accounted_for() {
+    let mut w = RigidWorld::new(WorldSettings::default()).unwrap();
+    let field = HeightField::new(4, 4, 1.0, vec![0.0; 16], None).unwrap();
+    let ground = w
+        .add_body(BodySettings::fixed(Shape::height_field(field)))
+        .unwrap();
+    let saved = w.save_state();
+    // Settings and layers come back with the state.
+    let mut moon = *w.settings();
+    moon.gravity = Vec3::new(0.0, -1.6, 0.0);
+    w.set_settings(moon).unwrap();
+    w.layers_mut()
+        .set_collides(CollisionLayer(1), CollisionLayer(2), false);
+    w.restore_state(&saved).unwrap();
+    assert_eq!(*w.settings(), WorldSettings::default());
+    assert_eq!(*w.layers(), CollisionLayers::default());
+    // Terrain is not saved: an edited ground no longer matches until it is put back.
+    w.update_height_field(ground, 1, 1, 1, 1, &[0.5], None)
+        .unwrap();
+    assert!(w.restore_state(&saved).is_err());
+    w.update_height_field(ground, 1, 1, 1, 1, &[0.0], None)
+        .unwrap();
+    assert!(w.restore_state(&saved).is_ok());
+}
+
+#[test]
 fn damaged_or_foreign_states_are_refused_without_side_effects() {
     let mut w = busy_world();
     advance(&mut w, 30);
@@ -176,6 +202,41 @@ fn damaged_or_foreign_states_are_refused_without_side_effects() {
     let light = single(1.0).save_state();
     assert!(single(2.0).restore_state(&light).is_err());
     assert!(single(1.0).restore_state(&light).is_ok());
+    // Same explicit mass, but another shape, another material.
+    let custom = |radius: f32, friction: f32| {
+        let mut w = RigidWorld::new(WorldSettings::default()).unwrap();
+        w.add_body(
+            BodySettings::dynamic(Shape::sphere(radius).unwrap())
+                .with_mass(1.0)
+                .with_friction(friction),
+        )
+        .unwrap();
+        w
+    };
+    let state = custom(0.5, 0.4).save_state();
+    assert!(custom(0.6, 0.4).restore_state(&state).is_err());
+    assert!(custom(0.5, 0.5).restore_state(&state).is_err());
+    assert!(custom(0.5, 0.4).restore_state(&state).is_ok());
+    // Same bodies, but a constraint anchored elsewhere or another limit.
+    let hung = |x: f32, half_angle: f32| {
+        let mut w = custom(0.5, 0.4);
+        let id = w.bodies().next().unwrap().id();
+        w.add_constraint(ConstraintSettings::new(
+            id,
+            None,
+            ConstraintKind::Cone {
+                point: Vec3::new(x, 1.0, 0.0),
+                axis: Vec3::Y,
+                half_angle,
+            },
+        ))
+        .unwrap();
+        w
+    };
+    let state = hung(0.0, 0.5).save_state();
+    assert!(hung(0.1, 0.5).restore_state(&state).is_err());
+    assert!(hung(0.0, 0.6).restore_state(&state).is_err());
+    assert!(hung(0.0, 0.5).restore_state(&state).is_ok());
     // A body removed since the save.
     let mut emptied = single(1.0);
     let id = emptied.bodies().next().unwrap().id();

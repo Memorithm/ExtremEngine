@@ -177,11 +177,13 @@ formes.
 
 - **Sauvegarde d'état :** `save_state` écrit en octets tout ce qu'un pas
   modifie (poses, vitesses, forces en attente, sommeil, impulsions de départ,
-  paires en contact, impulsions et moteurs des contraintes). `restore_state`
-  relit cet état dans un monde construit par les mêmes appels ; la suite est
-  identique au bit près. Formes, masses, matériaux, couches et réglages n'en
-  font pas partie. Un état abîmé ou venant d'un autre monde est refusé par
-  `InvalidState` sans rien modifier. Deux rejeux se comparent par leurs octets.
+  paires en contact, impulsions et moteurs des contraintes), avec les réglages
+  et les couches. `restore_state` relit cet état dans un monde construit par
+  les mêmes appels ; la suite est identique au bit près. Formes, masses,
+  matériaux et géométrie des contraintes n'y sont que par leurs empreintes. Un
+  état abîmé ou venant d'un autre monde, ou d'un terrain modifié depuis, est
+  refusé par `InvalidState` sans rien modifier. Deux rejeux se comparent par
+  leurs octets.
 - **Plusieurs fils d'exécution :** `set_threads(n)` (0 : un par cœur ; un seul
   par défaut, toujours un seul en wasm). La phase étroite est répartie par
   paires, la résolution par îlots de corps liés. Les îlots ne partagent que des
