@@ -112,12 +112,12 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 Les poids viennent de trois sources compatibles avec l'animation des articulations :
 
 - `MorphClip` : pistes de poids par cible nommée, avec la même interpolation et le même temps (boucle ou arrêt) que les clips d'articulations ; `bind` résout les noms une fois, `sample` donne les poids. `MorphClip::pulse` passe du neutre à une expression puis revient.
-- `Expression` : mélange nommé de cibles (émotion, clignement, visème) ; `MorphSet::expression_weights` le traduit en poids.
+- `face::Expression` : expression nommée (émotion, clignement, visème) ; `MorphSet::expression_weights` traduit ses poids de cibles, ses décalages d'articulations relèvent de `FacePose`.
 - `MorphDriver` : une articulation du visage pilote une cible selon sa rotation autour d'un axe, relative à la pose de liaison (0 au premier angle, 1 au second, borné). Une piste qui ouvre la mâchoire joue donc aussi la bouche ouverte. Plusieurs pilotes sur une même cible gardent la valeur la plus forte.
 
 `blend_morph_weights` mélange des listes de poids comme un mélange de poses (poids normalisés) et `add_morph_weights` ajoute une couche additive bornée à [0, 1].
 
-Une `morph::Expression` (poids nommés seuls) se convertit en `face::Expression` sans décalage d'articulation.
+`Expression::morphs_only` construit une expression faite de poids de cibles seuls.
 
 ## Visage
 

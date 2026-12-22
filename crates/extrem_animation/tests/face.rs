@@ -1,7 +1,7 @@
 use extrem_animation::face::{
     Expression, FaceError, JointOffset, Viseme, VisemeTrack, mix_expressions, standard_expressions,
 };
-use extrem_animation::morph::{self, MorphSet, MorphTarget};
+use extrem_animation::morph::{MorphSet, MorphTarget};
 use extrem_animation::rig::Rig;
 use extrem_animation::rig::limits::angle_between;
 use extrem_animation::rig::templates::{HumanoidOptions, humanoid};
@@ -33,7 +33,7 @@ fn morphs() -> MorphSet {
 fn mixed_expressions_deform_through_the_shared_morph_set() {
     let set = morphs();
     let expressions = vec![
-        Expression::from(morph::Expression::new("half_open", &[("open", 0.5)])),
+        Expression::morphs_only("half_open", &[("open", 0.5)]),
         Expression {
             name: "pucker".into(),
             morphs: vec![("pucker".into(), 1.)],
@@ -57,7 +57,7 @@ fn mixed_expressions_deform_through_the_shared_morph_set() {
     assert_eq!(p[0], Vec3::ZERO);
     assert!((n[1].length() - 1.).abs() < 1e-6);
     assert_eq!(n[0], Vec3::Y);
-    let unknown = Expression::from(morph::Expression::new("x", &[("blink", 1.)]));
+    let unknown = Expression::morphs_only("x", &[("blink", 1.)]);
     assert_eq!(
         mix_expressions(&[unknown], &[(0, 1.)], Some(&set)),
         Err(FaceError::UnknownTarget("blink".into()))
