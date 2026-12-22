@@ -10,8 +10,6 @@ description = "Skeletal animation, pose sampling and GPU skinning contract for E
 extrem_ecs = { path = "../extrem_ecs" }
 extrem_math = { path = "../extrem_math" }
 serde = { workspace = true }
-
-[dev-dependencies]
 serde_json = { workspace = true }
 
 [lints]
