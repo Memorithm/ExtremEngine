@@ -92,8 +92,8 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 ## Limites
 
 - Ce qui n'est pas à l'écran n'occulte pas et ne se reflète pas.
-- Les surfaces importées et le terrain sont reflétés mais ne reflètent pas : ils
-  n'utilisent pas encore l'éclairage basé image.
+- Les surfaces importées sont reflétées mais ne reflètent pas : elles n'utilisent
+  pas encore l'éclairage basé image.
 - L'accumulation temporelle reprojette selon le mouvement de la surface, pas
   selon celui de l'image reflétée.
 - Aucune mesure de performance matérielle n'a été faite.

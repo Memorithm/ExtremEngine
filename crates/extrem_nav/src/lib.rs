@@ -49,7 +49,8 @@ pub use detail::DETAIL_EDGE_BOUNDARY;
 use detail::{DetailParams, DetailSubmesh};
 use heightfield::{Heightfield, SPAN_MAX};
 pub use query::{
-    Corner, CornerKind, NavMeshQuery, PolyPath, PolyRef, QueryFilter, RaycastHit, WallHit,
+    Corner, CornerKind, NavMeshQuery, PathSearch, PolyPath, PolyRef, QueryFilter, RaycastHit,
+    WallHit,
 };
 pub use serial::NavDataError;
 pub use tiles::{Obstacle, ObstacleId, TileSettings, TiledNavMesh};
