@@ -737,3 +737,22 @@ fn face_has_a_nose_ears_and_a_jaw_that_opens() {
     assert_eq!(crown_moved, 0);
     assert!(chin_moved > 10, "chin moved {chin_moved}");
 }
+
+#[test]
+fn default_characters_fit_the_runtime_animation_budget() {
+    // The Studio animates in-game characters up to 24 576 vertices and
+    // 147 456 indices; the default settings must stay well inside.
+    for arms in [Arms::Raised, Arms::Lowered, Arms::Bent] {
+        let c = character_from_image(&figure_with(arms), &CharacterOptions::default()).unwrap();
+        assert!(
+            c.mesh.vertex_count() < 22_000,
+            "{} vertices",
+            c.mesh.vertex_count()
+        );
+        assert!(
+            c.mesh.indices.len() < 132_000,
+            "{} indices",
+            c.mesh.indices.len()
+        );
+    }
+}

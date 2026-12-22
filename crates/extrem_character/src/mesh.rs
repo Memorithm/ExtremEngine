@@ -211,14 +211,14 @@ pub enum MeshStyle {
     /// and face, and a finer still one for each hand. `cell` and `blend` are
     /// fractions of the body height for the trunk: the sampling step and the
     /// radius of the smooth union between parts. The head uses about half
-    /// of them; the hands use a step of at most half a finger radius.
+    /// of them; the hands use a step of at most three quarters of a finger radius.
     Welded { cell: f32, blend: f32 },
 }
 
 impl Default for MeshStyle {
     fn default() -> Self {
         Self::Welded {
-            cell: 0.008,
+            cell: 0.009,
             blend: 0.012,
         }
     }
@@ -240,7 +240,7 @@ impl Group {
     fn scale(self) -> (f32, f32) {
         match self {
             Group::Body => (1.0, 1.0),
-            Group::Head => (0.5, 0.4),
+            Group::Head => (0.6, 0.4),
             Group::LeftHand | Group::RightHand => (0.3, 0.25),
         }
     }
@@ -773,7 +773,7 @@ pub fn build_body_mesh(
             let (cell_k, blend_k) = group.scale();
             let mut step = (cell * cell_k).max(0.002) * h;
             let mut radius = (blend * blend_k).max(0.0) * h;
-            // Hands: sample each finger with at least four cells across and
+            // Hands: sample each finger with close to three cells across and
             // keep the blend well under the gap between fingers.
             let finger = match group {
                 Group::LeftHand => hand_radius[0],
@@ -781,7 +781,7 @@ pub fn build_body_mesh(
                 _ => 0.0,
             };
             if finger > 0.0 {
-                step = step.min(finger * 0.5).max(0.0005 * h);
+                step = step.min(finger * 0.75).max(0.0005 * h);
                 radius = radius.min(finger * 0.3);
             }
             crate::weld::weld(&parts, step, radius, &mut mesh);
