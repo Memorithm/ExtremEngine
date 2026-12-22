@@ -151,8 +151,8 @@ impl Default for CcdOptions {
 impl CcdOptions {
     fn validate(&self) -> Result<(), SolveError> {
         if !(1..=256).contains(&self.iterations)
-            || !(self.tolerance.is_finite() && self.tolerance >= 0.)
-            || !(self.max_step.is_finite() && self.max_step > 0.)
+            || !non_negative(self.tolerance)
+            || !positive(self.max_step)
         {
             return Err(SolveError::InvalidOption);
         }
@@ -290,7 +290,7 @@ pub fn fabrik(
     if !target.is_finite() || positions.iter().any(|p| !p.is_finite()) {
         return Err(SolveError::NonFiniteTarget);
     }
-    if !(1..=256).contains(&iterations) || !(tolerance.is_finite() && tolerance >= 0.) {
+    if !(1..=256).contains(&iterations) || !non_negative(tolerance) {
         return Err(SolveError::InvalidOption);
     }
     let lengths: Vec<f32> = positions
@@ -434,9 +434,7 @@ pub fn place_feet(
     options: FootOptions,
     ground: impl Fn(Vec3) -> Option<GroundHit>,
 ) -> Result<FootReport, SolveError> {
-    if !(options.max_pelvis_drop.is_finite() && options.max_pelvis_drop >= 0.)
-        || !(options.max_tilt.is_finite() && options.max_tilt >= 0.)
-    {
+    if !non_negative(options.max_pelvis_drop) || !non_negative(options.max_tilt) {
         return Err(SolveError::InvalidOption);
     }
     pose.validate_for_skeleton(rig.skeleton())?;
@@ -572,4 +570,12 @@ pub fn orient_chain_to_points(
         rotate_in_model(rig, pose, chain[i], align(from, to)?, respect_limits)?;
     }
     Ok(())
+}
+
+fn non_negative(v: f32) -> bool {
+    v.is_finite() && v >= 0.
+}
+
+fn positive(v: f32) -> bool {
+    v.is_finite() && v > 0.
 }

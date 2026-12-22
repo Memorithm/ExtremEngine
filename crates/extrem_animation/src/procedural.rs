@@ -114,8 +114,8 @@ impl Gait {
         if legs.is_empty()
             || !ok(settings.step_threshold)
             || !ok(settings.step_duration)
-            || !(settings.step_height.is_finite() && settings.step_height >= 0.)
-            || !(settings.lead.is_finite() && settings.lead >= 0.)
+            || !non_negative(settings.step_height)
+            || !non_negative(settings.lead)
             || legs
                 .iter()
                 .any(|l| !l.rest.is_finite() || l.chain.is_empty())
@@ -163,7 +163,7 @@ impl Gait {
         velocity: Vec3,
         ground: GroundProbe<'_>,
     ) -> Result<Vec<Vec3>, ProceduralError> {
-        if !(dt.is_finite() && dt >= 0.) || !velocity.is_finite() {
+        if !non_negative(dt) || !velocity.is_finite() {
             return Err(ProceduralError::InvalidSettings);
         }
         let s = self.settings;
@@ -302,7 +302,7 @@ impl ChainDynamics {
         settings: DynamicsSettings,
     ) -> Result<Self, ProceduralError> {
         if chain.len() < 2
-            || !(settings.stiffness.is_finite() && settings.stiffness >= 0.)
+            || !non_negative(settings.stiffness)
             || !(0.0..=1.0).contains(&settings.damping)
             || !settings.gravity.is_finite()
         {
@@ -331,7 +331,7 @@ impl ChainDynamics {
         body: Transform,
         dt: f32,
     ) -> Result<(), ProceduralError> {
-        if !(dt.is_finite() && dt >= 0.) {
+        if !non_negative(dt) {
             return Err(ProceduralError::InvalidSettings);
         }
         let animated = world_points(rig, pose, &self.chain, body)?;
@@ -414,7 +414,7 @@ pub fn travelling_wave(
     if !axis.is_finite()
         || axis.length_squared() < 1e-12
         || !amplitude.is_finite()
-        || !(wavelength.is_finite() && wavelength > 0.)
+        || !positive(wavelength)
         || !phase.is_finite()
     {
         return Err(ProceduralError::InvalidSettings);
@@ -442,4 +442,12 @@ pub fn travelling_wave(
         pose.transforms[joint.0].rotation = q;
     }
     Ok(largest)
+}
+
+fn non_negative(v: f32) -> bool {
+    v.is_finite() && v >= 0.
+}
+
+fn positive(v: f32) -> bool {
+    v.is_finite() && v > 0.
 }

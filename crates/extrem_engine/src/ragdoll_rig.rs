@@ -130,11 +130,12 @@ impl RigRagdoll {
     /// selected child); end bones reach their farthest descendant.
     pub fn build(rig: &Rig, options: RagdollOptions) -> Result<Self, RagdollRigError> {
         let positive = |v: f32| v.is_finite() && v > 0.;
+        let non_negative = |v: f32| v.is_finite() && v >= 0.;
         if !positive(options.mass)
             || !positive(options.limb_radius)
             || !positive(options.trunk_radius)
-            || !(options.min_length.is_finite() && options.min_length >= 0.)
-            || !(options.friction.is_finite() && options.friction >= 0.)
+            || !non_negative(options.min_length)
+            || !non_negative(options.friction)
         {
             return Err(RagdollRigError::InvalidOptions);
         }

@@ -190,12 +190,12 @@ pub fn mirror_pose(rig: &Rig, pose: &LocalPose) -> Result<LocalPose, AnimationEr
     let reflect_q = |q: Quat| Quat::new(q.x, -q.y, -q.z, q.w);
     let reflect_v = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
     let mut out = pose.clone();
-    for i in 0..rig.len() {
+    for (i, target) in out.transforms.iter_mut().enumerate().take(rig.len()) {
         let from = rig.mirror_of(JointId(i)).unwrap_or(JointId(i));
         let t = pose.transforms[from.0];
-        out.transforms[i].rotation = reflect_q(t.rotation);
-        out.transforms[i].translation = reflect_v(t.translation);
-        out.transforms[i].scale = t.scale;
+        target.rotation = reflect_q(t.rotation);
+        target.translation = reflect_v(t.translation);
+        target.scale = t.scale;
     }
     Ok(out)
 }
