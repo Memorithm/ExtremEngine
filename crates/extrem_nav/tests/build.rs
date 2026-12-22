@@ -48,6 +48,7 @@ impl Level {
             indices: &self.indices,
             areas: Some(&self.areas),
             volumes: &[],
+            links: &[],
         }
     }
 }

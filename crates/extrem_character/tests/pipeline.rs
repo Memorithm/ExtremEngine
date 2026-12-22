@@ -468,19 +468,25 @@ fn welded_body_is_one_closed_oriented_surface() {
     )
     .unwrap();
     let mesh = &welded.mesh;
-    // Every directed edge appears once and its reverse once: closed and
-    // consistently wound.
+    // Every directed edge is matched by as many reversed ones: the surfaces
+    // are closed and consistently wound. Thin places (between fingers) may
+    // share an edge between two sheets, but only on very few edges.
     let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
     for t in mesh.indices.chunks_exact(3) {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *directed.entry((a, b)).or_default() += 1;
         }
     }
-    let bad = directed
+    let open = directed
         .iter()
-        .filter(|((a, b), n)| **n != 1 || directed.get(&(*b, *a)) != Some(&1))
+        .filter(|((a, b), n)| directed.get(&(*b, *a)) != Some(*n))
         .count();
-    assert_eq!(bad, 0, "{bad} open or non-manifold edges");
+    assert_eq!(open, 0, "{open} open or inconsistently wound edges");
+    let shared = directed.values().filter(|n| **n > 1).count();
+    assert!(
+        shared * 1000 < directed.len(),
+        "{shared} edges shared by several sheets"
+    );
     // Same body, within a few percent of the volume of the overlapping tubes
     // (which count overlaps twice, so they are larger).
     let (vw, vt) = (mesh.signed_volume(), tubes.mesh.signed_volume());
@@ -669,4 +675,84 @@ fn back_view_colours_the_back() {
         assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
     }
     assert!(c.mesh.signed_volume() > 0.0);
+}
+
+#[test]
+fn face_has_a_nose_ears_and_a_jaw_that_opens() {
+    let c = character_from_image(&figure(true), &CharacterOptions::default()).unwrap();
+    let m = &c.measurements;
+    let head_mid = (m.neck_y + m.head_top_y) * 0.5;
+    let near_head = |p: &[f32; 3]| p[1] > m.neck_y && p[1] < m.head_top_y + 0.01;
+    // The nose stands out in front of the face's centre line.
+    let nose_front = c
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| near_head(p) && p[0].abs() < 0.01)
+        .map(|p| p[2])
+        .fold(f32::MIN, f32::max);
+    let cheek_front = c
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| near_head(p) && (p[0].abs() - 0.5 * m.head_half_width).abs() < 0.01)
+        .map(|p| p[2])
+        .fold(f32::MIN, f32::max);
+    assert!(
+        nose_front > cheek_front + 0.01,
+        "nose {nose_front} cheek {cheek_front}"
+    );
+    // Ears widen the head at eye height.
+    let widest = c
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| (p[1] - head_mid).abs() < 0.03)
+        .map(|p| p[0].abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        widest > m.head_half_width * 1.02,
+        "{widest} vs {}",
+        m.head_half_width
+    );
+
+    // Opening the jaw moves the chin and leaves the top of the head alone.
+    let jaw = c.rig.joint("jaw").unwrap();
+    let Some(JointLimit::Hinge { axis, max, .. }) = c.rig.limit("jaw") else {
+        panic!("jaw must be a hinge");
+    };
+    let open = Quat::from_axis_angle(*axis, *max * 0.8);
+    let vertices = skin_vertices(&c);
+    let posed = deform(&vertices, &palette(&c, &[(jaw, open)])).unwrap();
+    let (mut chin_moved, mut crown_moved) = (0, 0);
+    for (v, d) in vertices.iter().zip(&posed) {
+        let delta = (v.position - d.position).length();
+        if v.position.y > m.head_top_y - 0.04 && delta > 1e-4 {
+            crown_moved += 1;
+        }
+        if v.position.y < m.neck_y + 0.03 && v.position.z > 0.05 && delta > 0.005 {
+            chin_moved += 1;
+        }
+    }
+    assert_eq!(crown_moved, 0);
+    assert!(chin_moved > 10, "chin moved {chin_moved}");
+}
+
+#[test]
+fn default_characters_fit_the_runtime_animation_budget() {
+    // The Studio animates in-game characters up to 24 576 vertices and
+    // 147 456 indices; the default settings must stay well inside.
+    for arms in [Arms::Raised, Arms::Lowered, Arms::Bent] {
+        let c = character_from_image(&figure_with(arms), &CharacterOptions::default()).unwrap();
+        assert!(
+            c.mesh.vertex_count() < 22_000,
+            "{} vertices",
+            c.mesh.vertex_count()
+        );
+        assert!(
+            c.mesh.indices.len() < 132_000,
+            "{} indices",
+            c.mesh.indices.len()
+        );
+    }
 }

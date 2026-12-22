@@ -41,7 +41,7 @@ pub mod terrain;
 
 pub use blocky::{BlockyLibrary, BlockyModel};
 pub use buffer::{Channel, VoxelBuffer};
-pub use edit::{EditMode, VoxelTool};
+pub use edit::{EditMode, EditRecord, EditReport, VoxelTool, VoxelValue};
 pub use generator::VoxelGenerator;
 pub use instancer::{Instance, InstanceRule};
 pub use lod::{LodSettings, LodUpdate, VoxelLodTerrain};

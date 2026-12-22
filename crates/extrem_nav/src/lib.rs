@@ -330,6 +330,49 @@ pub struct TriangleMesh<'a> {
     pub areas: Option<&'a [u8]>,
     /// Volumes that relabel the floor, applied in order.
     pub volumes: &'a [AreaVolume],
+    /// Hand-placed connections between floors, such as jumps and ladders.
+    pub links: &'a [OffMeshLink],
+}
+
+/// A connection the floor does not provide, such as a jump down, a gap to
+/// leap or a ladder. Each end attaches to the nearest polygon within
+/// `radius` horizontally and the agent's climb height vertically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OffMeshLink {
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub radius: f32,
+    /// Also usable from `end` to `start`.
+    pub bidirectional: bool,
+    /// Area id, for filter costs and exclusions. Not [`NULL_AREA`].
+    pub area: u8,
+    /// Free value for the game, for instance the animation to play.
+    pub user_id: u32,
+}
+
+impl OffMeshLink {
+    fn validate(&self) -> Result<(), NavMeshError> {
+        let finite = self.start.iter().chain(&self.end).all(|v| v.is_finite());
+        if finite && self.radius.is_finite() && self.radius > 0.0 && self.area != NULL_AREA {
+            Ok(())
+        } else {
+            Err(NavMeshError::InvalidLink)
+        }
+    }
+}
+
+/// An off-mesh link attached to the mesh. Its [`PolyRef`] is the polygon
+/// count plus its index in [`NavMesh::links`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavLink {
+    /// Ends snapped onto their polygons.
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+    pub start_polygon: PolyRef,
+    pub end_polygon: PolyRef,
+    pub bidirectional: bool,
+    pub area: u8,
+    pub user_id: u32,
 }
 
 impl<'a> TriangleMesh<'a> {
@@ -339,6 +382,7 @@ impl<'a> TriangleMesh<'a> {
             indices,
             areas: None,
             volumes: &[],
+            links: &[],
         }
     }
 
@@ -374,7 +418,8 @@ impl<'a> TriangleMesh<'a> {
                 triangles: self.indices.len() / 3,
             });
         }
-        self.volumes.iter().try_for_each(AreaVolume::validate)
+        self.volumes.iter().try_for_each(AreaVolume::validate)?;
+        self.links.iter().try_for_each(OffMeshLink::validate)
     }
 }
 
@@ -391,6 +436,7 @@ pub enum NavMeshError {
     TooManyLayers { x: usize, z: usize },
     TooManyRegions,
     InvalidVolume,
+    InvalidLink,
 }
 
 impl fmt::Display for NavMeshError {
@@ -417,6 +463,7 @@ impl fmt::Display for NavMeshError {
             Self::TooManyLayers { x, z } => write!(f, "column ({x}, {z}) has too many floors"),
             Self::TooManyRegions => write!(f, "too many floor regions"),
             Self::InvalidVolume => write!(f, "area volume is degenerate or not finite"),
+            Self::InvalidLink => write!(f, "off-mesh link is not finite or has no area"),
         }
     }
 }
@@ -442,6 +489,10 @@ pub struct NavMeshBuildReport {
     /// Detail vertices over all polygons, polygon vertices included.
     pub detail_vertices: usize,
     pub detail_triangles: usize,
+    /// Off-mesh links attached at both ends.
+    pub links: usize,
+    /// Off-mesh links left out because an end found no polygon.
+    pub unattached_links: usize,
 }
 
 /// A convex navigation polygon. Edge `i` runs from `vertices[i]` to
@@ -458,6 +509,7 @@ pub struct NavPolygon {
 pub struct NavMesh {
     vertices: Vec<[f32; 3]>,
     polygons: Vec<NavPolygon>,
+    links: Vec<NavLink>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
     detail: Vec<DetailSubmesh>,
@@ -479,6 +531,7 @@ impl NavMesh {
         Self {
             vertices: Vec::new(),
             polygons: Vec::new(),
+            links: Vec::new(),
             bounds_min,
             bounds_max,
             detail: Vec::new(),
@@ -492,6 +545,52 @@ impl NavMesh {
 
     pub fn polygons(&self) -> &[NavPolygon] {
         &self.polygons
+    }
+
+    /// Attached off-mesh links.
+    pub fn links(&self) -> &[NavLink] {
+        &self.links
+    }
+
+    /// The link a [`PolyRef`] names, if it names one.
+    pub fn link(&self, poly: PolyRef) -> Option<&NavLink> {
+        (poly as usize)
+            .checked_sub(self.polygons.len())
+            .and_then(|i| self.links.get(i))
+    }
+
+    /// Replaces the links, attaching each end to the nearest polygon.
+    pub(crate) fn attach_links(&mut self, links: &[OffMeshLink], config: &NavMeshConfig) {
+        self.links.clear();
+        let mut attached = Vec::new();
+        let mut unattached = 0;
+        {
+            let query = NavMeshQuery::new(self, 1);
+            let filter = QueryFilter::default();
+            let reach = config.agent_max_climb + config.cell_height;
+            for link in links {
+                let extents = [link.radius, reach, link.radius];
+                let ends = (
+                    query.find_nearest_polygon(link.start, extents, &filter),
+                    query.find_nearest_polygon(link.end, extents, &filter),
+                );
+                match ends {
+                    (Some((sp, start)), Some((ep, end))) if sp != ep => attached.push(NavLink {
+                        start,
+                        end,
+                        start_polygon: sp,
+                        end_polygon: ep,
+                        bidirectional: link.bidirectional,
+                        area: link.area,
+                        user_id: link.user_id,
+                    }),
+                    _ => unattached += 1,
+                }
+            }
+        }
+        self.report.links = attached.len();
+        self.report.unattached_links = unattached;
+        self.links = attached;
     }
 
     /// World bounds of the voxel grid the mesh was built in.
@@ -630,15 +729,19 @@ pub fn build_nav_mesh(
         polygons: polygons.len(),
         detail_vertices,
         detail_triangles,
+        ..NavMeshBuildReport::default()
     };
-    Ok(NavMesh {
+    let mut mesh = NavMesh {
         vertices,
         polygons,
+        links: Vec::new(),
         bounds_min: bmin,
         bounds_max: bmax,
         detail,
         report,
-    })
+    };
+    mesh.attach_links(input.links, config);
+    Ok(mesh)
 }
 
 /// Rasterizes the triangles into `hf`, applies the span filters and returns

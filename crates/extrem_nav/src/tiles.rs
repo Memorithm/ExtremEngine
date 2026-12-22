@@ -20,7 +20,7 @@ use crate::heightfield::{Heightfield, SPAN_MAX};
 use crate::polymesh::{RawPolyMesh, RawPolygon, build_adjacency};
 use crate::{
     AreaVolume, MAX_GRID_COLUMNS, NULL_AREA, NavMesh, NavMeshBuildReport, NavMeshConfig,
-    NavMeshError, NavPolygon, TriangleMesh, build_detail_for, polygonize, voxelize,
+    NavMeshError, NavPolygon, OffMeshLink, TriangleMesh, build_detail_for, polygonize, voxelize,
 };
 
 /// Tiling of a [`TiledNavMesh`].
@@ -134,6 +134,7 @@ struct Geometry {
     indices: Vec<u32>,
     areas: Option<Vec<u8>>,
     volumes: Vec<AreaVolume>,
+    links: Vec<OffMeshLink>,
 }
 
 /// A navigation mesh made of independently rebuilt tiles.
@@ -328,6 +329,7 @@ impl TiledNavMesh {
             indices: input.indices.to_vec(),
             areas: input.areas.map(<[u8]>::to_vec),
             volumes: input.volumes.to_vec(),
+            links: input.links.to_vec(),
         };
         Ok(())
     }
@@ -583,6 +585,7 @@ impl TiledNavMesh {
             self.origin[2] + (self.rows * self.tile_cells) as f32 * cs,
         ];
         self.mesh = NavMesh {
+            links: Vec::new(),
             vertices: world,
             polygons: polygons
                 .into_iter()
@@ -598,6 +601,7 @@ impl TiledNavMesh {
             detail,
             report,
         };
+        self.mesh.attach_links(&self.geometry.links, &self.config);
     }
 
     fn tile_detail(&self, t: usize, polygons: &[TilePolygon]) -> Vec<DetailSubmesh> {

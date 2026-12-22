@@ -158,6 +158,21 @@ formes.
   sens naturel. `set_pose` téléporte, `drive_to_pose` suit une pose animée par
   les vitesses en restant sensible aux chocs.
 
+## Étape 7 : corps mous (livrée)
+
+- **`SoftBody` :** un maillage triangulé dont les sommets sont des particules.
+  Les arêtes résistent à l'étirement, les paires de sommets opposés autour
+  d'une arête partagée résistent à la flexion, et un maillage fermé peut
+  garder son volume sous un facteur de pression. Les contraintes sont
+  projetées en position avec souplesse (compliance), sur plusieurs sous-pas
+  et passes par image, de façon déterministe.
+- **Collisions :** chaque particule est une petite sphère qui sort des corps
+  du monde (formes convexes, maillages, heightfields), avec frottement relatif
+  à la surface, et qui pousse les corps dynamiques en retour.
+- **Outils :** `SoftBody::cloth` (tissu rectangulaire), `SoftBody::sphere`
+  (sphère subdivisée), `from_mesh`, particules épinglées et déplaçables,
+  volume, centre et corps touchés par particule.
+
 ## Étapes suivantes
 
 
@@ -170,8 +185,9 @@ formes.
 6b. **Véhicules et ragdolls, suite :** chenillés et motos, différentiels à
    glissement limité, barres antiroulis ; ragdoll construit depuis un rig
    d'animation et moteurs d'articulation vers une pose.
-7. **Corps mous :** masses-ressorts avec contraintes d'arête, de volume et de
-   flexion, collisions contre les corps rigides.
+7b. **Corps mous, suite :** collisions des triangles et auto-collisions,
+   ressorts de cisaillement anisotropes, déchirure, attaches aux corps
+   rigides, couplage à l'animation (vêtements).
 8. **Échelle et intégration :** hiérarchie de boîtes dynamique pour la phase
    large, formes mises à l'échelle, résolution parallèle des îlots en gardant
    le déterminisme, sauvegarde et restauration d'état, pont ECS remplaçant le
