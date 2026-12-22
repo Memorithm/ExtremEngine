@@ -1,5 +1,6 @@
 //! Strict reader for the geometry subset written by extrem_character::to_glb.
 use crate::Result;
+use extrem_animation::morph::{Expression, MorphDriver, MorphSet, MorphTarget};
 use extrem_animation::{Skeleton, rig::RigDefinition};
 use extrem_math::{Mat4, Vec3};
 use serde_json::Value;
@@ -10,16 +11,142 @@ const MAX_INDICES: usize = 600_000;
 const PREVIEW_TRIANGLES: usize = 512;
 const INVALID: &str = "GLB de personnage ExtremEngine invalide ou non compatible";
 
-#[derive(Clone, Copy)]
-struct Vertex {
-    position: Vec3,
+const MAX_TARGETS: usize = 256;
+const MAX_EXPRESSIONS: usize = 64;
+const MAX_DRIVERS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Vertex {
+    pub(super) position: Vec3,
     joints: [u16; 4],
     weights: [f32; 4],
 }
 
+/// Expression shapes carried by the GLB, already validated.
+pub(super) struct FaceData {
+    pub(super) morphs: MorphSet,
+    pub(super) expressions: Vec<Expression>,
+    pub(super) drivers: Vec<MorphDriver>,
+}
+
 pub(super) struct Source {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
+    pub(super) vertices: Vec<Vertex>,
+    pub(super) indices: Vec<u32>,
+    pub(super) face: Option<FaceData>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FaceExtras {
+    expressions: Vec<Expression>,
+    drivers: Vec<MorphDriver>,
+}
+
+fn view_slice<'a>(json: &Value, bin: &'a [u8], index: &Value, len: usize) -> Result<&'a [u8]> {
+    let v = &json["bufferViews"][number(index)?];
+    let offset = number(&v["byteOffset"])?;
+    if number(&v["buffer"])? != 0
+        || v.get("byteStride").is_some()
+        || !offset.is_multiple_of(4)
+        || number(&v["byteLength"])? != len
+    {
+        return Err(INVALID.into());
+    }
+    let end = offset.checked_add(len).ok_or(INVALID)?;
+    Ok(bin.get(offset..end).ok_or(INVALID)?)
+}
+
+/// A morph-target accessor: all zeros, or zeros with sparse offsets.
+fn sparse_vec3(json: &Value, bin: &[u8], index: &Value, n: usize) -> Result<(Vec<u32>, Vec<Vec3>)> {
+    let a = &json["accessors"][number(index)?];
+    if a["componentType"].as_u64() != Some(5126)
+        || a["type"].as_str() != Some("VEC3")
+        || number(&a["count"])? != n
+        || ["bufferView", "byteOffset", "normalized"]
+            .iter()
+            .any(|key| a.get(key).is_some())
+    {
+        return Err(INVALID.into());
+    }
+    let Some(sparse) = a.get("sparse") else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let k = number(&sparse["count"])?;
+    if !(1..=n).contains(&k)
+        || sparse["indices"]["componentType"].as_u64() != Some(5125)
+        || sparse["indices"].get("byteOffset").is_some()
+        || sparse["values"].get("byteOffset").is_some()
+    {
+        return Err(INVALID.into());
+    }
+    let indices = view_slice(json, bin, &sparse["indices"]["bufferView"], k * 4)?;
+    let values = view_slice(json, bin, &sparse["values"]["bufferView"], k * 12)?;
+    Ok((
+        indices.chunks_exact(4).map(le_u32).collect(),
+        values
+            .chunks_exact(12)
+            .map(|b| {
+                let [x, y, z] = floats::<3>(b);
+                Vec3::new(x, y, z)
+            })
+            .collect(),
+    ))
+}
+
+fn face_data(json: &Value, bin: &[u8], prim: &Value, n: usize) -> Result<Option<FaceData>> {
+    let Some(targets) = prim.get("targets") else {
+        if json["scenes"][0]["extras"].get("extrem.face").is_some() {
+            return Err(INVALID.into());
+        }
+        return Ok(None);
+    };
+    let targets = targets.as_array().ok_or(INVALID)?;
+    let names = json["meshes"][0]["extras"]["targetNames"]
+        .as_array()
+        .ok_or(INVALID)?;
+    if targets.is_empty() || targets.len() > MAX_TARGETS || names.len() != targets.len() {
+        return Err(INVALID.into());
+    }
+    let mut list = Vec::with_capacity(targets.len());
+    for (target, name) in targets.iter().zip(names) {
+        let (vertices, positions) = sparse_vec3(json, bin, &target["POSITION"], n)?;
+        let (normal_vertices, normals) = sparse_vec3(json, bin, &target["NORMAL"], n)?;
+        if normal_vertices != vertices
+            || positions
+                .iter()
+                .chain(&normals)
+                .any(|v| !v.is_finite() || v.length() > 10.)
+        {
+            return Err(INVALID.into());
+        }
+        list.push(MorphTarget {
+            name: name.as_str().ok_or(INVALID)?.to_owned(),
+            vertices,
+            positions,
+            normals,
+        });
+    }
+    let morphs = MorphSet::new(n, list).map_err(|_| INVALID)?;
+    let extras: FaceExtras = serde_json::from_value(
+        json["scenes"][0]["extras"]
+            .get("extrem.face")
+            .cloned()
+            .ok_or(INVALID)?,
+    )?;
+    if extras.expressions.len() > MAX_EXPRESSIONS
+        || extras.drivers.len() > MAX_DRIVERS
+        || extras
+            .expressions
+            .iter()
+            .any(|e| morphs.expression_weights(e).is_err())
+    {
+        return Err(INVALID.into());
+    }
+    Ok(Some(FaceData {
+        morphs,
+        expressions: extras.expressions,
+        drivers: extras.drivers,
+    }))
 }
 
 pub(super) struct Mesh {
@@ -202,10 +329,18 @@ impl Source {
             return Err(INVALID.into());
         }
         let prim = &json["meshes"][0]["primitives"][0];
-        if prim.get("mode").is_some()
-            || prim.get("targets").is_some()
-            || prim.get("extensions").is_some()
-        {
+        // Expression morph targets are allowed; the skinning preview shows
+        // the neutral shape and ignores them.
+        let targets_ok = match prim.get("targets") {
+            None => true,
+            Some(targets) => targets.as_array().is_some_and(|list| {
+                list.iter().all(|t| {
+                    t.as_object()
+                        .is_some_and(|o| o.keys().all(|k| k == "POSITION" || k == "NORMAL"))
+                })
+            }),
+        };
+        if prim.get("mode").is_some() || !targets_ok || prim.get("extensions").is_some() {
             return Err(INVALID.into());
         }
         let attrs = &prim["attributes"];
@@ -266,7 +401,12 @@ impl Source {
         if indices.iter().any(|&i| i as usize >= n) {
             return Err(INVALID.into());
         }
-        Ok(Self { vertices, indices })
+        let face = face_data(&json, bin, prim, n)?;
+        Ok(Self {
+            vertices,
+            indices,
+            face,
+        })
     }
 
     pub(super) fn sample(&self) -> Mesh {
@@ -331,10 +471,15 @@ impl Source {
 
 impl Vertex {
     fn posed(&self, palette: &[Mat4]) -> Result<Vec3> {
+        self.skin(self.position, palette)
+    }
+
+    /// Skins `position` (this vertex moved by morph targets).
+    pub(super) fn skin(&self, position: Vec3, palette: &[Mat4]) -> Result<Vec3> {
         let mut p = Vec3::ZERO;
         for (idx, w) in self.joints.iter().zip(self.weights) {
             let matrix = palette.get(usize::from(*idx)).ok_or(INVALID)?;
-            p += matrix.transform_point3(self.position) * w;
+            p += matrix.transform_point3(position) * w;
         }
         if [p.x, p.y, p.z]
             .iter()
