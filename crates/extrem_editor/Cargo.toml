@@ -11,6 +11,7 @@ extrem_ecs = { path = "../extrem_ecs" }
 extrem_math = { path = "../extrem_math" }
 extrem_scene = { path = "../extrem_scene" }
 extrem_terrain = { path = "../extrem_terrain" }
+extrem_voxel = { path = "../extrem_voxel" }
 
 [lints]
 workspace = true

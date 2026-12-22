@@ -46,6 +46,8 @@ Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_pe
 ## Édition et requêtes
 
 - `VoxelTool` : `sphere`, `aabb` et `set_voxel`, en mode `Add(type)`, `Remove` ou `Paint(type)`. Les voxels de blocs non chargés sont ignorés et comptés.
+- `VoxelTool::recording` note chaque changement dans un `EditRecord` : valeur avant la première modification et après la dernière, voxel par voxel. `revert` et `reapply` réécrivent ces valeurs à l'identique (comparaison bit à bit), ce qui sert d'annulation.
+- `extrem_editor::VoxelEditor` regroupe les touches de pinceau d'un trait (`begin_stroke`, `dab` ou `dab_ray`, `end_stroke`) en une seule entrée d'historique, bornée en nombre de traits et en mémoire. `dab_ray` ajoute devant la surface touchée et creuse ou peint le voxel touché. L'annulation ne réécrit que les blocs chargés et compte les autres.
 - `VoxelTerrain::raycast` : parcours voxel par voxel pour les cubes, marche sur le champ de distance puis dichotomie pour le lisse.
 - `VoxelTerrain::is_solid` et `VoxelTerrain::collect_triangles` exposent la solidité et des triangles en unités du monde sans notion de voxel, pour la construction du maillage de navigation ou des collisions.
 
@@ -84,7 +86,7 @@ Limites : l'occlusion ambiante calculée par le mailleur blocky n'est pas transm
 
 ## Étapes suivantes
 
-1. Outil d'édition voxel dans Studio.
+1. Studio : brancher l'annulation par trait de `VoxelEditor` sur l'outil voxel de l'atelier, et ajouter le pinceau lisse.
 2. Mélange des matériaux dans le shader à partir des types portés par les sommets, et projection sur trois axes pondérée pour les pentes du terrain lisse.
 
 ## Vérification
@@ -92,4 +94,5 @@ Limites : l'occlusion ambiante calculée par le mailleur blocky n'est pas transm
 ```sh
 cargo test --locked -p extrem_voxel
 cargo test --locked -p extrem_engine --lib voxel_
+cargo test --locked -p extrem_editor --lib voxel
 ```

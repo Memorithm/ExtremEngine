@@ -18,6 +18,7 @@ mod math;
 mod mesh;
 mod ragdoll;
 mod shape;
+mod soft;
 mod vehicle;
 mod world;
 
@@ -35,6 +36,7 @@ pub use shape::{
     Compound, CompoundChild, ConvexHull, DEFAULT_BOX_CONVEX_RADIUS, HullFace,
     MAX_COMPOUND_CHILDREN, MAX_HULL_POINTS, MassProperties, Shape,
 };
+pub use soft::{SoftBody, SoftBodySettings};
 pub use vehicle::{Vehicle, VehicleInput, VehicleSettings, WheelSettings, WheelState};
 pub use world::{
     CollisionLayers, Contact, ContactEvent, ContactEventKind, RayHit, RigidWorld, ShapeCastHit,
@@ -92,6 +94,8 @@ mod tests_character;
 mod tests_joints;
 #[cfg(test)]
 mod tests_queries;
+#[cfg(test)]
+mod tests_soft;
 #[cfg(test)]
 mod tests_terrain;
 #[cfg(test)]

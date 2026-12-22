@@ -178,6 +178,21 @@ pub enum MoveState {
     Moving,
     /// The target cannot be reached; heading to the closest reachable point.
     Partial,
+    /// Crossing an off-mesh link; see [`Agent::link`].
+    OffMesh,
+}
+
+/// An off-mesh link being crossed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Traversal {
+    link: PolyRef,
+    from: [f32; 3],
+    to: [f32; 3],
+    exit: PolyRef,
+    elapsed: f32,
+    duration: f32,
+    /// State to return to at the exit.
+    resume: MoveState,
 }
 
 /// Handle of an agent in a [`Crowd`].
@@ -207,9 +222,17 @@ pub struct Agent {
     walls: Vec<([f32; 3], [f32; 3])>,
     walls_center: Option<[f32; 3]>,
     corners: Vec<([f32; 3], CornerKind)>,
+    traversal: Option<Traversal>,
 }
 
 impl Agent {
+    /// The off-mesh link being crossed and the fraction crossed, from 0
+    /// to 1. The link's `user_id` tells the game which animation to play.
+    pub fn link(&self) -> Option<(PolyRef, f32)> {
+        self.traversal
+            .map(|t| (t.link, (t.elapsed / t.duration).min(1.0)))
+    }
+
     pub fn params(&self) -> &AgentParams {
         &self.params
     }
@@ -256,6 +279,14 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+fn lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
 }
 
 fn scale(a: [f32; 3], s: f32) -> [f32; 3] {
@@ -585,7 +616,10 @@ impl DetachedCrowd {
                 continue;
             };
             let agent = crowd.agents[id].as_mut().expect("checked above");
-            let (state, requested) = (agent.state, agent.corridor.requested);
+            let (state, requested) = match agent.traversal {
+                Some(t) => (t.resume, agent.corridor.requested),
+                None => (agent.state, agent.corridor.requested),
+            };
             agent.position = snapped;
             agent.new_position = snapped;
             agent.corridor = Corridor {
@@ -598,6 +632,7 @@ impl DetachedCrowd {
             agent.walls.clear();
             agent.walls_center = None;
             agent.corners.clear();
+            agent.traversal = None;
             agent.state = MoveState::Idle;
             if state != MoveState::Idle && crowd.request_move_target(id, requested).is_err() {
                 crowd.agents[id].as_mut().expect("checked above").velocity = [0.0; 3];
@@ -684,6 +719,7 @@ impl<'a> Crowd<'a> {
             walls: Vec::new(),
             walls_center: None,
             corners: Vec::new(),
+            traversal: None,
         };
         if let Some(slot) = self.agents.iter().position(Option::is_none) {
             self.agents[slot] = Some(agent);
@@ -732,11 +768,18 @@ impl<'a> Crowd<'a> {
             .query
             .find_nearest_polygon(target, extents, &filter)
             .ok_or(CrowdError::OffMesh)?;
-        let start = agent.polygon();
-        let path = self
+        // While crossing a link, plan from its exit and keep the link.
+        let (start, start_pos, prefix) = match agent.traversal {
+            Some(t) => (t.exit, t.to, vec![agent.polygon(), t.link]),
+            None => (agent.polygon(), agent.position, Vec::new()),
+        };
+        let mut path = self
             .query
-            .find_path(start, end, agent.position, end_pos, &filter)
+            .find_path(start, end, start_pos, end_pos, &filter)
             .ok_or(CrowdError::UnknownAgent)?;
+        if !prefix.is_empty() {
+            path.polygons.splice(0..0, prefix);
+        }
         let last = *path.polygons.last().unwrap_or(&start);
         let reached_target = if path.complete {
             end_pos
@@ -754,7 +797,10 @@ impl<'a> Crowd<'a> {
         agent.corridor.path = path.polygons;
         agent.corridor.target = reached_target;
         agent.corridor.requested = target;
-        agent.state = state;
+        match agent.traversal.as_mut() {
+            Some(t) => t.resume = state,
+            None => agent.state = state,
+        }
         Ok(state)
     }
 
@@ -778,9 +824,18 @@ impl<'a> Crowd<'a> {
             .get_mut(id)
             .and_then(Option::as_mut)
             .ok_or(CrowdError::UnknownAgent)?;
-        agent.corridor.path.truncate(1);
-        agent.corridor.target = agent.position;
-        agent.state = MoveState::Idle;
+        match agent.traversal.as_mut() {
+            // Finish the crossing, then stop at the exit.
+            Some(t) => {
+                t.resume = MoveState::Idle;
+                agent.corridor.target = t.to;
+            }
+            None => {
+                agent.corridor.path.truncate(1);
+                agent.corridor.target = agent.position;
+                agent.state = MoveState::Idle;
+            }
+        }
         Ok(())
     }
 
@@ -824,6 +879,10 @@ impl<'a> Crowd<'a> {
             neighbors.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
             neighbors.truncate(MAX_NEIGHBORS);
             agent.neighbors = neighbors;
+            if agent.traversal.is_some() {
+                self.agents[id] = Some(agent);
+                continue;
+            }
 
             let stale = agent
                 .walls_center
@@ -840,6 +899,10 @@ impl<'a> Crowd<'a> {
             }
 
             self.update_corners(&mut agent, &filter);
+            if self.start_traversal(&mut agent) {
+                self.agents[id] = Some(agent);
+                continue;
+            }
             agent.desired_velocity = Self::steer(&agent);
 
             if agent.params.separation_weight > 0.0 && agent.state != MoveState::Idle {
@@ -929,6 +992,12 @@ impl<'a> Crowd<'a> {
         // Integrate with the acceleration limit.
         for &id in &ids {
             let agent = self.agents[id].as_mut().expect("live agent");
+            if let Some(t) = agent.traversal.as_mut() {
+                t.elapsed += dt;
+                let f = (t.elapsed / t.duration).min(1.0);
+                agent.new_position = lerp(t.from, t.to, f);
+                continue;
+            }
             let mut dv = sub(agent.new_velocity, agent.velocity);
             dv[1] = 0.0;
             let ds = len2d(dv);
@@ -990,13 +1059,23 @@ impl<'a> Crowd<'a> {
             }
             for (k, &id) in ids.iter().enumerate() {
                 let agent = self.agents[id].as_mut().expect("live agent");
-                agent.new_position = add(agent.new_position, displacements[k]);
+                if agent.traversal.is_none() {
+                    agent.new_position = add(agent.new_position, displacements[k]);
+                }
             }
         }
 
         // Slide along the surface and update corridors.
         for &id in &ids {
             let mut agent = self.agents[id].take().expect("live agent");
+            if let Some(t) = agent.traversal {
+                agent.position = agent.new_position;
+                if t.elapsed >= t.duration {
+                    self.finish_traversal(&mut agent, t);
+                }
+                self.agents[id] = Some(agent);
+                continue;
+            }
             let filter = &self.filters[agent.params.filter];
             if let Some((reached, visited)) = self.query.move_along_surface(
                 agent.polygon(),
@@ -1018,6 +1097,73 @@ impl<'a> Crowd<'a> {
         Ok(())
     }
 
+    /// Starts crossing the link whose entry the agent has reached.
+    fn start_traversal(&self, agent: &mut Agent) -> bool {
+        let Some(&(entry, CornerKind::OffMeshLink)) = agent.corners.first() else {
+            return false;
+        };
+        if dist2d(entry, agent.position) > agent.params.radius {
+            return false;
+        }
+        let path = &agent.corridor.path;
+        let Some(k) = path
+            .iter()
+            .position(|&p| self.query.mesh().link(p).is_some())
+            .filter(|&k| k > 0)
+        else {
+            return false;
+        };
+        let Some((_, to, exit)) = self.query.link_traversal(path[k], path[k - 1]) else {
+            return false;
+        };
+        // Leave the corridor polygons before the link behind.
+        agent.corridor.path.drain(..k - 1);
+        let from = agent.position;
+        let length = sub(to, from);
+        let length = (length[0] * length[0] + length[1] * length[1] + length[2] * length[2]).sqrt();
+        let duration = (length / agent.params.max_speed).max(0.05);
+        let velocity = scale(sub(to, from), 1.0 / duration);
+        agent.traversal = Some(Traversal {
+            link: agent.corridor.path[1],
+            from,
+            to,
+            exit,
+            elapsed: 0.0,
+            duration,
+            resume: agent.state,
+        });
+        agent.state = MoveState::OffMesh;
+        agent.velocity = velocity;
+        agent.desired_velocity = velocity;
+        agent.new_velocity = velocity;
+        agent.corners.clear();
+        true
+    }
+
+    /// Lands the agent at the link exit and resumes its corridor there.
+    fn finish_traversal(&self, agent: &mut Agent, t: Traversal) {
+        let path = &agent.corridor.path;
+        agent.corridor.path = match path.iter().position(|&p| p == t.link) {
+            Some(k) if k + 1 < path.len() => path[k + 1..].to_vec(),
+            _ => vec![t.exit],
+        };
+        let mut position = t.to;
+        if let Some(y) = self.query.polygon_height(t.exit, position[0], position[2]) {
+            position[1] = y;
+        }
+        agent.position = position;
+        agent.new_position = position;
+        agent.corridor.position = position;
+        agent.traversal = None;
+        agent.state = t.resume;
+        if t.resume == MoveState::Idle {
+            agent.corridor.path.truncate(1);
+            agent.corridor.target = position;
+        }
+        agent.velocity = [0.0; 3];
+        agent.walls_center = None;
+    }
+
     fn update_corners(&self, agent: &mut Agent, filter: &QueryFilter) {
         agent.corners.clear();
         if agent.state == MoveState::Idle {
@@ -1025,7 +1171,12 @@ impl<'a> Crowd<'a> {
         }
         let mut corners = self.corners_of(agent);
         if agent.params.optimize_visibility && !corners.is_empty() {
-            let target = corners[corners.len().min(2) - 1].0;
+            let reach = if corners[0].1 == CornerKind::OffMeshLink {
+                1
+            } else {
+                corners.len().min(2)
+            };
+            let target = corners[reach - 1].0;
             if dist2d(target, agent.position) > 0.01 {
                 let range = agent.params.path_optimization_range;
                 let mut goal = target;
@@ -1060,12 +1211,21 @@ impl<'a> Crowd<'a> {
         ) else {
             return Vec::new();
         };
-        path.into_iter()
+        let mut corners = path
+            .into_iter()
             .filter(|c| c.kind != CornerKind::Start)
-            .filter(|c| c.kind == CornerKind::End || dist2d(c.position, agent.position) > 0.01)
+            .filter(|c| {
+                matches!(c.kind, CornerKind::End | CornerKind::OffMeshLink)
+                    || dist2d(c.position, agent.position) > 0.01
+            })
             .take(MAX_CORNERS)
             .map(|c| (c.position, c.kind))
-            .collect()
+            .collect::<Vec<_>>();
+        // Steer no further than the entry of the next link.
+        if let Some(k) = corners.iter().position(|c| c.1 == CornerKind::OffMeshLink) {
+            corners.truncate(k + 1);
+        }
+        corners
     }
 
     fn steer(agent: &Agent) -> [f32; 3] {
@@ -1097,7 +1257,7 @@ impl<'a> Crowd<'a> {
         // Slow down within two radii of the goal.
         let slow = agent.params.radius * 2.0;
         let scale_factor = match agent.corners.last() {
-            Some(&(_, CornerKind::End)) => {
+            Some(&(_, CornerKind::End | CornerKind::OffMeshLink)) => {
                 let total: f32 = std::iter::once(agent.position)
                     .chain(agent.corners.iter().map(|c| c.0))
                     .collect::<Vec<_>>()

@@ -275,3 +275,45 @@ fn repeated_approach_replans_when_the_registered_place_moves() {
     }
     assert!(movers.arrived(1, 7), "{:?}", movers.position(1));
 }
+
+#[test]
+fn characters_cross_links_between_separate_floors() {
+    let mut geometry = NavGeometry::new();
+    let low = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 8.0],
+        [8.0, 0.0, 8.0],
+        [8.0, 0.0, 0.0],
+    ];
+    let high = [
+        [12.0, 2.0, 0.0],
+        [12.0, 2.0, 8.0],
+        [20.0, 2.0, 8.0],
+        [20.0, 2.0, 0.0],
+    ];
+    geometry.add_triangles(&low, &[[0, 1, 2], [0, 2, 3]], WALKABLE_AREA);
+    geometry.add_triangles(&high, &[[0, 1, 2], [0, 2, 3]], WALKABLE_AREA);
+    geometry.add_link(extrem_nav::OffMeshLink {
+        start: [7.0, 0.0, 4.0],
+        end: [13.0, 2.0, 4.0],
+        radius: 1.0,
+        bidirectional: true,
+        area: WALKABLE_AREA,
+        user_id: 0,
+    });
+    let mesh = geometry.build(&config(), &[]).unwrap();
+    assert_eq!(mesh.report().links, 1);
+    let mut movers = NpcMovers::new(&mesh, 2);
+    movers.set_place(1, [18.0, 2.0, 4.0]);
+    movers
+        .add(0u8, [2.0, 0.0, 4.0], AgentParams::default())
+        .unwrap();
+    movers.follow(0, Order::Approach(1)).unwrap();
+    for _ in 0..30 * 20 {
+        movers.update(1.0 / 30.0).unwrap();
+        if movers.arrived(0, 1) {
+            break;
+        }
+    }
+    assert!(movers.arrived(0, 1), "stopped at {:?}", movers.position(0));
+}
