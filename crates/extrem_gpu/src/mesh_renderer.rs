@@ -64,6 +64,42 @@ struct UploadedMesh {
     index: wgpu::Buffer,
 }
 
+/// Shadow views of the frame's local lights, in atlas order.
+#[derive(Default)]
+struct LocalShadowPlan {
+    /// First view of each local light, `None` without a shadow.
+    first: Vec<Option<u32>>,
+    tiles: Vec<crate::AtlasTile>,
+    matrices: Vec<[f32; 16]>,
+    /// Tile origin and size in atlas UV, world texel size per metre.
+    rects: Vec<[f32; 4]>,
+    /// UV rectangle inset by one texel.
+    clamps: Vec<[f32; 4]>,
+}
+
+impl LocalShadowPlan {
+    /// Uniform block read by `local.wgsl`: header, then one slot per view.
+    fn uniform(&self, layer: u32, side: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; crate::cascades::LOCAL_SHADOW_UNIFORM_BYTES];
+        for (i, v) in [layer, self.tiles.len() as u32, side, 0].iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (n, ((m, r), c)) in self
+            .matrices
+            .iter()
+            .zip(&self.rects)
+            .zip(&self.clamps)
+            .enumerate()
+        {
+            let at = 16 + n * 96;
+            for (k, v) in m.iter().chain(r).chain(c).enumerate() {
+                bytes[at + k * 4..at + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        bytes
+    }
+}
+
 /// Opaque indexed renderer with Lambert, Blinn-Phong or direct GGX shading.
 /// Uses GpuContext/SurfaceTarget rather than a second device/surface implementation.
 pub struct MeshRenderer {
@@ -108,14 +144,23 @@ pub struct MeshRenderer {
     weather: Option<crate::Weather>,
     particles: Option<crate::weather::Layer>,
     geometry: Option<crate::geometry::Geometry>,
+    /// The caller asked for the geometry planes (the temporal resolve may
+    /// keep them allocated on its own).
+    geometry_requested: bool,
+    temporal: Option<crate::temporal::Temporal>,
     imported: Option<crate::imported::Imported>,
     heightmap: Option<crate::heightmap::Heightmap>,
     plan: Option<FramePassPlan>,
     sky: crate::sky::gpu::SkyTables,
     physical: Option<crate::PhysicalSky>,
     sky_tables: Option<std::sync::Arc<crate::sky::reference::Tables>>,
+    ibl: crate::ibl::gpu::IblResources,
+    environment: Option<crate::EnvironmentLighting>,
+    environment_stale: bool,
     clusters: crate::light_clusters::Clusters,
     local: Option<crate::LocalLights>,
+    /// Tile planner of the local shadow atlas and the side it plans for.
+    shadow_atlas: Option<(u32, crate::ShadowAtlas)>,
 }
 
 impl MeshRenderer {
@@ -370,12 +415,13 @@ impl MeshRenderer {
         });
         let scans = crate::surface_light::scans::upload(device, context.queue())?;
         let sky = crate::sky::gpu::SkyTables::new(device);
+        let ibl = crate::ibl::gpu::IblResources::new(device, context.queue());
         let cascades = crate::cascades::CascadeMaps::disabled(device);
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
             &pipeline,
-            (&frame_uniforms, &scans, &sky),
+            (&frame_uniforms, &scans, &sky, &ibl),
             None,
             None,
             false,
@@ -436,14 +482,20 @@ impl MeshRenderer {
             weather: None,
             particles: None,
             geometry: None,
+            geometry_requested: false,
+            temporal: None,
             imported: None,
             heightmap: None,
             plan: None,
             sky,
             physical: None,
             sky_tables: None,
+            ibl,
+            environment: None,
+            environment_stale: false,
             clusters,
             local: None,
+            shadow_atlas: None,
         })
     }
 
@@ -458,6 +510,88 @@ impl MeshRenderer {
         }
         self.local = lights.filter(|l| !l.lights.is_empty());
         Ok(())
+    }
+
+    /// Plans the atlas tiles of every shadowed local light for this frame.
+    /// Lights that find no room, or exceed the view budget, cast no shadow.
+    fn plan_local_shadows(&mut self, eye: [f32; 3]) -> Result<Option<LocalShadowPlan>, MeshError> {
+        let Some(lights) = &self.local else {
+            return Ok(None);
+        };
+        let shadowed: Vec<usize> = (0..lights.lights.len())
+            .filter(|&i| lights.lights[i].shadow.is_some())
+            .collect();
+        if shadowed.is_empty() {
+            return Ok(None);
+        }
+        let side = self
+            .cascades
+            .settings
+            .map_or(crate::cascades::LOCAL_ATLAS_SIDE, |s| s.resolution);
+        let planned = 1u32 << (31 - side.leading_zeros());
+        if self
+            .shadow_atlas
+            .as_ref()
+            .is_none_or(|(s, _)| *s != planned)
+        {
+            let max_tile = planned.min(1024);
+            let atlas = crate::ShadowAtlas::new(planned, max_tile.min(128), max_tile)?;
+            self.shadow_atlas = Some((planned, atlas));
+        }
+        let requests: Vec<crate::LocalShadowRequest> = shadowed
+            .iter()
+            .map(|&i| {
+                let light = &lights.lights[i];
+                let d = (0..3)
+                    .map(|c| (light.position[c] - eye[c]).powi(2))
+                    .sum::<f32>()
+                    .sqrt();
+                crate::LocalShadowRequest {
+                    id: u64::from(light.shadow.unwrap_or(0)),
+                    kind: light.shadow_kind(),
+                    position: light.position,
+                    range: light.range,
+                    importance: (0.5 * light.range / d.max(1e-3)).clamp(0.0, 1.0),
+                }
+            })
+            .collect();
+        let Some((_, atlas)) = self.shadow_atlas.as_mut() else {
+            return Ok(None);
+        };
+        // The layer is `side` texels wide even when the planner uses only
+        // its largest power-of-two corner: normalise against the layer.
+        let layer_side = side as f32;
+        let mut plan = LocalShadowPlan {
+            first: vec![None; lights.lights.len()],
+            ..LocalShadowPlan::default()
+        };
+        for (&i, shadow) in shadowed.iter().zip(atlas.update(&requests)?) {
+            let n = shadow.views.len();
+            if n == 0 || plan.tiles.len() + n > crate::cascades::MAX_LOCAL_SHADOW_VIEWS {
+                continue;
+            }
+            plan.first[i] = Some(plan.tiles.len() as u32);
+            for view in shadow.views {
+                let m = view.matrix;
+                let focal = (m[1] * m[1] + m[5] * m[5] + m[9] * m[9]).sqrt();
+                let t = view.tile;
+                plan.tiles.push(t);
+                plan.matrices.push(m);
+                plan.rects.push([
+                    t.x as f32 / layer_side,
+                    t.y as f32 / layer_side,
+                    t.size as f32 / layer_side,
+                    2.0 / (focal * t.size as f32),
+                ]);
+                plan.clamps.push([
+                    (t.x + 1) as f32 / layer_side,
+                    (t.y + 1) as f32 / layer_side,
+                    (t.x + t.size - 1) as f32 / layer_side,
+                    (t.y + t.size - 1) as f32 / layer_side,
+                ]);
+            }
+        }
+        Ok((!plan.tiles.is_empty()).then_some(plan))
     }
 
     /// Per-cluster light counts and lists of the last binning pass, for
@@ -685,7 +819,7 @@ impl MeshRenderer {
             device,
             self.context.queue(),
             &self.pipeline,
-            (&self.frame_uniforms, &self.scans, &self.sky),
+            (&self.frame_uniforms, &self.scans, &self.sky, &self.ibl),
             source,
             detail,
             shadows,
@@ -888,8 +1022,15 @@ impl MeshRenderer {
     /// are written for the main camera only, before and independently of the
     /// shaded passes, which neither read them nor change when they are enabled.
     /// Disabling releases the planes and the motion history.
+    /// While the temporal resolve is active the planes stay allocated, since
+    /// it reads them; they are released when both are off.
     pub fn set_geometry_buffers(&mut self, enabled: bool) -> Result<(), MeshError> {
-        if !enabled {
+        self.geometry_requested = enabled;
+        self.ensure_geometry()
+    }
+
+    fn ensure_geometry(&mut self) -> Result<(), MeshError> {
+        if !self.geometry_requested && self.temporal.is_none() {
             self.geometry = None;
         } else if self.geometry.is_none() {
             self.geometry = Some(crate::geometry::Geometry::new(
@@ -995,9 +1136,79 @@ impl MeshRenderer {
 
     /// Forgets the previous camera, so the next frame reports only object
     /// motion. Use after a camera cut. Resizing also clears the history.
+    /// The temporal resolve also forgets its accumulated image.
     pub fn reset_motion_history(&mut self) {
         if let Some(geometry) = &mut self.geometry {
             geometry.history = None;
+        }
+        self.reset_temporal_history();
+    }
+
+    /// Opt in to temporal anti-aliasing on a developed renderer, or turn it
+    /// off with `None`. The main camera is jittered by a sub-pixel sequence,
+    /// drawn at `render_scale` of the output extent, and accumulated at the
+    /// output extent before the lens, reprojected by the geometry prepass's
+    /// motion. Without this call every image is unchanged.
+    ///
+    /// Renderers without development return `MeshError::InvalidColor`, as do
+    /// invalid settings. Changing settings, including the render scale chosen
+    /// by a dynamic resolution controller, keeps the accumulated history.
+    /// While the capture lens is active the render scale is treated as 1,
+    /// because the lens reads the output-resolution depth.
+    pub fn set_temporal(
+        &mut self,
+        settings: Option<crate::TemporalSettings>,
+    ) -> Result<(), MeshError> {
+        if self.develop.is_none() {
+            return Err(MeshError::InvalidColor);
+        }
+        match (settings, &mut self.temporal) {
+            (None, _) => self.temporal = None,
+            (Some(settings), Some(temporal)) => temporal.configure(settings)?,
+            (Some(settings), None) => {
+                self.temporal = Some(crate::temporal::Temporal::new(
+                    self.context.device(),
+                    settings,
+                )?);
+            }
+        }
+        self.ensure_geometry()
+    }
+
+    /// Current temporal settings, or `None` when the resolve is off.
+    pub fn temporal(&self) -> Option<crate::TemporalSettings> {
+        self.temporal
+            .as_ref()
+            .map(crate::temporal::Temporal::settings)
+    }
+
+    /// The next frame starts a new accumulation from its own samples. Use
+    /// after a camera cut or a scene change that motion cannot describe.
+    pub fn reset_temporal_history(&mut self) {
+        if let Some(temporal) = &mut self.temporal {
+            temporal.reset();
+        }
+    }
+
+    /// Sub-pixel offset, in render pixels (X right, Y down), of the main view
+    /// of the last submitted frame. Zero without the temporal resolve.
+    pub fn last_jitter(&self) -> [f32; 2] {
+        match (&self.temporal, self.has_frame) {
+            (Some(temporal), true) => temporal.jitter(),
+            _ => [0.0, 0.0],
+        }
+    }
+
+    /// Extent at which the main view is shaded: the output extent, or its
+    /// scaled internal extent while the temporal resolve is active.
+    pub fn render_extent(&self) -> (u32, u32) {
+        let full = (self.width, self.height);
+        match &self.temporal {
+            Some(t) if self.objective.is_none() => t
+                .settings()
+                .render_extent(self.width, self.height)
+                .unwrap_or(full),
+            _ => full,
         }
     }
 
@@ -1012,6 +1223,141 @@ impl MeshRenderer {
     /// Describes the adapter actually selected, including backend and device type.
     pub fn adapter_description(&self) -> String {
         format!("{:?}", self.context.adapter().get_info())
+    }
+
+    /// Opt-in image-based lighting. While set, the ambient term of shaded
+    /// surfaces becomes the split-sum response to the environment (spherical
+    /// harmonics irradiance, GGX-prefiltered specular, local probes with
+    /// parallax correction) and the plain material path takes the irradiance
+    /// as its ambient light. `None` restores the previous shading exactly.
+    /// Cubes are baked here; a physical-sky source is captured again whenever
+    /// the sky tables change.
+    pub fn set_environment_lighting(
+        &mut self,
+        lighting: Option<crate::EnvironmentLighting>,
+    ) -> Result<(), MeshError> {
+        let Some(lighting) = lighting else {
+            self.ibl.disable(self.context.queue());
+            self.environment = None;
+            return Ok(());
+        };
+        lighting.validate()?;
+        let (device, queue) = (self.context.device(), self.context.queue());
+        let scope = GpuScopes::new(device);
+        if let crate::EnvironmentSource::Cube(cube) = &lighting.source {
+            let unchanged = self.environment.as_ref().is_some_and(|e| match &e.source {
+                crate::EnvironmentSource::Cube(c) => Arc::ptr_eq(c, cube),
+                crate::EnvironmentSource::PhysicalSky => false,
+            });
+            if !unchanged {
+                self.ibl.upload(device, queue, cube, 0)?;
+            }
+        }
+        for (slot, (_, cube)) in lighting.probes.iter().enumerate() {
+            let unchanged = self
+                .environment
+                .as_ref()
+                .and_then(|e| e.probes.get(slot))
+                .is_some_and(|(_, c)| Arc::ptr_eq(c, cube));
+            if !unchanged {
+                self.ibl.upload(device, queue, cube, slot as u32 + 1)?;
+            }
+        }
+        scope.check()?;
+        self.environment_stale = true;
+        self.environment = Some(lighting);
+        self.ibl.disable(queue);
+        Ok(())
+    }
+
+    pub fn environment_lighting(&self) -> Option<&crate::EnvironmentLighting> {
+        self.environment.as_ref()
+    }
+
+    fn refresh_environment(&mut self) -> Result<(), MeshError> {
+        let Some(lighting) = &self.environment else {
+            return Ok(());
+        };
+        let (device, queue) = (self.context.device(), self.context.queue());
+        let sky_source = lighting.source == crate::EnvironmentSource::PhysicalSky;
+        if sky_source && self.physical.is_none() {
+            self.ibl.disable(queue);
+            self.environment_stale = true;
+            return Ok(());
+        }
+        if !self.environment_stale {
+            return Ok(());
+        }
+        let scope = GpuScopes::new(device);
+        if sky_source {
+            self.ibl.capture_sky(device, queue, &self.sky, 0);
+        }
+        let probes: Vec<crate::ReflectionProbe> = lighting.probes.iter().map(|(p, _)| *p).collect();
+        self.ibl.configure(queue, lighting.intensity, &probes);
+        scope.check()?;
+        self.environment_stale = false;
+        Ok(())
+    }
+
+    /// Renders the six faces of a cube from `position` with the current
+    /// settings and reads their linear radiance. Requires a square developed
+    /// offscreen renderer ([`Self::headless_developed`]); the face size is its width.
+    /// Use the result as a reflection probe or a distant environment.
+    pub fn capture_environment(
+        &mut self,
+        position: [f32; 3],
+        light: MeshLight,
+        draws: &[MeshDraw],
+        materials: &[Option<crate::PbrMaterial>],
+    ) -> Result<crate::EnvironmentCube, MeshError> {
+        if self.width != self.height || !self.width.is_power_of_two() || self.develop.is_none() {
+            return Err(MeshError::InvalidExtent);
+        }
+        let saved = std::mem::replace(&mut self.sensor_offset, [0.0; 2]);
+        let mut texels = Vec::with_capacity(6 * (self.width * self.width) as usize);
+        let mut result = Ok(());
+        for face in 0..crate::ibl::FACE_COUNT {
+            let camera = crate::ibl::cube_face_view_projection(face, position, 0.02, 900.0);
+            result = self
+                .render_materials(Some(camera), position, light, draws, materials)
+                .and_then(|_| self.read_radiance())
+                .map(|rgba| texels.extend(rgba.into_iter().map(|c| [c[0], c[1], c[2]])));
+            if result.is_err() {
+                break;
+            }
+        }
+        self.sensor_offset = saved;
+        result?;
+        crate::EnvironmentCube::new(
+            self.width,
+            texels
+                .into_iter()
+                .map(|c| c.map(|v| v.clamp(0.0, crate::ibl::MAX_RADIANCE)))
+                .collect(),
+        )
+    }
+
+    /// Reads the linear scene radiance of the last offscreen frame of a
+    /// developed renderer, before development, top-to-bottom rows of RGBA.
+    pub fn read_radiance(&self) -> Result<Vec<[f32; 4]>, MeshError> {
+        self.offscreen_frame()?;
+        let develop = self
+            .develop
+            .as_ref()
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        let texture = develop
+            .scene_texture()
+            .filter(|_| self.has_frame)
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        let mut values = Vec::with_capacity((self.width * self.height) as usize);
+        self.read_texels(texture, wgpu::TextureAspect::All, 8, |row| {
+            values.extend(row.chunks_exact(8).map(|t| {
+                std::array::from_fn(|c| {
+                    crate::geometry::half_to_f32(u16::from_le_bytes([t[2 * c], t[2 * c + 1]]))
+                })
+            }));
+        })?;
+        Ok(values)
     }
 
     /// Zero size suspends submission without configuring an invalid GPU surface.
@@ -1044,6 +1390,9 @@ impl MeshRenderer {
         }
         self.color = color;
         self.objective = None;
+        if let Some(geometry) = &mut self.geometry {
+            geometry.history = None;
+        }
         self.depth = depth;
         self.width = width;
         self.height = height;
@@ -1118,25 +1467,38 @@ impl MeshRenderer {
         if !camera_position.iter().all(|value| value.is_finite()) {
             return Err(MeshError::InvalidMatrix);
         }
-        let camera = shifted(camera, self.sensor_offset);
-        validate_lit_frame(&camera, light, draws)?;
+        let unjittered = shifted(camera, self.sensor_offset);
+        validate_lit_frame(&unjittered, light, draws)?;
+        let extent = self.render_extent();
+        let camera = match &mut self.temporal {
+            Some(temporal) if self.width > 0 && self.height > 0 => {
+                let [x, y] = crate::temporal::jitter_ndc(temporal.next_jitter(), extent);
+                let o = self.sensor_offset;
+                shifted(camera, [o[0] + x, o[1] + y])
+            }
+            _ => unjittered,
+        };
         let mut sky_exposure = None;
         let light = match (&self.physical, &self.sky_tables) {
             (Some(sky), Some(tables)) => {
                 let state = sky.evaluate_with(tables, camera_position[1])?;
                 let device = self.context.device();
                 let scope = GpuScopes::new(device);
-                self.sky.update(
+                let changed = self.sky.update(
                     device,
                     self.context.queue(),
                     state.uniforms(sky, camera_position[1]),
                 );
+                if changed {
+                    self.environment_stale = true;
+                }
                 scope.check()?;
                 sky_exposure = Some(state.exposure);
                 state.light(sky, light)
             }
             _ => light,
         };
+        self.refresh_environment()?;
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
@@ -1181,29 +1543,8 @@ impl MeshRenderer {
         let reflected = level
             .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
             .map(|h| reflection::reflect(camera, h));
-        let spot_matrix = self
-            .local
-            .as_ref()
-            .and_then(|lights| lights.lights.iter().find(|l| l.shadow == Some(0)))
-            .map(|light| {
-                let crate::LocalLightKind::Spot { axis, outer, .. } = light.kind else {
-                    return Err(MeshError::InvalidLight);
-                };
-                let len = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
-                let request = crate::LocalShadowRequest {
-                    id: 0,
-                    kind: crate::LocalShadowKind::Spot {
-                        direction: axis.map(|x| x / len),
-                        outer,
-                    },
-                    position: light.position,
-                    range: light.range,
-                    importance: 1.0,
-                };
-                Ok(crate::shadow_atlas::matrices(&request)?[0])
-            })
-            .transpose()?;
-        if shadows || spot_matrix.is_some() || reflected.is_some() || bed.is_some() {
+        let local_plan = self.plan_local_shadows(camera_position)?;
+        if shadows || local_plan.is_some() || reflected.is_some() || bed.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
@@ -1216,7 +1557,7 @@ impl MeshRenderer {
                     }
                 }
             }
-            if shadows || spot_matrix.is_some() {
+            if shadows || local_plan.is_some() {
                 kept_indices
                     .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
             }
@@ -1293,6 +1634,15 @@ impl MeshRenderer {
             ),
             None => None,
         };
+        if let Some(temporal) = &mut self.temporal {
+            temporal.prepare(self.context.device(), (self.width, self.height), extent)?;
+        }
+        let jittered = self
+            .temporal
+            .as_ref()
+            .and_then(|t| Some((t.input()?.clone(), t.depth()?.clone())));
+        // Below the output extent annotations cannot share the scene depth.
+        let scaled = extent != (self.width, self.height);
         self.cached
             .retain(|entry| seen.contains(&Arc::as_ptr(&entry.source)));
         let mut uploaded = 0;
@@ -1366,8 +1716,8 @@ impl MeshRenderer {
                 }
             }
             let scene = [
-                self.width as f32,
-                self.height as f32,
+                extent.0 as f32,
+                extent.1 as f32,
                 if reflected.is_some() { 1.0 } else { 0.0 },
                 self.mirror.wet,
                 if self.mirror.active { 1.0 } else { 0.0 },
@@ -1440,13 +1790,14 @@ impl MeshRenderer {
             self.local.as_ref(),
             camera,
             local_exposure,
+            local_plan.as_ref().map_or(&[][..], |p| &p.first[..]),
         );
         if let Some(vp) = reflected {
             self.mirror.prepare(
                 self.context.device(),
                 &self.pipeline,
                 self.scene_format,
-                (self.width, self.height),
+                extent,
             );
             let mut bytes = frame_bytes;
             for (chunk, n) in bytes[..64].chunks_exact_mut(4).zip(vp) {
@@ -1479,28 +1830,27 @@ impl MeshRenderer {
         let contact = cascade_frame.is_some()
             && self.geometry.is_some()
             && self.cascades.settings.is_some_and(|s| s.contact.is_some());
-        if self.cascades.configure_spot(
+        if self.cascades.configure_local(
             self.context.device(),
             &self.frame_uniforms,
-            spot_matrix.is_some(),
+            local_plan.is_some(),
         ) {
             self.maps
                 .rebind(self.context.device(), &self.pipeline, &self.cascades);
         }
-        if let Some(matrix) = spot_matrix {
-            let mut bytes = [0u8; 80];
-            for (dst, v) in bytes[..64].chunks_exact_mut(4).zip(matrix) {
-                dst.copy_from_slice(&v.to_le_bytes());
-            }
-            bytes[64..68].copy_from_slice(&self.cascades.spot_layer().to_le_bytes());
-            self.context
-                .queue()
-                .write_buffer(&self.cascades.spot_uniform, 0, &bytes);
+        if let Some(plan) = &local_plan {
+            let queue = self.context.queue();
+            self.cascades.write_local_casters(queue, &plan.matrices);
+            queue.write_buffer(
+                &self.cascades.local_uniform,
+                0,
+                &plan.uniform(self.cascades.local_layer(), self.cascades.local_side()),
+            );
         }
-        if self.cascades.ensure_contact(
-            self.context.device(),
-            contact.then_some((self.width, self.height)),
-        ) {
+        if self
+            .cascades
+            .ensure_contact(self.context.device(), contact.then_some(extent))
+        {
             self.maps
                 .rebind(self.context.device(), &self.pipeline, &self.cascades);
         }
@@ -1509,7 +1859,7 @@ impl MeshRenderer {
             self.cascades.settings.as_ref(),
             cascade_frame.as_ref(),
             camera_position,
-            (self.width, self.height, pitch, contact),
+            (extent.0, extent.1, pitch, contact),
         );
         self.context
             .queue()
@@ -1519,28 +1869,28 @@ impl MeshRenderer {
         }
         self.cascades.last = cascade_frame;
         if let Some(geometry) = &mut self.geometry {
-            geometry.ensure_planes(self.context.device(), self.width, self.height)?;
+            geometry.ensure_planes(self.context.device(), extent.0, extent.1)?;
             let previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
                 .iter()
                 .map(|&i| previous_models.get(i).copied().unwrap_or(draws[i].model))
                 .collect();
-            geometry.upload(self.context.queue(), &camera, &previous);
+            geometry.upload(self.context.queue(), &unjittered, &previous);
         }
         let history = self
             .geometry
             .as_ref()
             .and_then(|g| g.history)
-            .unwrap_or(camera);
+            .unwrap_or(unjittered);
         if let Some(imported) = &mut self.imported {
-            imported.prepare(self.context.queue(), &history, camera_position);
+            imported.prepare(self.context.queue(), &history, &unjittered, camera_position);
         }
         if let Some(heightmap) = &self.heightmap {
             let history = self
                 .geometry
                 .as_ref()
                 .and_then(|g| g.history)
-                .unwrap_or(camera);
-            heightmap.prepare(self.context.queue(), &history);
+                .unwrap_or(unjittered);
+            heightmap.prepare(self.context.queue(), &history, &unjittered);
         }
         let mut encoder =
             self.context
@@ -1555,11 +1905,12 @@ impl MeshRenderer {
         let request = FramePassRequest {
             light_clusters: self.clusters.needs_binning(),
             sun_shadow: shadows,
-            spot_shadow: spot_matrix.is_some(),
+            local_shadows: local_plan.is_some(),
             light_transport: self.bounce,
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
-            geometry_prepass: self.geometry.is_some(),
+            geometry_prepass: self.geometry_requested,
+            temporal_resolve: self.temporal.is_some(),
             lens: self.objective.is_some() || self.develop.is_some(),
             annotations: self.overlay.is_some(),
         };
@@ -1572,9 +1923,10 @@ impl MeshRenderer {
         for &pass in plan.passes() {
             match pass {
                 FramePass::LightClusters => self.clusters.encode(&mut encoder),
-                FramePass::SpotShadow => {
+                FramePass::LocalShadows => {
+                    let tiles = local_plan.as_ref().map_or(&[][..], |p| &p.tiles[..]);
                     self.cascades
-                        .encode_spot(&mut encoder, &self.instances, |pass| {
+                        .encode_local(&mut encoder, &self.instances, tiles, |pass| {
                             visit_consecutive_batches(&slots, |slot, instances| {
                                 let mesh = &self.cached[slot];
                                 pass.set_vertex_buffer(0, mesh.vertex.slice(..));
@@ -1696,14 +2048,22 @@ impl MeshRenderer {
                     }
                 }
                 FramePass::Opaque => {
-                    let color = scene_view
+                    let color = jittered
                         .as_ref()
+                        .map(|j| &j.0)
+                        .or(scene_view.as_ref())
                         .or(self.objective.as_ref().map(|o| &o.eye))
                         .unwrap_or(&view);
+                    // The lens reads the output depth, which keeps the output
+                    // extent whenever the lens is active.
+                    let depth = jittered
+                        .as_ref()
+                        .filter(|_| scaled)
+                        .map_or(&depth_view, |j| &j.1);
                     let view = SceneView {
                         label: "ExtremEngine lit opaque meshes",
                         color,
-                        depth: &depth_view,
+                        depth,
                         uniforms: &self.frame_bind,
                         groups: [
                             &mirror.unwrap_or(&self.mirror.blank).group,
@@ -1724,10 +2084,27 @@ impl MeshRenderer {
                             &self.context,
                             &mut encoder,
                             color,
-                            &depth_view,
+                            depth,
                             sampleable.then_some(color),
-                            (self.width, self.height),
+                            extent,
                         );
+                    }
+                }
+                FramePass::TemporalResolve => {
+                    let planes = self
+                        .geometry
+                        .as_ref()
+                        .and_then(crate::geometry::Geometry::planes);
+                    if let (Some(temporal), Some(planes), Some(output)) =
+                        (&mut self.temporal, planes, scene_view.as_ref())
+                    {
+                        temporal.record(
+                            self.context.device(),
+                            self.context.queue(),
+                            &mut encoder,
+                            planes,
+                            output,
+                        )?;
                     }
                 }
                 FramePass::Lens => {
@@ -1742,7 +2119,7 @@ impl MeshRenderer {
                 // Keep diagnostics sharp and out of the optical neighbourhood.
                 FramePass::Annotations => {
                     if let Some(layer) = &self.overlay {
-                        annotate(&mut encoder, &view, &depth_view, layer);
+                        annotate(&mut encoder, &view, &depth_view, layer, scaled);
                     }
                 }
             }
@@ -1789,7 +2166,7 @@ impl MeshRenderer {
             }
         }
         if let Some(geometry) = &mut self.geometry {
-            geometry.history = Some(camera);
+            geometry.history = Some(unjittered);
         }
         self.has_frame = true;
         Ok(MeshFrameReport {
@@ -1971,8 +2348,14 @@ impl MeshRenderer {
     /// Each value is projected depth in [0, 1], with 1 for untouched pixels.
     /// This is the depth attachment before lens processing, not a metric distance.
     /// Reading does not draw, present or advance the simulation.
+    ///
+    /// While the temporal resolve shades below the output extent there is no
+    /// output depth and this returns `MeshError::ReadbackUnavailable`.
     pub fn read_depth(&self) -> Result<Vec<f32>, MeshError> {
         self.offscreen_frame()?;
+        if self.render_extent() != (self.width, self.height) {
+            return Err(MeshError::ReadbackUnavailable);
+        }
         let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
         self.read_rows(&self.depth, wgpu::TextureAspect::DepthOnly, |row| {
             for p in row.chunks_exact(4) {
@@ -1991,7 +2374,7 @@ impl MeshRenderer {
             .geometry
             .as_ref()
             .and_then(crate::geometry::Geometry::planes)
-            .filter(|p| self.has_frame && p.extent == (self.width, self.height))
+            .filter(|p| self.has_frame && p.extent == self.render_extent())
             .ok_or(MeshError::ReadbackUnavailable)?;
         let texture = planes.texture(plane);
         let mut values = Vec::new();
@@ -2042,13 +2425,14 @@ impl MeshRenderer {
         texel: u32,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), MeshError> {
-        let row = self.width.checked_mul(texel).ok_or(MeshError::Capacity)?;
+        let (width, height) = (texture.width(), texture.height());
+        let row = width.checked_mul(texel).ok_or(MeshError::Capacity)?;
         let padded = row.div_ceil(256) * 256;
         let device = self.context.device();
         let scope = GpuScopes::new(device);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine mesh readback"),
-            size: u64::from(padded) * u64::from(self.height),
+            size: u64::from(padded) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -2065,12 +2449,12 @@ impl MeshRenderer {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded),
-                    rows_per_image: Some(self.height),
+                    rows_per_image: Some(height),
                 },
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
@@ -2150,10 +2534,17 @@ fn annotate(
     view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     layer: &crate::overlay::Overlay,
+    unoccluded: bool,
 ) {
     let keep = wgpu::Operations {
         load: wgpu::LoadOp::Load,
         store: wgpu::StoreOp::Store,
+    };
+    // A main view shaded below the output extent leaves no output depth.
+    let depth_load = if unoccluded {
+        wgpu::LoadOp::Clear(1.0)
+    } else {
+        wgpu::LoadOp::Load
     };
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Studio capture annotations"),
@@ -2166,7 +2557,7 @@ fn annotate(
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth_view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
+                load: depth_load,
                 store: wgpu::StoreOp::Store,
             }),
             stencil_ops: None,

@@ -87,12 +87,16 @@ lancée par le workflow de qualification pixel) :
   CPU et dessiné par le chemin de maillage (pas mixtes, jupes et trous) ;
 - couleur de base, normales et mouvement nul à caméra fixe dans la prépasse.
 
-Côté CPU, une tuile n'est reconstruite que si une modification atteint ses
+Côté CPU, une tuile n'est touchée que si une modification atteint ses
 échantillons (région, bord lointain et marge), grâce au journal des
-rectangles. Une tuile entière est alors reconstruite et renvoyée au GPU : après
-un coup de pinceau près d'un coin de région, quatre tuiles sont reconstruites,
-ce qui coûte plus cher que la reconstruction de patches du chemin maillé (voir
-les mesures). La mise à jour partielle des textures est la prochaine étape.
+rectangles. Elle est alors mise à jour sur place : seuls les échantillons
+modifiés, plus une marge d'un échantillon lue par les normales et les coins,
+sont recalculés, et la tuile est marquée sale sur ce rectangle par rapport à
+sa version précédente (`HeightmapTile::with_identity`, `with_dirty`). Le GPU
+envoie alors ce rectangle de hauteurs et de couleurs et le masque de trous en
+entier ; s'il ne détient plus la version de base, il renvoie la tuile entière.
+La qualification compare image par image une mise à jour partielle et un envoi
+complet.
 
 ## Formats
 
@@ -124,29 +128,31 @@ chauffe, 21 mesures par cas ; le banc imprime chaque mesure, la médiane et le
 p95 au rang le plus proche (avec 21 mesures, le p95 est la 20e valeur triée).
 Ce banc mesure le CPU uniquement : il n'inclut ni l'envoi au GPU ni le rendu.
 
-Résultats au commit `a59141ee1e74b5580934737e6687010fb854b5af`, `rustc 1.97.0`,
+Résultats au commit `15dbf571e48c0a38a1679b1a5f5a60484992a101`, `rustc 1.97.0`,
 conteneur Linux à 4 cœurs virtuels (Intel Xeon 2,30 GHz), build release :
 
 | Cas | Médiane | p95 |
 |-----|---------|-----|
-| `select_patches` | 0,81 ms | 0,85 ms |
-| `patch_mesh_32_stride1` | 0,107 ms | 0,124 ms |
-| `patch_mesh_32_stride4` | 0,120 ms | 0,136 ms |
-| `renderer_sync_cold` | 28,0 ms | 32,6 ms |
-| `renderer_sync_warm` | 0,77 ms | 0,80 ms |
+| `select_patches` | 0,73 ms | 0,77 ms |
+| `patch_mesh_32_stride1` | 0,088 ms | 0,098 ms |
+| `patch_mesh_32_stride4` | 0,100 ms | 0,112 ms |
+| `renderer_sync_cold` | 26,1 ms | 27,2 ms |
+| `renderer_sync_warm` | 0,85 ms | 0,89 ms |
 | `brush_dab_r6` | 0,008 ms | 0,009 ms |
-| `renderer_sync_after_dab` | 1,06 ms | 1,13 ms |
-| `heightmap_layer_cold` (16 tuiles) | 71,2 ms | 91,2 ms |
-| `heightmap_layer_warm` | 0,88 ms | 0,91 ms |
-| `heightmap_layer_after_dab` (4 tuiles) | 18,0 ms | 22,7 ms |
-| `region_encode_256` (786 460 octets) | 1,16 ms | 1,70 ms |
-| `region_decode_256` | 1,24 ms | 1,31 ms |
-| `region_heightfield_256` | 3,57 ms | 5,43 ms |
+| `renderer_sync_after_dab` | 1,15 ms | 1,21 ms |
+| `heightmap_layer_cold` (16 tuiles) | 65,1 ms | 66,2 ms |
+| `heightmap_layer_warm` | 0,73 ms | 0,97 ms |
+| `heightmap_layer_after_dab` (4 tuiles mises à jour) | 1,24 ms | 1,32 ms |
+| `region_encode_256` (786 460 octets) | 1,12 ms | 1,15 ms |
+| `region_decode_256` | 1,22 ms | 1,26 ms |
+| `region_heightfield_256` | 3,26 ms | 3,31 ms |
 
 Ces chiffres valent pour cet environnement et ce commit ; ils ne décrivent pas
 un matériel de joueur. Les cas `heightmap_layer_*` mesurent seulement la
 construction des tuiles et des listes de patches sur le CPU, pas l'envoi des
-textures ni le dessin. Après un coup de pinceau de rayon 6 au centre d'un
+textures ni le dessin. Au commit `a59141ee1e74b5580934737e6687010fb854b5af`,
+qui reconstruisait les tuiles entières, `heightmap_layer_after_dab` valait
+18,0 ms (médiane, autre session). Après un coup de pinceau de rayon 6 au centre d'un
 patch, le banc reconstruit 2 patches sur 160 (ligne `after_dab_rebuilt`). Au
 commit `0d9f574ad8869771096fab5a9cf83c31c1460b78`, qui reconstruisait tous
 les patches des régions modifiées, `renderer_sync_after_dab` valait 6,6 ms

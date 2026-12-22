@@ -4,15 +4,19 @@
 //! ```text
 //! cargo run --release -p extrem_gpu --example reference_compare -- \
 //!     [--size WxH] [--spp N] [--out DIR] [--summary FILE] \
-//!     [--max-noise X] [--min-ssim X] [--max-mean-delta-e X]
+//!     [--max-noise X] [--min-ssim X] [--max-mean-delta-e X] [--environment]
 //! ```
+//!
+//! `--environment` lights the real-time image with image-based lighting from
+//! the scene's uniform sky instead of the flat ambient term.
 //!
 //! Prints one CSV row per scene. Writes `<scene>-reference.ppm`,
 //! `<scene>-realtime.ppm`, `<scene>-delta-e.ppm` and `<scene>-reference.pfm`.
 //! Exits with an error when a gate fails: the reference is not converged
 //! enough, or the real-time image falls below the regression floor.
 use extrem_gpu::{
-    MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, SurfacePattern,
+    EnvironmentCube, EnvironmentLighting, EnvironmentSource, MeshData, MeshDraw, MeshLight,
+    MeshRenderer, MeshVertex, PbrMaterial, SurfacePattern,
 };
 use extrem_reference::{
     Comparison, DisplayImage, RenderSettings, Scene, compare, delta_e_map, render_converged, scenes,
@@ -35,8 +39,15 @@ fn realtime(
     scene: &Scene,
     width: u32,
     height: u32,
+    environment: bool,
 ) -> Result<(DisplayImage, String), Box<dyn Error>> {
     let mut gpu = MeshRenderer::headless(width, height)?;
+    if environment {
+        let cube = EnvironmentCube::uniform(16, scene.sky.radiance)?;
+        gpu.set_environment_lighting(Some(EnvironmentLighting::new(EnvironmentSource::Cube(
+            std::sync::Arc::new(cube),
+        ))))?;
+    }
     let adapter = gpu.adapter_description();
     gpu.set_surface_maps(None, true)?;
     // The clear colour bypasses shading: give it the display value of the sky.
@@ -114,6 +125,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         min_ssim: 0.0,
         max_mean_delta_e: f32::INFINITY,
     };
+    let mut environment = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -130,6 +142,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--max-noise" => gates.max_noise = value()?.parse()?,
             "--min-ssim" => gates.min_ssim = value()?.parse()?,
             "--max-mean-delta-e" => gates.max_mean_delta_e = value()?.parse()?,
+            "--environment" => environment = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -150,7 +163,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             out.join(format!("{name}-reference.pfm")),
         )?))?;
         let reference_display = reference.image.to_display(1.0);
-        let (live, adapter) = realtime(&scene, settings.width, settings.height)?;
+        let (live, adapter) = realtime(&scene, settings.width, settings.height, environment)?;
         eprintln!("adapter={adapter}");
         let Comparison {
             ssim,

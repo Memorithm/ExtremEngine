@@ -157,15 +157,15 @@ impl SkyTables {
     }
 
     /// Uploads new inputs and refills the tables they affect. The medium
-    /// tables only depend on the first five vectors.
+    /// tables only depend on the first five vectors. Returns whether anything changed.
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         data: [f32; UNIFORM_FLOATS],
-    ) {
+    ) -> bool {
         if self.last == Some(data) {
-            return;
+            return false;
         }
         let mut bytes = Vec::with_capacity(UNIFORM_FLOATS * 4);
         for v in data {
@@ -192,6 +192,7 @@ impl SkyTables {
         queue.submit([encoder.finish()]);
         self.medium = Some(medium);
         self.last = Some(data);
+        true
     }
 
     /// Disables sampling in the mesh shader without touching the tables.

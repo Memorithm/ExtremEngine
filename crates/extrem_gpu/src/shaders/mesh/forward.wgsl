@@ -28,7 +28,11 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
         let half_vector = normalize(direction_to_light + view_direction);
         specular = pow(max(dot(normal, half_vector), 0.0), input.surface.x) * specular_intensity;
     }
-    let illumination = vec3<f32>(frame.light_color_ambient.w)
+    var ambient = vec3<f32>(frame.light_color_ambient.w);
+    if ibl_enabled() {
+        ambient = ibl_irradiance(input.world_position, normal);
+    }
+    let illumination = ambient
         + frame.light_color_ambient.xyz * diffuse
         + frame.light_color_ambient.xyz * specular;
     // Vertex-colour surfaces receive local lights as Lambertian reflectors.

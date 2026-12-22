@@ -1,5 +1,6 @@
 //! Binary glTF 2.0 (GLB) export of a skinned, textured character.
 
+use crate::face::FaceShapes;
 use crate::rig::CharacterRig;
 use crate::{CharacterError, RgbaImage, SkinnedMesh};
 use serde_json::{Value, json};
@@ -57,6 +58,7 @@ fn f32_bytes<const N: usize>(items: &[[f32; N]]) -> Vec<u8> {
 pub fn export_glb(
     rig: &CharacterRig,
     mesh: &SkinnedMesh,
+    face: &FaceShapes,
     texture: &RgbaImage,
     name: &str,
 ) -> Result<Vec<u8>, CharacterError> {
@@ -111,6 +113,56 @@ pub fn export_glb(
         .collect();
     let v = bin.view(&f32_bytes(&ibm), None);
     let inverse_bind = bin.accessor(v, FLOAT, joint_count, "MAT4");
+    if !face.morphs.is_empty() && face.morphs.vertex_count() != vertices {
+        return Err(CharacterError::InvalidMesh);
+    }
+    // Morph targets as sparse accessors: only the moved vertices are stored.
+    let mut targets = Vec::new();
+    for target in face.morphs.targets() {
+        let mut entry = serde_json::Map::new();
+        for (attribute, values) in [("POSITION", &target.positions), ("NORMAL", &target.normals)] {
+            let index_bytes: Vec<u8> = target
+                .vertices
+                .iter()
+                .flat_map(|i| i.to_le_bytes())
+                .collect();
+            let value_bytes: Vec<u8> = values
+                .iter()
+                .flat_map(|v| [v.x, v.y, v.z])
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let mut accessor = json!({
+                "componentType": FLOAT,
+                "count": vertices,
+                "type": "VEC3",
+            });
+            if !target.vertices.is_empty() {
+                let iv = bin.view(&index_bytes, None);
+                let vv = bin.view(&value_bytes, None);
+                accessor["sparse"] = json!({
+                    "count": target.vertices.len(),
+                    "indices": {"bufferView": iv, "componentType": UNSIGNED_INT},
+                    "values": {"bufferView": vv},
+                });
+            }
+            if attribute == "POSITION" {
+                // Bounds include the vertices that stay at zero.
+                let mut lo = [0.0f32; 3];
+                let mut hi = [0.0f32; 3];
+                for v in values {
+                    for (k, x) in [v.x, v.y, v.z].into_iter().enumerate() {
+                        lo[k] = lo[k].min(x);
+                        hi[k] = hi[k].max(x);
+                    }
+                }
+                accessor["min"] = json!(lo);
+                accessor["max"] = json!(hi);
+            }
+            bin.accessors.push(accessor);
+            entry.insert(attribute.into(), json!(bin.accessors.len() - 1));
+        }
+        targets.push(Value::Object(entry));
+    }
     let png = texture.encode_png()?;
     let image_view = bin.view(&png, None);
 
@@ -154,7 +206,7 @@ pub fn export_glb(
 
     let rig_value =
         serde_json::to_value(definition).map_err(|e| CharacterError::Export(e.to_string()))?;
-    let document = json!({
+    let mut document = json!({
         "asset": {"version": "2.0", "generator": "ExtremEngine extrem_character"},
         "scene": 0,
         "scenes": [{"name": name, "nodes": roots, "extras": {"extrem.rig": rig_value}}],
@@ -194,6 +246,22 @@ pub fn export_glb(
         "buffers": [{"byteLength": bin.data.len()}],
     });
 
+    if !targets.is_empty() {
+        let names: Vec<&str> = face
+            .morphs
+            .targets()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        let mesh_json = &mut document["meshes"][0];
+        mesh_json["primitives"][0]["targets"] = json!(targets);
+        mesh_json["weights"] = json!(vec![0.0f32; names.len()]);
+        mesh_json["extras"] = json!({"targetNames": names});
+        document["scenes"][0]["extras"]["extrem.face"] = json!({
+            "expressions": face.expressions,
+            "drivers": face.drivers,
+        });
+    }
     let mut json_bytes =
         serde_json::to_vec(&document).map_err(|e| CharacterError::Export(e.to_string()))?;
     while !json_bytes.len().is_multiple_of(4) {

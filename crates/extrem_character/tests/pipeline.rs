@@ -468,19 +468,25 @@ fn welded_body_is_one_closed_oriented_surface() {
     )
     .unwrap();
     let mesh = &welded.mesh;
-    // Every directed edge appears once and its reverse once: closed and
-    // consistently wound.
+    // Every directed edge is matched by as many reversed ones: the surfaces
+    // are closed and consistently wound. Thin places (between fingers) may
+    // share an edge between two sheets, but only on very few edges.
     let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
     for t in mesh.indices.chunks_exact(3) {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             *directed.entry((a, b)).or_default() += 1;
         }
     }
-    let bad = directed
+    let open = directed
         .iter()
-        .filter(|((a, b), n)| **n != 1 || directed.get(&(*b, *a)) != Some(&1))
+        .filter(|((a, b), n)| directed.get(&(*b, *a)) != Some(*n))
         .count();
-    assert_eq!(bad, 0, "{bad} open or non-manifold edges");
+    assert_eq!(open, 0, "{open} open or inconsistently wound edges");
+    let shared = directed.values().filter(|n| **n > 1).count();
+    assert!(
+        shared * 1000 < directed.len(),
+        "{shared} edges shared by several sheets"
+    );
     // Same body, within a few percent of the volume of the overlapping tubes
     // (which count overlaps twice, so they are larger).
     let (vw, vt) = (mesh.signed_volume(), tubes.mesh.signed_volume());
@@ -669,4 +675,208 @@ fn back_view_colours_the_back() {
         assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
     }
     assert!(c.mesh.signed_volume() > 0.0);
+}
+
+#[test]
+fn face_has_a_nose_ears_and_a_jaw_that_opens() {
+    let c = character_from_image(&figure(true), &CharacterOptions::default()).unwrap();
+    let m = &c.measurements;
+    let head_mid = (m.neck_y + m.head_top_y) * 0.5;
+    let near_head = |p: &[f32; 3]| p[1] > m.neck_y && p[1] < m.head_top_y + 0.01;
+    // The nose stands out in front of the face's centre line.
+    let nose_front = c
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| near_head(p) && p[0].abs() < 0.01)
+        .map(|p| p[2])
+        .fold(f32::MIN, f32::max);
+    let cheek_front = c
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| near_head(p) && (p[0].abs() - 0.5 * m.head_half_width).abs() < 0.01)
+        .map(|p| p[2])
+        .fold(f32::MIN, f32::max);
+    assert!(
+        nose_front > cheek_front + 0.01,
+        "nose {nose_front} cheek {cheek_front}"
+    );
+    // Ears widen the head at eye height.
+    let widest = c
+        .mesh
+        .positions
+        .iter()
+        .filter(|p| (p[1] - head_mid).abs() < 0.03)
+        .map(|p| p[0].abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        widest > m.head_half_width * 1.02,
+        "{widest} vs {}",
+        m.head_half_width
+    );
+
+    // Opening the jaw moves the chin and leaves the top of the head alone.
+    let jaw = c.rig.joint("jaw").unwrap();
+    let Some(JointLimit::Hinge { axis, max, .. }) = c.rig.limit("jaw") else {
+        panic!("jaw must be a hinge");
+    };
+    let open = Quat::from_axis_angle(*axis, *max * 0.8);
+    let vertices = skin_vertices(&c);
+    let posed = deform(&vertices, &palette(&c, &[(jaw, open)])).unwrap();
+    let (mut chin_moved, mut crown_moved) = (0, 0);
+    for (v, d) in vertices.iter().zip(&posed) {
+        let delta = (v.position - d.position).length();
+        if v.position.y > m.head_top_y - 0.04 && delta > 1e-4 {
+            crown_moved += 1;
+        }
+        if v.position.y < m.neck_y + 0.03 && v.position.z > 0.05 && delta > 0.005 {
+            chin_moved += 1;
+        }
+    }
+    assert_eq!(crown_moved, 0);
+    assert!(chin_moved > 10, "chin moved {chin_moved}");
+}
+
+#[test]
+fn default_characters_fit_the_runtime_animation_budget() {
+    // The Studio animates in-game characters up to 24 576 vertices and
+    // 147 456 indices; the default settings must stay well inside.
+    for arms in [Arms::Raised, Arms::Lowered, Arms::Bent] {
+        let c = character_from_image(&figure_with(arms), &CharacterOptions::default()).unwrap();
+        assert!(
+            c.mesh.vertex_count() < 22_000,
+            "{} vertices",
+            c.mesh.vertex_count()
+        );
+        assert!(
+            c.mesh.indices.len() < 132_000,
+            "{} indices",
+            c.mesh.indices.len()
+        );
+    }
+}
+
+#[test]
+fn facial_expressions_are_morph_targets_driven_by_the_face_joints() {
+    use extrem_animation::LocalPose;
+    use extrem_animation::morph::BoundMorphDrivers;
+    let c = character_from_image(&figure(true), &CharacterOptions::default()).unwrap();
+    let m = &c.measurements;
+    let morphs = &c.face.morphs;
+    let names: Vec<&str> = morphs.targets().iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, extrem_character::face::TARGETS);
+    assert_eq!(morphs.vertex_count(), c.mesh.vertex_count());
+    for t in morphs.targets() {
+        assert!(!t.vertices.is_empty(), "{} moves nothing", t.name);
+        let largest = t
+            .positions
+            .iter()
+            .map(|d| d.length())
+            .fold(0.0f32, f32::max);
+        assert!(
+            largest > 0.002 && largest < 0.3 * m.head_half_width,
+            "{}: {largest}",
+            t.name
+        );
+        // Only the face moves: nothing below the chin, which hangs a little
+        // under the neck line.
+        let chin = m.neck_y - 0.2 * (m.head_top_y - m.neck_y);
+        for (&v, d) in t.vertices.iter().zip(&t.positions) {
+            let y = c.mesh.positions[v as usize][1];
+            assert!(d.length() == 0.0 || y > chin, "{} at {y} < {chin}", t.name);
+        }
+    }
+    // A left smile lifts the left side of the mouth, not the right.
+    let smile = &morphs.targets()[morphs.index_of("mouth_smile.L").unwrap()];
+    let lift = |left: bool| -> f32 {
+        smile
+            .vertices
+            .iter()
+            .zip(&smile.positions)
+            .filter(|(v, _)| (c.mesh.positions[**v as usize][0] > 0.0) == left)
+            .map(|(_, d)| d.y)
+            .sum()
+    };
+    assert!(
+        lift(true) > 0.0 && lift(false).abs() < 1e-6,
+        "{} {}",
+        lift(true),
+        lift(false)
+    );
+
+    // Every preset resolves, and deforming keeps the vertex count.
+    assert!(c.face.expressions.len() >= 16);
+    let base: Vec<Vec3> = c
+        .mesh
+        .positions
+        .iter()
+        .map(|p| Vec3::new(p[0], p[1], p[2]))
+        .collect();
+    let normals: Vec<Vec3> = c
+        .mesh
+        .normals
+        .iter()
+        .map(|n| Vec3::new(n[0], n[1], n[2]))
+        .collect();
+    for e in &c.face.expressions {
+        let w = morphs.expression_weights(e).unwrap();
+        let (mut p, mut n) = (Vec::new(), Vec::new());
+        morphs.apply(&w, &base, &normals, &mut p, &mut n).unwrap();
+        assert_eq!(p.len(), base.len());
+        assert!(n.iter().all(|n| (n.length() - 1.0).abs() < 1e-3));
+    }
+
+    // Opening the jaw half-way plays half of `mouth_open`.
+    let drivers = BoundMorphDrivers::new(&c.face.drivers, c.rig.skeleton(), morphs).unwrap();
+    let mut pose = LocalPose::from_bind_pose(c.rig.skeleton());
+    assert!(drivers.evaluate(&pose).unwrap().iter().all(|w| *w == 0.0));
+    let jaw = c.rig.joint("jaw").unwrap();
+    pose.transforms[jaw.0].rotation =
+        pose.transforms[jaw.0].rotation * Quat::from_axis_angle(Vec3::X, 0.25);
+    let w = drivers.evaluate(&pose).unwrap();
+    let open = morphs.index_of("mouth_open").unwrap();
+    assert!((w[open] - 0.5).abs() < 1e-4, "{}", w[open]);
+    assert_eq!(w.iter().filter(|w| **w > 0.0).count(), 1);
+
+    // The GLB carries them as sparse targets with names and presets.
+    let glb = c.to_glb("hero").unwrap();
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    let mesh = &doc["meshes"][0];
+    let targets = mesh["primitives"][0]["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), names.len());
+    assert_eq!(mesh["weights"].as_array().unwrap().len(), names.len());
+    assert_eq!(mesh["extras"]["targetNames"][1], "mouth_smile.L");
+    let position = &doc["accessors"][targets[1]["POSITION"].as_u64().unwrap() as usize];
+    assert_eq!(
+        position["count"].as_u64().unwrap() as usize,
+        c.mesh.vertex_count()
+    );
+    assert_eq!(
+        position["sparse"]["count"].as_u64().unwrap() as usize,
+        smile.vertices.len()
+    );
+    assert!(position.get("bufferView").is_none() && position["max"].is_array());
+    let face = &doc["scenes"][0]["extras"]["extrem.face"];
+    assert_eq!(
+        face["expressions"].as_array().unwrap().len(),
+        c.face.expressions.len()
+    );
+    assert!(!face["drivers"].as_array().unwrap().is_empty());
+
+    // They can be turned off.
+    let plain = character_from_image(
+        &figure(true),
+        &CharacterOptions {
+            expressions: false,
+            ..CharacterOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(plain.face.morphs.is_empty());
+    let glb = plain.to_glb("plain").unwrap();
+    let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
+    assert!(doc["meshes"][0]["primitives"][0].get("targets").is_none());
 }

@@ -70,13 +70,37 @@ Une limite s'exprime dans le repère de repos de l'articulation. La rotation loc
 
 `RigBuilder` permet de composer un rig sur mesure avec les mêmes outils : `joint`, `pair` (côté gauche décrit une fois, côté droit obtenu par symétrie) et `chain_pair`.
 
+## Mélanges et machine à états
+
+- `blend::blend_many` mélange un nombre quelconque de poses. Les poids doivent être finis et positifs, avec une somme non nulle ; ils sont normalisés. Les rotations sont additionnées dans l'hémisphère de la première pose puis normalisées, ce qui traite `q` et `-q` comme la même orientation.
+- `BlendSpace1D` place des clips le long d'un paramètre (vitesse) et mélange les deux voisins. Hors de l'intervalle, le clip extrême est utilisé.
+- `BlendSpace2D` répartit des clips sur deux paramètres (vitesse avant et latérale). Les poids sont obtenus par bandes de gradient : chaque échantillon perd son influence linéairement vers chacun des autres, et le minimum de ces bandes est normalisé. Sur un échantillon, son poids vaut exactement 1.
+- `sample_synced` lit tous les clips d'un mélange à la même phase normalisée, pour que les pas restent alignés entre marche et course. La durée du mélange est la moyenne pondérée des durées.
+- `ClipEvent` place un marqueur nommé à une phase de [0, 1]. `events_crossed` renvoie les marqueurs franchis entre deux phases, une fois par passage, y compris sur plusieurs cycles.
+
+`state_machine::StateMachine` est une définition immuable et partageable : états (clip, espace 1D ou 2D, vitesse, boucle, événements), paramètres (réel, booléen, déclencheur) et transitions (source ou « depuis tout état », conditions, durée de fondu, phase de sortie minimale, reprise de la phase). La définition est validée à la construction : états dupliqués ou inconnus, paramètres absents ou de mauvais type, clips hors de la bibliothèque, valeurs non finies.
+
+Chaque personnage possède un `StateMachinePlayer`. `update` avance les phases, évalue les transitions dans l'ordre de déclaration (celles qui quittent l'état courant, puis celles depuis tout état) et déclenche au plus une transition par pas. Un déclencheur est consommé quand sa transition part. Pendant un fondu, aucune nouvelle transition n'est évaluée et seul l'état de destination émet ses événements. Le fondu suit une courbe à pente nulle aux deux extrémités. `sample` ne modifie rien ; deux exécutions avec les mêmes entrées donnent des poses identiques au bit près.
+
+## Cibles de déformation du visage
+
+`morph::MorphSet` regroupe les cibles d'un maillage : chaque `MorphTarget` liste ses sommets (strictement croissants) avec un décalage de position et de normale pour un poids de 1. `apply` ajoute la somme pondérée des décalages au maillage de liaison, avant le skinning, et renormalise les normales touchées. La construction refuse les noms dupliqués, les sommets hors maillage ou désordonnés et les valeurs non finies.
+
+Les poids viennent de trois sources compatibles avec l'animation des articulations :
+
+- `MorphClip` : pistes de poids par cible nommée, avec la même interpolation et le même temps (boucle ou arrêt) que les clips d'articulations ; `bind` résout les noms une fois, `sample` donne les poids. `MorphClip::pulse` passe du neutre à une expression puis revient.
+- `Expression` : mélange nommé de cibles (émotion, clignement, visème) ; `MorphSet::expression_weights` le traduit en poids.
+- `MorphDriver` : une articulation du visage pilote une cible selon sa rotation autour d'un axe, relative à la pose de liaison (0 au premier angle, 1 au second, borné). Une piste qui ouvre la mâchoire joue donc aussi la bouche ouverte. Plusieurs pilotes sur une même cible gardent la valeur la plus forte.
+
+`blend_morph_weights` mélange des listes de poids comme un mélange de poses (poids normalisés) et `add_morph_weights` ajoute une couche additive bornée à [0, 1].
+
 ## Feuille de route
 
-1. **Format de rig, rotules contraintes et gabarits** (ce module).
-2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip.
+1. **Format de rig, rotules contraintes et gabarits** — livré.
+2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques.
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU, import des peaux et animations glTF.
-6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage.
+6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — module `morph` livré (cibles creuses, clips de poids, mélange et couche additive, pilotes articulation → cible) ; les personnages créés depuis une image en ont 19.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.

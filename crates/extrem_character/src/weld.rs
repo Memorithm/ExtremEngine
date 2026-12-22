@@ -52,6 +52,8 @@ impl Segment {
 
 /// One body part as a distance field, with the joint chain that skins it.
 pub(crate) struct Part<'a> {
+    /// Carved out of the other parts instead of added to them.
+    subtract: bool,
     segments: Vec<Segment>,
     min: Vec3,
     max: Vec3,
@@ -59,7 +61,7 @@ pub(crate) struct Part<'a> {
 }
 
 impl<'a> Part<'a> {
-    pub(crate) fn new(rings: &[Ring], reference: Vec3, chain: &'a Chain) -> Self {
+    pub(crate) fn new(rings: &[Ring], reference: Vec3, chain: &'a Chain, subtract: bool) -> Self {
         let frames = ring_frames(rings, reference);
         let mut segments = Vec::new();
         let mut min = Vec3::new(f32::MAX, f32::MAX, f32::MAX);
@@ -84,6 +86,7 @@ impl<'a> Part<'a> {
             });
         }
         Self {
+            subtract,
             segments,
             min,
             max,
@@ -121,7 +124,7 @@ struct Field<'a> {
 impl Field<'_> {
     fn distance(&self, p: Vec3) -> f32 {
         let mut d = f32::MAX;
-        for part in self.parts {
+        for part in self.parts.iter().filter(|part| !part.subtract) {
             if part.box_distance(p) > d + self.blend {
                 continue;
             }
@@ -131,6 +134,13 @@ impl Field<'_> {
             } else {
                 smooth_min(d, pd, self.blend)
             };
+        }
+        // Carved parts: smooth maximum with their complement.
+        for part in self.parts.iter().filter(|part| part.subtract) {
+            if part.box_distance(p) > self.blend {
+                continue;
+            }
+            d = -smooth_min(-d, part.distance(p), self.blend);
         }
         d
     }
@@ -146,7 +156,7 @@ impl Field<'_> {
     fn weights(&self, p: Vec3) -> Vec<(JointId, f32)> {
         let mut nearest = [(f32::MAX, usize::MAX); 2];
         for (index, part) in self.parts.iter().enumerate() {
-            if part.box_distance(p) > nearest[1].0 {
+            if part.subtract || part.box_distance(p) > nearest[1].0 {
                 continue;
             }
             let d = part.distance(p);
@@ -182,7 +192,7 @@ pub(crate) fn weld(parts: &[Part<'_>], cell: f32, blend: f32, mesh: &mut Skinned
     let margin = 2.0 * cell + blend;
     let mut min = parts[0].min;
     let mut max = parts[0].max;
-    for part in parts {
+    for part in parts.iter().filter(|part| !part.subtract) {
         min = Vec3::new(
             min.x.min(part.min.x),
             min.y.min(part.min.y),

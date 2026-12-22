@@ -44,13 +44,34 @@ portée.
   lumière solaire. Surfaces à couleur de sommet : réflecteur lambertien
   `albédo / π · E`.
 
-`LocalLight::shadow = Some(0)` active la carte de profondeur d'un seul spot.
-Sa projection suit le cône de la lumière et réutilise les matrices du
-planificateur d’atlas. Une passe de profondeur 1 024² alimente le filtre de
-comparaison du spot, indépendamment des ombres du soleil. Les autres lumières
-ne sont pas atténuées. Les surfaces natives avec matériau peuvent masquer le
-spot ; les marqueurs d’édition, le ciel et les bassins n’occultent pas la lumière.
-Pas encore d’atlas multi-spots, ni d’ombres ponctuelles ou rectangulaires.
+## Ombres
+
+`LocalLight::shadow = Some(id)` fait projeter des ombres à la lumière.
+L'identifiant, unique dans la trame (sinon `set_local_lights` refuse), garde
+les tuiles de la lumière d'une trame à l'autre. Les spots et rectangles
+utilisent une vue (le rectangle comme un cône de 83° autour de sa normale),
+les ponctuelles et sphères six faces de cube.
+
+- **Atlas.** Une couche supplémentaire du tableau de profondeur des
+  cascades, déjà lié au shader maillé (groupe 1, binding 13) : aucune
+  texture échantillonnée n'est ajoutée, la limite de 16 textures par étage
+  reste celle demandée par défaut. Côté de la couche : la résolution des
+  cascades, ou 2048 sans cascades. `ShadowAtlas` y place les tuiles
+  (128 à 1024 texels selon l'importance `0,5 · portée / distance à l'œil`).
+- **Rendu.** La passe `LocalShadows` dessine les surfaces à matériau dans
+  chaque tuile (une fenêtre et un ciseau par vue), en une seule passe de
+  profondeur, avec la matrice de chaque vue dans un emplacement de 256 o.
+- **Échantillonnage.** Uniforme du groupe 1, binding 16 : en-tête (couche,
+  nombre de vues, côté) et au plus 64 vues (matrice, tuile en UV, taille du
+  texel monde par mètre, rectangle rentré d'un texel). Le point est décalé
+  d'environ un texel le long de la normale ; quatre lectures de comparaison
+  filtrées, bornées à la tuile. Les ponctuelles choisissent la face de l'axe
+  dominant, dans l'ordre `CUBE_FACES`.
+- **Budget.** Au-delà de 64 vues, ou quand l'atlas est plein, les lumières
+  restantes éclairent sans ombre ; aucune erreur.
+
+Les marqueurs d'édition, le ciel et les bassins n'occultent pas la lumière,
+comme pour le soleil.
 
 ## Grappes
 
@@ -89,6 +110,13 @@ le workflow mesh-qualification sur Vulkan logiciel) :
    référence CPU sur toutes les grappes.
 3. Image en grappes identique octet pour octet à l'image sans grappes.
 4. Retirer les lumières rend l'image initiale octet pour octet.
+5. Ombres : spot (pied de l'occultant assombri, pixel témoin inchangé,
+   restauration exacte), ponctuelle dont l'ombre passe par la face +X (pénombre
+   d'au plus un sixième de l'éclairement libre, pixel symétrique inchangé),
+   image identique d'une trame à l'autre, 20 ponctuelles ombrées au-delà du
+   budget sans erreur, identifiants dupliqués refusés ; salle avec huit lampes
+   ombrées derrière les piliers : ombres visibles, aucun pixel plus clair, image
+   en grappes identique à l'image sans grappes.
 
 Les tests unitaires de `local_light` vérifient la loi en inverse du carré, la
 concentration du spot, l'égalité sphère/point, l'éclairement du rectangle

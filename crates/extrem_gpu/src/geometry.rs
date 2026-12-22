@@ -138,8 +138,8 @@ impl Geometry {
             cache: None,
         });
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ExtremEngine previous view projection"),
-            size: MODEL_BYTES as u64,
+            label: Some("ExtremEngine previous and unjittered view projections"),
+            size: 2 * MODEL_BYTES as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -184,7 +184,9 @@ impl Geometry {
         })
     }
 
-    /// Allocates planes for a new extent and forgets motion history.
+    /// Allocates planes for a new extent. The previous camera is kept: a new
+    /// internal resolution does not move the camera, and the temporal resolve
+    /// still reprojects its history with it. Output resizes clear it.
     pub(crate) fn ensure_planes(
         &mut self,
         device: &wgpu::Device,
@@ -226,7 +228,6 @@ impl Geometry {
         };
         scope.check()?;
         self.planes = Some(planes);
-        self.history = None;
         Ok(())
     }
 
@@ -234,11 +235,17 @@ impl Geometry {
         self.planes.as_ref()
     }
 
-    /// Writes the previous camera (or the current one without history) and
-    /// the previous model of every main-view instance.
+    /// Writes the previous camera (or the current one without history), the
+    /// current camera without sub-pixel jitter, and the previous model of
+    /// every main-view instance. Motion is measured between unjittered views,
+    /// so it describes the scene and not the sampling pattern.
     pub(crate) fn upload(&self, queue: &wgpu::Queue, camera: &[f32; 16], previous: &[[f32; 16]]) {
         let history = self.history.as_ref().unwrap_or(camera);
-        let bytes: Vec<u8> = history.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = history
+            .iter()
+            .chain(camera)
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         queue.write_buffer(&self.previous_camera, 0, &bytes);
         if !previous.is_empty() {
             let bytes: Vec<u8> = previous

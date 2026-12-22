@@ -60,6 +60,34 @@ keypoints, depth), never as a hard dependency.
   picture it faces and seam vertices are duplicated.
 - Example: `--side side.png [--side-faces-left] --back back.png`.
 
+## Step 5: face and hands
+
+- The head is welded on its own, finer grid with facial relief: nose,
+  brow ridge, carved eye sockets, chin and jaw line, ears. The chin and the
+  jaw line are skinned to the jaw joint, so opening the jaw opens the face.
+- Each hand (palm and three-phalanx fingers) is welded on a grid sized
+  from its finger radius; fingers are thin enough to keep clear gaps.
+- Body, head and hands are separate closed, consistently wound surfaces
+  that overlap at the neck and wrists. Very thin places may share a few
+  edges between two sheets of a surface.
+
+## Step 6: facial expressions
+
+- 19 morph targets built on the face of every character: mouth open,
+  smile and frown per side, pucker, wide, lips pressed, brows raised and
+  lowered per side, eyes closed and wide per side, cheeks puffed, nose
+  wrinkled, jaw clenched. Each is a smooth displacement placed on the face
+  landmarks and limited to vertices skinned to the head and jaw; normal
+  offsets come from re-shading the moved triangles.
+- Presets (`Character::face.expressions`): neutral, joy, sadness, anger,
+  surprise, fear, disgust, blink and visemes for lip sync.
+- Drivers (`Character::face.drivers`) map the face joints (jaw, upper
+  eyelids, brows, lip corners) to the shapes, so joint clips also play
+  expressions (`extrem_animation::morph`).
+- The GLB stores them as sparse morph targets with `targetNames`, and the
+  presets and drivers under `extrem.face` in the scene extras.
+  `CharacterOptions::expressions = false` leaves them out.
+
 ## Known limits
 
 - Without a side view, depths come from fixed width ratios; without a back
@@ -72,9 +100,10 @@ keypoints, depth), never as a hard dependency.
 
 ## Next steps
 
-1. Mesh quality: adaptive sampling for hands, face detail, decimation.
-2. Corrective blend shapes and face geometry driven by the face joints;
-   retargeting of clips onto the fitted rig through anatomical roles.
+1. Mesh quality: one adaptive grid instead of three, decimation, lips
+   and eyelids geometry.
+2. Corrective shapes for elbows, knees and shoulders; retargeting of
+   clips onto the fitted rig through anatomical roles.
 3. Optional learned reconstruction backend behind a feature flag, with the
    parametric fit kept as fail-closed fallback.
-4. Studio integration: drop an image, preview, export.
+4. Studio: preview the expressions next to the skinning preview.

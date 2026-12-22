@@ -1,7 +1,13 @@
 // Imported glTF surfaces: textured metal/roughness materials shaded with the
 // layered model of pbr.wgsl, in the main opaque pass and the geometry prepass.
 // Appended after the forward source and the material bindings (group 2).
-@group(0) @binding(1) var<uniform> imported_previous_view_projection: mat4x4f;
+// Motion compares the previous view with the current one without the
+// sub-pixel jitter of temporal anti-aliasing; rasterization stays jittered.
+struct ImportedMotionCameras {
+    previous: mat4x4f,
+    current: mat4x4f,
+}
+@group(0) @binding(1) var<uniform> imported_motion_cameras: ImportedMotionCameras;
 @group(0) @binding(8) var imported_lut: texture_2d<f32>;
 @group(0) @binding(9) var imported_lut_sampler: sampler;
 // Opaque scene behind transparent surfaces, captured after the opaque pass.
@@ -54,8 +60,8 @@ fn vs_imported(
     out.world_tangent = vec4f(mat3x3f(c0, c1, c2) * tangent.xyz, tangent.w * orientation);
     out.uv0 = uv0;
     out.uv1 = uv1;
-    out.current = out.clip_position;
-    out.previous = imported_previous_view_projection * previous;
+    out.current = imported_motion_cameras.current * world;
+    out.previous = imported_motion_cameras.previous * previous;
     out.color = color;
     return out;
 }
