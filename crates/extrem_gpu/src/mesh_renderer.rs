@@ -1643,8 +1643,8 @@ impl MeshRenderer {
                 .geometry
                 .as_ref()
                 .and_then(|g| g.history)
-                .unwrap_or(camera);
-            heightmap.prepare(self.context.queue(), &history);
+                .unwrap_or(unjittered);
+            heightmap.prepare(self.context.queue(), &history, &unjittered);
         }
         let mut encoder =
             self.context
