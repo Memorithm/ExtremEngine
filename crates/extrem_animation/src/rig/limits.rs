@@ -34,6 +34,25 @@ pub enum JointLimit {
         twist_min: f32,
         twist_max: f32,
     },
+    /// Ball-and-socket joint whose swing cone reaches further on one side
+    /// than the other, such as a hip that flexes far forward but little
+    /// backward.
+    ///
+    /// Axes are as for [`JointLimit::BallSocket`]. The cone is made of four
+    /// quarter ellipses: toward `+swing_axis` it reaches `swing_positive_1`,
+    /// toward `-swing_axis` `swing_negative_1`, and likewise along the second
+    /// axis `twist_axis × swing_axis`. Neighbouring quarters share their
+    /// half-axis, so the boundary is continuous.
+    AsymmetricSocket {
+        twist_axis: Vec3,
+        swing_axis: Vec3,
+        swing_positive_1: f32,
+        swing_negative_1: f32,
+        swing_positive_2: f32,
+        swing_negative_2: f32,
+        twist_min: f32,
+        twist_max: f32,
+    },
 }
 
 /// Reason a limit is rejected.
@@ -119,6 +138,61 @@ impl JointLimit {
                 }
                 Ok(())
             }
+            Self::AsymmetricSocket {
+                twist_axis,
+                swing_axis,
+                swing_positive_1,
+                swing_negative_1,
+                swing_positive_2,
+                swing_negative_2,
+                twist_min,
+                twist_max,
+            } => {
+                let swings = [
+                    swing_positive_1,
+                    swing_negative_1,
+                    swing_positive_2,
+                    swing_negative_2,
+                ];
+                for a in swings {
+                    angle(a)?;
+                }
+                // The four half-axes share the checks of a symmetric socket.
+                Self::BallSocket {
+                    twist_axis,
+                    swing_axis,
+                    swing_limit_1: swing_positive_1.min(swing_negative_1),
+                    swing_limit_2: swing_positive_2.min(swing_negative_2),
+                    twist_min,
+                    twist_max,
+                }
+                .validate()
+            }
+        }
+    }
+
+    /// Largest swing angle the limit allows in any direction, or `None` for
+    /// joints without a swing cone.
+    pub fn max_swing(&self) -> Option<f32> {
+        match *self {
+            Self::BallSocket {
+                swing_limit_1,
+                swing_limit_2,
+                ..
+            } => Some(swing_limit_1.max(swing_limit_2)),
+            Self::AsymmetricSocket {
+                swing_positive_1,
+                swing_negative_1,
+                swing_positive_2,
+                swing_negative_2,
+                ..
+            } => Some(
+                swing_positive_1
+                    .max(swing_negative_1)
+                    .max(swing_positive_2)
+                    .max(swing_negative_2),
+            ),
+            _ => None,
         }
     }
 
@@ -141,33 +215,33 @@ impl JointLimit {
                 swing_limit_2,
                 twist_min,
                 twist_max,
-            } => {
-                let a = twist_axis.normalized();
-                let b1 = (swing_axis - a * a.dot(swing_axis)).normalized();
-                let b2 = a.cross(b1);
-                let delta = canonical(bind.inverse() * rotation);
-                let (twist, twist_angle) = twist_of(delta, a);
-                let swing = canonical(delta * twist.inverse());
-                // Swing as a rotation vector in the (b1, b2) plane.
-                let v = Vec3::new(swing.x, swing.y, swing.z);
-                let s = v.length();
-                let angle = 2. * s.atan2(swing.w);
-                let (x, y) = if s > 1e-9 {
-                    let dir = v / s;
-                    (dir.dot(b1) * angle, dir.dot(b2) * angle)
-                } else {
-                    (0., 0.)
-                };
-                let (x, y) = clamp_to_ellipse(x, y, swing_limit_1, swing_limit_2);
-                let swing_angle = (x * x + y * y).sqrt();
-                let swing = if swing_angle > 1e-9 {
-                    Quat::from_axis_angle((b1 * x + b2 * y) / swing_angle, swing_angle)
-                } else {
-                    Quat::IDENTITY
-                };
-                let twist = Quat::from_axis_angle(a, twist_angle.clamp(twist_min, twist_max));
-                (bind * swing * twist).normalized()
-            }
+            } => clamp_socket(
+                bind,
+                rotation,
+                twist_axis,
+                swing_axis,
+                [swing_limit_1; 2],
+                [swing_limit_2; 2],
+                (twist_min, twist_max),
+            ),
+            Self::AsymmetricSocket {
+                twist_axis,
+                swing_axis,
+                swing_positive_1,
+                swing_negative_1,
+                swing_positive_2,
+                swing_negative_2,
+                twist_min,
+                twist_max,
+            } => clamp_socket(
+                bind,
+                rotation,
+                twist_axis,
+                swing_axis,
+                [swing_positive_1, swing_negative_1],
+                [swing_positive_2, swing_negative_2],
+                (twist_min, twist_max),
+            ),
         }
     }
 
@@ -176,6 +250,46 @@ impl JointLimit {
         let clamped = self.clamp(bind, rotation);
         angle_between(clamped, rotation) <= tolerance
     }
+}
+
+/// Swing-twist clamp shared by both socket kinds. `first` and `second` hold
+/// the half-axes toward `+` and `-` along each swing axis.
+fn clamp_socket(
+    bind: Quat,
+    rotation: Quat,
+    twist_axis: Vec3,
+    swing_axis: Vec3,
+    first: [f32; 2],
+    second: [f32; 2],
+    (twist_min, twist_max): (f32, f32),
+) -> Quat {
+    let a = twist_axis.normalized();
+    let b1 = (swing_axis - a * a.dot(swing_axis)).normalized();
+    let b2 = a.cross(b1);
+    let delta = canonical(bind.inverse() * rotation);
+    let (twist, twist_angle) = twist_of(delta, a);
+    let swing = canonical(delta * twist.inverse());
+    // Swing as a rotation vector in the (b1, b2) plane.
+    let v = Vec3::new(swing.x, swing.y, swing.z);
+    let s = v.length();
+    let angle = 2. * s.atan2(swing.w);
+    let (x, y) = if s > 1e-9 {
+        let dir = v / s;
+        (dir.dot(b1) * angle, dir.dot(b2) * angle)
+    } else {
+        (0., 0.)
+    };
+    let l1 = if x >= 0. { first[0] } else { first[1] };
+    let l2 = if y >= 0. { second[0] } else { second[1] };
+    let (x, y) = clamp_to_ellipse(x, y, l1, l2);
+    let swing_angle = (x * x + y * y).sqrt();
+    let swing = if swing_angle > 1e-9 {
+        Quat::from_axis_angle((b1 * x + b2 * y) / swing_angle, swing_angle)
+    } else {
+        Quat::IDENTITY
+    };
+    let twist = Quat::from_axis_angle(a, twist_angle.clamp(twist_min, twist_max));
+    (bind * swing * twist).normalized()
 }
 
 /// Angle of the relative rotation between two orientations, in `[0, π]`.
