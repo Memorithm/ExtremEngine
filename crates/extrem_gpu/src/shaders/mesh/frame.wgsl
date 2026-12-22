@@ -39,10 +39,12 @@ struct FrameUniforms {
 @group(2) @binding(4) var reactor:texture_3d<f32>;
 // 128² RGBA8 rain film, one packed texel per word (red in the low byte).
 // A storage buffer keeps the main pass within 16 sampled textures per stage.
+// Unorm decoding by a reciprocal product, as the software rasteriser does it.
 @group(2) @binding(3) var<storage,read> rain_film:array<u32>;
 const RAIN_FILM_SIZE=vec2i(128);
 fn rain_texel(cell:vec2i)->vec4f {
-    return unpack4x8unorm(rain_film[u32(cell.y*RAIN_FILM_SIZE.x+cell.x)]);
+    let w=rain_film[u32(cell.y*RAIN_FILM_SIZE.x+cell.x)];
+    return vec4f(f32(w&255u),f32((w>>8u)&255u),f32((w>>16u)&255u),f32(w>>24u))*(1.0/255.0);
 }
 @group(3) @binding(0) var bed_color:texture_2d<f32>;
 @group(3) @binding(1) var bed_depth:texture_depth_2d;
