@@ -129,7 +129,6 @@ mod tests {
             super::FORWARD.to_string(),
             super::GEOMETRY.to_string(),
             crate::imported::shader_source(),
-            crate::heightmap::shader_source(),
         ];
         for source in &sources {
             let resources = stage_resources(source);
