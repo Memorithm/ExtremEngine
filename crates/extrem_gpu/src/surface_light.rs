@@ -400,6 +400,7 @@ impl Maps {
             &wgpu::Buffer,
             &wgpu::TextureView,
             &crate::sky::gpu::SkyTables,
+            &crate::ibl::gpu::IblResources,
         ),
         source: Option<Arc<TextureData>>,
         detail: Option<Arc<TextureData>>,
@@ -487,6 +488,9 @@ impl Maps {
             sky_aerial: inputs.2.aerial.clone(),
             sky_uniforms: inputs.2.uniforms.clone(),
             sky_sampler: inputs.2.sampler.clone(),
+            ibl_uniforms: inputs.3.uniforms.clone(),
+            ibl_cube: inputs.3.cube.clone(),
+            ibl_sampler: inputs.3.sampler.clone(),
         };
         let group = parts.bind(device, pipeline, cascades);
         Self {
@@ -520,6 +524,9 @@ struct Parts {
     sky_aerial: wgpu::TextureView,
     sky_uniforms: wgpu::Buffer,
     sky_sampler: wgpu::Sampler,
+    ibl_uniforms: wgpu::Buffer,
+    ibl_cube: wgpu::TextureView,
+    ibl_sampler: wgpu::Sampler,
 }
 
 impl Parts {
@@ -547,6 +554,9 @@ impl Parts {
                 entry(9, TextureView(&self.sky_aerial)),
                 entry(10, self.sky_uniforms.as_entire_binding()),
                 entry(11, Sampler(&self.sky_sampler)),
+                entry(20, self.ibl_uniforms.as_entire_binding()),
+                entry(21, TextureView(&self.ibl_cube)),
+                entry(22, Sampler(&self.ibl_sampler)),
                 entry(12, cascades.uniforms.as_entire_binding()),
                 entry(13, TextureView(&cascades.array)),
                 entry(14, Sampler(&cascades.compare)),

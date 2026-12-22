@@ -65,6 +65,13 @@ jobs:
             --size 320x180 --spp 512 --out evidence --summary evidence/summary.md \
             --max-noise 0.015 --min-ssim 0.80 --max-mean-delta-e 12 \
             | tee evidence/scores.csv
+          # Same scenes lit by image-based lighting from the uniform sky
+          # (docs/ECLAIRAGE_IBL.md), with a tighter floor.
+          mkdir -p evidence/environment
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence/environment --summary evidence/environment/summary.md \
+            --max-noise 0.015 --min-ssim 0.92 --max-mean-delta-e 6 --environment \
+            | tee evidence/environment/scores.csv
       - name: Publish scores
         if: always()
         shell: bash
@@ -74,6 +81,12 @@ jobs:
               echo "### Distance du rendu temps réel à la référence"
               echo
               cat evidence/summary.md
+              if [[ -f evidence/environment/summary.md ]]; then
+                echo
+                echo "#### Avec l'éclairage basé image"
+                echo
+                cat evidence/environment/summary.md
+              fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

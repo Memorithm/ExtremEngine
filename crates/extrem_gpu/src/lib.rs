@@ -2,6 +2,10 @@
 mod atmosphere;
 pub mod sky;
 pub use sky::{AtmosphereModel, Exposure, PhysicalSky, SkyState};
+pub mod ibl;
+pub use ibl::{
+    EnvironmentBaker, EnvironmentCube, EnvironmentLighting, EnvironmentSource, ReflectionProbe,
+};
 mod develop;
 pub use develop::{
     MAX_GLOW_LEVELS, METERING_RANGE, Metering, PostProcess, SCENE_FORMAT, glow_levels,

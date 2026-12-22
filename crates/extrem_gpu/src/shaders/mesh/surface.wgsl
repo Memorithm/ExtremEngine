@@ -292,7 +292,12 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let overcast=clamp(frame.weather.y,0.0,1.0);
         sky=mix(ambient_tint,sky,0.58*overcast+0.25*frame.season.z);
     }
-    let ambient = (base*(1.0-metal)+f0*(1.05-0.45*rough))*sky*frame.light_color_ambient.w;
+    var ambient = (base*(1.0-metal)+f0*(1.05-0.45*rough))*sky*frame.light_color_ambient.w;
+    let environment=ibl_enabled();
+    if environment {
+        // Image-based split-sum response replaces the authored sky tint.
+        ambient=ibl_ambient(input.world_position,n,v,base,metal,rough);
+    }
     let indirect=diffuse*bounce_light(input.world_position,n);
     var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
     if frame.options.z>0.0 {
@@ -305,7 +310,9 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             }
             rgb=mix(rgb*(1.0-0.34*wet),sheen,film*(0.12+0.78*pow(1.0-nv,2.4)));
         }
-        if metal>0.54 {
+        if environment {
+            // Specular reflections already come from the environment.
+        } else if metal>0.54 {
             let ray=reflect(-v,n);
             let sheen=sky_color(ray);
             let horizon=smoothstep(-0.19,0.11,ray.y);

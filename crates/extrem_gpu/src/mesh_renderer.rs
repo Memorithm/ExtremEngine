@@ -150,6 +150,9 @@ pub struct MeshRenderer {
     sky: crate::sky::gpu::SkyTables,
     physical: Option<crate::PhysicalSky>,
     sky_tables: Option<std::sync::Arc<crate::sky::reference::Tables>>,
+    ibl: crate::ibl::gpu::IblResources,
+    environment: Option<crate::EnvironmentLighting>,
+    environment_stale: bool,
     clusters: crate::light_clusters::Clusters,
     local: Option<crate::LocalLights>,
     /// Tile planner of the local shadow atlas and the side it plans for.
@@ -408,12 +411,13 @@ impl MeshRenderer {
         });
         let scans = crate::surface_light::scans::upload(device, context.queue())?;
         let sky = crate::sky::gpu::SkyTables::new(device);
+        let ibl = crate::ibl::gpu::IblResources::new(device, context.queue());
         let cascades = crate::cascades::CascadeMaps::disabled(device);
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
             &pipeline,
-            (&frame_uniforms, &scans, &sky),
+            (&frame_uniforms, &scans, &sky, &ibl),
             None,
             None,
             false,
@@ -480,6 +484,9 @@ impl MeshRenderer {
             sky,
             physical: None,
             sky_tables: None,
+            ibl,
+            environment: None,
+            environment_stale: false,
             clusters,
             local: None,
             shadow_atlas: None,
@@ -806,7 +813,7 @@ impl MeshRenderer {
             device,
             self.context.queue(),
             &self.pipeline,
-            (&self.frame_uniforms, &self.scans, &self.sky),
+            (&self.frame_uniforms, &self.scans, &self.sky, &self.ibl),
             source,
             detail,
             shadows,
@@ -1135,6 +1142,141 @@ impl MeshRenderer {
         format!("{:?}", self.context.adapter().get_info())
     }
 
+    /// Opt-in image-based lighting. While set, the ambient term of shaded
+    /// surfaces becomes the split-sum response to the environment (spherical
+    /// harmonics irradiance, GGX-prefiltered specular, local probes with
+    /// parallax correction) and the plain material path takes the irradiance
+    /// as its ambient light. `None` restores the previous shading exactly.
+    /// Cubes are baked here; a physical-sky source is captured again whenever
+    /// the sky tables change.
+    pub fn set_environment_lighting(
+        &mut self,
+        lighting: Option<crate::EnvironmentLighting>,
+    ) -> Result<(), MeshError> {
+        let Some(lighting) = lighting else {
+            self.ibl.disable(self.context.queue());
+            self.environment = None;
+            return Ok(());
+        };
+        lighting.validate()?;
+        let (device, queue) = (self.context.device(), self.context.queue());
+        let scope = GpuScopes::new(device);
+        if let crate::EnvironmentSource::Cube(cube) = &lighting.source {
+            let unchanged = self.environment.as_ref().is_some_and(|e| match &e.source {
+                crate::EnvironmentSource::Cube(c) => Arc::ptr_eq(c, cube),
+                crate::EnvironmentSource::PhysicalSky => false,
+            });
+            if !unchanged {
+                self.ibl.upload(device, queue, cube, 0)?;
+            }
+        }
+        for (slot, (_, cube)) in lighting.probes.iter().enumerate() {
+            let unchanged = self
+                .environment
+                .as_ref()
+                .and_then(|e| e.probes.get(slot))
+                .is_some_and(|(_, c)| Arc::ptr_eq(c, cube));
+            if !unchanged {
+                self.ibl.upload(device, queue, cube, slot as u32 + 1)?;
+            }
+        }
+        scope.check()?;
+        self.environment_stale = true;
+        self.environment = Some(lighting);
+        self.ibl.disable(queue);
+        Ok(())
+    }
+
+    pub fn environment_lighting(&self) -> Option<&crate::EnvironmentLighting> {
+        self.environment.as_ref()
+    }
+
+    fn refresh_environment(&mut self) -> Result<(), MeshError> {
+        let Some(lighting) = &self.environment else {
+            return Ok(());
+        };
+        let (device, queue) = (self.context.device(), self.context.queue());
+        let sky_source = lighting.source == crate::EnvironmentSource::PhysicalSky;
+        if sky_source && self.physical.is_none() {
+            self.ibl.disable(queue);
+            self.environment_stale = true;
+            return Ok(());
+        }
+        if !self.environment_stale {
+            return Ok(());
+        }
+        let scope = GpuScopes::new(device);
+        if sky_source {
+            self.ibl.capture_sky(device, queue, &self.sky, 0);
+        }
+        let probes: Vec<crate::ReflectionProbe> = lighting.probes.iter().map(|(p, _)| *p).collect();
+        self.ibl.configure(queue, lighting.intensity, &probes);
+        scope.check()?;
+        self.environment_stale = false;
+        Ok(())
+    }
+
+    /// Renders the six faces of a cube from `position` with the current
+    /// settings and reads their linear radiance. Requires a square developed
+    /// offscreen renderer ([`Self::headless_developed`]); the face size is its width.
+    /// Use the result as a reflection probe or a distant environment.
+    pub fn capture_environment(
+        &mut self,
+        position: [f32; 3],
+        light: MeshLight,
+        draws: &[MeshDraw],
+        materials: &[Option<crate::PbrMaterial>],
+    ) -> Result<crate::EnvironmentCube, MeshError> {
+        if self.width != self.height || !self.width.is_power_of_two() || self.develop.is_none() {
+            return Err(MeshError::InvalidExtent);
+        }
+        let saved = std::mem::replace(&mut self.sensor_offset, [0.0; 2]);
+        let mut texels = Vec::with_capacity(6 * (self.width * self.width) as usize);
+        let mut result = Ok(());
+        for face in 0..crate::ibl::FACE_COUNT {
+            let camera = crate::ibl::cube_face_view_projection(face, position, 0.02, 900.0);
+            result = self
+                .render_materials(Some(camera), position, light, draws, materials)
+                .and_then(|_| self.read_radiance())
+                .map(|rgba| texels.extend(rgba.into_iter().map(|c| [c[0], c[1], c[2]])));
+            if result.is_err() {
+                break;
+            }
+        }
+        self.sensor_offset = saved;
+        result?;
+        crate::EnvironmentCube::new(
+            self.width,
+            texels
+                .into_iter()
+                .map(|c| c.map(|v| v.clamp(0.0, crate::ibl::MAX_RADIANCE)))
+                .collect(),
+        )
+    }
+
+    /// Reads the linear scene radiance of the last offscreen frame of a
+    /// developed renderer, before development, top-to-bottom rows of RGBA.
+    pub fn read_radiance(&self) -> Result<Vec<[f32; 4]>, MeshError> {
+        self.offscreen_frame()?;
+        let develop = self
+            .develop
+            .as_ref()
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        let texture = develop
+            .scene_texture()
+            .filter(|_| self.has_frame)
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        let mut values = Vec::with_capacity((self.width * self.height) as usize);
+        self.read_texels(texture, wgpu::TextureAspect::All, 8, |row| {
+            values.extend(row.chunks_exact(8).map(|t| {
+                std::array::from_fn(|c| {
+                    crate::geometry::half_to_f32(u16::from_le_bytes([t[2 * c], t[2 * c + 1]]))
+                })
+            }));
+        })?;
+        Ok(values)
+    }
+
     /// Zero size suspends submission without configuring an invalid GPU surface.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<bool, MeshError> {
         if self.width == width && self.height == height {
@@ -1247,17 +1389,21 @@ impl MeshRenderer {
                 let state = sky.evaluate_with(tables, camera_position[1])?;
                 let device = self.context.device();
                 let scope = GpuScopes::new(device);
-                self.sky.update(
+                let changed = self.sky.update(
                     device,
                     self.context.queue(),
                     state.uniforms(sky, camera_position[1]),
                 );
+                if changed {
+                    self.environment_stale = true;
+                }
                 scope.check()?;
                 sky_exposure = Some(state.exposure);
                 state.light(sky, light)
             }
             _ => light,
         };
+        self.refresh_environment()?;
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
         let culled_draw_calls = draws.len() - kept_indices.len();
         let kept: Vec<&MeshDraw> = kept_indices.iter().map(|&index| &draws[index]).collect();
