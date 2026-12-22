@@ -45,8 +45,11 @@ struct ResidentMesh {
 
 pub(crate) struct Imported {
     forward: wgpu::RenderPipeline,
+    /// Main pass variant that also clears the reflection planes.
+    reflective: Option<wgpu::RenderPipeline>,
     geometry: wgpu::RenderPipeline,
     transparent: wgpu::RenderPipeline,
+    frame_layout: wgpu::BindGroupLayout,
     frame_group: wgpu::BindGroup,
     background_layout: wgpu::BindGroupLayout,
     background_sampler: wgpu::Sampler,
@@ -61,7 +64,7 @@ pub(crate) struct Imported {
     material_layout: wgpu::BindGroupLayout,
     previous_camera: wgpu::Buffer,
     instances: wgpu::Buffer,
-    _lut: PbrLutTexture,
+    lut: PbrLutTexture,
     meshes: Vec<ResidentMesh>,
     materials: Vec<(Arc<GltfMaterial>, GpuMaterial)>,
     batches: Vec<(usize, usize)>,
@@ -126,6 +129,7 @@ impl Imported {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &wgpu::Buffer,
+        visibility: &wgpu::Buffer,
         scene_format: wgpu::TextureFormat,
     ) -> Result<Self, MeshError> {
         let scope = GpuScopes::new(device);
@@ -164,6 +168,16 @@ impl Imported {
                     binding: 9,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
@@ -258,6 +272,15 @@ impl Imported {
             depth.clone(),
             &[Some(scene_format.into())],
         );
+        // Screen reflections exist on linear scene targets only.
+        let reflective = (scene_format == crate::develop::SCENE_FORMAT).then(|| {
+            pipeline(
+                "ExtremEngine imported surfaces with reflection planes",
+                "fs_imported_reflective",
+                depth.clone(),
+                &crate::screen_space::reflective_targets(scene_format),
+            )
+        });
         let geometry = pipeline(
             "ExtremEngine imported geometry prepass",
             "fs_imported_geometry",
@@ -377,28 +400,14 @@ impl Imported {
             mapped_at_creation: false,
         });
         let lut = PbrLutTexture::create(device, queue);
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Imported frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: previous_camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&lut.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::Sampler(&lut.sampler),
-                },
-            ],
-        });
+        let frame_group = bind_frame(
+            device,
+            &frame_layout,
+            frame,
+            &previous_camera,
+            &lut,
+            visibility,
+        );
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Imported instances"),
             size: MAX_IMPORTED_DRAWS as u64 * INSTANCE_STRIDE,
@@ -408,8 +417,10 @@ impl Imported {
         scope.check()?;
         Ok(Self {
             forward,
+            reflective,
             geometry,
             transparent,
+            frame_layout,
             frame_group,
             background_layout,
             background_sampler,
@@ -423,7 +434,7 @@ impl Imported {
             material_layout,
             previous_camera,
             instances,
-            _lut: lut,
+            lut,
             meshes: Vec::new(),
             materials: Vec::new(),
             batches: Vec::new(),
@@ -567,9 +578,31 @@ impl Imported {
         order.len()
     }
 
+    /// Binds another screen-space visibility buffer.
+    pub(crate) fn rebind_visibility(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &wgpu::Buffer,
+        visibility: &wgpu::Buffer,
+    ) {
+        self.frame_group = bind_frame(
+            device,
+            &self.frame_layout,
+            frame,
+            &self.previous_camera,
+            &self.lut,
+            visibility,
+        );
+    }
+
     /// Draws opaque and masked materials into the main opaque pass; returns the draw calls.
-    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.forward, &self.uncaptured, &self.opaque)
+    /// `reflective` selects the pipeline for a pass with reflection planes.
+    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>, reflective: bool) -> usize {
+        let pipeline = match &self.reflective {
+            Some(pipeline) if reflective => pipeline,
+            _ => &self.forward,
+        };
+        self.draw(pass, pipeline, &self.uncaptured, &self.opaque)
     }
 
     /// Draws opaque and masked materials into the geometry prepass (normal, base colour and
@@ -766,6 +799,28 @@ fn upload(
             usage: wgpu::BufferUsages::INDEX,
         }),
         count: u32::try_from(mesh.indices().len()).map_err(|_| MeshError::Capacity)?,
+    })
+}
+
+fn bind_frame(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame: &wgpu::Buffer,
+    previous_camera: &wgpu::Buffer,
+    lut: &PbrLutTexture,
+    visibility: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Imported frame"),
+        layout,
+        entries: &[
+            entry(0, frame.as_entire_binding()),
+            entry(1, previous_camera.as_entire_binding()),
+            entry(8, wgpu::BindingResource::TextureView(&lut.view)),
+            entry(9, wgpu::BindingResource::Sampler(&lut.sampler)),
+            entry(20, visibility.as_entire_binding()),
+        ],
     })
 }
 

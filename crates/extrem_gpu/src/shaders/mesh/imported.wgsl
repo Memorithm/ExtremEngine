@@ -89,14 +89,28 @@ fn imported_fill(dir: vec3f) -> vec3f {
 
 @fragment
 fn fs_imported(input: ImportedVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return imported_color(input, front);
+}
+
+// Imported surfaces do not take their specular from the environment probes:
+// a zero weight clears what they cover.
+@fragment
+fn fs_imported_reflective(input: ImportedVertex, @builtin(front_facing) front: bool) -> ReflectiveTargets {
+    return ReflectiveTargets(imported_color(input, front), vec4f(0.0), vec4f(0.0));
+}
+
+fn imported_color(input: ImportedVertex, front: bool) -> vec4f {
     let shading = imported_shading(input, front);
     let s = shading.sample.surface;
     let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
     let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
+    let open = ambient_visibility(input.clip_position);
     let env = PbrAmbient(
-        imported_fill(shading.normal),
-        imported_fill(reflect(-view, shading.normal)),
-        imported_fill(reflect(-view, shading.clearcoat_normal)),
+        imported_fill(shading.normal) * diffuse_occlusion(open, s.base_color),
+        imported_fill(reflect(-view, shading.normal))
+            * specular_occlusion(open, dot(shading.normal, view), s.roughness),
+        imported_fill(reflect(-view, shading.clearcoat_normal))
+            * specular_occlusion(open, dot(shading.clearcoat_normal, view), s.clearcoat_roughness),
         imported_fill(-view) * s.base_color,
     );
     let sun = safe_unit(frame.light_direction_intensity.xyz);

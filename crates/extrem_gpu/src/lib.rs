@@ -45,6 +45,8 @@ pub use shadow_atlas::{
     ShadowView,
 };
 mod geometry;
+mod screen_space;
+pub use screen_space::{AmbientOcclusion, ScreenReflections};
 mod mesh_renderer;
 mod mesh_shader;
 pub use extrem_render::{FramePass, FramePassPlan, FramePassRequest};

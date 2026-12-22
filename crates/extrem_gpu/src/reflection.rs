@@ -113,6 +113,7 @@ impl Mirror {
         pipeline: &wgpu::RenderPipeline,
         format: wgpu::TextureFormat,
         clusters: &crate::light_clusters::Clusters,
+        visibility: &wgpu::Buffer,
     ) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Reflected camera"),
@@ -123,7 +124,7 @@ impl Mirror {
         let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Reflected frame"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &crate::light_clusters::frame_group(&camera, clusters),
+            entries: &crate::light_clusters::frame_group(&camera, clusters, visibility),
         });
         let volume = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Gas density and heat"),

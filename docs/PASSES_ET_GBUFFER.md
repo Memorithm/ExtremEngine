@@ -14,7 +14,9 @@ Une trame maillée éclairée n'est plus encodée comme une suite fixe d'appels 
 | `PoolReflection` | grappes, soleil, rebond | reflet du bassin |
 | `SubmergedSurfaces` | grappes, soleil, rebond | fond du bassin |
 | `GeometryPrepass` | — | G-buffer |
-| `Opaque` | grappes, soleil, rebond, reflet, fond | couleur et profondeur de scène |
+| `AmbientOcclusion` | G-buffer | visibilité ambiante |
+| `Opaque` | visibilité ambiante, grappes, soleil, rebond, reflet, fond | couleur et profondeur de scène |
+| `ScreenReflections` | G-buffer, couleur et profondeur de scène | couleur de scène |
 | `Lens` | couleur et profondeur de scène | image développée |
 | `Annotations` | image développée | image développée |
 

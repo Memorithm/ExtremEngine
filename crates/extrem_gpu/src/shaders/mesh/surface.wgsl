@@ -176,7 +176,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             albedo=mix(albedo*mix(vec3f(1),season,green),vec3f(0.85,0.9,1),frame.season.z*max(0.0,n.y));
         }
         let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light;
-        let fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
+        let fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y)*ambient_visibility(input.clip_position);
         let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
         let marbling=smooth_noise(p.xz*15.+p.y*7.);
         let silver=mix(vec3f(.62,.78,.59),vec3f(1.07,1.11,1.01),marbling);
@@ -292,11 +292,17 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let overcast=clamp(frame.weather.y,0.0,1.0);
         sky=mix(ambient_tint,sky,0.58*overcast+0.25*frame.season.z);
     }
-    var ambient = (base*(1.0-metal)+f0*(1.05-0.45*rough))*sky*frame.light_color_ambient.w;
+    let open=ambient_visibility(input.clip_position);
+    let diffuse_open=diffuse_occlusion(open,base);
+    let specular_open=specular_occlusion(open,nv,rough);
+    var ambient = (base*(1.0-metal)*diffuse_open+f0*(1.05-0.45*rough)*specular_open)*sky*frame.light_color_ambient.w;
     let environment=ibl_enabled();
     if environment {
         // Image-based split-sum response replaces the authored sky tint.
-        ambient=ibl_ambient(input.world_position,n,v,base,metal,rough);
+        let lit=ibl_ambient(input.world_position,n,v,base,metal,rough,diffuse_open,specular_open);
+        ambient=lit.radiance;
+        mirror_surface=vec4f(n,rough);
+        mirror_weight=vec4f(lit.specular_weight,specular_open);
     }
     let indirect=diffuse*bounce_light(input.world_position,n);
     var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
@@ -308,7 +314,9 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             if frame.options.w==0.0 && frame.viewport.z>0.0 && abs(input.world_position.y-frame.weather.w)<0.004 {
                 sheen=reflection_color(input.clip_position.xy,n.xz*0.73,ray);
             }
-            rgb=mix(rgb*(1.0-0.34*wet),sheen,film*(0.12+0.78*pow(1.0-nv,2.4)));
+            let veil=film*(0.12+0.78*pow(1.0-nv,2.4));
+            rgb=mix(rgb*(1.0-0.34*wet),sheen,veil);
+            mirror_weight*=vec4f(vec3f((1.0-0.34*wet)*(1.0-veil)),1.0);
         }
         if environment {
             // Specular reflections already come from the environment.
@@ -333,7 +341,9 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             let pits=smooth_noise(iron.xy*201.+iron.zy*145.);
             let oxide=smooth_noise(iron.xz*32.+iron.y*14.+pits*.48);
             let soot=smoothstep(.18,.84,oxide);
-            rgb=rgb*(.45+.73*pits)*mix(vec3f(.7,.74,.82),vec3f(.91,.55,.31),soot);
+            let tarnish=mix(vec3f(.7,.74,.82),vec3f(.91,.55,.31),soot);
+            rgb=rgb*(.45+.73*pits)*tarnish;
+            mirror_weight*=vec4f((.45+.73*pits)*tarnish,1.0);
         }
         let delta=input.world_position-frame.flame.xyz;
         if mode==1. && abs(delta.y)<.13 && length(delta.xz)<.58 && frame.optics.w>0. {
@@ -345,6 +355,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             let coal=(1.-smoothstep(.24,.56,length(delta.xz)))*frame.optics.w;
             let flicker=.8+.2*sin(frame.weather.x*6.+ash*6.);
             rgb*=1.-coal*(.96-.19*ash);
+            mirror_weight*=vec4f(vec3f(1.-coal*(.96-.19*ash)),1.0);
             rgb+=vec3f(2.42,.19,.003)*coal*coal*(.022+line*grain*grain)*flicker;
         }
     }

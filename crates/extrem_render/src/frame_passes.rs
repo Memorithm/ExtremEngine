@@ -23,8 +23,13 @@ pub enum FramePass {
     SubmergedSurfaces,
     /// Main-camera depth, normals, base colour and screen motion.
     GeometryPrepass,
+    /// Ambient visibility of the main camera, from the geometry buffer.
+    AmbientOcclusion,
     /// Main-camera shaded opaque meshes and their layered effects.
     Opaque,
+    /// Specular radiance found on screen, replacing the environment's in the
+    /// shaded main view, followed by its blended layers.
+    ScreenReflections,
     /// Photographic development of the shaded scene (focus, exposure).
     Lens,
     /// Diagnostic annotations drawn after the lens, kept sharp.
@@ -33,7 +38,7 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 10] = [
+    pub const ALL: [FramePass; 12] = [
         FramePass::LightClusters,
         FramePass::LocalShadows,
         FramePass::SunShadow,
@@ -41,7 +46,9 @@ impl FramePass {
         FramePass::PoolReflection,
         FramePass::SubmergedSurfaces,
         FramePass::GeometryPrepass,
+        FramePass::AmbientOcclusion,
         FramePass::Opaque,
+        FramePass::ScreenReflections,
         FramePass::Lens,
         FramePass::Annotations,
     ];
@@ -56,7 +63,9 @@ impl FramePass {
             FramePass::PoolReflection => "pool reflection",
             FramePass::SubmergedSurfaces => "submerged surfaces",
             FramePass::GeometryPrepass => "geometry prepass",
+            FramePass::AmbientOcclusion => "ambient occlusion",
             FramePass::Opaque => "opaque",
+            FramePass::ScreenReflections => "screen reflections",
             FramePass::Lens => "lens",
             FramePass::Annotations => "annotations",
         }
@@ -78,7 +87,9 @@ impl FramePass {
                 R::SunFlux,
                 R::Bounce,
             ],
+            FramePass::AmbientOcclusion => &[R::GeometryBuffer],
             FramePass::Opaque => &[
+                R::Occlusion,
                 R::LightClusters,
                 R::LocalShadowAtlas,
                 R::SunDepth,
@@ -87,6 +98,7 @@ impl FramePass {
                 R::Reflection,
                 R::Submerged,
             ],
+            FramePass::ScreenReflections => &[R::GeometryBuffer, R::SceneColor, R::SceneDepth],
             FramePass::Lens => &[R::SceneColor, R::SceneDepth],
             FramePass::Annotations => &[R::Output],
         }
@@ -103,7 +115,9 @@ impl FramePass {
             FramePass::PoolReflection => &[R::Reflection],
             FramePass::SubmergedSurfaces => &[R::Submerged],
             FramePass::GeometryPrepass => &[R::GeometryBuffer],
+            FramePass::AmbientOcclusion => &[R::Occlusion],
             FramePass::Opaque => &[R::SceneColor, R::SceneDepth],
+            FramePass::ScreenReflections => &[R::SceneColor],
             FramePass::Lens | FramePass::Annotations => &[R::Output],
         }
     }
@@ -123,6 +137,8 @@ pub enum FrameResource {
     Submerged,
     /// Prepass depth, normal, base colour and motion planes.
     GeometryBuffer,
+    /// Ambient visibility per main-camera pixel.
+    Occlusion,
     /// Shaded main view. Without a lens it is also the presented output.
     SceneColor,
     SceneDepth,
@@ -144,6 +160,12 @@ pub struct FramePassRequest {
     pub submerged_surfaces: bool,
     /// Keeps the geometry buffer as an observable frame product.
     pub geometry_prepass: bool,
+    /// Scales ambient light by screen-space visibility. Implies the geometry
+    /// prepass it reads.
+    pub ambient_occlusion: bool,
+    /// Adds screen-space reflections after the opaque pass. Implies the
+    /// geometry prepass it reads.
+    pub screen_reflections: bool,
     pub lens: bool,
     /// A separate pass only after a lens. Without a lens, annotations
     /// belong to the end of the opaque pass.
@@ -187,7 +209,11 @@ impl FramePassPlan {
             FramePass::LightTransport => request.sun_shadow && request.light_transport,
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
-            FramePass::GeometryPrepass => request.geometry_prepass,
+            FramePass::GeometryPrepass => {
+                request.geometry_prepass || request.ambient_occlusion || request.screen_reflections
+            }
+            FramePass::AmbientOcclusion => request.ambient_occlusion,
+            FramePass::ScreenReflections => request.screen_reflections,
             FramePass::Opaque => true,
             FramePass::Lens => request.lens,
             FramePass::Annotations => request.lens && request.annotations,
@@ -272,6 +298,8 @@ mod tests {
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
+            ambient_occlusion: true,
+            screen_reflections: true,
             lens: true,
             annotations: true,
         };
@@ -311,6 +339,8 @@ mod tests {
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
+            ambient_occlusion: true,
+            screen_reflections: true,
             lens: true,
             annotations: true,
         };
@@ -334,6 +364,27 @@ mod tests {
         assert_eq!(
             plan(request),
             [P::PoolReflection, P::GeometryPrepass, P::Opaque]
+        );
+    }
+
+    #[test]
+    fn screen_space_effects_bring_their_prepass() {
+        let occlusion = FramePassRequest {
+            ambient_occlusion: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(
+            plan(occlusion),
+            [P::GeometryPrepass, P::AmbientOcclusion, P::Opaque]
+        );
+        let reflections = FramePassRequest {
+            screen_reflections: true,
+            lens: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(
+            plan(reflections),
+            [P::GeometryPrepass, P::Opaque, P::ScreenReflections, P::Lens]
         );
     }
 

@@ -266,11 +266,13 @@ fn read_words(
     Ok(words)
 }
 
-/// Frame group of a shaded pass: its camera uniforms and the local lights.
+/// Frame group of a shaded pass: its camera uniforms, the local lights and
+/// its screen-space ambient visibility.
 pub(crate) fn frame_group<'a>(
     camera: &'a wgpu::Buffer,
     clusters: &'a Clusters,
-) -> [wgpu::BindGroupEntry<'a>; 5] {
+    visibility: &'a wgpu::Buffer,
+) -> [wgpu::BindGroupEntry<'a>; 6] {
     let [a, b, c, d] = clusters.frame_entries();
-    [entry(0, camera), a, b, c, d]
+    [entry(0, camera), a, b, c, d, entry(20, visibility)]
 }

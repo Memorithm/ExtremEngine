@@ -263,7 +263,10 @@ struct Grid {
 
 pub(crate) struct Heightmap {
     forward: wgpu::RenderPipeline,
+    /// Main pass variant that also clears the reflection planes.
+    reflective: Option<wgpu::RenderPipeline>,
     geometry: wgpu::RenderPipeline,
+    frame_layout: wgpu::BindGroupLayout,
     frame_group: wgpu::BindGroup,
     tile_layout: wgpu::BindGroupLayout,
     previous_camera: wgpu::Buffer,
@@ -288,6 +291,7 @@ impl Heightmap {
     pub(crate) fn new(
         device: &wgpu::Device,
         frame: &wgpu::Buffer,
+        visibility: &wgpu::Buffer,
         scene_format: wgpu::TextureFormat,
     ) -> Result<Self, MeshError> {
         let scope = GpuScopes::new(device);
@@ -318,7 +322,20 @@ impl Heightmap {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Heightmap frame"),
-            entries: &[uniform(0, both), uniform(1, wgpu::ShaderStages::VERTEX)],
+            entries: &[
+                uniform(0, both),
+                uniform(1, wgpu::ShaderStages::VERTEX),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Heightmap tile"),
@@ -397,6 +414,14 @@ impl Heightmap {
             "fs_heightmap",
             &[Some(scene_format.into())],
         );
+        // Screen reflections exist on linear scene targets only.
+        let reflective = (scene_format == crate::develop::SCENE_FORMAT).then(|| {
+            pipeline(
+                "ExtremEngine heightmap terrain with reflection planes",
+                "fs_heightmap_reflective",
+                &crate::screen_space::reflective_targets(scene_format),
+            )
+        });
         let geometry = pipeline(
             "ExtremEngine heightmap geometry prepass",
             "fs_heightmap_geometry",
@@ -412,20 +437,7 @@ impl Heightmap {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Heightmap frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: previous_camera.as_entire_binding(),
-                },
-            ],
-        });
+        let frame_group = bind_frame(device, &frame_layout, frame, &previous_camera, visibility);
         let patches = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Heightmap patches"),
             size: MAX_HEIGHTMAP_PATCHES as u64 * PATCH_STRIDE,
@@ -435,7 +447,9 @@ impl Heightmap {
         scope.check()?;
         Ok(Self {
             forward,
+            reflective,
             geometry,
+            frame_layout,
             frame_group,
             tile_layout,
             previous_camera,
@@ -566,15 +580,54 @@ impl Heightmap {
         self.batches.len()
     }
 
+    /// Binds another screen-space visibility buffer.
+    pub(crate) fn rebind_visibility(
+        &mut self,
+        device: &wgpu::Device,
+        frame: &wgpu::Buffer,
+        visibility: &wgpu::Buffer,
+    ) {
+        self.frame_group = bind_frame(
+            device,
+            &self.frame_layout,
+            frame,
+            &self.previous_camera,
+            visibility,
+        );
+    }
+
     /// Draws into the main opaque pass and returns the draw calls encoded.
-    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.forward)
+    /// `reflective` selects the pipeline for a pass with reflection planes.
+    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>, reflective: bool) -> usize {
+        match &self.reflective {
+            Some(pipeline) if reflective => self.draw(pass, pipeline),
+            _ => self.draw(pass, &self.forward),
+        }
     }
 
     /// Draws into the geometry prepass.
     pub(crate) fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
         self.draw(pass, &self.geometry)
     }
+}
+
+fn bind_frame(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame: &wgpu::Buffer,
+    previous_camera: &wgpu::Buffer,
+    visibility: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Heightmap frame"),
+        layout,
+        entries: &[
+            entry(0, frame.as_entire_binding()),
+            entry(1, previous_camera.as_entire_binding()),
+            entry(20, visibility.as_entire_binding()),
+        ],
+    })
 }
 
 fn write_tile_uniforms(

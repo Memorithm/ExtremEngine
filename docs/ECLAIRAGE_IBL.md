@@ -59,8 +59,8 @@ Groupe 1, bindings 20 (uniforme 9 120 octets), 21 (cube array) et 22
 limite de l'adaptateur, bornée à 32. Un adaptateur limité à 16 échoue à la
 création du pipeline (erreur de validation explicite).
 
-Limites connues : pas d'occlusion spéculaire ni d'occlusion ambiante (chantier
-10) ; les finitions procédurales des métaux unis (brossage) restent actives ;
+Limites connues : l'occlusion ambiante et spéculaire et les réflexions écran sont
+des modes séparés ([OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md)) ; les finitions procédurales des métaux unis (brossage) restent actives ;
 les surfaces glTF importées ont leur propre pipeline et n'utilisent pas encore
 ce mode ; une recapture du ciel coûte une cuisson complète (à mesurer avant de
 l'animer à chaque image).

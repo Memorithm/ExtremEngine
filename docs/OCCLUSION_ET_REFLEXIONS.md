@@ -1,0 +1,111 @@
+# Occlusion ambiante et réflexions écran
+
+Chantier 10 de [RENDU_PHOTOREALISTE.md](RENDU_PHOTOREALISTE.md). Module
+`extrem_gpu::screen_space`. Les deux effets sont optionnels et indépendants ;
+sans appel, les images sont identiques octet pour octet. Ils concernent la
+caméra principale et amènent eux-mêmes la prépasse géométrie
+([PASSES_ET_GBUFFER.md](PASSES_ET_GBUFFER.md)).
+
+## Occlusion ambiante
+
+`MeshRenderer::set_ambient_occlusion(Some(AmbientOcclusion { .. }))`
+
+| Champ | Rôle | Défaut |
+| --- | --- | --- |
+| `radius` | distance au-delà de laquelle la géométrie n'occulte plus, en mètres ; fondu sur la seconde moitié | 2 |
+| `slices` | tranches par pixel, 1 à 8 | 3 |
+| `steps` | échantillons de profondeur par côté de tranche, 1 à 32 | 8 |
+
+Chaque tranche contient le rayon de vue. L'horizon le plus haut de chaque côté
+borne l'arc ouvert, dont l'intégrale pondérée par le cosinus est analytique. La
+hauteur d'un échantillon est mesurée au-dessus du plan tangent : un sol plat ne
+s'occulte jamais, même à la résolution du pixel. La valeur est normalisée par
+le même calcul sans obstacle. Un motif 4×4 fait tourner les tranches ; un filtre
+5×5 dont les poids sont plats sur la période du motif, limité à la même surface,
+le retire.
+
+**Effet dans l'éclairage** :
+
+- diffus ambiant et irradiance : visibilité, avec la lumière renvoyée par les
+  surfaces voisines de même couleur (ajustement cubique en visibilité et albédo) ;
+- spéculaire de l'environnement : visibilité du lobe selon l'angle et la rugosité ;
+- soleil, lumières locales et rebond du soleil : **inchangés**.
+
+Maillages, feuillage, terrain et surfaces importées opaques sont concernés. Les
+surfaces importées transparentes ne le sont pas : la visibilité est celle du
+fond. `read_ambient_visibility` relit la visibilité par pixel.
+
+## Réflexions écran
+
+`MeshRenderer::set_screen_reflections(Some(ScreenReflections { .. }))`, sur un
+rendu développé ([RENDU_HDR.md](RENDU_HDR.md)). Elles agissent quand
+l'éclairage basé image est actif ([ECLAIRAGE_IBL.md](ECLAIRAGE_IBL.md)).
+
+| Champ | Rôle | Défaut |
+| --- | --- | --- |
+| `max_distance` | longueur maximale d'un rayon, en mètres | 40 |
+| `thickness` | épaisseur prêtée aux surfaces visibles, en mètres | 0,3 |
+| `steps` | échantillons le long du rayon, 8 à 256, avant dichotomie | 64 |
+| `rays` | rayons par pixel, 1 à 8 | 2 |
+| `max_roughness` | rugosité à partir de laquelle l'environnement reste seul | 0,7 |
+
+La passe opaque écrit deux plans de plus : normale d'ombrage et rugosité, puis
+le poids spéculaire exact qu'elle a donné à l'environnement (motifs, pluie,
+usure, atténuation de l'air et occlusion compris). Les rayons sont tirés parmi
+les normales visibles GGX et marchent dans la profondeur de la prépasse. Pour
+chaque rayon qui touche la scène, la radiance de l'environnement dans cette
+direction est **remplacée** par celle de la scène ; rien n'est compté deux fois.
+
+Un rayon garde l'environnement (ciel ou sondes) quand il sort de l'écran, passe
+derrière un objet au-delà de l'épaisseur, touche une face arrière ou ne
+rencontre rien. La confiance décroît au bord de l'écran, en fin de portée et
+près de la rugosité limite, donc le repli est progressif.
+
+## Passes et liaisons
+
+`GeometryPrepass` → `AmbientOcclusion` → `Opaque` → `ScreenReflections` → `Lens`.
+Les éclairs, particules et surfaces transparentes sont dessinés après les
+réflexions quand celles-ci sont actives.
+
+- La visibilité est un tampon de stockage (groupe 0, binding 20) : aucune
+  texture échantillonnée de plus dans la passe opaque. Les autres caméras lient
+  un tampon neutre.
+- Les réflexions ont leurs propres passes, avec 6 textures au plus.
+- Le pipeline opaque a maintenant une disposition de liaisons explicite
+  (`mesh_shader::forward_layout`), partagée avec sa variante à trois cibles :
+  toute nouvelle liaison du shader maillé doit y être ajoutée. La variante n'est
+  créée qu'à la première activation des réflexions.
+
+## Limites
+
+- Ce qui n'est pas à l'écran n'occulte pas et ne se reflète pas.
+- Les surfaces importées et le terrain sont reflétés mais ne reflètent pas : ils
+  n'utilisent pas encore l'éclairage basé image.
+- Les deux motifs sont fixes. L'accumulation temporelle de la feuille de route
+  reste à brancher sur la passe de résolution temporelle.
+- Aucune mesure de performance matérielle n'a été faite.
+
+## Preuves
+
+`cargo run --release -p extrem_gpu --example screen_space -- <dossier>` (flux
+« Mesh Qualification », Vulkan logiciel) :
+
+1. visibilité d'un sol devant un mur contre le facteur de forme analytique :
+   écart ≤ 0,021 (seuil 0,05) ; sol dégagé et sphère seule : 1,000 ;
+2. soleil seul : image identique au bit avec l'occlusion ; l'ambiante ne fait que
+   s'assombrir (×0,76 au pied d'une boîte, ×1,00 à découvert) ;
+3. sol miroir : 99 points reflétés à 3,3 % près de la radiance du pilier où
+   arrive le rayon analytique (seuil 6 %) ; 491 points sans rencontre identiques
+   au bit à l'environnement ;
+4. modes coupés après usage : radiance identique au bit.
+
+### Image de référence
+
+`reference_compare --environment [--occlusion] [--reflections]`, 320×180,
+@SPP@ échantillons par pixel, llvmpipe :
+
+@TABLE@
+
+L'occlusion seule dégrade légèrement `terrasse` : elle retire de la lumière que
+les rebonds réels remplacent en partie, ce que l'éclairage global apportera.
+Avec les réflexions, les deux scènes se rapprochent de la référence.

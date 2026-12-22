@@ -72,6 +72,14 @@ jobs:
             --size 320x180 --spp 512 --out evidence/environment --summary evidence/environment/summary.md \
             --max-noise 0.015 --min-ssim 0.92 --max-mean-delta-e 6 --environment \
             | tee evidence/environment/scores.csv
+          # Again with screen-space occlusion and reflections
+          # (docs/OCCLUSION_ET_REFLEXIONS.md).
+          mkdir -p evidence/screen-space
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence/screen-space --summary evidence/screen-space/summary.md \
+            --max-noise 0.015 --min-ssim 0.94 --max-mean-delta-e 4.5 \
+            --environment --occlusion --reflections \
+            | tee evidence/screen-space/scores.csv
       - name: Publish scores
         if: always()
         shell: bash
@@ -86,6 +94,12 @@ jobs:
                 echo "#### Avec l'éclairage basé image"
                 echo
                 cat evidence/environment/summary.md
+              fi
+              if [[ -f evidence/screen-space/summary.md ]]; then
+                echo
+                echo "#### Avec occlusion et réflexions écran"
+                echo
+                cat evidence/screen-space/summary.md
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi

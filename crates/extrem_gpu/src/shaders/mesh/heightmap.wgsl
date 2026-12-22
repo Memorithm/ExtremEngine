@@ -92,12 +92,23 @@ fn heightmap_fill(dir: vec3f) -> vec3f {
 
 @fragment
 fn fs_heightmap(input: HeightmapVertex) -> @location(0) vec4f {
+    return heightmap_color(input);
+}
+
+fn heightmap_color(input: HeightmapVertex) -> vec4f {
     heightmap_clip(input.world_position, input.level);
     let n = safe_unit(input.world_normal);
     let sun = safe_unit(frame.light_direction_intensity.xyz);
     let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
-    let rgb = input.color * (heightmap_fill(n) + radiance * max(dot(n, sun), 0.0));
+    let open = diffuse_occlusion(ambient_visibility(input.clip_position), input.color);
+    let rgb = input.color * (heightmap_fill(n) * open + radiance * max(dot(n, sun), 0.0));
     return encode_target(vec4f(rgb, 1.0));
+}
+
+// Terrain has no specular term: a zero weight clears what it covers.
+@fragment
+fn fs_heightmap_reflective(input: HeightmapVertex) -> ReflectiveTargets {
+    return ReflectiveTargets(heightmap_color(input), vec4f(0.0), vec4f(0.0));
 }
 
 struct HeightmapTargets {

@@ -1,6 +1,32 @@
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+    return shade_main(input);
+}
+
+struct ReflectiveTargets {
+    @location(0) color: vec4f,
+    @location(1) surface: vec4f, // unit shading normal, roughness
+    @location(2) weight: vec4f, // environment specular weight, its occlusion
+}
+
+// Main camera with screen reflections: the same colour, plus what the
+// reflection pass needs to replace the environment's specular term.
+@fragment
+fn fs_reflective(input: VertexOutput) -> ReflectiveTargets {
+    let color = shade_main(input);
+    var weight = mirror_weight;
+    if max(weight.r, max(weight.g, weight.b)) > 0.0 {
+        // Air between the surface and the eye dims the replaced light too.
+        let p = input.world_position;
+        let lit = aerial_layer(p, through_gas(p, vec4f(1.0))).rgb;
+        let dark = aerial_layer(p, through_gas(p, vec4f(0.0, 0.0, 0.0, 1.0))).rgb;
+        weight = vec4f(weight.rgb * clamp(lit - dark, vec3f(0.0), vec3f(1.0)), weight.a);
+    }
+    return ReflectiveTargets(color, mirror_surface, weight);
+}
+
+fn shade_main(input: VertexOutput) -> vec4<f32> {
     // Take derivatives in uniform control flow, ahead of any discard.
     let span=fwidth(input.local)*input.surface.x;
     if input.surface.w==8. && input.color.a>2.8 {discard;}
@@ -32,6 +58,7 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if ibl_enabled() {
         ambient = ibl_irradiance(input.world_position, normal);
     }
+    ambient *= diffuse_occlusion(ambient_visibility(input.clip_position), input.color.rgb);
     let illumination = ambient
         + frame.light_color_ambient.xyz * diffuse
         + frame.light_color_ambient.xyz * specular;
