@@ -180,12 +180,18 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
     let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
     let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
     let captured = imported_view.x > 0.0;
+    // Clouds and fog in front of the surface: light added, transmittance.
+    let haze = media_surface(input.world_position, vec3f(0.0));
+    let clear = media_surface(input.world_position, vec3f(1.0)) - haze;
     var transmitted = vec3f(0.0);
     if s.transmission > 0.0 && captured {
         // Thin-walled bend: follow the refracted ray a short way into the surface.
         let refracted = refract(-view, shading.normal, 1.0 / max(s.ior, 1.0));
         let bent = input.world_position + (refracted + view) * 0.35;
         transmitted = imported_background_at(imported_screen_uv(bent), s.roughness);
+        // The capture was already seen through these media; they are applied
+        // once, below, to everything leaving the surface.
+        transmitted = max(transmitted - haze, vec3f(0.0)) / max(clear, vec3f(1e-3));
     }
     let env = PbrAmbient(
         imported_fill(shading.normal),
@@ -204,7 +210,9 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
     if s.transmission > 0.0 && !captured {
         through = clamp(s.transmission * (1.0 - s.metallic), 0.0, 1.0);
     }
-    let encoded = encode_target(vec4f(media_surface(input.world_position, rgb), 1.0)).rgb;
+    // The part of the destination kept by a transmissive surface has its haze.
+    let seen = rgb * clear + haze * (1.0 - through);
+    let encoded = encode_target(vec4f(seen, 1.0)).rgb;
     // Premultiplied: reflected light is added, the destination is kept by 1 - alpha.
     let alpha = coverage * (1.0 - through);
     return vec4f(encoded * coverage, alpha);

@@ -76,7 +76,8 @@ Le mode édition n'affiche jamais ces milieux.
 `cargo run --release -p extrem_gpu --example volumetric_qualification --
 <dossier>` (dans la qualification maillée) vérifie :
 
-1. la luminance du brouillard contre la forme close calculée sur le CPU, dans
+1. la luminance du brouillard contre la forme close calculée sur le CPU (y
+   compris derrière une vitre, où il ne compte qu'une fois), dans
    la grille et au-delà (tolérance 3 %) ;
 2. l'air éclairé et l'air à l'ombre d'un toit, le cône d'un projecteur et son
    interruption par un obstacle ;

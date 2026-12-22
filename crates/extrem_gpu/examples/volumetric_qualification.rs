@@ -11,10 +11,10 @@
 //! An optional directory argument receives the showcase frames as PPM; a
 //! second one restricts them to a comma-separated list of names.
 use extrem_gpu::{
-    CloudLayer, EnvironmentLighting, EnvironmentSource, Exposure, HeightFog, LightColor,
-    LightPower, LocalLight, LocalLightKind, LocalLights, MeshData, MeshDraw, MeshLight,
-    MeshRenderer, MeshVertex, Metering, PbrMaterial, PhysicalSky, PostProcess, ShadowCascades,
-    SurfacePattern, Volumetrics,
+    CloudLayer, EnvironmentLighting, EnvironmentSource, Exposure, GltfMaterial, HeightFog,
+    ImportedDraw, LightColor, LightPower, LocalLight, LocalLightKind, LocalLights, MeshData,
+    MeshDraw, MeshLight, MeshRenderer, MeshVertex, Metering, PbrMaterial, PhysicalSky, PostProcess,
+    ShadowCascades, SurfacePattern, TexturedGeometry, Transmission, Volumetrics,
 };
 use std::f32::consts::PI;
 use std::process::ExitCode;
@@ -568,6 +568,68 @@ fn analytic_fog(r: &mut MeshRenderer) -> Outcome {
     Ok(())
 }
 
+/// Check 1, seen through a clear pane halfway: the fog counts once.
+fn glazed_fog(r: &mut MeshRenderer) -> Outcome {
+    let vertices = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+        .map(|[x, y]| MeshVertex {
+            position: [x, y, 0.0],
+            color: [1.0; 3],
+        })
+        .to_vec();
+    let pane =
+        MeshData::new_with_normals(vertices, vec![[0.0, 0.0, 1.0]; 4], vec![0, 1, 2, 0, 2, 3])
+            .map_err(err)?;
+    let mut model = IDENTITY;
+    (model[0], model[5], model[14]) = (30.0, 30.0, -20.0);
+    let pane = ImportedDraw {
+        geometry: TexturedGeometry::new(pane, vec![[0.0; 2]; 4]).map_err(err)?,
+        material: Arc::new(GltfMaterial {
+            metallic_factor: 0.0,
+            roughness_factor: 0.0,
+            ior: 1.0,
+            transmission: Some(Transmission {
+                factor: 1.0,
+                texture: None,
+            }),
+            ..GltfMaterial::default()
+        }),
+        model,
+    };
+    // Much darker than the fog, so that counting it twice would show.
+    let scene = wall(40.0, [0.05; 3])?;
+    let light = MeshLight {
+        ambient: 0.4,
+        ..no_light()
+    };
+    let fog = HeightFog {
+        visibility_m: 80.0,
+        falloff_m: 0.0,
+        ..HeightFog::default()
+    };
+    let mut kept = [0.0; 2];
+    for (kept, fog) in kept.iter_mut().zip([None, Some(fog)]) {
+        r.set_volumetrics(fog.map(|fog| Volumetrics {
+            fog: Some(fog),
+            ..Volumetrics::default()
+        }))
+        .map_err(err)?;
+        r.set_imported_draws(&[]).map_err(err)?;
+        let open = pixel(&radiance(r, &scene, [0.0; 3], light)?, 64, 64)[1];
+        r.set_imported_draws(std::slice::from_ref(&pane))
+            .map_err(err)?;
+        *kept = pixel(&radiance(r, &scene, [0.0; 3], light)?, 64, 64)[1] / open;
+    }
+    r.set_imported_draws(&[]).map_err(err)?;
+    ensure((kept[1] - kept[0]).abs() < 0.03, || {
+        format!("a clear pane keeps {kept:?} of the light without and with fog")
+    })?;
+    println!(
+        "PASS a clear pane leaves the fog behind it unchanged ({:.3} against {:.3} without fog)",
+        kept[1], kept[0]
+    );
+    Ok(())
+}
+
 /// Check 2.
 fn light_shapes(r: &mut MeshRenderer) -> Outcome {
     let black = [0.0; 3];
@@ -785,6 +847,7 @@ fn run() -> Outcome {
     let mut r = MeshRenderer::headless_developed(N, N, develop(Metering::Manual { stops: 0.0 }))
         .map_err(err)?;
     analytic_fog(&mut r)?;
+    glazed_fog(&mut r)?;
     light_shapes(&mut r)?;
     restoration(&mut r)?;
     clouds(&mut r)?;

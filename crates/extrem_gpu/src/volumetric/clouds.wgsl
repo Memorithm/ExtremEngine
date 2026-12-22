@@ -243,7 +243,8 @@ fn march_clouds(origin:vec3f,dir:vec3f,jitter:f32)->CloudRay{
 
 fn pixel_jitter(p:vec2f)->f32{return fract(52.9829189*fract(dot(p,vec2f(0.06711056,0.00583715))));}
 
-// Main camera: layer 0 holds radiance and transmittance, layer 1 distance.
+// Main camera: layer 0 holds radiance and transmittance, layer 1 the
+// distance in kilometres, which half floats hold over the whole range.
 @compute @workgroup_size(8,8,1)
 fn view_clouds(@builtin(global_invocation_id) id:vec3u){
     let size=textureDimensions(layer_out);
@@ -255,7 +256,7 @@ fn view_clouds(@builtin(global_invocation_id) id:vec3u){
     origin.y+=media.sun.w;
     let ray=march_clouds(origin,dir,pixel_jitter(vec2f(id.xy)));
     textureStore(layer_out,id.xy,0,ray.light);
-    textureStore(layer_out,id.xy,1,vec4f(ray.far,0.0,0.0,0.0));
+    textureStore(layer_out,id.xy,1,vec4f(ray.far*1e-3,0.0,0.0,0.0));
 }
 
 // Every direction from the eye: clouds, then the fog in front of them.

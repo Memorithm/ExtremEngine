@@ -90,7 +90,7 @@ fn media_surface(p:vec3f,c:vec3f)->vec3f{
     let uv=media_uv(p);
     var out=c;
     if media.ambient.w>0.0 && media_main_camera() {
-        let far=textureSampleLevel(media_clouds,media_linear,uv,1,0.0).r;
+        let far=textureSampleLevel(media_clouds,media_linear,uv,1,0.0).r*1000.0;
         let behind=smoothstep(0.85,1.15,span/max(far,1.0));
         if behind>0.0 {
             let cloud=textureSampleLevel(media_clouds,media_linear,uv,0,0.0);
