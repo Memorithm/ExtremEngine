@@ -15,7 +15,7 @@ use std::fmt;
 
 use extrem_nav::{
     AgentId, AgentParams, AreaVolume, Crowd, CrowdError, NULL_AREA, NavMesh, NavMeshConfig,
-    NavMeshError, NavMeshQuery, TriangleMesh, WALKABLE_AREA,
+    NavMeshError, NavMeshQuery, OffMeshLink, TriangleMesh, WALKABLE_AREA,
 };
 use extrem_terrain::{GeometryRequest, Terrain, TerrainError};
 use extrem_voxel::{MesherKind, VoxelGenerator, VoxelMesh, VoxelTerrain};
@@ -29,6 +29,7 @@ pub struct NavGeometry {
     vertices: Vec<[f32; 3]>,
     indices: Vec<u32>,
     areas: Vec<u8>,
+    links: Vec<OffMeshLink>,
 }
 
 impl NavGeometry {
@@ -47,6 +48,16 @@ impl NavGeometry {
     /// One area id per triangle.
     pub fn areas(&self) -> &[u8] {
         &self.areas
+    }
+
+    /// Off-mesh links (jumps, ladders) added so far.
+    pub fn links(&self) -> &[OffMeshLink] {
+        &self.links
+    }
+
+    /// Adds a jump, gap or ladder between two floors.
+    pub fn add_link(&mut self, link: OffMeshLink) {
+        self.links.push(link);
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -159,6 +170,7 @@ impl NavGeometry {
         let input = TriangleMesh {
             areas: Some(&self.areas),
             volumes,
+            links: &self.links,
             ..TriangleMesh::new(&self.vertices, &self.indices)
         };
         extrem_nav::build_nav_mesh(&input, config)
