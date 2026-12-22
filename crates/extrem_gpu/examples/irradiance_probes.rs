@@ -139,8 +139,8 @@ fn open_sky(gpu: &mut MeshRenderer, camera: &Camera) -> Result<()> {
         }
         // Constant band only: 0.282095 times the coefficient is the value.
         worst = worst.max((probe.harmonics[0][1] * 0.282_095 / sky - 1.0).abs());
-        for k in 1..9 {
-            worst = worst.max(probe.harmonics[k][1].abs() / sky);
+        for coefficient in &probe.harmonics[1..] {
+            worst = worst.max(coefficient[1].abs() / sky);
         }
     }
     println!("open sky: worst relative error {worst:.5}");
