@@ -53,7 +53,9 @@ pub struct JointOffset {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Expression {
     pub name: String,
-    #[serde(default)]
+    /// `(target name, weight)` pairs; files written before the single
+    /// expression type call this field `weights`.
+    #[serde(default, alias = "weights")]
     pub morphs: Vec<(String, f32)>,
     #[serde(default)]
     pub joints: Vec<JointOffset>,

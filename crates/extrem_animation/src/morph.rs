@@ -593,6 +593,13 @@ mod tests {
     }
 
     #[test]
+    fn earlier_expression_files_keep_their_weights() {
+        let e: Expression =
+            serde_json::from_str(r#"{"name":"smile","weights":[["up",0.8]]}"#).expect("read");
+        assert_eq!(set().expression_weights(&e), Ok(vec![0.8, 0.0]));
+    }
+
+    #[test]
     fn apply_adds_weighted_offsets() {
         let set = set();
         let base = vec![Vec3::ZERO; 3];
