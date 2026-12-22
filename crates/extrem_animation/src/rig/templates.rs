@@ -50,6 +50,27 @@ fn mirror_limit(limit: JointLimit) -> JointLimit {
             twist_min: -twist_max,
             twist_max: -twist_min,
         },
+        // Reflection reverses the second axis of the mirrored basis, so the
+        // reach along the first axis swaps sides.
+        JointLimit::AsymmetricSocket {
+            twist_axis,
+            swing_axis,
+            swing_positive_1,
+            swing_negative_1,
+            swing_positive_2,
+            swing_negative_2,
+            twist_min,
+            twist_max,
+        } => JointLimit::AsymmetricSocket {
+            twist_axis: mirror_offset(twist_axis),
+            swing_axis: mirror_offset(swing_axis),
+            swing_positive_1: swing_negative_1,
+            swing_negative_1: swing_positive_1,
+            swing_positive_2,
+            swing_negative_2,
+            twist_min: -twist_max,
+            twist_max: -twist_min,
+        },
     }
 }
 
@@ -448,8 +469,18 @@ pub fn humanoid(options: HumanoidOptions) -> RigDefinition {
         "thigh",
         "pelvis",
         v(0.055, -0.03, 0.),
-        // Half-axis 1 around Z (abduction), 2 around -X (flexion).
-        socket(Vec3::Y * -1., Vec3::Z, 0.8, 1.9, 0.7),
+        // Axis 1 around Z: abduction 0.8, adduction 0.4. Axis 2 around -X:
+        // flexion 1.9, extension 0.35.
+        JointLimit::AsymmetricSocket {
+            twist_axis: Vec3::Y * -1.,
+            swing_axis: Vec3::Z,
+            swing_positive_1: 0.8,
+            swing_negative_1: 0.4,
+            swing_positive_2: 1.9,
+            swing_negative_2: 0.35,
+            twist_min: -0.7,
+            twist_max: 0.7,
+        },
         role(BodyPart::Thigh),
     );
     b.pair(

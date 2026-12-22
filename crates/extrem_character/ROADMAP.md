@@ -80,7 +80,10 @@ keypoints, depth), never as a hard dependency.
   landmarks and limited to vertices skinned to the head and jaw; normal
   offsets come from re-shading the moved triangles.
 - Presets (`Character::face.expressions`): neutral, joy, sadness, anger,
-  surprise, fear, disgust, blink and visemes for lip sync.
+  surprise, fear, disgust, blink and one expression per viseme of
+  `extrem_animation::face::Viseme`, named `viseme:<name>` like the
+  joint-driven expressions. The studio preview shows them on a face
+  close-up.
 - Drivers (`Character::face.drivers`) map the face joints (jaw, upper
   eyelids, brows, lip corners) to the shapes, so joint clips also play
   expressions (`extrem_animation::morph`).

@@ -193,6 +193,23 @@ formes.
 - **Mesure :** `cargo run --release -p extrem_physics --example rigid_threads`
   compare les durées et vérifie l'identité des états.
 
+## Étape 8c : corps rigides et entités (livrée)
+
+- **`RigidScenePlugin` :** à ajouter à l'application ; il range un `RigidScene`
+  dans les ressources et l'avance pendant `Stage::FixedUpdate`. Il n'est pas
+  actif par défaut et ne remplace pas `step_physics` : une entité utilise l'un
+  ou l'autre.
+- **`RigidActor` :** ce composant décrit le corps d'une entité. La pose vient de
+  `Transform`, la vitesse de `Velocity` si elle existe, la gravité de la
+  ressource `Gravity`. Le résultat du pas est réécrit dans ces composants.
+- **Déplacements par le jeu :** modifier `Transform` téléporte un corps
+  dynamique et fait glisser un corps cinématique avec la bonne vitesse.
+- **Contacts :** `RigidScene::contacts` donne des paires d'entités. Contraintes,
+  véhicules et requêtes passent par `world_mut` et `body_of`.
+- **Refus :** une entité avec parent, une pose invalide ou des réglages invalides
+  ne sont pas simulés et comptent dans `stats().rejected`. Remplacer l'acteur
+  reconstruit le corps et perd ses contraintes. L'échelle ne change pas la forme.
+
 ## Étapes suivantes
 
 
@@ -208,8 +225,7 @@ formes.
 7b. **Corps mous, suite :** collisions des triangles et auto-collisions,
    ressorts de cisaillement anisotropes, déchirure, attaches aux corps
    rigides, couplage à l'animation (vêtements).
-8. **Échelle et intégration, suite :** pont ECS à côté du pas historique,
-   intégration au Studio, hiérarchie de boîtes dynamique pour la phase large
+8. **Échelle et intégration, suite :** intégration au Studio, hiérarchie de boîtes dynamique pour la phase large
    et les requêtes, formes mises à l'échelle, modification des contacts par
    rappel (matériaux par sous-forme, plateformes à sens unique).
 

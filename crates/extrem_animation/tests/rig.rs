@@ -477,3 +477,104 @@ fn humanoid_elbow_and_knee_bend_the_natural_way() {
         assert!((d - Vec3::Y * -1.).length() < 1e-4, "{joint} {d:?}");
     }
 }
+
+fn hip_like() -> JointLimit {
+    // Twist along -Y (bone hanging down), first swing axis +X.
+    JointLimit::AsymmetricSocket {
+        twist_axis: Vec3::new(0., -1., 0.),
+        swing_axis: Vec3::X,
+        swing_positive_1: 1.5,
+        swing_negative_1: 0.4,
+        swing_positive_2: 0.8,
+        swing_negative_2: 0.2,
+        twist_min: -0.5,
+        twist_max: 0.5,
+    }
+}
+
+#[test]
+fn asymmetric_cone_reaches_further_on_one_side() {
+    let limit = hip_like();
+    assert_eq!(limit.validate(), Ok(()));
+    assert_eq!(limit.max_swing(), Some(1.5));
+    let b = Quat::IDENTITY;
+    let about = |axis: Vec3, angle: f32| Quat::from_axis_angle(axis, angle);
+    // First axis: +X admits 1.2, -X is cut at 0.4.
+    assert!(limit.admits(b, about(Vec3::X, 1.2), 1e-4));
+    let back = limit.clamp(b, about(Vec3::X, -1.2));
+    assert!(angle_between(back, about(Vec3::X, -0.4)) < 1e-4);
+    // Second axis is twist × swing = -Y × X = +Z.
+    assert!(limit.admits(b, about(Vec3::Z, 0.7), 1e-4));
+    let side = limit.clamp(b, about(Vec3::Z, -0.7));
+    assert!(angle_between(side, about(Vec3::Z, -0.2)) < 1e-4);
+    // The boundary is continuous across quarters: the clamp of directions
+    // just either side of +X agree.
+    let d = 1e-3;
+    let a = limit.clamp(b, about(Vec3::new(1., 0., d).normalized(), 2.));
+    let c = limit.clamp(b, about(Vec3::new(1., 0., -d).normalized(), 2.));
+    assert!(angle_between(a, c) < 1e-2);
+    // A symmetric socket with the same numbers on both sides behaves alike.
+    let symmetric = JointLimit::BallSocket {
+        twist_axis: Vec3::new(0., -1., 0.),
+        swing_axis: Vec3::X,
+        swing_limit_1: 0.4,
+        swing_limit_2: 0.2,
+        twist_min: -0.5,
+        twist_max: 0.5,
+    };
+    for q in [
+        about(Vec3::X, -1.),
+        about(Vec3::Z, -1.),
+        about(Vec3::Y, 0.9),
+    ] {
+        assert!(angle_between(limit.clamp(b, q), symmetric.clamp(b, q)) < 1e-5);
+    }
+    let bad = JointLimit::AsymmetricSocket {
+        twist_axis: Vec3::Y,
+        swing_axis: Vec3::X,
+        swing_positive_1: -0.1,
+        swing_negative_1: 0.4,
+        swing_positive_2: 0.8,
+        swing_negative_2: 0.2,
+        twist_min: 0.,
+        twist_max: 0.,
+    };
+    assert_eq!(bad.validate(), Err(LimitError::AngleOutOfRange));
+    let json = serde_json::to_string(&limit).unwrap();
+    assert!(json.contains("asymmetric_socket"));
+    assert_eq!(serde_json::from_str::<JointLimit>(&json).unwrap(), limit);
+}
+
+#[test]
+fn mirrored_asymmetric_cones_mirror_the_motion() {
+    use extrem_animation::rig::templates::RigBuilder;
+    let mut builder = RigBuilder::new("pair", Archetype::Custom);
+    builder.joint("pelvis", None, Vec3::Y, JointLimit::Free, None);
+    builder.pair(
+        "thigh",
+        "pelvis",
+        Vec3::new(0.1, 0., 0.),
+        hip_like(),
+        JointRole::new(BodyPart::Thigh, Side::Left),
+    );
+    let rig = Rig::from_definition(builder.build()).unwrap();
+    let left = rig.limit(rig.joint("thigh.L").unwrap()).copied().unwrap();
+    let right = rig.limit(rig.joint("thigh.R").unwrap()).copied().unwrap();
+    // A rotation and its mirror image clamp to mirror images.
+    let reflect = |q: Quat| Quat::new(q.x, -q.y, -q.z, q.w);
+    for (axis, angle) in [
+        (Vec3::X, 1.2),
+        (Vec3::X, -1.2),
+        (Vec3::Z, 0.7),
+        (Vec3::Z, -0.7),
+        (Vec3::new(1., 0.3, -1.).normalized(), 1.8),
+    ] {
+        let q = Quat::from_axis_angle(axis, angle);
+        let l = left.clamp(Quat::IDENTITY, q);
+        let r = right.clamp(Quat::IDENTITY, reflect(q));
+        assert!(
+            angle_between(r, reflect(l)) < 1e-4,
+            "axis {axis:?} angle {angle}"
+        );
+    }
+}
