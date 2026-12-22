@@ -105,6 +105,17 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 - `extrem_gpu::skinning::GpuSkin` exécute le skinning dans une passe de calcul. Les sommets de repos (position, normale, quatre articulations et poids) sont validés puis téléversés une fois. À chaque image, `upload` reçoit soit des matrices (`modèle × inverse de liaison`, colonnes d'abord) soit des quaternions duaux (`[réel.xyzw, dual.xyzw]`), et `encode` enregistre la passe. La sortie contient deux `vec4` par sommet (position, normale) et sert aussi de tampon de sommets. Une palette refusée laisse la précédente en place. Jusqu'à 1 024 articulations et 1 048 576 sommets.
 - `skin_cpu` effectue exactement les mêmes calculs sur le processeur, avec les mêmes contrôles, pour les comparaisons et les hôtes sans carte graphique. Les tests comparent la passe GPU, `skin_cpu` et les références d'`extrem_animation`.
 
+## Import des personnages glTF
+
+`gltf::import_skinned_glb` lit un fichier glTF binaire contenant un maillage articulé et rend un `SkinnedAsset` : squelette, sommets de repos avec quatre influences (poids normalisés), coordonnées de texture, triangles, cibles de déformation, poids par défaut, clips d'articulations, clips de poids des cibles et, s'il est présent, le rig `extrem.rig` intégré par l'export des personnages créés depuis une image.
+
+- Un seul nœud porte à la fois un maillage et une peau ; ses primitives (triangles) sont fusionnées. Les normales absentes sont calculées.
+- Les articulations gardent l'ordre du fichier quand chaque parent précède ses enfants, sinon elles sont réordonnées en profondeur et les influences sont renumérotées. Les nœuds fixes situés entre deux articulations, ou au-dessus des racines, sont intégrés à la transformation de liaison de l'articulation et à ses clés d'animation ; la palette de liaison reste l'identité.
+- Les échantillonneurs `STEP` et `LINEAR` sont pris en charge (rotations interpolées sphériquement). Les matrices de nœud sont décomposées ; le cisaillement est refusé.
+- Le lecteur refuse ce qu'il ne sait pas lire exactement : fichiers externes, extensions requises, splines cubiques, plus de quatre influences, plusieurs maillages articulés, nœud intermédiaire animé, accesseur hors de sa vue, rig intégré dont les articulations ne correspondent pas. Tailles bornées : 256 Mio, 1 024 articulations, 1 048 576 sommets.
+
+`extrem_engine::skinned_character::SkinnedCharacter` joue un `SkinnedAsset` sur la carte graphique : il téléverse les sommets de repos dans `GpuSkin`, les remplace quand les poids des cibles changent (`set_morph_weights`, déformation calculée sur le processeur) et transforme une pose ou un clip en palette linéaire ou par quaternions duaux (`set_pose`, `play`). `GpuSkin::previous_output` conserve la sortie de la passe précédente, de même disposition, pour les vecteurs de mouvement ; à la première passe elle est égale à la sortie.
+
 ## Cibles de déformation du visage
 
 `morph::MorphSet` regroupe les cibles d'un maillage : chaque `MorphTarget` liste ses sommets (strictement croissants) avec un décalage de position et de normale pour un poids de 1. `apply` ajoute la somme pondérée des décalages au maillage de liaison, avant le skinning, et renormalise les normales touchées. La construction refuse les noms dupliqués, les sommets hors maillage ou désordonnés et les valeurs non finies.
@@ -148,7 +159,7 @@ Le visage s'appuie sur les cibles de `morph` ci-dessus : il n'existe qu'un seul 
 2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
-5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
+5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré, avec l'import glTF des peaux, cibles et animations (`gltf`, `SkinnedCharacter`). Restent les cibles de déformation calculées sur la carte graphique.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré (module `morph` pour les cibles, clips de poids et pilotes, `face` pour les expressions mêlant cibles et articulations et pour les visèmes) ; les personnages créés depuis une image ont 19 cibles.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique — livré.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques — livré.

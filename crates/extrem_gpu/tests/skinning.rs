@@ -226,3 +226,54 @@ fn gpu_pass_matches_the_cpu_arithmetic() {
         Some(extrem_gpu::skinning::SkinningMethod::DualQuaternion)
     );
 }
+
+#[test]
+fn previous_output_trails_by_one_pass_and_rest_vertices_can_change() {
+    let Ok(ctx) = GpuContext::headless() else {
+        eprintln!("no GPU adapter: skipping the previous-frame check");
+        return;
+    };
+    let vertices = tube();
+    let mut skin = GpuSkin::new(ctx.device(), &vertices, 2).unwrap();
+    let run = |skin: &mut GpuSkin, angle: f32| {
+        let (m, _) = palette(Quat::from_axis_angle(Vec3::Z, angle));
+        let flat: Vec<[f32; 16]> = m.iter().map(|m| m.data).collect();
+        skin.upload(ctx.queue(), SkinPalette::Matrices(&flat))
+            .unwrap();
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        skin.encode(&mut encoder);
+        ctx.queue().submit([encoder.finish()]);
+        (
+            skin.read(ctx.device(), ctx.queue()).unwrap(),
+            skin.read_previous(ctx.device(), ctx.queue()).unwrap(),
+        )
+    };
+    // First pass: no motion.
+    let (first, previous) = run(&mut skin, 0.3);
+    assert_eq!(first, previous);
+    // Second pass: the previous buffer holds the first result.
+    let (second, previous) = run(&mut skin, 0.8);
+    assert_eq!(previous, first);
+    assert_ne!(second, first);
+    // New rest vertices (e.g. after morphing) are used by the next pass.
+    let mut moved = vertices.clone();
+    for v in &mut moved {
+        v.position[1] += 0.5;
+    }
+    skin.update_rest(ctx.queue(), &moved).unwrap();
+    let (third, _) = run(&mut skin, 0.0);
+    let (m, _) = palette(Quat::IDENTITY);
+    let flat: Vec<[f32; 16]> = m.iter().map(|m| m.data).collect();
+    let cpu = skin_cpu(&moved, 2, SkinPalette::Matrices(&flat)).unwrap();
+    for (g, c) in third.iter().zip(&cpu) {
+        close(g.0, Vec3::new(c.0[0], c.0[1], c.0[2]), 1e-4);
+    }
+    moved.pop();
+    assert_eq!(
+        skin.update_rest(ctx.queue(), &moved),
+        Err(SkinningError::VertexCount {
+            expected: vertices.len(),
+            actual: vertices.len() - 1
+        })
+    );
+}

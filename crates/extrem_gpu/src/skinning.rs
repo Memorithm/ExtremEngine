@@ -11,6 +11,8 @@
 //! [`skin_cpu`] runs the same arithmetic on the CPU for parity checks and for
 //! hosts without a GPU.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Largest joint palette accepted.
 pub const MAX_SKIN_JOINTS: usize = 1024;
 /// Largest vertex count accepted (keeps the input under 64 MiB).
@@ -52,6 +54,11 @@ pub enum SkinningError {
     /// Palette entry index and cause.
     Palette(usize, &'static str),
     PaletteLength {
+        expected: usize,
+        actual: usize,
+    },
+    /// Replacement rest vertices differ in count from the originals.
+    VertexCount {
         expected: usize,
         actual: usize,
     },
@@ -262,8 +269,12 @@ pub fn skin_cpu(
 /// GPU resources of one skinned mesh.
 pub struct GpuSkin {
     params: wgpu::Buffer,
+    input: wgpu::Buffer,
     palette: wgpu::Buffer,
     output: wgpu::Buffer,
+    previous: wgpu::Buffer,
+    /// Whether `output` holds a result yet.
+    primed: AtomicBool,
     status: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
@@ -293,31 +304,11 @@ impl GpuSkin {
         joints: usize,
     ) -> Result<Self, SkinningError> {
         validate_vertices(vertices, joints)?;
-        let mut bytes = Vec::with_capacity(vertices.len() * SKIN_VERTEX_BYTES);
-        for v in vertices {
-            for f in [
-                v.position[0],
-                v.position[1],
-                v.position[2],
-                1.,
-                v.normal[0],
-                v.normal[1],
-                v.normal[2],
-                0.,
-            ] {
-                bytes.extend_from_slice(&f.to_le_bytes());
-            }
-            for j in v.joints {
-                bytes.extend_from_slice(&j.to_le_bytes());
-            }
-            for w in v.weights {
-                bytes.extend_from_slice(&w.to_le_bytes());
-            }
-        }
+        let bytes = rest_bytes(vertices);
         let input = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Skin rest vertices"),
             size: bytes.len() as u64,
-            usage: wgpu::BufferUsages::STORAGE,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
         input
@@ -344,6 +335,15 @@ impl GpuSkin {
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::VERTEX
                 | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let previous = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Skinned vertices, previous frame"),
+            size: (vertices.len() * SKINNED_VERTEX_BYTES) as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::VERTEX
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let status = device.create_buffer(&wgpu::BufferDescriptor {
@@ -379,8 +379,11 @@ impl GpuSkin {
         });
         Ok(Self {
             params,
+            input,
             palette,
             output,
+            previous,
+            primed: AtomicBool::new(false),
             status,
             pipeline,
             bind,
@@ -402,6 +405,32 @@ impl GpuSkin {
     /// Skinned positions and normals, two `vec4` per vertex.
     pub fn output(&self) -> &wgpu::Buffer {
         &self.output
+    }
+
+    /// The output of the previous pass, same layout as [`GpuSkin::output`],
+    /// for motion vectors. After the first pass it equals the output, so a
+    /// mesh that just appeared has no motion.
+    pub fn previous_output(&self) -> &wgpu::Buffer {
+        &self.previous
+    }
+
+    /// Replaces the rest vertices, for instance after applying morph
+    /// targets. The count and joint range must stay the same; on refusal
+    /// the previous rest vertices stay.
+    pub fn update_rest(
+        &mut self,
+        queue: &wgpu::Queue,
+        vertices: &[SkinVertexData],
+    ) -> Result<(), SkinningError> {
+        validate_vertices(vertices, self.joints)?;
+        if vertices.len() != self.count as usize {
+            return Err(SkinningError::VertexCount {
+                expected: self.count as usize,
+                actual: vertices.len(),
+            });
+        }
+        queue.write_buffer(&self.input, 0, &rest_bytes(vertices));
+        Ok(())
     }
 
     /// Validates and uploads a palette. On refusal the previous palette stays.
@@ -452,15 +481,33 @@ impl GpuSkin {
         if self.method.is_none() {
             return;
         }
+        let primed = self.primed.swap(true, Ordering::Relaxed);
+        if primed {
+            encoder.copy_buffer_to_buffer(&self.output, 0, &self.previous, 0, self.output.size());
+        }
         encoder.clear_buffer(&self.status, 0, None);
-        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("Skinning"),
-            timestamp_writes: None,
-        });
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind, &[]);
-        let (x, y) = dispatch_size(self.count);
-        pass.dispatch_workgroups(x, y, 1);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("Skinning"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.pipeline);
+            pass.set_bind_group(0, &self.bind, &[]);
+            let (x, y) = dispatch_size(self.count);
+            pass.dispatch_workgroups(x, y, 1);
+        }
+        if !primed {
+            encoder.copy_buffer_to_buffer(&self.output, 0, &self.previous, 0, self.output.size());
+        }
+    }
+
+    /// Reads back the previous-frame output (for tests and tools).
+    pub fn read_previous(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<Vec<(V3, V3)>, SkinningError> {
+        decode_output(&read_buffer(device, queue, &self.previous)?)
     }
 
     /// Number of vertices rejected by the last pass (blocking readback).
@@ -479,16 +526,44 @@ impl GpuSkin {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Vec<(V3, V3)>, SkinningError> {
-        let mapped = read_buffer(device, queue, &self.output)?;
-        let floats: Vec<f32> = mapped
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
-        Ok(floats
-            .chunks_exact(8)
-            .map(|c| ([c[0], c[1], c[2]], [c[4], c[5], c[6]]))
-            .collect())
+        decode_output(&read_buffer(device, queue, &self.output)?)
     }
+}
+
+fn decode_output(mapped: &[u8]) -> Result<Vec<(V3, V3)>, SkinningError> {
+    let floats: Vec<f32> = mapped
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    Ok(floats
+        .chunks_exact(8)
+        .map(|c| ([c[0], c[1], c[2]], [c[4], c[5], c[6]]))
+        .collect())
+}
+
+fn rest_bytes(vertices: &[SkinVertexData]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(vertices.len() * SKIN_VERTEX_BYTES);
+    for v in vertices {
+        for f in [
+            v.position[0],
+            v.position[1],
+            v.position[2],
+            1.,
+            v.normal[0],
+            v.normal[1],
+            v.normal[2],
+            0.,
+        ] {
+            bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for j in v.joints {
+            bytes.extend_from_slice(&j.to_le_bytes());
+        }
+        for w in v.weights {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    bytes
 }
 
 fn read_buffer(
