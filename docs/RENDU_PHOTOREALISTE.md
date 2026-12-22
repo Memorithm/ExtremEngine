@@ -67,11 +67,12 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
 9. **Anti-crénelage temporel et mise à l'échelle.** Gigue sous-pixel,
    reprojection par vecteurs de mouvement (y compris skinning), rejet par
    voisinage, netteté adaptative ; résolution dynamique pilotée par la qualité
-   adaptative.
+   adaptative. *Livré (opt-in), voir [ANTICRENELAGE_TEMPOREL.md](ANTICRENELAGE_TEMPOREL.md) ;
+   le mouvement des sommets déformés (skinning, vent) reste à faire.*
 
 ### Vague 3 — monde
 
-10. **Occlusion et réflexions écran** *(livré, voir [OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md) ; accumulation temporelle à brancher)*. Occlusion ambiante par horizon,
+10. **Occlusion et réflexions écran** *(livré, voir [OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md))*. Occlusion ambiante par horizon,
     réflexions écran avec repli sur les sondes, débruitage temporel.
 11. **Éclairage global dynamique.** Grille de sondes d'irradiance avec
     visibilité, mise à jour progressive, intégration au terrain et aux voxels.

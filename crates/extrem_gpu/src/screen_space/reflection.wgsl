@@ -128,7 +128,7 @@ fn trace_reflections(@builtin(global_invocation_id) id:vec3u){
     // One pixel of clearance hides the stairs of the depth plane.
     let origin=p+ground*length(relative(pixel+vec2f(1.0,0.0),depth)-p);
     let rank=tile_rank(id.xy);
-    let phase=(f32(tile_rank(id.xy+vec2u(1u,2u)))+0.5)/16.0;
+    let phase=over_time(vec2f((f32(tile_rank(id.xy+vec2u(1u,2u)))+0.5)/16.0)).x;
     let rays=select(u32(view.march.w),1u,roughness<0.04);
     let trust=1.0-smoothstep(0.75*view.limit.x,view.limit.x,roughness);
     var sum=vec3f(0.0);
@@ -136,7 +136,7 @@ fn trace_reflections(@builtin(global_invocation_id) id:vec3u){
     for(var i=0u;i<rays;i++){
         let k=i*16u+rank;
         let xi=vec2f((f32(k)+0.5)/f32(16u*rays),radical_inverse(k)+0.5/f32(16u*rays));
-        let h=visible_normal(n,v,roughness*roughness,vec2f(xi.x,fract(xi.y)));
+        let h=visible_normal(n,v,roughness*roughness,over_time(xi));
         let d=reflect(-v,h);
         if dot(d,n)<=0.0 {continue;}
         count+=1.0;

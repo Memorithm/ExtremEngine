@@ -363,6 +363,43 @@ fn side_depth(m: &BodyMeasurements, y: f32, z: f32, half_depth: f32) -> (f32, f3
     }
 }
 
+/// Where the face sits on the head ellipsoid, shared by the face geometry
+/// and the expression shapes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FaceLayout {
+    /// Head ellipsoid centre and half-extents.
+    pub center: Vec3,
+    pub rx: f32,
+    pub ry: f32,
+    pub rz: f32,
+    /// Head mid-depth and half-depth at the centre height (side view aware).
+    pub z: f32,
+    pub depth: f32,
+    /// Depth of the front of the face.
+    pub front: f32,
+    pub eye_y: f32,
+}
+
+impl FaceLayout {
+    pub fn new(m: &BodyMeasurements) -> Self {
+        let rx = m.head_half_width;
+        let ry = (m.head_top_y - m.neck_y) * 0.55;
+        let rz = m.head_half_width * 1.12;
+        let center = Vec3::new(0.0, m.head_top_y - ry, 0.004 * m.height);
+        let (z, depth) = side_depth(m, center.y, center.z, rz);
+        Self {
+            center,
+            rx,
+            ry,
+            rz,
+            z,
+            depth,
+            front: z + depth,
+            eye_y: center.y + 0.02 * ry,
+        }
+    }
+}
+
 /// Joints named `prefix0`, `prefix1`... in order, as long as they exist.
 fn prefixed(rig: &CharacterRig, prefix: &str) -> Vec<String> {
     (0..)
@@ -483,10 +520,8 @@ pub fn build_body_mesh(
         })
         .collect();
     tb.tube(&neck_rings, Vec3::X, neck_chain);
-    let head_rx = m.head_half_width;
-    let head_ry = (m.head_top_y - m.neck_y) * 0.55;
-    let head_rz = m.head_half_width * 1.12;
-    let head_c = Vec3::new(0.0, m.head_top_y - head_ry, 0.004 * h);
+    let face = FaceLayout::new(m);
+    let (head_rx, head_ry, head_rz, head_c) = (face.rx, face.ry, face.rz, face.center);
     let head_rings: Vec<Ring> = (0..=12)
         .map(|i| {
             let phi = std::f32::consts::PI * (0.04 + 0.92 * i as f32 / 12.0);
@@ -506,10 +541,8 @@ pub fn build_body_mesh(
 
     // Face, placed on the head ellipsoid: the front of the face is at
     // `front`, the eyes at the head's mid-height.
-    let (head_z, head_depth) = side_depth(m, head_c.y, head_c.z, head_rz);
-    let front = head_z + head_depth;
-    let (rx, ry) = (head_rx, head_ry);
-    let eye_y = head_c.y + 0.02 * ry;
+    let (head_z, head_depth, front) = (face.z, face.depth, face.front);
+    let (rx, ry, eye_y) = (head_rx, head_ry, face.eye_y);
     // Nose: from the bridge between the eyes to the tip.
     let bridge = Vec3::new(0.0, eye_y - 0.08 * ry, front - 0.12 * head_depth);
     let nose_tip = Vec3::new(0.0, eye_y - 0.42 * ry, front + 0.14 * head_depth);

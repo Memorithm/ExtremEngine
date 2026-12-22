@@ -47,6 +47,11 @@ pub use shadow_atlas::{
 mod geometry;
 mod screen_space;
 pub use screen_space::{AmbientOcclusion, ScreenReflections};
+mod temporal;
+pub use temporal::{
+    MAX_JITTER_PHASES, MIN_RENDER_SCALE, TemporalSettings, jitter as temporal_jitter,
+    radical_inverse,
+};
 mod mesh_renderer;
 mod mesh_shader;
 pub use extrem_render::{FramePass, FramePassPlan, FramePassRequest};

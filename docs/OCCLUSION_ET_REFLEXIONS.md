@@ -63,7 +63,8 @@ près de la rugosité limite, donc le repli est progressif.
 
 ## Passes et liaisons
 
-`GeometryPrepass` → `AmbientOcclusion` → `Opaque` → `ScreenReflections` → `Lens`.
+`GeometryPrepass` → `AmbientOcclusion` → `Opaque` → `ScreenReflections` →
+`TemporalResolve` → `Lens`, où `TemporalResolve` est optionnelle.
 Les éclairs, particules et surfaces transparentes sont dessinés après les
 réflexions quand celles-ci sont actives.
 
@@ -76,13 +77,25 @@ réflexions quand celles-ci sont actives.
   toute nouvelle liaison du shader maillé doit y être ajoutée. La variante n'est
   créée qu'à la première activation des réflexions.
 
+## Accumulation temporelle
+
+Quand l'anti-crénelage temporel est actif
+([ANTICRENELAGE_TEMPOREL.md](ANTICRENELAGE_TEMPOREL.md)), les motifs des deux
+effets se décalent à chaque trame selon une suite à faible discrépance : la
+résolution temporelle moyenne alors des rayons différents. Les deux effets
+suivent la définition interne. Sans accumulation, les motifs restent fixes et
+l'image ne scintille pas.
+
+Un rayon isolé qui touche un reflet du soleil est borné à seize fois la radiance
+typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
+
 ## Limites
 
 - Ce qui n'est pas à l'écran n'occulte pas et ne se reflète pas.
 - Les surfaces importées et le terrain sont reflétés mais ne reflètent pas : ils
   n'utilisent pas encore l'éclairage basé image.
-- Les deux motifs sont fixes. L'accumulation temporelle de la feuille de route
-  reste à brancher sur la passe de résolution temporelle.
+- L'accumulation temporelle reprojette selon le mouvement de la surface, pas
+  selon celui de l'image reflétée.
 - Aucune mesure de performance matérielle n'a été faite.
 
 ## Preuves
@@ -97,7 +110,10 @@ réflexions quand celles-ci sont actives.
 3. sol miroir : 99 points reflétés à 3,3 % près de la radiance du pilier où
    arrive le rayon analytique (seuil 6 %) ; 491 points sans rencontre identiques
    au bit à l'environnement ;
-4. modes coupés après usage : radiance identique au bit.
+4. modes coupés après usage : radiance identique au bit ;
+5. sol rugueux (0,4) avec accumulation : écart à une référence longue ramené de
+   0,011 à 0,006 en 32 trames (seuil ×0,7) ; ordre des passes et définition
+   interne 0,75 respectés.
 
 ### Image de référence
 

@@ -219,7 +219,9 @@ impl ScreenSpace {
     }
 
     /// Uploads the frame's camera and allocates planes for `extent`. Returns
-    /// true when the visibility buffer was replaced.
+    /// true when the visibility buffer was replaced. `frame` counts the frames
+    /// of a temporal accumulation, whose samples then differ from one frame
+    /// to the next; it stays zero without accumulation.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -227,8 +229,9 @@ impl ScreenSpace {
         camera: &[f32; 16],
         eye: [f32; 3],
         extent: (u32, u32),
+        frame: u64,
     ) -> Result<bool, MeshError> {
-        let bytes = self.view_bytes(camera, eye, extent)?;
+        let bytes = self.view_bytes(camera, eye, extent, frame)?;
         let scope = GpuScopes::new(device);
         let view = self.view.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -298,18 +301,22 @@ impl ScreenSpace {
         camera: &[f32; 16],
         eye: [f32; 3],
         (width, height): (u32, u32),
+        frame: u64,
     ) -> Result<Vec<u8>, MeshError> {
         let project = eye_relative(camera, eye);
         let inverse = crate::cascades::inverse(&project).ok_or(MeshError::InvalidMatrix)?;
         let (w, h) = (width as f32, height as f32);
         let o = self.occlusion.unwrap_or_default();
         let r = self.reflections.unwrap_or_default();
+        // Two-dimensional low-discrepancy sequence, zero for frame zero.
+        let turn =
+            [0.754_877_666_2, 0.569_840_291].map(|step: f64| (frame as f64 * step).fract() as f32);
         let settings = [
             [w, h, 1.0 / w, 1.0 / h],
             [eye[0], eye[1], eye[2], 0.0],
             [o.radius, o.slices as f32, o.steps as f32, 0.0],
             [r.max_distance, r.thickness, r.steps as f32, r.rays as f32],
-            [r.max_roughness, 0.0, 0.0, 0.0],
+            [r.max_roughness, turn[0], turn[1], 0.0],
         ];
         Ok(inverse
             .iter()

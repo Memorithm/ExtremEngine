@@ -344,5 +344,112 @@ impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
     }
 }
 
+/// What a debug line shows, with a colour per kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavDebugKind {
+    /// Polygon edge shared with a neighbour.
+    SharedEdge,
+    /// Polygon edge along a wall or a drop.
+    BoundaryEdge,
+    /// Arc of an off-mesh link (jump, ladder).
+    Link,
+    /// Remaining straight path of a character.
+    Path,
+    /// Current velocity of a character.
+    Velocity,
+}
+
+impl NavDebugKind {
+    /// `0xRRGGBB` colour.
+    pub fn color(self) -> u32 {
+        match self {
+            Self::SharedEdge => 0x42c6a0,
+            Self::BoundaryEdge => 0xffae5a,
+            Self::Link => 0xc678ff,
+            Self::Path => 0x72bcff,
+            Self::Velocity => 0xf2f2f2,
+        }
+    }
+}
+
+/// One segment of the navigation overlay, in world space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NavDebugLine {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub kind: NavDebugKind,
+}
+
+fn lifted(p: [f32; 3], lift: f32) -> [f32; 3] {
+    [p[0], p[1] + lift, p[2]]
+}
+
+/// Polygon edges and link arcs of `mesh`, raised by `lift` so that they
+/// draw above the floor. Each shared edge is emitted once.
+pub fn mesh_debug_lines(mesh: &NavMesh, lift: f32, out: &mut Vec<NavDebugLine>) {
+    let vertices = mesh.vertices();
+    for (p, poly) in mesh.polygons().iter().enumerate() {
+        let n = poly.vertices.len();
+        for i in 0..n {
+            let kind = match poly.neighbors[i] {
+                // The neighbour with the lower index draws the shared edge.
+                Some(other) if (other as usize) < p => continue,
+                Some(_) => NavDebugKind::SharedEdge,
+                None => NavDebugKind::BoundaryEdge,
+            };
+            out.push(NavDebugLine {
+                from: lifted(vertices[poly.vertices[i] as usize], lift),
+                to: lifted(vertices[poly.vertices[(i + 1) % n] as usize], lift),
+                kind,
+            });
+        }
+    }
+    const ARC_SEGMENTS: usize = 8;
+    for link in mesh.links() {
+        let (a, b) = (link.start, link.end);
+        let span = ((b[0] - a[0]).powi(2) + (b[2] - a[2]).powi(2)).sqrt();
+        let rise = 0.25 * span + 0.2;
+        let point = |t: f32| {
+            [
+                a[0] + (b[0] - a[0]) * t,
+                a[1] + (b[1] - a[1]) * t + rise * 4.0 * t * (1.0 - t) + lift,
+                a[2] + (b[2] - a[2]) * t,
+            ]
+        };
+        for k in 0..ARC_SEGMENTS {
+            out.push(NavDebugLine {
+                from: point(k as f32 / ARC_SEGMENTS as f32),
+                to: point((k + 1) as f32 / ARC_SEGMENTS as f32),
+                kind: NavDebugKind::Link,
+            });
+        }
+    }
+}
+
+/// Remaining path and velocity of every character in `crowd`.
+pub fn crowd_debug_lines(crowd: &Crowd<'_>, lift: f32, out: &mut Vec<NavDebugLine>) {
+    for (_, agent) in crowd.agents() {
+        let mut from = lifted(agent.position(), lift);
+        for corner in agent.corners() {
+            let to = lifted(corner, lift);
+            out.push(NavDebugLine {
+                from,
+                to,
+                kind: NavDebugKind::Path,
+            });
+            from = to;
+        }
+        let v = agent.velocity();
+        if v[0] * v[0] + v[2] * v[2] > 1e-4 {
+            let p = lifted(agent.position(), lift * 2.0);
+            out.push(NavDebugLine {
+                from: p,
+                to: [p[0] + v[0] * 0.5, p[1] + v[1] * 0.5, p[2] + v[2] * 0.5],
+                kind: NavDebugKind::Velocity,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

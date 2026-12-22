@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Added opt-in horizon-based ambient occlusion and screen-space reflections that replace the environment's specular light where a ray finds the scene (`MeshRenderer::set_ambient_occlusion`, `MeshRenderer::set_screen_reflections`, docs/OCCLUSION_ET_REFLEXIONS.md).
+- Added opt-in temporal anti-aliasing for developed renderers: sub-pixel projection jitter, reprojection along unjittered geometry-buffer motion, neighbourhood clipping, contrast-adaptive sharpening and reconstruction from a dynamic internal resolution (`MeshRenderer::set_temporal`, `FramePass::TemporalResolve`).
 - Added opt-in cascaded sun shadows with texel-snapped, rotation-stable cascades, cross-fading, a variable penumbra from the light size, screen-space contact shadows from the geometry prepass, and a shadow atlas planner for local lights (`MeshRenderer::set_shadow_cascades`, `ShadowAtlas`, docs/OMBRES.md).
 - Added an opt-in physical sky: transmittance, multiple-scattering, sky-view and aerial-perspective tables built on the GPU and checked against a CPU reference, a photometric sun and EV100 exposure (`MeshRenderer::set_physical_sky`, Studio **Physique**).
 

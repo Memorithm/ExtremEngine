@@ -18,6 +18,10 @@ use crate::compact::CompactHeightfield;
 use crate::detail::DetailSubmesh;
 use crate::heightfield::{Heightfield, SPAN_MAX};
 use crate::polymesh::{RawPolyMesh, RawPolygon, build_adjacency};
+use crate::serial::{
+    NavDataError, Reader, TILES_MAGIC, VERSION, Writer, fingerprint, read_config, read_detail,
+    read_report, write_config, write_detail, write_link, write_report, write_volume,
+};
 use crate::{
     AreaVolume, MAX_GRID_COLUMNS, NULL_AREA, NavMesh, NavMeshBuildReport, NavMeshConfig,
     NavMeshError, NavPolygon, OffMeshLink, TriangleMesh, build_detail_for, polygonize, voxelize,
@@ -135,6 +139,73 @@ struct Geometry {
     areas: Option<Vec<u8>>,
     volumes: Vec<AreaVolume>,
     links: Vec<OffMeshLink>,
+}
+
+impl Geometry {
+    fn fingerprint(&self) -> u64 {
+        let mut w = Writer::default();
+        w.len(self.vertices.len());
+        self.vertices.iter().for_each(|&v| w.vec3(v));
+        w.len(self.indices.len());
+        self.indices.iter().for_each(|&i| w.u32(i));
+        match &self.areas {
+            Some(areas) => {
+                w.bool(true);
+                w.bytes.extend(areas);
+            }
+            None => w.bool(false),
+        }
+        w.len(self.volumes.len());
+        self.volumes.iter().for_each(|v| write_volume(&mut w, v));
+        w.len(self.links.len());
+        self.links.iter().for_each(|l| write_link(&mut w, l));
+        fingerprint(&w.bytes)
+    }
+}
+
+fn write_polygons(w: &mut Writer, polygons: &[TilePolygon]) {
+    w.len(polygons.len());
+    for p in polygons {
+        w.len(p.vertices.len());
+        p.vertices
+            .iter()
+            .for_each(|v| v.iter().for_each(|&c| w.i32(c)));
+        w.u16(p.region);
+        w.u8(p.area);
+    }
+}
+
+/// Polygons of the tile whose square starts at `min` (global cells) and is
+/// `side` cells wide; every vertex must lie in that square.
+fn read_polygons(
+    r: &mut Reader<'_>,
+    min: [i32; 2],
+    side: i32,
+) -> Result<Vec<TilePolygon>, NavDataError> {
+    let n = r.len(7)?;
+    let mut polygons = Vec::with_capacity(n);
+    for _ in 0..n {
+        let count = r.len(12)?;
+        if count < 3 {
+            return Err(NavDataError::Invalid("polygon with fewer than 3 vertices"));
+        }
+        let vertices = (0..count)
+            .map(|_| Ok([r.i32()?, r.i32()?, r.i32()?]))
+            .collect::<Result<Vec<_>, NavDataError>>()?;
+        let inside = |c: i32, m: i32| (m..=m + side).contains(&c);
+        if !vertices
+            .iter()
+            .all(|v| inside(v[0], min[0]) && inside(v[2], min[1]) && v[1] >= 0)
+        {
+            return Err(NavDataError::Invalid("tile polygon outside its tile"));
+        }
+        polygons.push(TilePolygon {
+            vertices,
+            region: r.u16()?,
+            area: r.u8()?,
+        });
+    }
+    Ok(polygons)
 }
 
 /// A navigation mesh made of independently rebuilt tiles.
@@ -304,6 +375,17 @@ impl TiledNavMesh {
     /// Rebuilds the pending tiles and assembles the mesh again. Returns the
     /// rebuilt tiles.
     pub fn update(&mut self) -> Result<Vec<(usize, usize)>, NavMeshError> {
+        // A tile loaded from saved data has no floor to rebuild its detail
+        // from; rebuild it fully when a neighbour changes its sides.
+        let around: Vec<usize> = self
+            .pending
+            .keys()
+            .flat_map(|&t| self.neighbors_of(t))
+            .filter(|n| self.tiles[*n].regions.is_none() && !self.pending.contains_key(n))
+            .collect();
+        for n in around {
+            self.pending.insert(n, Pending::Voxels);
+        }
         let pending = std::mem::take(&mut self.pending);
         let mut rebuilt = Vec::with_capacity(pending.len());
         for (&t, &kind) in &pending {
@@ -316,6 +398,233 @@ impl TiledNavMesh {
         }
         self.assemble();
         Ok(rebuilt)
+    }
+
+    fn neighbors_of(&self, t: usize) -> Vec<usize> {
+        let (tx, tz) = (t % self.columns, t / self.columns);
+        let mut out = Vec::with_capacity(4);
+        if tx > 0 {
+            out.push(t - 1);
+        }
+        if tx + 1 < self.columns {
+            out.push(t + 1);
+        }
+        if tz > 0 {
+            out.push(t - self.columns);
+        }
+        if tz + 1 < self.rows {
+            out.push(t + self.columns);
+        }
+        out
+    }
+
+    /// Encodes the tiles: configuration, layout, obstacles, polygons and
+    /// detail meshes. The level geometry is not included; [`Self::load`]
+    /// takes it again and checks it is the same.
+    pub fn save(&self) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.bytes.extend(TILES_MAGIC);
+        w.u32(VERSION);
+        write_config(&mut w, &self.config);
+        w.len(self.tile_cells);
+        w.len(self.border);
+        w.vec3(self.origin);
+        w.f32(self.top);
+        w.len(self.columns);
+        w.len(self.rows);
+        w.u64(self.geometry.fingerprint());
+        w.u32(self.next_obstacle);
+        w.len(self.obstacles.len());
+        for (&id, o) in &self.obstacles {
+            w.u32(id);
+            match *o {
+                Obstacle::Cylinder {
+                    base,
+                    radius,
+                    height,
+                } => {
+                    w.u8(0);
+                    w.vec3(base);
+                    w.f32(radius);
+                    w.f32(height);
+                }
+                Obstacle::Box { min, max } => {
+                    w.u8(1);
+                    w.vec3(min);
+                    w.vec3(max);
+                }
+            }
+        }
+        w.len(self.pending.len());
+        for (&t, &kind) in &self.pending {
+            w.len(t);
+            w.u8(match kind {
+                Pending::Polygons => 0,
+                Pending::Voxels => 1,
+            });
+        }
+        for tile in &self.tiles {
+            write_report(&mut w, &tile.report);
+            write_polygons(&mut w, &tile.polygons);
+            match &tile.detail {
+                Some((shapes, detail)) => {
+                    w.bool(true);
+                    w.len(shapes.len());
+                    for shape in shapes {
+                        w.len(shape.len());
+                        shape.iter().for_each(|v| v.iter().for_each(|&c| w.i32(c)));
+                    }
+                    detail.iter().for_each(|d| write_detail(&mut w, d));
+                }
+                None => w.bool(false),
+            }
+        }
+        w.bytes
+    }
+
+    /// Restores tiles written by [`Self::save`] for the same geometry,
+    /// without rebuilding them. A loaded tile is voxelized again only when
+    /// an obstacle or a geometry change reaches it or a neighbour.
+    pub fn load(bytes: &[u8], input: &TriangleMesh<'_>) -> Result<Self, NavDataError> {
+        input.validate()?;
+        let mut r = Reader::new(bytes);
+        r.header(TILES_MAGIC)?;
+        let config = read_config(&mut r)?;
+        let tile_cells = r.u32()? as usize;
+        let border = r.u32()? as usize;
+        let origin = r.vec3()?;
+        let top = r.f32()?;
+        let columns = r.u32()? as usize;
+        let rows = r.u32()? as usize;
+        if tile_cells < 8
+            || border != config.walkable_radius() as usize + 3
+            || top < origin[1]
+            || columns == 0
+            || rows == 0
+            || columns
+                .checked_mul(rows)
+                .and_then(|n| n.checked_mul(tile_cells * tile_cells))
+                .is_none_or(|n| n > MAX_GRID_COLUMNS)
+        {
+            return Err(NavDataError::Invalid("tile layout"));
+        }
+        let fingerprint = r.u64()?;
+        let next_obstacle = r.u32()?;
+        let mut obstacles = BTreeMap::new();
+        for _ in 0..r.len(5)? {
+            let id = r.u32()?;
+            let o = match r.u8()? {
+                0 => Obstacle::Cylinder {
+                    base: r.vec3()?,
+                    radius: r.f32()?,
+                    height: r.f32()?,
+                },
+                1 => Obstacle::Box {
+                    min: r.vec3()?,
+                    max: r.vec3()?,
+                },
+                _ => return Err(NavDataError::Invalid("obstacle kind")),
+            };
+            if !o.valid() || id >= next_obstacle || obstacles.insert(id, o).is_some() {
+                return Err(NavDataError::Invalid("obstacle"));
+            }
+        }
+        let count = columns * rows;
+        let mut pending = BTreeMap::new();
+        for _ in 0..r.len(5)? {
+            let t = r.u32()? as usize;
+            let kind = match r.u8()? {
+                0 => Pending::Polygons,
+                1 => Pending::Voxels,
+                _ => return Err(NavDataError::Invalid("pending kind")),
+            };
+            if t >= count {
+                return Err(NavDataError::Invalid("pending tile"));
+            }
+            pending.insert(t, kind);
+        }
+        let mut tiles = Vec::with_capacity(count.min(4096));
+        for t in 0..count {
+            let (tx, tz) = ((t % columns) as i32, (t / columns) as i32);
+            let tc = tile_cells as i32;
+            let report = read_report(&mut r)?;
+            let polygons = read_polygons(&mut r, [tx * tc, tz * tc], tc)?;
+            let detail = if r.bool()? {
+                let shapes = (0..r.len(4)?)
+                    .map(|_| {
+                        (0..r.len(12)?)
+                            .map(|_| Ok([r.i32()?, r.i32()?, r.i32()?]))
+                            .collect::<Result<Vec<_>, NavDataError>>()
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if shapes.len() != polygons.len() {
+                    return Err(NavDataError::Invalid("tile detail count"));
+                }
+                let detail = shapes
+                    .iter()
+                    .map(|shape| read_detail(&mut r, shape.len(), None))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Some((shapes, detail))
+            } else {
+                None
+            };
+            if detail.is_none() && !pending.contains_key(&t) {
+                // No detail to reuse: rebuild this tile on load.
+                pending.insert(t, Pending::Voxels);
+            }
+            tiles.push(Tile {
+                base: None,
+                regions: None,
+                polygons,
+                detail,
+                report,
+            });
+        }
+        r.finish()?;
+        let bmax = [
+            origin[0] + (columns * tile_cells) as f32 * config.cell_size,
+            top,
+            origin[2] + (rows * tile_cells) as f32 * config.cell_size,
+        ];
+        let mut tiled = Self {
+            config,
+            tile_cells,
+            border,
+            origin,
+            top,
+            columns,
+            rows,
+            geometry: Geometry::default(),
+            obstacles,
+            next_obstacle,
+            tiles,
+            pending: BTreeMap::new(),
+            mesh: NavMesh::empty(origin, bmax),
+        };
+        tiled.store_geometry(input)?;
+        if tiled.geometry.fingerprint() != fingerprint {
+            return Err(NavDataError::GeometryMismatch);
+        }
+        // Saved detail meshes are reused only for the outlines they were
+        // built for; any other tile is rebuilt.
+        for t in 0..count {
+            let shapes: Vec<Vec<[i32; 3]>> =
+                tiled.stitched(t).into_iter().map(|p| p.vertices).collect();
+            if tiled.tiles[t]
+                .detail
+                .as_ref()
+                .is_none_or(|(key, _)| *key != shapes)
+            {
+                pending.entry(t).or_insert(Pending::Voxels);
+            }
+        }
+        if pending.is_empty() {
+            tiled.assemble();
+        } else {
+            tiled.pending = pending;
+            tiled.update()?;
+        }
+        Ok(tiled)
     }
 
     fn store_geometry(&mut self, input: &TriangleMesh<'_>) -> Result<(), NavMeshError> {
@@ -541,12 +850,22 @@ impl TiledNavMesh {
                     d
                 }
             };
-            for (p, d) in stitched.into_iter().zip(tile_detail) {
+            for (p, mut d) in stitched.into_iter().zip(tile_detail) {
                 let indices: Vec<u32> = p
                     .vertices
                     .iter()
                     .map(|&v| add_vertex(&mut vertices, &mut lookup, v))
                     .collect();
+                // Detail meshes start with the polygon vertices; use the
+                // shared ones so that both always agree exactly.
+                for (k, &i) in indices.iter().enumerate() {
+                    let v = vertices[i as usize];
+                    d.vertices[k] = [
+                        self.origin[0] + v[0] as f32 * cs,
+                        self.origin[1] + v[1] as f32 * ch,
+                        self.origin[2] + v[2] as f32 * cs,
+                    ];
+                }
                 let n = indices.len();
                 polygons.push(RawPolygon {
                     vertices: indices,

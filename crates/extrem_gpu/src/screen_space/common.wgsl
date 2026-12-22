@@ -7,7 +7,7 @@ struct ScreenView {
     eye:vec4f,
     occlusion:vec4f, // radius, slices, steps per side
     march:vec4f,     // reach, thickness, steps, rays
-    limit:vec4f,     // highest reflected roughness
+    limit:vec4f,     // highest reflected roughness, pattern shift of the frame
 }
 @group(0) @binding(0) var<uniform> view:ScreenView;
 @group(0) @binding(1) var depth_plane:texture_depth_2d;
@@ -28,6 +28,9 @@ fn tile_rank(px:vec2u)->u32{
     let q=x^y;
     return ((q&1u)<<3u)|((y&1u)<<2u)|((q&2u))|((y&2u)>>1u);
 }
+
+// Moves a sample pattern along the frames of a temporal accumulation.
+fn over_time(u:vec2f)->vec2f{return fract(u+view.limit.yz);}
 
 // Any vector basis perpendicular to a unit vector.
 fn basis_of(n:vec3f)->mat2x3f{

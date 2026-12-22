@@ -394,8 +394,8 @@ impl Imported {
             &blank_uniform,
         );
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Imported previous view projection"),
-            size: 64,
+            label: Some("Imported previous and unjittered view projections"),
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -524,6 +524,7 @@ impl Imported {
         &mut self,
         queue: &wgpu::Queue,
         previous_camera: &[f32; 16],
+        current_camera: &[f32; 16],
         eye: [f32; 3],
     ) {
         if self.batches.is_empty() {
@@ -546,8 +547,10 @@ impl Imported {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.instances, 0, &bytes);
+        // The current camera is the unjittered one, so motion ignores jitter.
         let camera: Vec<u8> = previous_camera
             .iter()
+            .chain(current_camera)
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.previous_camera, 0, &camera);

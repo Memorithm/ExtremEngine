@@ -17,6 +17,7 @@ Une trame maillée éclairée n'est plus encodée comme une suite fixe d'appels 
 | `AmbientOcclusion` | G-buffer | visibilité ambiante |
 | `Opaque` | visibilité ambiante, grappes, soleil, rebond, reflet, fond | couleur et profondeur de scène |
 | `ScreenReflections` | G-buffer, couleur et profondeur de scène | couleur de scène |
+| `TemporalResolve` | couleur de scène, G-buffer | couleur de scène accumulée |
 | `Lens` | couleur et profondeur de scène | image développée |
 | `Annotations` | image développée | image développée |
 
@@ -37,7 +38,7 @@ Les dépendances se déduisent des lectures et écritures déclarées, l'ordre v
 | `Albedo` | `Rgba8Unorm` | couleur de base linéaire (rgb), métal (a) |
 | `Motion` | `Rg16Float` | déplacement UV écran depuis la trame précédente (x à droite, y vers le bas) |
 
-La rugosité vient du matériau quand il existe ; pour l'ancien éclairage elle est déduite de la brillance par `sqrt(2 / (brillance + 2))`. Le mouvement couvre la caméra et les modèles rigides : `render_with_motion` reçoit la matrice de modèle précédente de chaque tirage (vide = scène statique), la caméra précédente est retenue automatiquement et oubliée par `reset_motion_history`, au redimensionnement et à la désactivation. Les déformations (vagues, vent) sont appliquées identiquement aux deux trames et ne produisent donc pas de mouvement. `read_geometry` relit un plan.
+La rugosité vient du matériau quand il existe ; pour l'ancien éclairage elle est déduite de la brillance par `sqrt(2 / (brillance + 2))`. Le mouvement couvre la caméra et les modèles rigides : `render_with_motion` reçoit la matrice de modèle précédente de chaque tirage (vide = scène statique), la caméra précédente est retenue automatiquement et oubliée par `reset_motion_history`, au redimensionnement et à la désactivation. Les déformations (vagues, vent) sont appliquées identiquement aux deux trames et ne produisent donc pas de mouvement. Le mouvement est mesuré entre caméras sans gigue sous-pixel ; avec l'anti-crénelage temporel ([ANTICRENELAGE_TEMPOREL.md](ANTICRENELAGE_TEMPOREL.md)) les plans suivent la définition interne. `read_geometry` relit un plan.
 
 Les passes ombrées ne lisent pas ces plans et gardent leur propre profondeur effacée : l'ordre des surfaces à profondeur égale reste celui des tirages. Activer la prépasse ne change donc ni l'image ni la profondeur relue.
 

@@ -8,13 +8,15 @@
 //!    compared with the radiance of the pillar where the analytic ray lands.
 //!    Rays that meet nothing keep the environment, bit for bit.
 //! 4. Turning both effects off restores the previous radiance bit for bit.
-//! 5. A lit scene without and with the effects, written as PPM.
+//! 5. The temporal resolve averages the ray pattern of successive frames, and
+//!    both effects follow its internal resolution.
+//! 6. A lit scene without and with the effects, written as PPM.
 //!
 //! Usage: `cargo run -p extrem_gpu --example screen_space -- [out-dir]`
 use extrem_gpu::{
     AmbientOcclusion, EnvironmentCube, EnvironmentLighting, EnvironmentSource, FramePass, MeshData,
     MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, PhysicalSky, PostProcess,
-    ScreenReflections, SurfacePattern,
+    ScreenReflections, SurfacePattern, TemporalSettings,
 };
 use extrem_reference::{Camera, Shape};
 use std::error::Error;
@@ -365,6 +367,92 @@ fn reflections(gpu: &mut MeshRenderer) -> Result<()> {
     Ok(())
 }
 
+fn accumulation(gpu: &mut MeshRenderer) -> Result<()> {
+    let mut scene = Scene::new([0.0, 1.6, 5.0], [0.0, 0.5, 0.0]);
+    scene.add(&floor(), [0.0, -0.5, 0.0], [1.0; 3], 1.0, 0.4)?;
+    if let Some(Some(finish)) = scene.materials.last_mut() {
+        finish.pattern = SurfacePattern::Image;
+    }
+    scene.add(
+        &Shape::cuboid([1.6, 1.5, 0.8]),
+        [0.0, 0.75, 0.0],
+        [0.8, 0.12, 0.06],
+        0.0,
+        0.9,
+    )?;
+    let dim = light(0.0, 0.0);
+    let still = TemporalSettings {
+        phases: 1,
+        sharpness: 0.0,
+        clip_extent: 4.0,
+        ..TemporalSettings::default()
+    };
+    let mut run = |rays: u32, feedback: f32, frames: u32| -> Result<Radiance> {
+        gpu.set_ambient_occlusion(Some(AmbientOcclusion::default()))?;
+        gpu.set_screen_reflections(Some(ScreenReflections {
+            rays,
+            ..ScreenReflections::default()
+        }))?;
+        gpu.set_temporal(Some(TemporalSettings { feedback, ..still }))?;
+        let mut image = Vec::new();
+        for _ in 0..frames {
+            image = scene.render(gpu, dim)?;
+        }
+        gpu.set_temporal(None)?;
+        Ok(image)
+    };
+    let reference = run(8, 0.05, 64)?;
+    let single = run(2, 1.0, 1)?;
+    let settled = run(2, 0.1, 32)?;
+    // The floor in front of the pillar, where rough rays meet it.
+    let mut pixels = Vec::new();
+    for step in 0..20 {
+        for x in [-0.6f32, -0.3, 0.0, 0.3, 0.6] {
+            pixels.extend(scene.pixel([x, 0.0, 0.5 + step as f32 * 0.08]));
+        }
+    }
+    let error = |image: &Radiance| {
+        let sum: f32 = pixels
+            .iter()
+            .map(|&i| ((image[i][0] - reference[i][0]) / reference[i][0]).powi(2))
+            .sum();
+        (sum / pixels.len() as f32).sqrt()
+    };
+    let (one, many) = (error(&single), error(&settled));
+    println!("  rough floor noise: {one:.4} in one frame, {many:.4} accumulated");
+    ensure(many < 0.7 * one, "accumulation leaves the ray noise")?;
+
+    gpu.set_temporal(Some(TemporalSettings {
+        render_scale: 0.75,
+        ..TemporalSettings::default()
+    }))?;
+    scene.render(gpu, dim)?;
+    let (width, height) = gpu.render_extent();
+    ensure(
+        gpu.read_ambient_visibility()?.len() == (width * height) as usize,
+        "visibility extent",
+    )?;
+    ensure(
+        gpu.last_frame_passes().ends_with(&[
+            FramePass::GeometryPrepass,
+            FramePass::AmbientOcclusion,
+            FramePass::Opaque,
+            FramePass::ScreenReflections,
+            FramePass::TemporalResolve,
+            FramePass::Lens,
+        ]),
+        format!("temporal pass order {:?}", gpu.last_frame_passes()),
+    )?;
+    gpu.set_temporal(None)?;
+    gpu.set_ambient_occlusion(None)?;
+    gpu.set_screen_reflections(None)?;
+    println!(
+        "PASS accumulation: ray noise x{:.2}, effects at {width}x{height} inside {WIDTH}x{HEIGHT}",
+        many / one
+    );
+    Ok(())
+}
+
 fn showcase(gpu: &mut MeshRenderer, out: Option<PathBuf>) -> Result<()> {
     let Some(out) = out else {
         return Ok(());
@@ -413,5 +501,6 @@ fn main() -> Result<()> {
     visibility(&mut gpu)?;
     direct_light(&mut gpu)?;
     reflections(&mut gpu)?;
+    accumulation(&mut gpu)?;
     showcase(&mut gpu, out)
 }

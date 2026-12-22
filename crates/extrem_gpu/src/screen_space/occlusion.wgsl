@@ -34,8 +34,9 @@ fn horizon_visibility(px:vec2u)->f32{
     let slices=u32(view.occlusion.y);
     let steps=u32(view.occlusion.z);
     let rank=tile_rank(px);
-    let spin=(f32(rank)+0.5)/16.0;
-    let phase=(f32(tile_rank(px+vec2u(1u,2u)))+0.5)/16.0;
+    let pattern=over_time((vec2f(f32(rank),f32(tile_rank(px+vec2u(1u,2u))))+0.5)/16.0);
+    let spin=pattern.x;
+    let phase=pattern.y;
     let clip=view.project*vec4f(p,1.0);
     let reach=max(view.size.x,view.size.y);
     var open=0.0;
