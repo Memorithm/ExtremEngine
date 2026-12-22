@@ -538,6 +538,7 @@ dependencies = [
  "extrem_math",
  "extrem_scene",
  "extrem_terrain",
+ "extrem_voxel",
 ]
 
 [[package]]

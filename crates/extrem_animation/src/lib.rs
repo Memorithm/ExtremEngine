@@ -6,10 +6,12 @@ use std::fmt;
 /// Model-space matrices for skinning with nonuniform skeletal transforms.
 pub mod affine_skinning;
 pub mod biped;
+pub mod blend;
 pub mod ik;
 pub mod layers;
 pub mod rig;
 pub mod skin;
+pub mod state_machine;
 
 const QUATERNION_NORM_TOLERANCE: f32 = 1.0e-3;
 

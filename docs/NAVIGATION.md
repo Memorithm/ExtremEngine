@@ -6,8 +6,8 @@ sur lesquels il peut marcher. Le décideur des personnages
 fournit le chemin puis le déplacement. Les cinq premiers lots couvrent la
 génération du maillage, ses trois partitions, le marquage des zones, le
 maillage de détail qui suit le relief, les requêtes (recherche de chemin,
-lancer de rayon, déplacement contraint), le pilotage de groupes et les tuiles
-reconstruites à la volée autour des obstacles.
+lancer de rayon, déplacement contraint), le pilotage de groupes, les sauts et
+échelles, et les tuiles reconstruites à la volée autour des obstacles.
 
 ## Génération du maillage
 
@@ -144,6 +144,27 @@ partiel. `reset_move_target` l'arrête. Les erreurs sont typées : paramètres
 invalides, point hors maillage, foule pleine, agent ou filtre inconnu, pas de
 temps non fini ou négatif. Le calcul est séquentiel et reproductible.
 
+## Sauts et échelles
+
+`TriangleMesh::links` décrit des liens hors maillage (`OffMeshLink`) : un saut
+vers le bas, un fossé à franchir, une échelle. Chaque extrémité se fixe au
+polygone le plus proche, dans `radius` à l'horizontale et dans la hauteur de
+marche de l'agent à la verticale. Un lien peut servir dans les deux sens. Il
+porte un identifiant de surface, pour les coûts et les exclusions du filtre,
+et une valeur libre (`user_id`) pour le jeu, par exemple l'animation à jouer.
+Les liens fixés sont dans `NavMesh::links`. Leur `PolyRef` suit les polygones,
+et le rapport compte les liens fixés et ceux qui n'ont pas trouvé de sol.
+
+La recherche de chemin traverse un lien comme un polygone dont le coût est sa
+longueur. Le chemin lissé s'arrête à l'entrée du lien sur un coin
+`CornerKind::OffMeshLink`, puis reprend à sa sortie. Dans une foule, l'agent
+ralentit jusqu'à l'entrée, passe à l'état `MoveState::OffMesh`, traverse en
+ligne droite à sa vitesse maximale, puis reprend son couloir à la sortie.
+`Agent::link` donne le lien et la fraction parcourue. Un nouvel ordre pendant
+la traversée est planifié depuis la sortie, et un ordre d'arrêt arrête l'agent
+à la sortie. Les maillages en tuiles fixent les liens à chaque assemblage, et
+`NavGeometry::add_link` les transmet côté moteur.
+
 ## Tuiles et obstacles
 
 `TiledNavMesh::build(input, config, settings)` découpe le niveau en tuiles
@@ -275,7 +296,16 @@ ne reconstruit que sa tuile et allonge le chemin. Un mur le ferme, et le
 retrait des deux obstacles rend le chemin d'origine. Un mur ajouté à la
 géométrie ne revoxelise que la colonne de tuiles concernée. Un agent en marche
 contourne un mur posé devant lui, et un agent recouvert par une caisse est
-retiré. Aucune mesure de performance n'est
+retiré.
+
+Sur une terrasse de 3 m, les tests de liens vérifient qu'aucun chemin ne
+monte sans lien. Avec un saut à sens unique et une échelle à double sens, la
+montée passe par l'échelle. Le chemin lissé marque l'entrée et la sortie du
+lien. La descente prend le saut, puis l'échelle quand le saut est exclu, et
+plus rien quand les deux le sont. Un agent grimpe l'échelle et arrive sur la
+terrasse. Un ordre d'arrêt pendant un saut l'arrête à la sortie. Les tests
+couvrent aussi les liens sans sol, les liens invalides et les tuiles. Côté
+moteur, un personnage passe d'un sol à un autre par un lien. Aucune mesure de performance n'est
 revendiquée.
 
 ## Étapes suivantes
@@ -285,9 +315,8 @@ revendiquée.
 2. ~~Maillage de détail.~~ Livré.
 3. ~~Requêtes.~~ Livré. Reste à ajouter la recherche fractionnée sur
    plusieurs images.
-4. ~~Groupes de personnages.~~ Livré. Restent les liens hors maillage
-   (sauts, échelles) et la recherche de voisins par grille pour les grandes
-   foules.
+4. ~~Groupes de personnages et liens hors maillage.~~ Livré. Reste la
+   recherche de voisins par grille pour les grandes foules.
 5. ~~Tuiles et obstacles dynamiques.~~ Livré. Restent la sérialisation des
    tuiles et le chargement par zones.
 6. **Intégration au moteur et au Studio** : terrains par carte de hauteur et

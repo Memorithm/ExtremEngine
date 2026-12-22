@@ -4,7 +4,7 @@ use std::hint::black_box;
 use std::time::Instant;
 
 use extrem_ecs::World;
-use extrem_engine::TerrainRenderer;
+use extrem_engine::{TerrainHeightmap, TerrainRenderer};
 use extrem_math::Vec3;
 use extrem_terrain::{
     Brush, BrushOp, LodSettings, Region, RegionCoord, Terrain, TerrainConfig, TerrainPalette,
@@ -151,6 +151,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "# after_dab_rebuilt={} of {} patches",
         stats.rebuilt, stats.patches
+    );
+
+    // Opt-in GPU heightmap path: CPU side only (tile building and patch lists), not the
+    // texture upload or the draw.
+    let mut heightmap = TerrainHeightmap::default();
+    measure("heightmap_layer_cold", || {
+        heightmap.invalidate();
+        timed(|| {
+            black_box(heightmap.layer(&terrain, camera).expect("layer"));
+        })
+    });
+    measure("heightmap_layer_warm", || {
+        timed(|| {
+            black_box(heightmap.layer(&terrain, camera).expect("layer"));
+        })
+    });
+    heightmap.layer(&edited, camera)?;
+    measure("heightmap_layer_after_dab", || {
+        edited
+            .apply_brush([500.0, 500.0], &brush, BrushOp::Raise)
+            .expect("brush");
+        timed(|| {
+            black_box(heightmap.layer(&edited, camera).expect("layer"));
+        })
+    });
+    let (_, stats) = heightmap.layer(&edited, camera)?;
+    println!(
+        "# heightmap_tiles={} patches={}",
+        stats.tiles, stats.patches
     );
 
     let region = terrain.region(RegionCoord::new(1, 1)).expect("region");

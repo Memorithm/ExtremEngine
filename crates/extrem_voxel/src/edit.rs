@@ -5,6 +5,8 @@
 //! subtraction when removing) and the type channel follows the shape's interior.
 //! Voxels whose block is not loaded are skipped and counted.
 
+use std::collections::BTreeMap;
+
 use crate::map::VoxelMap;
 use crate::{AIR, SDF_CLAMP, VoxelPos};
 use extrem_math::Vec3;
@@ -29,14 +31,108 @@ pub struct EditReport {
     pub skipped: usize,
 }
 
+/// Type and distance of one voxel.
+pub type VoxelValue = (u16, f32);
+
+/// Values before and after a group of edits, for undo and redo.
+///
+/// Each voxel keeps its value from before the first edit and after the last one, so
+/// many overlapping edits (a brush stroke) revert in one step. Voxels whose final value
+/// equals the original one are dropped.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditRecord {
+    changes: BTreeMap<VoxelPos, (VoxelValue, VoxelValue)>,
+}
+
+impl EditRecord {
+    /// Number of voxels whose value differs from before the record.
+    pub fn len(&self) -> usize {
+        self.changes.len()
+    }
+
+    /// True when nothing changed.
+    pub fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
+    /// Approximate memory held by the record, for history budgets.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.changes.len()
+                * (std::mem::size_of::<VoxelPos>() + 2 * std::mem::size_of::<VoxelValue>() + 16)
+    }
+
+    /// Voxels touched by the record, in ascending order.
+    pub fn positions(&self) -> impl Iterator<Item = VoxelPos> + '_ {
+        self.changes.keys().copied()
+    }
+
+    fn note(&mut self, pos: VoxelPos, before: VoxelValue, after: VoxelValue) {
+        let entry = self.changes.entry(pos).or_insert((before, after));
+        entry.1 = after;
+        if same(entry.0, entry.1) {
+            self.changes.remove(&pos);
+        }
+    }
+
+    /// Adds a later record on top of this one.
+    pub fn append(&mut self, later: EditRecord) {
+        for (pos, (before, after)) in later.changes {
+            self.note(pos, before, after);
+        }
+    }
+
+    /// Restores the values from before the record. Voxels of unloaded blocks are
+    /// skipped and counted.
+    pub fn revert(&self, map: &mut VoxelMap) -> EditReport {
+        Self::write(
+            map,
+            self.changes.iter().map(|(p, (before, _))| (*p, *before)),
+        )
+    }
+
+    /// Writes the values from after the record again.
+    pub fn reapply(&self, map: &mut VoxelMap) -> EditReport {
+        Self::write(map, self.changes.iter().map(|(p, (_, after))| (*p, *after)))
+    }
+
+    fn write(
+        map: &mut VoxelMap,
+        values: impl Iterator<Item = (VoxelPos, VoxelValue)>,
+    ) -> EditReport {
+        let mut report = EditReport::default();
+        for (pos, (voxel_type, sdf)) in values {
+            match map.set_voxel(pos, voxel_type, sdf) {
+                Ok(()) => report.changed += 1,
+                Err(_) => report.skipped += 1,
+            }
+        }
+        report
+    }
+}
+
+/// Bitwise comparison, so that a signed zero or any recorded distance comes back as is.
+fn same(a: VoxelValue, b: VoxelValue) -> bool {
+    a.0 == b.0 && a.1.to_bits() == b.1.to_bits()
+}
+
 /// Edits a [`VoxelMap`] in voxel coordinates.
 pub struct VoxelTool<'a> {
     map: &'a mut VoxelMap,
+    record: Option<&'a mut EditRecord>,
 }
 
 impl<'a> VoxelTool<'a> {
     pub fn new(map: &'a mut VoxelMap) -> Self {
-        Self { map }
+        Self { map, record: None }
+    }
+
+    /// Like [`Self::new`], and every change is added to `record`.
+    pub fn recording(map: &'a mut VoxelMap, record: &'a mut EditRecord) -> Self {
+        Self {
+            map,
+            record: Some(record),
+        }
     }
 
     /// Sets one voxel as fully solid (`Add`) or empty (`Remove`), or repaints it.
@@ -115,6 +211,9 @@ impl<'a> VoxelTool<'a> {
                         // The block is loaded (read above) and values are finite.
                         if self.map.set_voxel(pos, new_type, new_sdf).is_ok() {
                             report.changed += 1;
+                            if let Some(record) = self.record.as_deref_mut() {
+                                record.note(pos, (old_type, old_sdf), (new_type, new_sdf));
+                            }
                         }
                     }
                 }
@@ -206,5 +305,46 @@ mod tests {
         let report =
             VoxelTool::new(&mut map).sphere(Vec3::new(11.0, 8.0, 0.0), 2.0, EditMode::Remove);
         assert!(report.skipped > 0 && report.changed > 0);
+    }
+
+    #[test]
+    fn records_revert_and_reapply_overlapping_edits() {
+        let mut map = flat_map();
+        let snapshot = |map: &VoxelMap| -> Vec<(u16, u32)> {
+            let mut out = Vec::new();
+            for z in -6..6 {
+                for y in 0..16 {
+                    for x in -6..6 {
+                        out.push((
+                            map.voxel_type([x, y, z]).unwrap(),
+                            map.sdf([x, y, z]).unwrap().to_bits(),
+                        ));
+                    }
+                }
+            }
+            out
+        };
+        let original = snapshot(&map);
+        let mut record = EditRecord::default();
+        let mut tool = VoxelTool::recording(&mut map, &mut record);
+        tool.sphere(Vec3::new(0.0, 8.0, 0.0), 2.5, EditMode::Remove);
+        tool.sphere(Vec3::new(1.0, 8.0, 0.0), 2.5, EditMode::Remove);
+        tool.sphere(Vec3::new(1.0, 9.0, 0.0), 1.5, EditMode::Add(3));
+        assert!(!record.is_empty());
+        let edited = snapshot(&map);
+        assert_ne!(edited, original);
+
+        let report = record.revert(&mut map);
+        assert_eq!((report.changed, report.skipped), (record.len(), 0));
+        assert_eq!(snapshot(&map), original);
+        record.reapply(&mut map);
+        assert_eq!(snapshot(&map), edited);
+
+        // A voxel painted and painted back leaves nothing to record.
+        let mut back = EditRecord::default();
+        let mut tool = VoxelTool::recording(&mut map, &mut back);
+        tool.set_voxel([5, 2, 5], EditMode::Paint(2));
+        tool.set_voxel([5, 2, 5], EditMode::Paint(1));
+        assert!(back.is_empty());
     }
 }

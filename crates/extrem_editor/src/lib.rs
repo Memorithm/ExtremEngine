@@ -1,6 +1,8 @@
 pub mod terrain;
+pub mod voxel;
 
 pub use terrain::{TerrainEditError, TerrainEditor, TerrainEditorLimits, TerrainTool};
+pub use voxel::{VoxelBrush, VoxelEditError, VoxelEditor, VoxelEditorLimits, VoxelShape};
 
 use extrem_ecs::{Entity, World, WorldError};
 use extrem_math::{Transform, Vec3};

@@ -92,6 +92,8 @@ pub struct PolyPath {
 pub enum CornerKind {
     Start,
     Turn,
+    /// Entry of an off-mesh link; the next corner is past its exit.
+    OffMeshLink,
     End,
 }
 
@@ -156,6 +158,8 @@ pub struct NavMeshQuery<'a> {
     grid_cell: f32,
     grid_size: [usize; 2],
     grid: Vec<Vec<PolyRef>>,
+    /// Off-mesh links leaving each polygon.
+    outgoing: Vec<Vec<PolyRef>>,
     max_nodes: usize,
 }
 
@@ -293,7 +297,17 @@ impl<'a> NavMeshQuery<'a> {
         let cell = ((bmax[0] - bmin[0]) / size[0] as f32)
             .max((bmax[2] - bmin[2]) / size[1] as f32)
             .max(f32::EPSILON);
+        let polygon_count = mesh.polygons().len();
+        let mut outgoing = vec![Vec::new(); polygon_count];
+        for (i, link) in mesh.links().iter().enumerate() {
+            let r = (polygon_count + i) as PolyRef;
+            outgoing[link.start_polygon as usize].push(r);
+            if link.bidirectional {
+                outgoing[link.end_polygon as usize].push(r);
+            }
+        }
         let mut query = Self {
+            outgoing,
             mesh,
             bounds,
             grid_origin: [bmin[0], bmin[2]],
@@ -337,7 +351,27 @@ impl<'a> NavMeshQuery<'a> {
     }
 
     fn area(&self, poly: PolyRef) -> u8 {
-        self.mesh.polygons()[poly as usize].area
+        match self.mesh.link(poly) {
+            Some(link) => link.area,
+            None => self.mesh.polygons()[poly as usize].area,
+        }
+    }
+
+    /// Entry point, exit point and exit polygon of link `link` entered from
+    /// polygon `from`.
+    pub fn link_traversal(
+        &self,
+        link: PolyRef,
+        from: PolyRef,
+    ) -> Option<([f32; 3], [f32; 3], PolyRef)> {
+        let l = self.mesh.link(link)?;
+        if from == l.start_polygon {
+            Some((l.start, l.end, l.end_polygon))
+        } else if l.bidirectional && from == l.end_polygon {
+            Some((l.end, l.start, l.start_polygon))
+        } else {
+            None
+        }
     }
 
     fn valid(&self, poly: PolyRef) -> bool {
@@ -446,7 +480,23 @@ impl<'a> NavMeshQuery<'a> {
 
     /// Shared edge of `from` and `to`, as `(left, right)` seen when moving
     /// from `from` into `to`.
+    /// Through an off-mesh link the portal is a single point: the link end
+    /// at `to` or `from`.
     pub fn portal(&self, from: PolyRef, to: PolyRef) -> Option<([f32; 3], [f32; 3])> {
+        if self.mesh.link(to).is_some() {
+            let (entry, _, _) = self.link_traversal(to, from)?;
+            return Some((entry, entry));
+        }
+        if let Some(l) = self.mesh.link(from) {
+            let exit = if to == l.end_polygon {
+                l.end
+            } else if l.bidirectional && to == l.start_polygon {
+                l.start
+            } else {
+                return None;
+            };
+            return Some((exit, exit));
+        }
         if !self.valid(from) {
             return None;
         }
@@ -485,7 +535,8 @@ impl<'a> NavMeshQuery<'a> {
             });
         }
         let mut nodes: Vec<Node> = Vec::new();
-        let mut index: Vec<Option<u32>> = vec![None; self.mesh.polygons().len()];
+        let mut index: Vec<Option<u32>> =
+            vec![None; self.mesh.polygons().len() + self.mesh.links().len()];
         let mut open = BinaryHeap::new();
         let h0 = dist(start_pos, end_pos) * HEURISTIC_SCALE;
         nodes.push(Node {
@@ -512,10 +563,24 @@ impl<'a> NavMeshQuery<'a> {
                 reached = Some(node);
                 break;
             }
-            let poly = &self.mesh.polygons()[current.poly as usize];
-            let area_cost = filter.area_cost(poly.area);
+            let area_cost = filter.area_cost(self.area(current.poly));
             let parent_poly = current.parent.map(|p| nodes[p as usize].poly);
-            for &neighbor in poly.neighbors.iter().flatten() {
+            let successors: Vec<PolyRef> = if self.mesh.link(current.poly).is_some() {
+                parent_poly
+                    .and_then(|from| self.link_traversal(current.poly, from))
+                    .map(|(_, _, exit)| exit)
+                    .into_iter()
+                    .collect()
+            } else {
+                let poly = &self.mesh.polygons()[current.poly as usize];
+                poly.neighbors
+                    .iter()
+                    .flatten()
+                    .chain(&self.outgoing[current.poly as usize])
+                    .copied()
+                    .collect()
+            };
+            for neighbor in successors {
                 if Some(neighbor) == parent_poly || !filter.passes(self.area(neighbor)) {
                     continue;
                 }
@@ -594,7 +659,42 @@ impl<'a> NavMeshQuery<'a> {
     /// Corners of the shortest path through `corridor` from `start_pos` to
     /// `end_pos` (both clamped to their end polygons), by pulling a string
     /// through the shared edges.
+    ///
+    /// An off-mesh link in the corridor gives a corner of kind
+    /// [`CornerKind::OffMeshLink`] at its entry, whose polygon is the link;
+    /// the path resumes at its exit.
     pub fn find_straight_path(
+        &self,
+        start_pos: [f32; 3],
+        end_pos: [f32; 3],
+        corridor: &[PolyRef],
+    ) -> Option<Vec<Corner>> {
+        let Some(k) = corridor.iter().position(|&p| self.mesh.link(p).is_some()) else {
+            return self.straight_segment(start_pos, end_pos, corridor);
+        };
+        if k == 0 || k + 1 >= corridor.len() {
+            return None;
+        }
+        let (entry, exit, exit_poly) = self.link_traversal(corridor[k], corridor[k - 1])?;
+        if exit_poly != corridor[k + 1] {
+            return None;
+        }
+        let mut corners = self.straight_segment(start_pos, entry, &corridor[..k])?;
+        let last = corners.last_mut()?;
+        last.kind = CornerKind::OffMeshLink;
+        last.polygon = corridor[k];
+        last.position = entry;
+        let rest = self.find_straight_path(exit, end_pos, &corridor[k + 1..])?;
+        corners.extend(rest.into_iter().map(|mut c| {
+            if c.kind == CornerKind::Start {
+                c.kind = CornerKind::Turn;
+            }
+            c
+        }));
+        Some(corners)
+    }
+
+    fn straight_segment(
         &self,
         start_pos: [f32; 3],
         end_pos: [f32; 3],
