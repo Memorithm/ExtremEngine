@@ -9,6 +9,7 @@ pub mod biped;
 pub mod blend;
 pub mod ik;
 pub mod layers;
+pub mod morph;
 pub mod rig;
 pub mod skin;
 pub mod state_machine;
