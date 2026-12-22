@@ -91,12 +91,20 @@ Chaque personnage possède un `StateMachinePlayer`. `update` avance les phases, 
 - `look_at` oriente une suite d'articulations (colonne, cou, tête, ou un œil seul) vers un point. Chaque articulation prend une part de la correction restante et reste dans sa limite. La fonction renvoie l'angle qui reste quand la cible est hors d'atteinte.
 - `place_feet` adapte les jambes au sol. La pose de repos définit la hauteur des chevilles au-dessus d'un sol plat en `y = 0`. Le sol est interrogé sous chaque cheville ; le bassin descend pour que le pied le plus bas puisse l'atteindre, chaque jambe est résolue analytiquement dans son plan de flexion, puis le pied s'incline vers la normale du sol dans sa limite. Une jambe sans sol garde sa pose.
 
+## Déplacement racine et reciblage
+
+- `root_motion::extract_root_motion` retire d'un clip la translation horizontale (X, Z) et le lacet d'une articulation, relativement à ses premières clés. Le mouvement vertical, le tangage et le roulis restent dans le clip. Le déplacement extrait (`RootMotion`) donne `delta(de, à, boucle)` dans le repère du personnage à l'instant de départ, y compris sur plusieurs cycles. `apply` l'applique à la transformation monde du personnage. Intégrer de petits pas donne le même résultat qu'un seul grand pas.
+- `retarget::RetargetMap` associe les articulations de deux rigs par rôle anatomique, puis par nom. Une articulation associée reproduit le changement de rotation en repère modèle de sa source par rapport à la pose de repos ; une articulation sans source garde sa rotation de repos. La translation du bassin est mise à l'échelle par le rapport des hauteurs de bassin au repos. `RetargetMap::clip` rééchantillonne un clip à une fréquence donnée et peut appliquer les limites du rig cible.
+- `retarget::mirror_pose` échange les côtés gauche et droit d'une pose à l'aide des paires de symétrie. Appliqué deux fois, il rend la pose d'origine.
+
+Dans les rôles, `segment` numérote les articulations successives d'une même partie (vertèbres, phalanges, queue) et `limb` les membres répétés (paires de pattes). Deux parties différentes d'une jambe ont chacune `segment = 0`, ce qui permet d'associer les pattes d'un quadrupède aux membres d'un humanoïde.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
 2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
-4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques.
+4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU, import des peaux et animations glTF.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.

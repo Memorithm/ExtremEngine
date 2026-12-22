@@ -659,7 +659,7 @@ pub fn quadruped(options: QuadrupedOptions) -> RigDefinition {
             hinge(Vec3::X, -0.6, 0.8),
         ),
     ];
-    leg_pair(&mut b, "pelvis", &hind, 1, "hind_leg");
+    leg_pair(&mut b, "pelvis", &hind, 0, "hind_leg");
 
     if tail_n > 0 {
         let names = segmented_chain(
@@ -686,13 +686,13 @@ type LegSegment = (&'static str, BodyPart, Vec3, JointLimit);
 fn leg_pair(b: &mut RigBuilder, root: &str, segments: &[LegSegment], limb: u8, chain: &str) {
     let mut parent = root.to_owned();
     let mut names = Vec::new();
-    for (i, &(name, part, offset, limit)) in segments.iter().enumerate() {
+    for &(name, part, offset, limit) in segments {
         b.pair(
             name,
             &parent,
             offset,
             limit,
-            JointRole::new(part, Side::Left).limb(limb).segment(i as u8),
+            JointRole::new(part, Side::Left).limb(limb),
         );
         parent = format!("{name}*");
         names.push(name);
@@ -848,14 +848,14 @@ pub fn multiped(options: MultipedOptions) -> RigDefinition {
         ];
         let mut leg_parent = name.clone();
         let mut leg_names = Vec::new();
-        for (s, (part_name, part, offset, limit)) in leg.into_iter().enumerate() {
+        for (part_name, part, offset, limit) in leg {
             let joint = format!("leg.{p}.{part_name}");
             b.pair(
                 &joint,
                 &leg_parent,
                 offset,
                 limit,
-                JointRole::new(part, Side::Left).limb(p).segment(s as u8),
+                JointRole::new(part, Side::Left).limb(p),
             );
             leg_parent = format!("{joint}*");
             leg_names.push(joint);
