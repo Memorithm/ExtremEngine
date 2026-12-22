@@ -60,22 +60,29 @@ sont reconstruits, comme avant.
 passer à `MeshRenderer::set_heightmap`. Chaque région devient une tuile GPU :
 texture de hauteurs `R32Float` avec une marge (apron) égale au plus grand pas
 des patches, couleurs déjà ombrées par la palette (`Rgba8UnormSrgb`) et masque
-de trous (`R8Uint`). Une grille de patch partagée (quads, diagonale du coin
-minimal au coin maximal, jupes) est déplacée dans le vertex shader ; les patches
-ne sont plus maillés sur le CPU. Les normales sont des différences centrales au
-pas du patch, comme dans le maillage CPU. Comme lui, le fragment shader retire
-tout quad dessiné qui contient un trou ou à qui il manque un coin, au pas du
-patch : le masque de trous porte une chaîne de mips où chaque niveau marque les
-blocs alignés de 2^k quads contenant un quad ouvert. Une tuile est reconstruite
-si la marge requise change (patches plus petits, donc pas plus grossiers).
+de trous (`R8Uint`). Les patches ne sont plus maillés sur le CPU : quand la
+couche change, une passe de calcul écrit leurs sommets et indices (quads,
+diagonale du coin minimal au coin maximal, jupes dans l'ordre du maillage CPU)
+dans un tampon au format des maillages ordinaires. Les normales sont des
+différences centrales au pas du patch et la couleur est celle de l'échantillon,
+comme dans le maillage CPU. Comme lui, tout quad dessiné qui contient un trou
+ou à qui il manque un coin, au pas du patch, devient un triangle dégénéré : le
+masque de trous porte une chaîne de mips où chaque niveau marque les blocs
+alignés de 2^k quads contenant un quad ouvert. Une tuile est reconstruite si la
+marge requise change (patches plus petits, donc pas plus grossiers).
 
 Le mode est strictement opt-in : aucun pipeline ni ressource n'est créé tant
 qu'une couche avec des patches n'a pas été fournie, et les passes existantes ne
-changent pas. Il est dessiné dans la passe opaque principale et dans la
-prépasse géométrique ; l'éclairage se limite au soleil et au remplissage
-ambiant hémisphérique (pas d'ombres portées ni reçues, pas de brouillard ni de
-météo). `TerrainRenderer` reste le chemin par défaut et complet ; on dessine un
-terrain par l'un ou l'autre, pas les deux.
+changent pas. Le tampon étendu est dessiné comme une instance de plus, avec
+le pipeline déjà lié, dans toutes les passes de maillage : vue principale,
+reflet, vue immergée, prépasse géométrique, cartes d'ombre du soleil (cascades
+comprises) et des projecteurs. Avec un matériau (`HeightmapLayer::material`,
+`TerrainHeightmap::material`), le terrain est éclairé exactement comme une
+instance portant ce matériau : ombres du soleil portées et reçues, éclairage
+par image et lumières locales en grappes. Sans matériau, il suit le modèle des
+maillages sans matériau (couleurs de sommet, pas d'ombre du soleil). Le
+cadrage des ombres inclut la boîte englobante du terrain. On dessine un terrain
+par `TerrainRenderer` ou par la carte des hauteurs, pas les deux.
 
 Qualification (`cargo run -p extrem_gpu --example heightmap_qualification`,
 lancée par le workflow de qualification pixel) :
@@ -85,7 +92,11 @@ lancée par le workflow de qualification pixel) :
   puis retirée ;
 - profondeur identique à celle du même terrain maillé indépendamment sur le
   CPU et dessiné par le chemin de maillage (pas mixtes, jupes et trous) ;
-- couleur de base, normales et mouvement nul à caméra fixe dans la prépasse.
+- couleur de base, normales et mouvement nul à caméra fixe dans la prépasse ;
+- éclairage complet (matériau, ombres en cascades, lumière ponctuelle en
+  grappes) : image à 1/255 près du maillage CPU portant le même matériau,
+  ombre d'un bloc reçue sur le même nombre de pixels (263 contre 263) et
+  terrain éclairé par la lumière locale.
 
 Côté CPU, une tuile n'est touchée que si une modification atteint ses
 échantillons (région, bord lointain et marge), grâce au journal des
@@ -150,7 +161,9 @@ conteneur Linux à 4 cœurs virtuels (Intel Xeon 2,30 GHz), build release :
 Ces chiffres valent pour cet environnement et ce commit ; ils ne décrivent pas
 un matériel de joueur. Les cas `heightmap_layer_*` mesurent seulement la
 construction des tuiles et des listes de patches sur le CPU, pas l'envoi des
-textures ni le dessin. Au commit `a59141ee1e74b5580934737e6687010fb854b5af`,
+textures, l'expansion des patches par la passe de calcul ni le dessin ; ces
+coûts GPU ne sont pas mesurés ici (pas de GPU dans cet environnement, le
+rendu logiciel n'est pas représentatif). Au commit `a59141ee1e74b5580934737e6687010fb854b5af`,
 qui reconstruisait les tuiles entières, `heightmap_layer_after_dab` valait
 18,0 ms (médiane, autre session). Après un coup de pinceau de rayon 6 au centre d'un
 patch, le banc reconstruit 2 patches sur 160 (ligne `after_dab_rebuilt`). Au

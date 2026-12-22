@@ -16,11 +16,15 @@
 //!    the result along the mesh surface.
 //!
 //! The scene owns the update rate and calls [`Crowd::update`] with a fixed
-//! step. Neighbour search compares every pair of agents, which suits crowds
-//! of a few hundred; no throughput is claimed.
+//! step. Neighbours are looked up in a grid of cells as wide as the largest
+//! query range. Path searches run when a target is requested or, with
+//! [`Crowd::set_path_budget`], a bounded number of search steps per update,
+//! oldest request first. No throughput is claimed.
 
 use crate::NavMesh;
-use crate::query::{CornerKind, NavMeshQuery, PolyRef, QueryFilter};
+use std::collections::VecDeque;
+
+use crate::query::{CornerKind, NavMeshQuery, PathSearch, PolyPath, PolyRef, QueryFilter};
 
 /// Neighbours considered by each agent.
 pub const MAX_NEIGHBORS: usize = 6;
@@ -180,6 +184,18 @@ pub enum MoveState {
     Partial,
     /// Crossing an off-mesh link; see [`Agent::link`].
     OffMesh,
+    /// A path to the new target is being searched over several updates; the
+    /// agent keeps following its previous corridor meanwhile.
+    Waiting,
+}
+
+/// A target waiting for search time.
+#[derive(Clone, Debug)]
+struct PathRequest {
+    id: AgentId,
+    end: PolyRef,
+    end_pos: [f32; 3],
+    search: Option<PathSearch>,
 }
 
 /// An off-mesh link being crossed.
@@ -653,6 +669,7 @@ struct Snapshot {
 #[derive(Clone, Debug)]
 pub struct DetachedCrowd {
     max_nodes: usize,
+    path_budget: Option<usize>,
     filters: Vec<QueryFilter>,
     agents: Vec<Option<Agent>>,
     max_agents: usize,
@@ -669,6 +686,8 @@ impl DetachedCrowd {
             filters: self.filters,
             agents: self.agents,
             max_agents: self.max_agents,
+            path_budget: self.path_budget,
+            requests: VecDeque::new(),
         };
         let mut lost = Vec::new();
         for id in 0..crowd.agents.len() {
@@ -720,6 +739,8 @@ pub struct Crowd<'a> {
     filters: Vec<QueryFilter>,
     agents: Vec<Option<Agent>>,
     max_agents: usize,
+    path_budget: Option<usize>,
+    requests: VecDeque<PathRequest>,
 }
 
 impl<'a> Crowd<'a> {
@@ -730,7 +751,22 @@ impl<'a> Crowd<'a> {
             filters: vec![QueryFilter::default()],
             agents: Vec::new(),
             max_agents,
+            path_budget: None,
+            requests: VecDeque::new(),
         }
+    }
+
+    /// Spreads path searches over updates: each [`Self::update`] closes at
+    /// most `steps` search nodes, serving requests oldest first, and
+    /// [`Self::request_move_target`] answers [`MoveState::Waiting`]. `None`
+    /// (the default) searches at once. A budget of zero counts as one.
+    pub fn set_path_budget(&mut self, steps: Option<usize>) {
+        self.path_budget = steps.map(|s| s.max(1));
+    }
+
+    /// Requests still waiting for search time.
+    pub fn pending_paths(&self) -> usize {
+        self.requests.len()
     }
 
     pub fn query(&self) -> &NavMeshQuery<'a> {
@@ -804,6 +840,7 @@ impl<'a> Crowd<'a> {
     }
 
     pub fn remove_agent(&mut self, id: AgentId) -> Result<Agent, CrowdError> {
+        self.requests.retain(|r| r.id != id);
         self.agents
             .get_mut(id)
             .and_then(Option::take)
@@ -823,6 +860,8 @@ impl<'a> Crowd<'a> {
     }
 
     /// Plans a corridor from the agent to the polygon nearest to `target`.
+    /// With a path budget the search is queued and the answer is
+    /// [`MoveState::Waiting`]; a new request replaces a waiting one.
     pub fn request_move_target(
         &mut self,
         id: AgentId,
@@ -839,19 +878,65 @@ impl<'a> Crowd<'a> {
             .query
             .find_nearest_polygon(target, extents, &filter)
             .ok_or(CrowdError::OffMesh)?;
-        // While crossing a link, plan from its exit and keep the link.
-        let (start, start_pos, prefix) = match agent.traversal {
-            Some(t) => (t.exit, t.to, vec![agent.polygon(), t.link]),
-            None => (agent.polygon(), agent.position, Vec::new()),
-        };
-        let mut path = self
+        self.requests.retain(|r| r.id != id);
+        if self.path_budget.is_some() {
+            self.requests.push_back(PathRequest {
+                id,
+                end,
+                end_pos,
+                search: None,
+            });
+            let agent = self.agents[id].as_mut().ok_or(CrowdError::UnknownAgent)?;
+            agent.corridor.requested = target;
+            match agent.traversal.as_mut() {
+                Some(t) => t.resume = MoveState::Waiting,
+                None => agent.state = MoveState::Waiting,
+            }
+            return Ok(MoveState::Waiting);
+        }
+        let (start, start_pos) = self.path_start(id).ok_or(CrowdError::UnknownAgent)?;
+        let path = self
             .query
             .find_path(start, end, start_pos, end_pos, &filter)
             .ok_or(CrowdError::UnknownAgent)?;
-        if !prefix.is_empty() {
-            path.polygons.splice(0..0, prefix);
+        self.apply_path(id, target, end_pos, path)
+            .ok_or(CrowdError::UnknownAgent)
+    }
+
+    /// Where a new corridor of the agent starts: its polygon, or the exit
+    /// of the link it is crossing.
+    fn path_start(&self, id: AgentId) -> Option<(PolyRef, [f32; 3])> {
+        let agent = self.agent(id)?;
+        Some(match agent.traversal {
+            Some(t) => (t.exit, t.to),
+            None => (agent.polygon(), agent.position),
+        })
+    }
+
+    /// Makes `path` the agent's corridor. `None` when the path no longer
+    /// starts where the agent is (it moved on during a spread search).
+    fn apply_path(
+        &mut self,
+        id: AgentId,
+        requested: [f32; 3],
+        end_pos: [f32; 3],
+        mut path: PolyPath,
+    ) -> Option<MoveState> {
+        let agent = self.agent(id)?;
+        match agent.traversal {
+            // While crossing a link, plan from its exit and keep the link.
+            Some(t) => {
+                if path.polygons.first() != Some(&t.exit) {
+                    return None;
+                }
+                path.polygons.splice(0..0, [agent.polygon(), t.link]);
+            }
+            None => {
+                let k = path.polygons.iter().position(|&p| p == agent.polygon())?;
+                path.polygons.drain(..k);
+            }
         }
-        let last = *path.polygons.last().unwrap_or(&start);
+        let last = *path.polygons.last()?;
         let reached_target = if path.complete {
             end_pos
         } else {
@@ -864,15 +949,73 @@ impl<'a> Crowd<'a> {
         } else {
             MoveState::Partial
         };
-        let agent = self.agents[id].as_mut().ok_or(CrowdError::UnknownAgent)?;
+        let agent = self.agents[id].as_mut()?;
         agent.corridor.path = path.polygons;
         agent.corridor.target = reached_target;
-        agent.corridor.requested = target;
+        agent.corridor.requested = requested;
         match agent.traversal.as_mut() {
             Some(t) => t.resume = state,
             None => agent.state = state,
         }
-        Ok(state)
+        Some(state)
+    }
+
+    /// Spends the path budget on waiting requests, oldest first.
+    fn serve_requests(&mut self) {
+        let mut left = self.path_budget.unwrap_or(usize::MAX);
+        // A request whose agent moved off the found path starts again,
+        // at most once per request and update.
+        let mut restarts = self.requests.len();
+        while left > 0 {
+            let Some(request) = self.requests.front_mut() else {
+                break;
+            };
+            let id = request.id;
+            let Some(agent) = self.agents.get(id).and_then(Option::as_ref) else {
+                self.requests.pop_front();
+                continue;
+            };
+            if request.search.is_none() {
+                let filter = &self.filters[agent.params.filter];
+                let (start, start_pos) = match agent.traversal {
+                    Some(t) => (t.exit, t.to),
+                    None => (agent.polygon(), agent.position),
+                };
+                request.search =
+                    self.query
+                        .begin_path(start, request.end, start_pos, request.end_pos, filter);
+            }
+            let Some(search) = request.search.as_mut() else {
+                self.requests.pop_front();
+                continue;
+            };
+            left -= self.query.continue_path(search, left).min(left);
+            if !search.is_done() {
+                break;
+            }
+            let path = self.query.finish_path(search);
+            let request = self.requests.pop_front().expect("front checked above");
+            let requested = self.agents[id]
+                .as_ref()
+                .map_or(request.end_pos, |a| a.corridor.requested);
+            if self
+                .apply_path(id, requested, request.end_pos, path)
+                .is_none()
+            {
+                if restarts == 0 {
+                    self.requests.push_front(PathRequest {
+                        search: None,
+                        ..request
+                    });
+                    break;
+                }
+                restarts -= 1;
+                self.requests.push_back(PathRequest {
+                    search: None,
+                    ..request
+                });
+            }
+        }
     }
 
     /// Releases the mesh, keeping the agents and filters, so that the mesh
@@ -882,6 +1025,7 @@ impl<'a> Crowd<'a> {
     pub fn detach(self) -> DetachedCrowd {
         DetachedCrowd {
             max_nodes: self.query.max_nodes(),
+            path_budget: self.path_budget,
             filters: self.filters,
             agents: self.agents,
             max_agents: self.max_agents,
@@ -890,6 +1034,7 @@ impl<'a> Crowd<'a> {
 
     /// Stops the agent where it stands.
     pub fn reset_move_target(&mut self, id: AgentId) -> Result<(), CrowdError> {
+        self.requests.retain(|r| r.id != id);
         let agent = self
             .agents
             .get_mut(id)
@@ -915,6 +1060,7 @@ impl<'a> Crowd<'a> {
         if !(dt.is_finite() && dt > 0.0) {
             return Err(CrowdError::InvalidStep);
         }
+        self.serve_requests();
         let ids: Vec<AgentId> = self.agents().map(|(i, _)| i).collect();
         let snapshot: Vec<Snapshot> = ids
             .iter()

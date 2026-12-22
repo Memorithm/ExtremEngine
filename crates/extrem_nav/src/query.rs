@@ -163,6 +163,40 @@ pub struct NavMeshQuery<'a> {
     max_nodes: usize,
 }
 
+/// A path search in progress; see [`NavMeshQuery::begin_path`].
+#[derive(Clone, Debug)]
+pub struct PathSearch {
+    end: PolyRef,
+    end_pos: [f32; 3],
+    filter: QueryFilter,
+    /// Polygon and link count of the mesh the search was begun on.
+    slots: usize,
+    nodes: Vec<Node>,
+    index: Vec<Option<u32>>,
+    open: BinaryHeap<Open>,
+    closest: (f32, u32),
+    out_of_nodes: bool,
+    reached: Option<u32>,
+    done: bool,
+}
+
+impl PathSearch {
+    /// The search reached the end polygon or ran out of polygons to explore.
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    /// The end polygon was reached.
+    pub fn reached_end(&self) -> bool {
+        self.reached.is_some()
+    }
+
+    /// Search nodes in use.
+    pub fn nodes_used(&self) -> usize {
+        self.nodes.len()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Node {
     poly: PolyRef,
@@ -516,6 +550,10 @@ impl<'a> NavMeshQuery<'a> {
     /// Cheapest polygon corridor from `start` to `end`. Positions are where
     /// the character stands in each end polygon. Distances are scaled by the
     /// filter's area costs.
+    ///
+    /// The same search can be spread over several frames with
+    /// [`Self::begin_path`], [`Self::continue_path`] and
+    /// [`Self::finish_path`]; it gives the same corridor.
     pub fn find_path(
         &self,
         start: PolyRef,
@@ -524,22 +562,43 @@ impl<'a> NavMeshQuery<'a> {
         end_pos: [f32; 3],
         filter: &QueryFilter,
     ) -> Option<PolyPath> {
+        let mut search = self.begin_path(start, end, start_pos, end_pos, filter)?;
+        self.continue_path(&mut search, usize::MAX);
+        Some(self.finish_path(&search))
+    }
+
+    /// Starts a path search that [`Self::continue_path`] advances a bounded
+    /// number of steps at a time. The search owns its state and a copy of
+    /// `filter`, so it can be kept between frames; it must be continued and
+    /// finished with a query on the same mesh. `None` if either polygon does
+    /// not exist.
+    pub fn begin_path(
+        &self,
+        start: PolyRef,
+        end: PolyRef,
+        start_pos: [f32; 3],
+        end_pos: [f32; 3],
+        filter: &QueryFilter,
+    ) -> Option<PathSearch> {
         if !self.valid(start) || !self.valid(end) {
             return None;
         }
-        if start == end {
-            return Some(PolyPath {
-                polygons: vec![start],
-                complete: true,
-                out_of_nodes: false,
-            });
-        }
-        let mut nodes: Vec<Node> = Vec::new();
-        let mut index: Vec<Option<u32>> =
-            vec![None; self.mesh.polygons().len() + self.mesh.links().len()];
-        let mut open = BinaryHeap::new();
+        let slots = self.mesh.polygons().len() + self.mesh.links().len();
+        let mut search = PathSearch {
+            end,
+            end_pos,
+            filter: filter.clone(),
+            slots,
+            nodes: Vec::new(),
+            index: vec![None; slots],
+            open: BinaryHeap::new(),
+            closest: (0.0, 0),
+            out_of_nodes: false,
+            reached: None,
+            done: false,
+        };
         let h0 = dist(start_pos, end_pos) * HEURISTIC_SCALE;
-        nodes.push(Node {
+        search.nodes.push(Node {
             poly: start,
             parent: None,
             pos: start_pos,
@@ -547,98 +606,139 @@ impl<'a> NavMeshQuery<'a> {
             total: h0,
             closed: false,
         });
-        index[start as usize] = Some(0);
-        open.push(Open { total: h0, node: 0 });
-        let mut closest = (h0, 0u32);
-        let mut out_of_nodes = false;
-        let mut reached = None;
+        search.index[start as usize] = Some(0);
+        search.closest = (h0, 0);
+        if start == end {
+            search.reached = Some(0);
+            search.done = true;
+        } else {
+            search.open.push(Open { total: h0, node: 0 });
+        }
+        Some(search)
+    }
 
-        while let Some(Open { total, node }) = open.pop() {
-            let current = nodes[node as usize];
+    /// Closes up to `max_steps` polygons of `search` and returns the number
+    /// closed. Once [`PathSearch::is_done`], further calls do nothing. A
+    /// search begun on another mesh stops at once with what it has.
+    pub fn continue_path(&self, search: &mut PathSearch, max_steps: usize) -> usize {
+        if search.slots != self.mesh.polygons().len() + self.mesh.links().len() {
+            search.done = true;
+        }
+        let mut steps = 0;
+        while !search.done && steps < max_steps {
+            let Some(Open { total, node }) = search.open.pop() else {
+                search.done = true;
+                break;
+            };
+            let current = search.nodes[node as usize];
             if current.closed || total > current.total {
                 continue;
             }
-            nodes[node as usize].closed = true;
-            if current.poly == end {
-                reached = Some(node);
+            steps += 1;
+            search.nodes[node as usize].closed = true;
+            if current.poly == search.end {
+                search.reached = Some(node);
+                search.done = true;
                 break;
             }
-            let area_cost = filter.area_cost(self.area(current.poly));
-            let parent_poly = current.parent.map(|p| nodes[p as usize].poly);
-            let successors: Vec<PolyRef> = if self.mesh.link(current.poly).is_some() {
-                parent_poly
-                    .and_then(|from| self.link_traversal(current.poly, from))
-                    .map(|(_, _, exit)| exit)
-                    .into_iter()
-                    .collect()
-            } else {
-                let poly = &self.mesh.polygons()[current.poly as usize];
-                poly.neighbors
-                    .iter()
-                    .flatten()
-                    .chain(&self.outgoing[current.poly as usize])
-                    .copied()
-                    .collect()
+            self.expand(search, node, current);
+        }
+        steps
+    }
+
+    fn expand(&self, search: &mut PathSearch, node: u32, current: Node) {
+        let PathSearch {
+            end,
+            end_pos,
+            filter,
+            nodes,
+            index,
+            open,
+            closest,
+            out_of_nodes,
+            ..
+        } = search;
+        let (end, end_pos) = (*end, *end_pos);
+        let area_cost = filter.area_cost(self.area(current.poly));
+        let parent_poly = current.parent.map(|p| nodes[p as usize].poly);
+        let successors: Vec<PolyRef> = if self.mesh.link(current.poly).is_some() {
+            parent_poly
+                .and_then(|from| self.link_traversal(current.poly, from))
+                .map(|(_, _, exit)| exit)
+                .into_iter()
+                .collect()
+        } else {
+            let poly = &self.mesh.polygons()[current.poly as usize];
+            poly.neighbors
+                .iter()
+                .flatten()
+                .chain(&self.outgoing[current.poly as usize])
+                .copied()
+                .collect()
+        };
+        for neighbor in successors {
+            if Some(neighbor) == parent_poly || !filter.passes(self.area(neighbor)) {
+                continue;
+            }
+            let existing = index[neighbor as usize];
+            let pos = match existing {
+                Some(k) => nodes[k as usize].pos,
+                None => self.edge_mid(current.poly, neighbor),
             };
-            for neighbor in successors {
-                if Some(neighbor) == parent_poly || !filter.passes(self.area(neighbor)) {
-                    continue;
-                }
-                let existing = index[neighbor as usize];
-                let pos = match existing {
-                    Some(k) => nodes[k as usize].pos,
-                    None => self.edge_mid(current.poly, neighbor),
-                };
-                let (cost, heuristic) = if neighbor == end {
-                    let step = dist(current.pos, pos) * area_cost;
-                    let finish = dist(pos, end_pos) * filter.area_cost(self.area(neighbor));
-                    (current.cost + step + finish, 0.0)
-                } else {
-                    let step = dist(current.pos, pos) * area_cost;
-                    (current.cost + step, dist(pos, end_pos) * HEURISTIC_SCALE)
-                };
-                let total = cost + heuristic;
-                let k = match existing {
-                    Some(k) => {
-                        if total >= nodes[k as usize].total {
-                            continue;
-                        }
-                        k
+            let (cost, heuristic) = if neighbor == end {
+                let step = dist(current.pos, pos) * area_cost;
+                let finish = dist(pos, end_pos) * filter.area_cost(self.area(neighbor));
+                (current.cost + step + finish, 0.0)
+            } else {
+                let step = dist(current.pos, pos) * area_cost;
+                (current.cost + step, dist(pos, end_pos) * HEURISTIC_SCALE)
+            };
+            let total = cost + heuristic;
+            let k = match existing {
+                Some(k) => {
+                    if total >= nodes[k as usize].total {
+                        continue;
                     }
-                    None => {
-                        if nodes.len() >= self.max_nodes {
-                            out_of_nodes = true;
-                            continue;
-                        }
-                        nodes.push(Node {
-                            poly: neighbor,
-                            parent: None,
-                            pos,
-                            cost: 0.0,
-                            total: 0.0,
-                            closed: false,
-                        });
-                        let k = (nodes.len() - 1) as u32;
-                        index[neighbor as usize] = Some(k);
-                        k
-                    }
-                };
-                let n = &mut nodes[k as usize];
-                n.parent = Some(node);
-                n.cost = cost;
-                n.total = total;
-                n.closed = false;
-                open.push(Open { total, node: k });
-                if heuristic < closest.0 {
-                    closest = (heuristic, k);
+                    k
                 }
+                None => {
+                    if nodes.len() >= self.max_nodes {
+                        *out_of_nodes = true;
+                        continue;
+                    }
+                    nodes.push(Node {
+                        poly: neighbor,
+                        parent: None,
+                        pos,
+                        cost: 0.0,
+                        total: 0.0,
+                        closed: false,
+                    });
+                    let k = (nodes.len() - 1) as u32;
+                    index[neighbor as usize] = Some(k);
+                    k
+                }
+            };
+            let n = &mut nodes[k as usize];
+            n.parent = Some(node);
+            n.cost = cost;
+            n.total = total;
+            n.closed = false;
+            open.push(Open { total, node: k });
+            if heuristic < closest.0 {
+                *closest = (heuristic, k);
             }
         }
+    }
 
-        let (last, complete) = match reached {
+    /// Corridor found so far by `search`: complete once the end polygon is
+    /// reached, otherwise up to the explored polygon closest to the goal.
+    pub fn finish_path(&self, search: &PathSearch) -> PolyPath {
+        let (last, complete) = match search.reached {
             Some(k) => (k, true),
-            None => (closest.1, false),
+            None => (search.closest.1, false),
         };
+        let nodes = &search.nodes;
         let mut polygons = Vec::new();
         let mut cursor = Some(last);
         while let Some(k) = cursor {
@@ -649,11 +749,11 @@ impl<'a> NavMeshQuery<'a> {
             }
         }
         polygons.reverse();
-        Some(PolyPath {
+        PolyPath {
             polygons,
             complete,
-            out_of_nodes,
-        })
+            out_of_nodes: search.out_of_nodes,
+        }
     }
 
     /// Corners of the shortest path through `corridor` from `start_pos` to

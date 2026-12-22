@@ -1,15 +1,18 @@
 //! Opt-in heightmap terrain: regions of terrain kept on the GPU as height, colour and hole
-//! textures, drawn by displacing one shared patch grid in the vertex stage.
+//! textures, expanded by a compute pass into ordinary mesh vertices and indices.
+//!
+//! The expanded terrain is drawn by the renderer's own mesh pipelines, in every pass that
+//! draws meshes: sun and cascaded shadows (cast and received), spot shadows, the geometry
+//! prepass, pool reflection, submerged surfaces and the main opaque pass, with the same
+//! materials, environment lighting and clustered local lights as any other draw.
 //!
 //! Nothing here is created until [`crate::MeshRenderer::set_heightmap`] receives a layer, so
-//! frames that never use it go through exactly the same pipelines and passes as before. The
-//! layer is drawn after the regular draws of the main opaque pass and into the geometry
-//! prepass. Shading uses the frame's sun and the hemispherical fill of the legacy ambient;
-//! terrain drawn this way neither casts nor receives sun shadows yet.
+//! frames that never use it go through exactly the same pipelines and passes as before.
 //!
 //! Triangulation matches the CPU patch mesher: each quad is split along the diagonal from its
 //! minimum corner to its maximum corner, normals are central differences at the patch stride,
-//! and patch borders carry vertical skirts.
+//! a drawn quad holding a hole or missing a corner is removed whole, and solid border quads
+//! carry vertical skirts. Vertex colours come from the tile, one per sample.
 use crate::mesh_data::MeshError;
 use crate::mesh_safety::GpuScopes;
 use std::sync::Arc;
@@ -24,9 +27,11 @@ pub const MAX_HEIGHTMAP_PATCH_CELLS: u32 = 256;
 /// Largest texture side a tile may need, including its apron.
 pub const MAX_HEIGHTMAP_TEXTURE_SIDE: u32 = 8192;
 
-const GRID_STRIDE: u64 = 16;
 const PATCH_STRIDE: u64 = 16;
 const TILE_UNIFORM_BYTES: u64 = 32;
+const LAYER_UNIFORM_BYTES: u64 = 32;
+/// Bytes per expanded vertex: position, linear colour and normal, as regular meshes.
+const VERTEX_BYTES: u64 = 36;
 
 /// One square block of terrain samples, normally one terrain region plus its far edge.
 ///
@@ -204,9 +209,26 @@ pub struct HeightmapLayer {
     pub cells: u32,
     /// Depth of the crack-hiding skirts, in world units.
     pub skirt_depth: f32,
+    /// Material of the whole layer, as for a regular draw. `None` keeps the vertex-colour
+    /// model, which neither casts nor receives sun shadows, like any draw without material.
+    pub material: Option<crate::PbrMaterial>,
+    /// Blinn-Phong shininess used without material.
+    pub shininess: f32,
 }
 
 impl HeightmapLayer {
+    /// Vertices written per patch: the grid plus two per border segment for skirts.
+    pub(crate) fn vertices_per_patch(&self) -> u64 {
+        let n = u64::from(self.cells) + 1;
+        n * n + 8 * u64::from(self.cells)
+    }
+
+    /// Indices written per patch: two triangles per quad and per border segment.
+    pub(crate) fn indices_per_patch(&self) -> u64 {
+        let cells = u64::from(self.cells);
+        6 * (cells * cells + 4 * cells)
+    }
+
     /// Checks limits, tile indices and that every patch stays inside its tile.
     pub fn validate(&self) -> Result<(), MeshError> {
         if self.patches.len() > MAX_HEIGHTMAP_PATCHES || self.tiles.len() > MAX_HEIGHTMAP_TILES {
@@ -214,6 +236,22 @@ impl HeightmapLayer {
         }
         if !self.skirt_depth.is_finite() || self.skirt_depth < 0.0 {
             return Err(MeshError::InvalidVertex);
+        }
+        if !self.shininess.is_finite() || self.shininess < 0.0 {
+            return Err(MeshError::InvalidColor);
+        }
+        if let Some(material) = self.material {
+            material.validate()?;
+            // Patterns that displace vertices or select special passes need their own meshes.
+            if matches!(
+                material.pattern,
+                crate::SurfacePattern::Water
+                    | crate::SurfacePattern::Pool
+                    | crate::SurfacePattern::Sky
+                    | crate::SurfacePattern::Foliage
+            ) {
+                return Err(MeshError::InvalidColor);
+            }
         }
         if self.patches.is_empty() {
             return Ok(());
@@ -250,64 +288,61 @@ impl HeightmapLayer {
 struct ResidentTile {
     source: Arc<HeightmapTile>,
     group: wgpu::BindGroup,
-    _uniforms: wgpu::Buffer,
-    _textures: [wgpu::Texture; 3],
+    uniforms: wgpu::Buffer,
+    textures: [wgpu::Texture; 3],
+    /// World-space height range of the tile's samples, skirts excluded.
+    heights: (f32, f32),
 }
 
-struct Grid {
+/// Expanded geometry of the current layer.
+struct Expanded {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    /// Capacity in patches of both buffers, for patches of `cells` quads.
+    capacity: u64,
     cells: u32,
-    vertex: wgpu::Buffer,
-    index: wgpu::Buffer,
-    count: u32,
 }
 
 pub(crate) struct Heightmap {
-    forward: wgpu::RenderPipeline,
-    geometry: wgpu::RenderPipeline,
-    frame_group: wgpu::BindGroup,
+    vertices_pipeline: wgpu::ComputePipeline,
+    indices_pipeline: wgpu::ComputePipeline,
     tile_layout: wgpu::BindGroupLayout,
-    previous_camera: wgpu::Buffer,
+    layer_uniforms: wgpu::Buffer,
     patches: wgpu::Buffer,
     tiles: Vec<ResidentTile>,
-    grid: Option<Grid>,
-    skirt_depth: f32,
-    /// `(resident tile, instance range)` in draw order.
-    batches: Vec<(usize, std::ops::Range<u32>)>,
+    expanded: Option<Expanded>,
+    index_count: u32,
+    instance: [f32; 24],
+    material: Option<crate::PbrMaterial>,
+    bounds: Option<crate::frustum::Aabb>,
 }
 
-/// Full WGSL of the heightmap pipelines.
-pub(crate) fn shader_source() -> String {
-    format!(
-        "{}\n{}",
-        crate::mesh_shader::FORWARD,
-        include_str!("shaders/mesh/heightmap.wgsl")
-    )
+/// WGSL of the expansion pass.
+pub(crate) fn shader_source() -> &'static str {
+    include_str!("shaders/mesh/heightmap.wgsl")
 }
 
 impl Heightmap {
-    pub(crate) fn new(
-        device: &wgpu::Device,
-        frame: &wgpu::Buffer,
-        scene_format: wgpu::TextureFormat,
-    ) -> Result<Self, MeshError> {
+    pub(crate) fn new(device: &wgpu::Device) -> Result<Self, MeshError> {
         let scope = GpuScopes::new(device);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("ExtremEngine heightmap terrain"),
+            label: Some("ExtremEngine heightmap expansion"),
             source: wgpu::ShaderSource::Wgsl(shader_source().into()),
         });
-        let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
+        let compute = wgpu::ShaderStages::COMPUTE;
+        let buffer = |binding, ty| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility,
+            visibility: compute,
             ty: wgpu::BindingType::Buffer {
-                ty: wgpu::BufferBindingType::Uniform,
+                ty,
                 has_dynamic_offset: false,
                 min_binding_size: None,
             },
             count: None,
         };
-        let texture = |binding, visibility, sample_type| wgpu::BindGroupLayoutEntry {
+        let texture = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
-            visibility,
+            visibility: compute,
             ty: wgpu::BindingType::Texture {
                 sample_type,
                 view_dimension: wgpu::TextureViewDimension::D2,
@@ -315,139 +350,72 @@ impl Heightmap {
             },
             count: None,
         };
-        let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
-        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Heightmap frame"),
-            entries: &[uniform(0, both), uniform(1, wgpu::ShaderStages::VERTEX)],
+        let storage = |read_only| wgpu::BufferBindingType::Storage { read_only };
+        let layer_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Heightmap layer"),
+            entries: &[
+                buffer(0, wgpu::BufferBindingType::Uniform),
+                buffer(1, storage(true)),
+                buffer(2, storage(false)),
+                buffer(3, storage(false)),
+            ],
         });
         let tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Heightmap tile"),
             entries: &[
-                uniform(16, both),
-                texture(
-                    17,
-                    wgpu::ShaderStages::VERTEX,
-                    wgpu::TextureSampleType::Float { filterable: false },
-                ),
-                texture(
-                    18,
-                    wgpu::ShaderStages::VERTEX,
-                    wgpu::TextureSampleType::Float { filterable: true },
-                ),
-                texture(
-                    19,
-                    wgpu::ShaderStages::FRAGMENT,
-                    wgpu::TextureSampleType::Uint,
-                ),
+                buffer(0, wgpu::BufferBindingType::Uniform),
+                texture(1, wgpu::TextureSampleType::Float { filterable: false }),
+                texture(2, wgpu::TextureSampleType::Float { filterable: true }),
+                texture(3, wgpu::TextureSampleType::Uint),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("Heightmap terrain"),
-            bind_group_layouts: &[Some(&frame_layout), Some(&tile_layout)],
+            label: Some("Heightmap expansion"),
+            bind_group_layouts: &[Some(&layer_layout), Some(&tile_layout)],
             immediate_size: 0,
         });
-        let grid_attributes = wgpu::vertex_attr_array![0 => Uint32x4];
-        let patch_attributes = wgpu::vertex_attr_array![1 => Uint32x4];
-        let buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: GRID_STRIDE,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &grid_attributes,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: PATCH_STRIDE,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &patch_attributes,
-            }),
-        ];
-        let depth = Some(wgpu::DepthStencilState {
-            format: crate::mesh_renderer::DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        });
-        let pipeline = |label, entry, targets: &[Option<wgpu::ColorTargetState>]| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = |label, entry| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(label),
                 layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_heightmap"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                // Surface triangles wind counter-clockwise seen from above; skirts face
-                // outwards. Both sides are drawn so skirts hide cracks from any angle.
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: depth.clone(),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets,
-                }),
-                multiview_mask: None,
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
                 cache: None,
             })
         };
-        let forward = pipeline(
-            "ExtremEngine heightmap terrain",
-            "fs_heightmap",
-            &[Some(scene_format.into())],
-        );
-        let geometry = pipeline(
-            "ExtremEngine heightmap geometry prepass",
-            "fs_heightmap_geometry",
-            &[
-                Some(crate::geometry::NORMAL_FORMAT.into()),
-                Some(crate::geometry::ALBEDO_FORMAT.into()),
-                Some(crate::geometry::MOTION_FORMAT.into()),
-            ],
-        );
-        let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Heightmap previous and unjittered view projections"),
-            size: 128,
+        let vertices_pipeline = pipeline("Heightmap vertex expansion", "expand_vertices");
+        let indices_pipeline = pipeline("Heightmap index expansion", "expand_indices");
+        let layer_uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Heightmap layer uniforms"),
+            size: LAYER_UNIFORM_BYTES,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
-        });
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Heightmap frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: previous_camera.as_entire_binding(),
-                },
-            ],
         });
         let patches = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Heightmap patches"),
             size: MAX_HEIGHTMAP_PATCHES as u64 * PATCH_STRIDE,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         scope.check()?;
         Ok(Self {
-            forward,
-            geometry,
-            frame_group,
+            vertices_pipeline,
+            indices_pipeline,
             tile_layout,
-            previous_camera,
+            layer_uniforms,
             patches,
             tiles: Vec::new(),
-            grid: None,
-            skirt_depth: 0.0,
-            batches: Vec::new(),
+            expanded: None,
+            index_count: 0,
+            instance: [0.0; 24],
+            material: None,
+            bounds: None,
         })
     }
 
-    /// Replaces the drawn layer. Tiles no longer referenced are released; new ones uploaded.
+    /// Replaces the drawn layer and expands it on the GPU. Tiles no longer referenced are
+    /// released; new ones uploaded, updated tiles patched over their dirty rectangle.
     pub(crate) fn set_layer(
         &mut self,
         device: &wgpu::Device,
@@ -466,54 +434,43 @@ impl Heightmap {
         });
         let mut resident = Vec::with_capacity(layer.tiles.len());
         for tile in &layer.tiles {
-            let index = if let Some(i) =
-                self.tiles.iter().position(|t| Arc::ptr_eq(&t.source, tile))
-            {
-                i
-            } else if let Some(i) = self
-                .tiles
-                .iter()
-                .position(|t| same_identity(&t.source, tile))
-            {
-                let held = &self.tiles[i].source;
-                let partial = tile
-                    .dirty
-                    .filter(|(base, _)| *base == held.version && tile.same_layout(held));
-                match partial {
-                    Some((_, rect)) => {
-                        write_dirty(queue, &self.tiles[i]._textures, tile, rect);
-                        self.tiles[i].source = Arc::clone(tile);
+            let index =
+                if let Some(i) = self.tiles.iter().position(|t| Arc::ptr_eq(&t.source, tile)) {
+                    i
+                } else if let Some(i) = self
+                    .tiles
+                    .iter()
+                    .position(|t| same_identity(&t.source, tile))
+                {
+                    let held = &self.tiles[i].source;
+                    let partial = tile
+                        .dirty
+                        .filter(|(base, _)| *base == held.version && tile.same_layout(held));
+                    match partial {
+                        Some((_, rect)) => {
+                            write_dirty(queue, &self.tiles[i].textures, tile, rect);
+                            self.tiles[i].source = Arc::clone(tile);
+                            self.tiles[i].heights = height_range(tile);
+                        }
+                        None => {
+                            self.tiles[i] = upload_tile(device, queue, &self.tile_layout, tile)?;
+                        }
                     }
-                    None => {
-                        self.tiles[i] = upload_tile(device, queue, &self.tile_layout, tile, layer)?;
-                    }
-                }
-                i
-            } else {
-                self.tiles
-                    .push(upload_tile(device, queue, &self.tile_layout, tile, layer)?);
-                self.tiles.len() - 1
-            };
+                    i
+                } else {
+                    self.tiles
+                        .push(upload_tile(device, queue, &self.tile_layout, tile)?);
+                    self.tiles.len() - 1
+                };
             resident.push(index);
-        }
-        // A tile shared by layers with different skirts or cells keeps its first uniforms;
-        // refresh them when either changes.
-        if self.skirt_depth != layer.skirt_depth
-            || self.grid.as_ref().is_some_and(|g| g.cells != layer.cells)
-        {
-            for tile in &self.tiles {
-                write_tile_uniforms(queue, &tile._uniforms, &tile.source, layer);
-            }
-        }
-        self.skirt_depth = layer.skirt_depth;
-        if !layer.patches.is_empty() && self.grid.as_ref().is_none_or(|g| g.cells != layer.cells) {
-            self.grid = Some(build_grid(device, layer.cells)?);
         }
 
         let mut order: Vec<usize> = (0..layer.patches.len()).collect();
         order.sort_by_key(|&i| layer.patches[i].tile);
         let mut bytes = Vec::with_capacity(order.len() * PATCH_STRIDE as usize);
-        let mut batches: Vec<(usize, std::ops::Range<u32>)> = Vec::new();
+        // `(resident tile, first slot, patch count)` in slot order.
+        let mut batches: Vec<(usize, u32, u32)> = Vec::new();
+        let mut bounds: Option<crate::frustum::Aabb> = None;
         for (slot, &i) in order.iter().enumerate() {
             let patch = &layer.patches[i];
             for value in [patch.origin[0], patch.origin[1], patch.stride, 0] {
@@ -522,84 +479,208 @@ impl Heightmap {
             let tile = resident[patch.tile];
             let slot = slot as u32;
             match batches.last_mut() {
-                Some((last, range)) if *last == tile => range.end = slot + 1,
-                _ => batches.push((tile, slot..slot + 1)),
+                Some((last, _, count)) if *last == tile => *count += 1,
+                _ => batches.push((tile, slot, 1)),
+            }
+            let source = &self.tiles[tile].source;
+            let (low, high) = self.tiles[tile].heights;
+            let span = (patch.stride * layer.cells) as f32 * source.spacing;
+            let min = [
+                source.origin[0] + patch.origin[0] as f32 * source.spacing,
+                low - layer.skirt_depth,
+                source.origin[1] + patch.origin[1] as f32 * source.spacing,
+            ];
+            let max = [min[0] + span, high, min[2] + span];
+            bounds = Some(match bounds {
+                Some(b) => crate::frustum::Aabb {
+                    min: std::array::from_fn(|k| b.min[k].min(min[k])),
+                    max: std::array::from_fn(|k| b.max[k].max(max[k])),
+                },
+                None => crate::frustum::Aabb { min, max },
+            });
+        }
+
+        let count = order.len() as u64;
+        let vertices = count * layer.vertices_per_patch();
+        let indices = count * layer.indices_per_patch();
+        let limit: u64 = device.limits().max_storage_buffer_binding_size;
+        if vertices * VERTEX_BYTES > limit || indices * 4 > limit || indices > u64::from(u32::MAX) {
+            return Err(MeshError::Capacity);
+        }
+        if count > 0 {
+            queue.write_buffer(&self.patches, 0, &bytes);
+            let mut uniforms = Vec::with_capacity(LAYER_UNIFORM_BYTES as usize);
+            for value in [
+                layer.cells,
+                layer.vertices_per_patch() as u32,
+                layer.indices_per_patch() as u32,
+                0,
+            ] {
+                uniforms.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in [layer.skirt_depth, 0.0, 0.0, 0.0] {
+                uniforms.extend_from_slice(&value.to_le_bytes());
+            }
+            queue.write_buffer(&self.layer_uniforms, 0, &uniforms);
+            if self
+                .expanded
+                .as_ref()
+                .is_none_or(|e| e.capacity < count || e.cells != layer.cells)
+            {
+                let capacity = count.next_power_of_two().min(MAX_HEIGHTMAP_PATCHES as u64);
+                let capacity = capacity.max(count);
+                let make = |label, size, usage| {
+                    device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some(label),
+                        size,
+                        usage: wgpu::BufferUsages::STORAGE | usage,
+                        mapped_at_creation: false,
+                    })
+                };
+                self.expanded = Some(Expanded {
+                    vertices: make(
+                        "Heightmap expanded vertices",
+                        (capacity * layer.vertices_per_patch() * VERTEX_BYTES).min(limit),
+                        wgpu::BufferUsages::VERTEX,
+                    ),
+                    indices: make(
+                        "Heightmap expanded indices",
+                        (capacity * layer.indices_per_patch() * 4).min(limit),
+                        wgpu::BufferUsages::INDEX,
+                    ),
+                    capacity,
+                    cells: layer.cells,
+                });
+            }
+            for &(tile, first, _) in &batches {
+                write_tile_uniforms(
+                    queue,
+                    &self.tiles[tile].uniforms,
+                    &self.tiles[tile].source,
+                    first,
+                );
+            }
+            if let Some(expanded) = &self.expanded {
+                let layer_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Heightmap layer"),
+                    layout: &self.vertices_pipeline.get_bind_group_layout(0),
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.layer_uniforms.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: self.patches.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: expanded.vertices.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: expanded.indices.as_entire_binding(),
+                        },
+                    ],
+                });
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("Heightmap expansion"),
+                });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("Heightmap expansion"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_bind_group(0, &layer_group, &[]);
+                    let items = [
+                        (&self.vertices_pipeline, layer.vertices_per_patch()),
+                        (&self.indices_pipeline, layer.indices_per_patch() / 6),
+                    ];
+                    for (pipeline, work) in items {
+                        pass.set_pipeline(pipeline);
+                        for &(tile, _, patches) in &batches {
+                            pass.set_bind_group(1, &self.tiles[tile].group, &[]);
+                            pass.dispatch_workgroups(work.div_ceil(64) as u32, patches, 1);
+                        }
+                    }
+                }
+                queue.submit([encoder.finish()]);
             }
         }
-        if !bytes.is_empty() {
-            queue.write_buffer(&self.patches, 0, &bytes);
-        }
         scope.check()?;
-        self.batches = batches;
+        self.index_count = indices as u32;
+        self.bounds = bounds;
+        self.material = layer.material;
+        let packed = layer
+            .material
+            .map_or([layer.shininess, 0.0, 0.0, 0.0], crate::PbrMaterial::packed);
+        let identity = [
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+        ];
+        self.instance = std::array::from_fn(|i| match i {
+            0..16 => identity[i],
+            16..20 => 1.0,
+            _ => packed[i - 20],
+        });
         Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.batches.is_empty()
+        self.index_count == 0
     }
 
-    /// Writes the previous camera used for motion in the geometry prepass.
-    /// `current_camera` is the unjittered view, so motion ignores jitter.
-    pub(crate) fn prepare(
-        &self,
-        queue: &wgpu::Queue,
-        previous_camera: &[f32; 16],
-        current_camera: &[f32; 16],
-    ) {
-        if self.batches.is_empty() {
-            return;
-        }
-        let camera: Vec<u8> = previous_camera
-            .iter()
-            .chain(current_camera)
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        queue.write_buffer(&self.previous_camera, 0, &camera);
+    /// Instance attributes of the layer: identity model, white tint and packed material.
+    pub(crate) fn instance(&self) -> &[f32; 24] {
+        &self.instance
     }
 
-    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) -> usize {
-        let Some(grid) = self.grid.as_ref().filter(|_| !self.batches.is_empty()) else {
+    pub(crate) fn material(&self) -> Option<crate::PbrMaterial> {
+        self.material
+    }
+
+    /// World bounds of every drawn patch, skirts included.
+    pub(crate) fn bounds(&self) -> Option<crate::frustum::Aabb> {
+        self.bounds
+    }
+
+    /// Draws the expanded terrain with whatever mesh pipeline the pass has bound, as
+    /// instance `instance` of the pass's instance buffer. Returns the draw calls encoded.
+    /// Expanded vertices, bound again as the prepass's previous positions:
+    /// the terrain does not deform between frames.
+    pub(crate) fn vertices(&self) -> Option<&wgpu::Buffer> {
+        self.expanded.as_ref().map(|expanded| &expanded.vertices)
+    }
+
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, instance: u32) -> usize {
+        let Some(expanded) = self.expanded.as_ref().filter(|_| self.index_count > 0) else {
             return 0;
         };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_vertex_buffer(0, grid.vertex.slice(..));
-        pass.set_vertex_buffer(1, self.patches.slice(..));
-        pass.set_index_buffer(grid.index.slice(..), wgpu::IndexFormat::Uint32);
-        for (tile, range) in &self.batches {
-            pass.set_bind_group(1, &self.tiles[*tile].group, &[]);
-            pass.draw_indexed(0..grid.count, 0, range.clone());
-        }
-        self.batches.len()
+        pass.set_vertex_buffer(0, expanded.vertices.slice(..));
+        pass.set_index_buffer(expanded.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, instance..instance + 1);
+        1
     }
+}
 
-    /// Draws into the main opaque pass and returns the draw calls encoded.
-    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.forward)
-    }
-
-    /// Draws into the geometry prepass.
-    pub(crate) fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.geometry)
-    }
+fn height_range(tile: &HeightmapTile) -> (f32, f32) {
+    tile.heights
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &h| {
+            (lo.min(h), hi.max(h))
+        })
 }
 
 fn write_tile_uniforms(
     queue: &wgpu::Queue,
     buffer: &wgpu::Buffer,
     tile: &HeightmapTile,
-    layer: &HeightmapLayer,
+    first_slot: u32,
 ) {
     let mut bytes = Vec::with_capacity(TILE_UNIFORM_BYTES as usize);
-    for value in [
-        tile.origin[0],
-        tile.origin[1],
-        tile.spacing,
-        layer.skirt_depth,
-    ] {
+    for value in [tile.origin[0], tile.origin[1], tile.spacing, 0.0] {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    for value in [tile.size, tile.apron, layer.cells, 0] {
+    for value in [tile.size, tile.apron, first_slot, 0] {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     queue.write_buffer(buffer, 0, &bytes);
@@ -610,7 +691,6 @@ fn upload_tile(
     queue: &wgpu::Queue,
     layout: &wgpu::BindGroupLayout,
     tile: &Arc<HeightmapTile>,
-    layer: &HeightmapLayer,
 ) -> Result<ResidentTile, MeshError> {
     let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Heightmap tile uniforms"),
@@ -618,8 +698,7 @@ fn upload_tile(
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    write_tile_uniforms(queue, &uniforms, tile, layer);
-    let make = |label, side: u32, format, bytes: &[u8]| {
+    let make = |label, side: u32, mips: u32, format, bytes: &[u8]| {
         device.create_texture_with_data(
             queue,
             &wgpu::TextureDescriptor {
@@ -629,11 +708,11 @@ fn upload_tile(
                     height: side,
                     depth_or_array_layers: 1,
                 },
-                mip_level_count: 1,
+                mip_level_count: mips,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
                 view_formats: &[],
             },
             wgpu::util::TextureDataOrder::LayerMajor,
@@ -646,32 +725,22 @@ fn upload_tile(
         make(
             "Heightmap heights",
             tile.side(),
+            1,
             wgpu::TextureFormat::R32Float,
             &heights,
         ),
         make(
             "Heightmap colours",
             tile.size + 1,
+            1,
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &colors,
         ),
-        device.create_texture_with_data(
-            queue,
-            &wgpu::TextureDescriptor {
-                label: Some("Heightmap holes"),
-                size: wgpu::Extent3d {
-                    width: tile.size,
-                    height: tile.size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: tile.size.ilog2() + 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Uint,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
+        make(
+            "Heightmap holes",
+            tile.size,
+            tile.size.ilog2() + 1,
+            wgpu::TextureFormat::R8Uint,
             &hole_levels(tile.size, &tile.holes).concat(),
         ),
     ];
@@ -684,19 +753,19 @@ fn upload_tile(
         layout,
         entries: &[
             wgpu::BindGroupEntry {
-                binding: 16,
+                binding: 0,
                 resource: uniforms.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
-                binding: 17,
+                binding: 1,
                 resource: wgpu::BindingResource::TextureView(&views[0]),
             },
             wgpu::BindGroupEntry {
-                binding: 18,
+                binding: 2,
                 resource: wgpu::BindingResource::TextureView(&views[1]),
             },
             wgpu::BindGroupEntry {
-                binding: 19,
+                binding: 3,
                 resource: wgpu::BindingResource::TextureView(&views[2]),
             },
         ],
@@ -704,8 +773,9 @@ fn upload_tile(
     Ok(ResidentTile {
         source: Arc::clone(tile),
         group,
-        _uniforms: uniforms,
-        _textures: textures,
+        uniforms,
+        textures,
+        heights: height_range(tile),
     })
 }
 
@@ -814,66 +884,6 @@ pub(crate) fn hole_levels(size: u32, holes: &[u8]) -> Vec<Vec<u8>> {
     levels
 }
 
-/// Shared grid of `(cells + 1)²` surface vertices plus one lowered copy of every border
-/// vertex, with the same triangle order and diagonal as the CPU patch mesher.
-pub(crate) fn grid_mesh(cells: u32) -> (Vec<[u32; 4]>, Vec<u32>) {
-    let n = cells + 1;
-    let mut vertices: Vec<[u32; 4]> = Vec::with_capacity((n * n + 4 * n) as usize);
-    for j in 0..n {
-        for i in 0..n {
-            vertices.push([i, j, 0, 0]);
-        }
-    }
-    let at = |i: u32, j: u32| j * n + i;
-    let mut indices = Vec::with_capacity((cells * cells * 6 + cells * 24) as usize);
-    for j in 0..cells {
-        for i in 0..cells {
-            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));
-            // Same order and diagonal (a-d) as the CPU patch mesher.
-            indices.extend_from_slice(&[a, c, d, a, d, b]);
-        }
-    }
-    let mut skirt = |vertices: &mut Vec<[u32; 4]>, a: u32, b: u32| {
-        let base = vertices.len() as u32;
-        for index in [a, b] {
-            let [i, j, _, _] = vertices[index as usize];
-            vertices.push([i, j, 1, 0]);
-        }
-        indices.extend_from_slice(&[a, b, base + 1, a, base + 1, base]);
-    };
-    for k in 0..cells {
-        skirt(&mut vertices, at(k, 0), at(k + 1, 0));
-        skirt(&mut vertices, at(k + 1, cells), at(k, cells));
-        skirt(&mut vertices, at(0, k + 1), at(0, k));
-        skirt(&mut vertices, at(cells, k), at(cells, k + 1));
-    }
-    (vertices, indices)
-}
-
-fn build_grid(device: &wgpu::Device, cells: u32) -> Result<Grid, MeshError> {
-    let (vertices, indices) = grid_mesh(cells);
-    let vertex: Vec<u8> = vertices
-        .iter()
-        .flatten()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let index: Vec<u8> = indices.iter().flat_map(|i| i.to_le_bytes()).collect();
-    Ok(Grid {
-        cells,
-        vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Heightmap grid vertices"),
-            contents: &vertex,
-            usage: wgpu::BufferUsages::VERTEX,
-        }),
-        index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("Heightmap grid indices"),
-            contents: &index,
-            usage: wgpu::BufferUsages::INDEX,
-        }),
-        count: u32::try_from(indices.len()).map_err(|_| MeshError::Capacity)?,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,6 +950,8 @@ mod tests {
             }],
             cells: 4,
             skirt_depth: 1.0,
+            material: None,
+            shininess: 0.0,
         };
         assert_eq!(layer.validate(), Ok(()));
         layer.patches[0].stride = 2;
@@ -971,24 +983,14 @@ mod tests {
     }
 
     #[test]
-    fn grid_has_surface_quads_and_four_skirts() {
-        let (vertices, indices) = grid_mesh(4);
-        assert_eq!(vertices.len(), 25 + 4 * 4 * 2);
-        assert_eq!(indices.len(), 16 * 6 + 16 * 6);
-        assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
-        assert_eq!(vertices.iter().filter(|v| v[2] == 1).count(), 32);
-    }
-
-    #[test]
     fn shader_source_parses() {
         use wgpu::naga;
         let source = shader_source();
-        let module = naga::front::wgsl::parse_str(&source)
-            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
         naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
-            // The forward source it extends declares the environment cube array.
-            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
+            naga::valid::Capabilities::empty(),
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{e:?}"));

@@ -287,9 +287,10 @@ fn unit(v: [f32; 3]) -> [f32; 3] {
 pub(crate) fn projection(
     draws: &[MeshDraw],
     materials: &[Option<PbrMaterial>],
+    extra: Option<crate::frustum::Aabb>,
     light: [f32; 3],
 ) -> Result<[f32; 16], MeshError> {
-    let LightFrame { axes, lo, hi } = light_frame(draws, materials, light)?;
+    let LightFrame { axes, lo, hi } = light_frame(draws, materials, extra, light)?;
     let mut m = [0.; 16];
     for i in 0..3 {
         let span = (hi[i] - lo[i]).max(0.1) * 1.04;
@@ -304,8 +305,6 @@ pub(crate) fn projection(
     Ok(m)
 }
 
-/// Light-space basis (X, Y, towards the light) and the extent of every
-/// shadow-casting draw along each axis.
 /// Extent of the water displacement map.
 pub(crate) const WATER_EXTENT: wgpu::Extent3d = wgpu::Extent3d {
     width: 128,
@@ -313,6 +312,8 @@ pub(crate) const WATER_EXTENT: wgpu::Extent3d = wgpu::Extent3d {
     depth_or_array_layers: 1,
 };
 
+/// Light-space basis (X, Y, towards the light) and the extent of every
+/// shadow-casting draw, and of `extra` bounds (heightmap terrain), along each axis.
 pub(crate) struct LightFrame {
     pub axes: [[f32; 3]; 3],
     pub lo: [f32; 3],
@@ -322,6 +323,7 @@ pub(crate) struct LightFrame {
 pub(crate) fn light_frame(
     draws: &[MeshDraw],
     materials: &[Option<PbrMaterial>],
+    extra: Option<crate::frustum::Aabb>,
     light: [f32; 3],
 ) -> Result<LightFrame, MeshError> {
     let z = unit(light);
@@ -334,11 +336,13 @@ pub(crate) fn light_frame(
     let axes = [x, cross(z, x), z];
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
-    for (draw, mat) in draws.iter().zip(materials) {
-        if mat.is_none_or(|m| m.pattern == SurfacePattern::Sky) {
-            continue;
-        }
-        let b = crate::frustum::animated_bounds(draw, *mat)?;
+    let drawn = draws
+        .iter()
+        .zip(materials)
+        .filter(|(_, mat)| !mat.is_none_or(|m| m.pattern == SurfacePattern::Sky))
+        .map(|(draw, mat)| crate::frustum::animated_bounds(draw, *mat));
+    for b in drawn.chain(extra.map(Ok)) {
+        let b = b?;
         for (i, &axis) in axes.iter().enumerate() {
             let lower = std::array::from_fn(|j| if axis[j] < 0.0 { b.max[j] } else { b.min[j] });
             let upper = std::array::from_fn(|j| if axis[j] < 0.0 { b.min[j] } else { b.max[j] });
