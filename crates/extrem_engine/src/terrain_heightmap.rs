@@ -122,12 +122,27 @@ impl TerrainHeightmap {
                         (Some(touched), Some(cached)) => {
                             // One margin sample around the edits for normals and corners.
                             let union = touched.iter().skip(1).fold(touched[0], |u, r| u.union(r));
-                            let rect = [
+                            let mut rect = [
                                 union.min.0 - rx - 1,
                                 union.min.1 - rz - 1,
                                 union.max.0 - rx + 1,
                                 union.max.1 - rz + 1,
                             ];
+                            // Apron and far-edge samples without a neighbour repeat the
+                            // nearest border sample: an edit on the border reaches them all.
+                            let (last, a) = (i64::from(size) - 1, i64::from(apron));
+                            if rect[0] <= 0 {
+                                rect[0] = -a;
+                            }
+                            if rect[1] <= 0 {
+                                rect[1] = -a;
+                            }
+                            if rect[2] >= last {
+                                rect[2] = last + 1 + a;
+                            }
+                            if rect[3] >= last {
+                                rect[3] = last + 1 + a;
+                            }
                             let tile = Arc::new(build_tile(
                                 terrain,
                                 &self.palette,
@@ -520,6 +535,10 @@ mod tests {
             ([63.0, 10.0], BrushOp::Lower),
             ([66.0, 62.0], BrushOp::SetHole(true)),
             ([1.0, 1.0], BrushOp::PaintBase { texture: 3 }),
+            // Borders without neighbours: the repeated apron and far-edge samples follow.
+            ([0.0, 30.0], BrushOp::Raise),
+            ([30.0, 63.0], BrushOp::Lower),
+            ([127.0, 20.0], BrushOp::Raise),
         ] {
             terrain.apply_brush(center, &brush, op).unwrap();
             let (layer, stats) = heightmap.layer(&terrain, camera).unwrap();
