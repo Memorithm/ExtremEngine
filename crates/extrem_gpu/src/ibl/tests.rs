@@ -227,7 +227,7 @@ fn invalid_cubes_and_configurations_are_rejected() {
 #[test]
 fn half_conversion_rounds_to_nearest() {
     for v in [
-        0.0f32, 1.0, 0.1, 3.14159, 1.0e-6, 6.0e-5, 1000.5, 65_000.0, 1.0e9,
+        0.0f32, 1.0, 0.1, 2.5, 1.0e-6, 6.0e-5, 1000.5, 65_000.0, 1.0e9,
     ] {
         let back = crate::geometry::half_to_f32(f32_to_half(v));
         let expected = v.min(65_504.0);

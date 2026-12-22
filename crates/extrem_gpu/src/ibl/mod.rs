@@ -453,8 +453,8 @@ impl SphericalHarmonics {
     pub fn radiance(&self, d: Rgb) -> Rgb {
         let basis = sh_basis(d);
         let mut out = [0.0; 3];
-        for k in 0..9 {
-            out = add(out, scale(self.coefficients[k], basis[k]));
+        for (c, b) in self.coefficients.iter().zip(basis) {
+            out = add(out, scale(*c, b));
         }
         out
     }
@@ -618,12 +618,9 @@ impl ReflectionProbe {
 
     /// Influence in `[0, 1]`: zero outside the box, one deeper than the blend distance.
     pub fn weight(&self, p: Rgb) -> f32 {
-        let mut depth = f32::INFINITY;
-        for i in 0..3 {
-            depth = depth
-                .min(p[i] - self.box_min[i])
-                .min(self.box_max[i] - p[i]);
-        }
+        let depth = (0..3)
+            .map(|i| (p[i] - self.box_min[i]).min(self.box_max[i] - p[i]))
+            .fold(f32::INFINITY, f32::min);
         if depth < 0.0 {
             0.0
         } else if self.blend_distance <= 0.0 {
