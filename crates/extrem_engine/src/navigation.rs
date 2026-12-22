@@ -1,7 +1,8 @@
 //! Navigation for the engine's worlds and characters.
 //!
 //! [`NavGeometry`] gathers walkable geometry from height-map terrain, voxel
-//! terrain and plain triangle lists, then builds an [`extrem_nav::NavMesh`].
+//! terrain, the scene's [`MeshInstance`] entities and plain triangle lists,
+//! then builds an [`extrem_nav::NavMesh`].
 //! Height-map triangles not flagged navigable keep their volume but get
 //! [`NULL_AREA`], so they block characters instead of carrying them.
 //!
@@ -20,7 +21,36 @@ use extrem_nav::{
 use extrem_terrain::{GeometryRequest, Terrain, TerrainError};
 use extrem_voxel::{MesherKind, VoxelGenerator, VoxelMesh, VoxelTerrain};
 
+use extrem_ecs::{Entity, World};
+use extrem_math::Transform;
+use extrem_scene::GlobalTransform;
+
 use crate::npc::routine::Order;
+use crate::{MeshData, MeshInstance};
+
+/// Area id given to the triangles of a scene mesh by
+/// [`NavGeometry::add_scene_meshes`] instead of [`WALKABLE_AREA`].
+/// [`NULL_AREA`] makes the mesh block characters without carrying them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NavArea(pub u8);
+
+/// Leaves a mesh entity out of [`NavGeometry::add_scene_meshes`], for
+/// decoration, foliage, characters or anything that moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NavExclude;
+
+/// What [`NavGeometry::add_scene_meshes`] took from a world.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SceneMeshStats {
+    /// Mesh entities added.
+    pub meshes: usize,
+    /// Triangles added.
+    pub triangles: usize,
+    /// Entities carrying [`NavExclude`].
+    pub excluded: usize,
+    /// Entities without a transform, or with a non-finite one.
+    pub skipped: usize,
+}
 
 /// Triangle soup with one area id per triangle, ready for
 /// [`extrem_nav::build_nav_mesh`].
@@ -78,6 +108,75 @@ impl NavGeometry {
         area: u8,
     ) -> usize {
         self.add_with(positions, triangles.iter().map(|t| (*t, area)))
+    }
+
+    /// Appends `mesh` placed by `transform`. A mirroring transform (odd
+    /// number of negative scale factors) keeps faces pointing the same way.
+    /// Returns the number of triangles added, zero for a non-finite
+    /// transform.
+    pub fn add_mesh(&mut self, mesh: &MeshData, transform: &Transform, area: u8) -> usize {
+        if !transform.is_valid() {
+            return 0;
+        }
+        let positions: Vec<[f32; 3]> = mesh
+            .vertices()
+            .iter()
+            .map(|v| {
+                let p = transform.transform_point(extrem_math::Vec3::new(
+                    v.position[0],
+                    v.position[1],
+                    v.position[2],
+                ));
+                [p.x, p.y, p.z]
+            })
+            .collect();
+        if positions.iter().flatten().any(|c| !c.is_finite()) {
+            return 0;
+        }
+        let s = transform.scale;
+        let mirrored = s.x * s.y * s.z < 0.0;
+        let triangles = mesh.indices().chunks_exact(3).map(|t| {
+            if mirrored {
+                ([t[0], t[2], t[1]], area)
+            } else {
+                ([t[0], t[1], t[2]], area)
+            }
+        });
+        self.add_with(&positions, triangles)
+    }
+
+    /// Appends every [`MeshInstance`] of `world`, in entity order, placed by
+    /// its [`GlobalTransform`] or else its [`Transform`]. Hidden meshes count:
+    /// visibility is a rendering choice and a hidden wall still blocks.
+    /// [`NavExclude`] leaves an entity out and [`NavArea`] replaces
+    /// [`WALKABLE_AREA`].
+    pub fn add_scene_meshes(&mut self, world: &World) -> SceneMeshStats {
+        let mut stats = SceneMeshStats::default();
+        let mut entities: Vec<Entity> = world.iter::<MeshInstance>().map(|(e, _)| e).collect();
+        entities.sort_unstable();
+        for entity in entities {
+            if world.get::<NavExclude>(entity).is_some() {
+                stats.excluded += 1;
+                continue;
+            }
+            let Some(instance) = world.get::<MeshInstance>(entity) else {
+                continue;
+            };
+            let transform = world
+                .get::<GlobalTransform>(entity)
+                .map(|global| global.0)
+                .or_else(|| world.get::<Transform>(entity).copied());
+            let Some(transform) = transform.filter(Transform::is_valid) else {
+                stats.skipped += 1;
+                continue;
+            };
+            let area = world
+                .get::<NavArea>(entity)
+                .map_or(WALKABLE_AREA, |area| area.0);
+            stats.triangles += self.add_mesh(&instance.geometry, &transform, area);
+            stats.meshes += 1;
+        }
+        stats
     }
 
     /// Appends height-map terrain triangles. Navigable triangles get

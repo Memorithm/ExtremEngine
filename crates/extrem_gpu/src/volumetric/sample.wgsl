@@ -1,12 +1,12 @@
 // Sampling of the participating media by every shaded mesh, appended to the
 // forward source after common.wgsl. Everything returns its input unchanged
 // while the uniform block is zero.
-@group(0) @binding(20) var<uniform> media:VolumetricFrame;
-@group(0) @binding(21) var media_fog:texture_3d<f32>;
-@group(0) @binding(22) var media_clouds:texture_2d_array<f32>;
-@group(0) @binding(23) var media_sky:texture_2d<f32>;
-@group(0) @binding(24) var media_shadow:texture_2d<f32>;
-@group(0) @binding(25) var media_linear:sampler;
+@group(0) @binding(21) var<uniform> media:VolumetricFrame;
+@group(0) @binding(22) var media_fog:texture_3d<f32>;
+@group(0) @binding(23) var media_clouds:texture_2d_array<f32>;
+@group(0) @binding(24) var media_sky:texture_2d<f32>;
+@group(0) @binding(25) var media_shadow:texture_2d<f32>;
+@group(0) @binding(26) var media_linear:sampler;
 
 fn media_main_camera()->bool{return frame.options.w==0.0 && media.grid.z>0.0;}
 

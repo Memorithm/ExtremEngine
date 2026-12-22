@@ -11,6 +11,12 @@
 //! covers. Replacing part of the geometry repeats the voxelization of the
 //! tiles it touches. [`TiledNavMesh::update`] applies the pending changes and
 //! assembles a new [`NavMesh`].
+//!
+//! Tiles can also be taken out of the mesh and put back, to keep only the
+//! zones near the player loaded: [`TiledNavMesh::unload_tile`] releases a
+//! tile and returns its polygons and detail as bytes, and
+//! [`TiledNavMesh::load_tile`] restores them without voxelizing, unless an
+//! obstacle or the geometry under the tile changed meanwhile.
 
 use std::collections::BTreeMap;
 
@@ -19,8 +25,8 @@ use crate::detail::DetailSubmesh;
 use crate::heightfield::{Heightfield, SPAN_MAX};
 use crate::polymesh::{RawPolyMesh, RawPolygon, build_adjacency};
 use crate::serial::{
-    NavDataError, Reader, TILES_MAGIC, VERSION, Writer, fingerprint, read_config, read_detail,
-    read_report, write_config, write_detail, write_link, write_report, write_volume,
+    NavDataError, Reader, TILE_MAGIC, TILES_MAGIC, TILES_VERSION, Writer, fingerprint, read_config,
+    read_detail, read_report, write_config, write_detail, write_link, write_report, write_volume,
 };
 use crate::{
     AreaVolume, MAX_GRID_COLUMNS, NULL_AREA, NavMesh, NavMeshBuildReport, NavMeshConfig,
@@ -112,7 +118,12 @@ struct Tile {
     polygons: Vec<TilePolygon>,
     /// Detail meshes for the stitched polygons they were built from.
     detail: Option<CachedDetail>,
+    /// Detail meshes of `polygons` before stitching, for a tile restored
+    /// without its floor.
+    base_detail: Option<Vec<DetailSubmesh>>,
     report: NavMeshBuildReport,
+    /// Taken out of the mesh by [`TiledNavMesh::unload_tile`].
+    unloaded: bool,
 }
 
 /// Stitched polygon outlines and the detail meshes built for them.
@@ -223,6 +234,8 @@ pub struct TiledNavMesh {
     next_obstacle: ObstacleId,
     tiles: Vec<Tile>,
     pending: BTreeMap<usize, Pending>,
+    /// Tiles were unloaded or loaded since the last assembly.
+    dirty: bool,
     mesh: NavMesh,
 }
 
@@ -278,6 +291,7 @@ impl TiledNavMesh {
             next_obstacle: 0,
             tiles: vec![Tile::default(); columns * rows],
             pending: (0..columns * rows).map(|t| (t, Pending::Voxels)).collect(),
+            dirty: false,
             mesh: NavMesh::empty(bmin, bmax),
         };
         tiled.store_geometry(input)?;
@@ -308,6 +322,12 @@ impl TiledNavMesh {
             self.origin[2] + tz as f32 * size,
         ];
         (min, [min[0] + size, min[1] + size])
+    }
+
+    /// No change waits for [`Self::update`]: no pending tile, and no tile
+    /// loaded or unloaded since the last assembly.
+    pub fn is_up_to_date(&self) -> bool {
+        self.pending.is_empty() && !self.dirty
     }
 
     /// Tiles waiting for [`Self::update`], in index order.
@@ -375,17 +395,9 @@ impl TiledNavMesh {
     /// Rebuilds the pending tiles and assembles the mesh again. Returns the
     /// rebuilt tiles.
     pub fn update(&mut self) -> Result<Vec<(usize, usize)>, NavMeshError> {
-        // A tile loaded from saved data has no floor to rebuild its detail
-        // from; rebuild it fully when a neighbour changes its sides.
-        let around: Vec<usize> = self
-            .pending
-            .keys()
-            .flat_map(|&t| self.neighbors_of(t))
-            .filter(|n| self.tiles[*n].regions.is_none() && !self.pending.contains_key(n))
-            .collect();
-        for n in around {
-            self.pending.insert(n, Pending::Voxels);
-        }
+        // Unloaded tiles are checked again when they are loaded.
+        let tiles = &self.tiles;
+        self.pending.retain(|&t, _| !tiles[t].unloaded);
         let pending = std::mem::take(&mut self.pending);
         let mut rebuilt = Vec::with_capacity(pending.len());
         for (&t, &kind) in &pending {
@@ -400,31 +412,13 @@ impl TiledNavMesh {
         Ok(rebuilt)
     }
 
-    fn neighbors_of(&self, t: usize) -> Vec<usize> {
-        let (tx, tz) = (t % self.columns, t / self.columns);
-        let mut out = Vec::with_capacity(4);
-        if tx > 0 {
-            out.push(t - 1);
-        }
-        if tx + 1 < self.columns {
-            out.push(t + 1);
-        }
-        if tz > 0 {
-            out.push(t - self.columns);
-        }
-        if tz + 1 < self.rows {
-            out.push(t + self.columns);
-        }
-        out
-    }
-
     /// Encodes the tiles: configuration, layout, obstacles, polygons and
     /// detail meshes. The level geometry is not included; [`Self::load`]
     /// takes it again and checks it is the same.
     pub fn save(&self) -> Vec<u8> {
         let mut w = Writer::default();
         w.bytes.extend(TILES_MAGIC);
-        w.u32(VERSION);
+        w.u32(TILES_VERSION);
         write_config(&mut w, &self.config);
         w.len(self.tile_cells);
         w.len(self.border);
@@ -437,23 +431,7 @@ impl TiledNavMesh {
         w.len(self.obstacles.len());
         for (&id, o) in &self.obstacles {
             w.u32(id);
-            match *o {
-                Obstacle::Cylinder {
-                    base,
-                    radius,
-                    height,
-                } => {
-                    w.u8(0);
-                    w.vec3(base);
-                    w.f32(radius);
-                    w.f32(height);
-                }
-                Obstacle::Box { min, max } => {
-                    w.u8(1);
-                    w.vec3(min);
-                    w.vec3(max);
-                }
-            }
+            write_obstacle(&mut w, o);
         }
         w.len(self.pending.len());
         for (&t, &kind) in &self.pending {
@@ -463,32 +441,91 @@ impl TiledNavMesh {
                 Pending::Voxels => 1,
             });
         }
-        for tile in &self.tiles {
-            write_report(&mut w, &tile.report);
-            write_polygons(&mut w, &tile.polygons);
-            match &tile.detail {
-                Some((shapes, detail)) => {
-                    w.bool(true);
-                    w.len(shapes.len());
-                    for shape in shapes {
-                        w.len(shape.len());
-                        shape.iter().for_each(|v| v.iter().for_each(|&c| w.i32(c)));
-                    }
-                    detail.iter().for_each(|d| write_detail(&mut w, d));
-                }
-                None => w.bool(false),
+        for t in 0..self.tiles.len() {
+            w.bool(self.tiles[t].unloaded);
+            if !self.tiles[t].unloaded {
+                self.write_tile(&mut w, t);
             }
         }
         w.bytes
     }
 
+    fn write_tile(&self, w: &mut Writer, t: usize) {
+        let tile = &self.tiles[t];
+        write_report(w, &tile.report);
+        write_polygons(w, &tile.polygons);
+        for d in &self.base_detail(t) {
+            write_detail(w, d);
+        }
+        // The stitched detail, reused while the neighbours stay the same.
+        match &tile.detail {
+            Some((shapes, detail)) => {
+                w.bool(true);
+                w.len(shapes.len());
+                for shape in shapes {
+                    w.len(shape.len());
+                    shape.iter().for_each(|v| v.iter().for_each(|&c| w.i32(c)));
+                }
+                detail.iter().for_each(|d| write_detail(w, d));
+            }
+            None => w.bool(false),
+        }
+    }
+
+    /// Reads what [`Self::write_tile`] wrote for tile `t`.
+    fn read_tile(&self, r: &mut Reader<'_>, t: usize) -> Result<Tile, NavDataError> {
+        let (tx, tz) = ((t % self.columns) as i32, (t / self.columns) as i32);
+        let tc = self.tile_cells as i32;
+        let report = read_report(r)?;
+        let polygons = read_polygons(r, [tx * tc, tz * tc], tc)?;
+        let base_detail = polygons
+            .iter()
+            .map(|p| read_detail(r, p.vertices.len(), None))
+            .collect::<Result<Vec<_>, _>>()?;
+        let detail = if r.bool()? {
+            let shapes = (0..r.len(4)?)
+                .map(|_| {
+                    (0..r.len(12)?)
+                        .map(|_| Ok([r.i32()?, r.i32()?, r.i32()?]))
+                        .collect::<Result<Vec<_>, NavDataError>>()
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if shapes.len() != polygons.len() {
+                return Err(NavDataError::Invalid("tile detail count"));
+            }
+            let detail = shapes
+                .iter()
+                .map(|shape| read_detail(r, shape.len(), None))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some((shapes, detail))
+        } else {
+            None
+        };
+        Ok(Tile {
+            polygons,
+            detail,
+            base_detail: Some(base_detail),
+            report,
+            ..Tile::default()
+        })
+    }
+
+    /// Detail meshes of the tile's polygons before stitching.
+    fn base_detail(&self, t: usize) -> Vec<DetailSubmesh> {
+        let tile = &self.tiles[t];
+        match &tile.base_detail {
+            Some(detail) => detail.clone(),
+            None => self.tile_detail(t, &tile.polygons),
+        }
+    }
+
     /// Restores tiles written by [`Self::save`] for the same geometry,
     /// without rebuilding them. A loaded tile is voxelized again only when
-    /// an obstacle or a geometry change reaches it or a neighbour.
+    /// an obstacle or a geometry change reaches it.
     pub fn load(bytes: &[u8], input: &TriangleMesh<'_>) -> Result<Self, NavDataError> {
         input.validate()?;
         let mut r = Reader::new(bytes);
-        r.header(TILES_MAGIC)?;
+        r.header(TILES_MAGIC, TILES_VERSION)?;
         let config = read_config(&mut r)?;
         let tile_cells = r.u32()? as usize;
         let border = r.u32()? as usize;
@@ -513,19 +550,8 @@ impl TiledNavMesh {
         let mut obstacles = BTreeMap::new();
         for _ in 0..r.len(5)? {
             let id = r.u32()?;
-            let o = match r.u8()? {
-                0 => Obstacle::Cylinder {
-                    base: r.vec3()?,
-                    radius: r.f32()?,
-                    height: r.f32()?,
-                },
-                1 => Obstacle::Box {
-                    min: r.vec3()?,
-                    max: r.vec3()?,
-                },
-                _ => return Err(NavDataError::Invalid("obstacle kind")),
-            };
-            if !o.valid() || id >= next_obstacle || obstacles.insert(id, o).is_some() {
+            let o = read_obstacle(&mut r)?;
+            if id >= next_obstacle || obstacles.insert(id, o).is_some() {
                 return Err(NavDataError::Invalid("obstacle"));
             }
         }
@@ -543,44 +569,6 @@ impl TiledNavMesh {
             }
             pending.insert(t, kind);
         }
-        let mut tiles = Vec::with_capacity(count.min(4096));
-        for t in 0..count {
-            let (tx, tz) = ((t % columns) as i32, (t / columns) as i32);
-            let tc = tile_cells as i32;
-            let report = read_report(&mut r)?;
-            let polygons = read_polygons(&mut r, [tx * tc, tz * tc], tc)?;
-            let detail = if r.bool()? {
-                let shapes = (0..r.len(4)?)
-                    .map(|_| {
-                        (0..r.len(12)?)
-                            .map(|_| Ok([r.i32()?, r.i32()?, r.i32()?]))
-                            .collect::<Result<Vec<_>, NavDataError>>()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                if shapes.len() != polygons.len() {
-                    return Err(NavDataError::Invalid("tile detail count"));
-                }
-                let detail = shapes
-                    .iter()
-                    .map(|shape| read_detail(&mut r, shape.len(), None))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Some((shapes, detail))
-            } else {
-                None
-            };
-            if detail.is_none() && !pending.contains_key(&t) {
-                // No detail to reuse: rebuild this tile on load.
-                pending.insert(t, Pending::Voxels);
-            }
-            tiles.push(Tile {
-                base: None,
-                regions: None,
-                polygons,
-                detail,
-                report,
-            });
-        }
-        r.finish()?;
         let bmax = [
             origin[0] + (columns * tile_cells) as f32 * config.cell_size,
             top,
@@ -597,26 +585,26 @@ impl TiledNavMesh {
             geometry: Geometry::default(),
             obstacles,
             next_obstacle,
-            tiles,
+            tiles: Vec::with_capacity(count.min(4096)),
             pending: BTreeMap::new(),
+            dirty: false,
             mesh: NavMesh::empty(origin, bmax),
         };
+        for t in 0..count {
+            let tile = if r.bool()? {
+                Tile {
+                    unloaded: true,
+                    ..Tile::default()
+                }
+            } else {
+                tiled.read_tile(&mut r, t)?
+            };
+            tiled.tiles.push(tile);
+        }
+        r.finish()?;
         tiled.store_geometry(input)?;
         if tiled.geometry.fingerprint() != fingerprint {
             return Err(NavDataError::GeometryMismatch);
-        }
-        // Saved detail meshes are reused only for the outlines they were
-        // built for; any other tile is rebuilt.
-        for t in 0..count {
-            let shapes: Vec<Vec<[i32; 3]>> =
-                tiled.stitched(t).into_iter().map(|p| p.vertices).collect();
-            if tiled.tiles[t]
-                .detail
-                .as_ref()
-                .is_none_or(|(key, _)| *key != shapes)
-            {
-                pending.entry(t).or_insert(Pending::Voxels);
-            }
         }
         if pending.is_empty() {
             tiled.assemble();
@@ -625,6 +613,123 @@ impl TiledNavMesh {
             tiled.update()?;
         }
         Ok(tiled)
+    }
+
+    /// Tiles whose square overlaps the world XZ rectangle `min`..`max`.
+    pub fn tiles_overlapping(&self, min: [f32; 2], max: [f32; 2]) -> Vec<(usize, usize)> {
+        let size = self.tile_size();
+        let range = |lo: f32, hi: f32, origin: f32, count: usize| {
+            if !(lo.is_finite() && hi.is_finite()) || hi < lo {
+                return 0..0;
+            }
+            let first = ((lo - origin) / size).floor().max(0.0) as usize;
+            let last = ((hi - origin) / size).floor();
+            if last < 0.0 {
+                return 0..0;
+            }
+            first..(last as usize + 1).min(count)
+        };
+        let mut out = Vec::new();
+        for tz in range(min[1], max[1], self.origin[2], self.rows) {
+            for tx in range(min[0], max[0], self.origin[0], self.columns) {
+                out.push((tx, tz));
+            }
+        }
+        out
+    }
+
+    /// The tile is part of the mesh (not taken out by [`Self::unload_tile`]).
+    pub fn is_tile_loaded(&self, tx: usize, tz: usize) -> bool {
+        tx < self.columns && tz < self.rows && !self.tiles[tz * self.columns + tx].unloaded
+    }
+
+    /// Takes tile `(tx, tz)` out of the mesh at the next [`Self::update`]
+    /// and releases its floor, polygons and detail. Returns them encoded,
+    /// for [`Self::load_tile`]; `None` for a tile outside the grid or
+    /// already unloaded. A tile with changes pending is saved as stale and
+    /// rebuilt when loaded.
+    pub fn unload_tile(&mut self, tx: usize, tz: usize) -> Option<Vec<u8>> {
+        if !self.is_tile_loaded(tx, tz) {
+            return None;
+        }
+        let t = tz * self.columns + tx;
+        let stale = self.pending.remove(&t).is_some();
+        let mut w = Writer::default();
+        w.bytes.extend(TILE_MAGIC);
+        w.u32(TILES_VERSION);
+        self.write_tile_header(&mut w, t);
+        w.bool(stale);
+        self.write_tile(&mut w, t);
+        self.tiles[t] = Tile {
+            unloaded: true,
+            ..Tile::default()
+        };
+        self.dirty = true;
+        Some(w.bytes)
+    }
+
+    /// What a tile's data must match: layout, geometry and the obstacles
+    /// over the tile.
+    fn write_tile_header(&self, w: &mut Writer, t: usize) {
+        write_config(w, &self.config);
+        w.len(self.tile_cells);
+        w.vec3(self.origin);
+        w.len(self.columns);
+        w.len(self.rows);
+        w.len(t);
+        w.u64(self.geometry.fingerprint());
+        w.u64(self.obstacle_stamp(t));
+    }
+
+    /// Fingerprint of the obstacles whose volume overlaps tile `t`.
+    fn obstacle_stamp(&self, t: usize) -> u64 {
+        let mut w = Writer::default();
+        for (&id, o) in &self.obstacles {
+            if self
+                .tiles_touched(&o.volume(self.config.agent_radius), 0.0)
+                .contains(&t)
+            {
+                w.u32(id);
+                write_obstacle(&mut w, o);
+            }
+        }
+        fingerprint(&w.bytes)
+    }
+
+    /// Puts back a tile returned by [`Self::unload_tile`]; it joins the
+    /// mesh at the next [`Self::update`]. The tile is rebuilt instead when
+    /// the geometry or the obstacles over it changed since it was unloaded.
+    /// Returns its coordinates.
+    pub fn load_tile(&mut self, bytes: &[u8]) -> Result<(usize, usize), NavDataError> {
+        let mut r = Reader::new(bytes);
+        r.header(TILE_MAGIC, TILES_VERSION)?;
+        let config = read_config(&mut r)?;
+        let layout_matches = config == self.config
+            && r.u32()? as usize == self.tile_cells
+            && r.vec3()? == self.origin
+            && r.u32()? as usize == self.columns
+            && r.u32()? as usize == self.rows;
+        if !layout_matches {
+            return Err(NavDataError::Invalid("tile layout"));
+        }
+        let t = r.u32()? as usize;
+        if t >= self.tiles.len() {
+            return Err(NavDataError::Invalid("tile index"));
+        }
+        if !self.tiles[t].unloaded {
+            return Err(NavDataError::Invalid("tile already loaded"));
+        }
+        let geometry = r.u64()?;
+        let obstacles = r.u64()?;
+        let stale = r.bool()?;
+        let tile = self.read_tile(&mut r, t)?;
+        r.finish()?;
+        self.tiles[t] = tile;
+        if stale || geometry != self.geometry.fingerprint() || obstacles != self.obstacle_stamp(t) {
+            self.pending.insert(t, Pending::Voxels);
+        }
+        self.dirty = true;
+        Ok((t % self.columns, t / self.columns))
     }
 
     fn store_geometry(&mut self, input: &TriangleMesh<'_>) -> Result<(), NavMeshError> {
@@ -645,8 +750,6 @@ impl TiledNavMesh {
 
     /// Marks the tiles whose square plus border overlaps the volume.
     fn touch(&mut self, volume: &AreaVolume, kind: Pending) {
-        let (lo, hi) = volume.bounds();
-        let size = self.tile_size();
         // Obstacles are cut after erosion, so only the tiles whose square
         // they overlap change. New geometry also changes the erosion and
         // filters of the tiles whose border it reaches.
@@ -654,6 +757,16 @@ impl TiledNavMesh {
             Pending::Polygons => 0.0,
             Pending::Voxels => self.border as f32 * self.config.cell_size,
         };
+        for t in self.tiles_touched(volume, margin) {
+            let entry = self.pending.entry(t).or_insert(kind);
+            *entry = (*entry).max(kind);
+        }
+    }
+
+    /// Tiles whose square, grown by `margin`, overlaps the volume.
+    fn tiles_touched(&self, volume: &AreaVolume, margin: f32) -> Vec<usize> {
+        let (lo, hi) = volume.bounds();
+        let size = self.tile_size();
         let range = |lo: f32, hi: f32, origin: f32, count: usize| {
             let first = ((lo - margin - origin) / size).floor().max(0.0) as usize;
             let last = ((hi + margin - origin) / size).floor();
@@ -662,12 +775,13 @@ impl TiledNavMesh {
             }
             first..(last as usize + 1).min(count)
         };
+        let mut out = Vec::new();
         for tz in range(lo[2], hi[2], self.origin[2], self.rows) {
             for tx in range(lo[0], hi[0], self.origin[0], self.columns) {
-                let entry = self.pending.entry(tz * self.columns + tx).or_insert(kind);
-                *entry = (*entry).max(kind);
+                out.push(tz * self.columns + tx);
             }
         }
+        out
     }
 
     fn tile_origin(&self, t: usize) -> [f32; 3] {
@@ -746,6 +860,8 @@ impl TiledNavMesh {
         tile.polygons = polygons;
         tile.regions = Some(stage.chf);
         tile.detail = None;
+        tile.base_detail = None;
+        tile.unloaded = false;
         Ok(())
     }
 
@@ -834,7 +950,11 @@ impl TiledNavMesh {
             grid_depth: self.rows * self.tile_cells,
             ..NavMeshBuildReport::default()
         };
+        self.dirty = false;
         for t in 0..self.tiles.len() {
+            if self.tiles[t].unloaded {
+                continue;
+            }
             let stitched = self.stitched(t);
             let shapes: Vec<Vec<[i32; 3]>> = stitched.iter().map(|p| p.vertices.clone()).collect();
             let cached = self.tiles[t]
@@ -845,7 +965,7 @@ impl TiledNavMesh {
             let tile_detail = match cached {
                 Some(d) => d,
                 None => {
-                    let d = self.tile_detail(t, &stitched);
+                    let d = self.stitched_detail(t, &stitched);
                     self.tiles[t].detail = Some((shapes, d.clone()));
                     d
                 }
@@ -923,6 +1043,43 @@ impl TiledNavMesh {
         self.mesh.attach_links(&self.geometry.links, &self.config);
     }
 
+    /// Detail meshes of the stitched polygons of tile `t`: built from its
+    /// floor when it has one, otherwise from its saved detail with the side
+    /// vertices inserted.
+    fn stitched_detail(&self, t: usize, stitched: &[TilePolygon]) -> Vec<DetailSubmesh> {
+        let tile = &self.tiles[t];
+        let Some(base) = tile.base_detail.as_ref().filter(|_| tile.regions.is_none()) else {
+            return self.tile_detail(t, stitched);
+        };
+        let cs = self.config.cell_size;
+        let ch = self.config.cell_height;
+        let world = |v: [i32; 3]| {
+            [
+                self.origin[0] + v[0] as f32 * cs,
+                self.origin[1] + v[1] as f32 * ch,
+                self.origin[2] + v[2] as f32 * cs,
+            ]
+        };
+        tile.polygons
+            .iter()
+            .zip(base)
+            .zip(stitched)
+            .map(|((p, d), s)| {
+                stitch_detail(d, &p.vertices, &s.vertices, world).unwrap_or_else(|| {
+                    // Fall back to a fan over the stitched outline.
+                    let vertices: Vec<[f32; 3]> = s.vertices.iter().map(|&v| world(v)).collect();
+                    let n = vertices.len().min(255);
+                    DetailSubmesh {
+                        vertices,
+                        triangles: (1..n.saturating_sub(1))
+                            .map(|i| [0, i as u8, i as u8 + 1, 0])
+                            .collect(),
+                    }
+                })
+            })
+            .collect()
+    }
+
     fn tile_detail(&self, t: usize, polygons: &[TilePolygon]) -> Vec<DetailSubmesh> {
         let Some(chf) = &self.tiles[t].regions else {
             return Vec::new();
@@ -950,6 +1107,143 @@ impl TiledNavMesh {
         }
         build_detail_for(chf, &mesh, &self.config)
     }
+}
+
+fn write_obstacle(w: &mut Writer, o: &Obstacle) {
+    match *o {
+        Obstacle::Cylinder {
+            base,
+            radius,
+            height,
+        } => {
+            w.u8(0);
+            w.vec3(base);
+            w.f32(radius);
+            w.f32(height);
+        }
+        Obstacle::Box { min, max } => {
+            w.u8(1);
+            w.vec3(min);
+            w.vec3(max);
+        }
+    }
+}
+
+fn read_obstacle(r: &mut Reader<'_>) -> Result<Obstacle, NavDataError> {
+    let o = match r.u8()? {
+        0 => Obstacle::Cylinder {
+            base: r.vec3()?,
+            radius: r.f32()?,
+            height: r.f32()?,
+        },
+        1 => Obstacle::Box {
+            min: r.vec3()?,
+            max: r.vec3()?,
+        },
+        _ => return Err(NavDataError::Invalid("obstacle kind")),
+    };
+    if !o.valid() {
+        return Err(NavDataError::Invalid("obstacle"));
+    }
+    Ok(o)
+}
+
+/// Detail mesh of a polygon whose outline `outline` became `stitched` by
+/// gaining vertices on its sides: each new vertex splits the boundary
+/// triangle edge it lies on, and the vertices are reordered so that the
+/// stitched outline comes first. `None` when a vertex lies on no boundary
+/// edge or the detail mesh would exceed 255 vertices.
+fn stitch_detail(
+    base: &DetailSubmesh,
+    outline: &[[i32; 3]],
+    stitched: &[[i32; 3]],
+    world: impl Fn([i32; 3]) -> [f32; 3],
+) -> Option<DetailSubmesh> {
+    if base.vertices.len() < outline.len() {
+        return None;
+    }
+    let mut vertices = base.vertices.clone();
+    let mut triangles = base.triangles.clone();
+    let mut order = Vec::with_capacity(stitched.len());
+    let mut next = 0;
+    for &v in stitched {
+        if outline.get(next) == Some(&v) {
+            order.push(next);
+            next += 1;
+            continue;
+        }
+        let p = world(v);
+        if vertices.len() >= 255 {
+            return None;
+        }
+        let (tri, edge, t) = triangles.iter().enumerate().find_map(|(i, tri)| {
+            (0..3).find_map(|k| {
+                if (tri[3] >> (2 * k)) & 0b11 == 0 {
+                    return None;
+                }
+                let a = vertices[usize::from(tri[k])];
+                let b = vertices[usize::from(tri[(k + 1) % 3])];
+                let t = along_segment(p, a, b)?;
+                Some((i, k, t))
+            })
+        })?;
+        let old = triangles[tri];
+        let (a, b) = (old[edge], old[(edge + 1) % 3]);
+        let c = old[(edge + 2) % 3];
+        let (pa, pb) = (vertices[usize::from(a)], vertices[usize::from(b)]);
+        let index = vertices.len() as u8;
+        vertices.push([p[0], pa[1] + (pb[1] - pa[1]) * t, p[2]]);
+        // Flags of the edges a-b, b-c and c-a of the old triangle.
+        let flag = |k: usize| (old[3] >> (2 * ((edge + k) % 3))) & 0b11;
+        let boundary = flag(0);
+        triangles[tri] = [a, index, c, boundary | (flag(2) << 4)];
+        triangles.push([index, b, c, boundary | (flag(1) << 2)]);
+        order.push(usize::from(index));
+    }
+    if next != outline.len() {
+        return None;
+    }
+    // Stitched outline first, then the remaining detail vertices.
+    let mut remap = vec![usize::MAX; vertices.len()];
+    let mut reordered = Vec::with_capacity(vertices.len());
+    for &o in &order {
+        remap[o] = reordered.len();
+        reordered.push(vertices[o]);
+    }
+    for (i, v) in vertices.iter().enumerate() {
+        if remap[i] == usize::MAX {
+            remap[i] = reordered.len();
+            reordered.push(*v);
+        }
+    }
+    let triangles = triangles
+        .into_iter()
+        .map(|t| {
+            [
+                remap[usize::from(t[0])] as u8,
+                remap[usize::from(t[1])] as u8,
+                remap[usize::from(t[2])] as u8,
+                t[3],
+            ]
+        })
+        .collect();
+    Some(DetailSubmesh {
+        vertices: reordered,
+        triangles,
+    })
+}
+
+/// Position of `p` along `a`..`b` in XZ, strictly between the ends and
+/// within 1 mm of the segment.
+fn along_segment(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    let (dx, dz) = (b[0] - a[0], b[2] - a[2]);
+    let len2 = dx * dx + dz * dz;
+    if len2 <= 0.0 {
+        return None;
+    }
+    let t = ((p[0] - a[0]) * dx + (p[2] - a[2]) * dz) / len2;
+    let (qx, qz) = (a[0] + dx * t - p[0], a[2] + dz * t - p[2]);
+    (t > 1e-4 && t < 1.0 - 1e-4 && qx * qx + qz * qz < 1e-6).then_some(t)
 }
 
 fn geometry_bounds(vertices: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
@@ -981,4 +1275,68 @@ fn add_vertex(
     vertices.push(v);
     bucket.push(index);
     index
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detail::DETAIL_EDGE_BOUNDARY;
+
+    fn area(d: &DetailSubmesh) -> f32 {
+        d.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = [0, 1, 2].map(|k| d.vertices[usize::from(t[k])]);
+                ((b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0])) * 0.5
+            })
+            .sum()
+    }
+
+    #[test]
+    fn stitching_splits_boundary_edges_and_puts_the_outline_first() {
+        let b = DETAIL_EDGE_BOUNDARY;
+        let outline = [[0, 0, 0], [0, 2, 10], [10, 4, 10], [10, 0, 0]];
+        let world = |v: [i32; 3]| [v[0] as f32, v[1] as f32 * 0.5, v[2] as f32];
+        let mut vertices: Vec<[f32; 3]> = outline.iter().map(|&v| world(v)).collect();
+        // An inner sample, as detail meshes have.
+        vertices.push([5.0, 1.0, 5.0]);
+        let base = DetailSubmesh {
+            vertices,
+            triangles: vec![[0, 1, 4, b], [1, 2, 4, b], [2, 3, 4, b], [3, 0, 4, b]],
+        };
+        let stitched = [
+            [0, 0, 0],
+            [0, 1, 5],
+            [0, 2, 10],
+            [10, 4, 10],
+            [10, 2, 5],
+            [10, 0, 0],
+        ];
+        let d = stitch_detail(&base, &outline, &stitched, world).unwrap();
+        let expected: Vec<[f32; 3]> = stitched.iter().map(|&v| world(v)).collect();
+        assert_eq!(d.vertices[..6], expected[..]);
+        assert_eq!(d.vertices[6], [5.0, 1.0, 5.0]);
+        assert_eq!(d.triangles.len(), 6);
+        assert!((area(&d) - area(&base)).abs() < 1e-4);
+        assert!(area(&base).abs() > 99.0);
+        // Every outline edge is a boundary edge of exactly one triangle.
+        let n = stitched.len();
+        for i in 0..n {
+            let (p, q) = (i as u8, ((i + 1) % n) as u8);
+            let owners = d
+                .triangles
+                .iter()
+                .filter(|t| {
+                    (0..3).any(|k| {
+                        let (a, c) = (t[k], t[(k + 1) % 3]);
+                        ((a, c) == (p, q) || (a, c) == (q, p)) && (t[3] >> (2 * k)) & 0b11 == b
+                    })
+                })
+                .count();
+            assert_eq!(owners, 1, "edge {p}-{q}");
+        }
+        // A vertex on no boundary edge cannot be stitched in.
+        let wrong = [[0, 0, 0], [3, 0, 3], [0, 2, 10], [10, 4, 10], [10, 0, 0]];
+        assert!(stitch_detail(&base, &outline, &wrong, world).is_none());
+    }
 }

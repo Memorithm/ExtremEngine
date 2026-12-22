@@ -1,125 +1,148 @@
-// Heightmap terrain: a shared patch grid displaced in the vertex stage by a
-// per-tile height texture, in the main opaque pass and the geometry prepass.
-// Appended after the forward source; group 1 bindings start at 16 so they
-// never collide with the forward declarations.
-// Motion compares the previous view with the current one without the
-// sub-pixel jitter of temporal anti-aliasing; rasterization stays jittered.
-struct HeightmapMotionCameras {
-    previous: mat4x4f,
-    current: mat4x4f,
+// Heightmap terrain expansion: writes the vertices and indices of every drawn patch in the
+// regular mesh vertex format (position, linear colour, normal), so terrain goes through the
+// same pipelines as any other mesh. Quads and skirts follow the CPU patch mesher: diagonal
+// from the minimum to the maximum corner, central-difference normals at the patch stride,
+// whole quads removed when they hold a hole or miss a corner, skirts on solid border quads.
+
+struct HeightmapLayerUniforms {
+    // Quads per patch side, vertices per patch, indices per patch, reserved.
+    counts: vec4u,
+    // Skirt depth, reserved.
+    skirt: vec4f,
 }
-@group(0) @binding(1) var<uniform> heightmap_motion_cameras: HeightmapMotionCameras;
 
 struct HeightmapTileUniforms {
-    // World X/Z of sample (0, 0), vertex spacing, skirt depth.
+    // World X/Z of sample (0, 0), vertex spacing, reserved.
     placement: vec4f,
-    // Samples per side minus one, apron width, patch cells, reserved.
+    // Quads per side, apron width, first patch slot of this tile, reserved.
     grid_layout: vec4u,
 }
 
-@group(1) @binding(16) var<uniform> heightmap_tile: HeightmapTileUniforms;
+@group(0) @binding(0) var<uniform> layer: HeightmapLayerUniforms;
+// Minimum sample X/Z inside the tile, stride, reserved; one entry per patch slot.
+@group(0) @binding(1) var<storage, read> patches: array<vec4u>;
+@group(0) @binding(2) var<storage, read_write> vertices: array<f32>;
+@group(0) @binding(3) var<storage, read_write> indices: array<u32>;
+
+@group(1) @binding(0) var<uniform> tile: HeightmapTileUniforms;
 // (size + 1 + 2 * apron)^2 heights; sample (x, z) is texel (x + apron, z + apron).
-@group(1) @binding(17) var heightmap_heights: texture_2d<f32>;
-// (size + 1)^2 sRGB colours, one per sample.
-@group(1) @binding(18) var heightmap_colors: texture_2d<f32>;
-// size^2 quads; non-zero removes the quad whose minimum corner is (x, z). Mip level k
-// marks aligned 2^k blocks holding an open quad.
-@group(1) @binding(19) var heightmap_holes: texture_2d<u32>;
+@group(1) @binding(1) var heights: texture_2d<f32>;
+// (size + 1)^2 sRGB colours, one per sample, read back as linear values.
+@group(1) @binding(2) var colors: texture_2d<f32>;
+// size^2 quads; level k marks aligned 2^k blocks holding an open quad.
+@group(1) @binding(3) var holes: texture_2d<u32>;
 
-struct HeightmapVertex {
-    @builtin(position) clip_position: vec4f,
-    @location(0) world_position: vec3f,
-    @location(1) world_normal: vec3f,
-    @location(2) color: vec3f,
-    @location(3) current: vec4f,
-    @location(4) previous: vec4f,
-    // log2 of the patch stride: the hole mip level of one drawn quad.
-    @location(5) @interpolate(flat) level: u32,
-}
-
-fn heightmap_height(x: i32, z: i32) -> f32 {
-    let apron = i32(heightmap_tile.grid_layout.y);
-    let last = i32(heightmap_tile.grid_layout.x) + 2 * apron;
+fn height_at(x: i32, z: i32) -> f32 {
+    let apron = i32(tile.grid_layout.y);
+    let last = i32(tile.grid_layout.x) + 2 * apron;
     let texel = clamp(vec2i(x + apron, z + apron), vec2i(0), vec2i(last));
-    return textureLoad(heightmap_heights, texel, 0).x;
+    return textureLoad(heights, texel, 0).x;
 }
 
-@vertex
-fn vs_heightmap(
-    // Grid column, grid row, skirt flag (1 for the lowered copy of an edge vertex).
-    @location(0) grid: vec4u,
-    // Patch minimum sample X/Z inside the tile, stride, reserved.
-    @location(1) placement: vec4u,
-) -> HeightmapVertex {
-    let size = i32(heightmap_tile.grid_layout.x);
-    let stride = i32(placement.z);
-    let x = min(i32(placement.x) + i32(grid.x) * stride, size);
-    let z = min(i32(placement.y) + i32(grid.y) * stride, size);
-    let spacing = heightmap_tile.placement.z;
-    let center = heightmap_height(x, z);
-    // Same central difference as the CPU patch mesher, at the patch stride.
-    let dx = heightmap_height(x + stride, z) - heightmap_height(x - stride, z);
-    let dz = heightmap_height(x, z + stride) - heightmap_height(x, z - stride);
-    let normal = safe_unit(vec3f(-dx, 2.0 * spacing * f32(stride), -dz));
-    var y = center;
-    if grid.z != 0u {
-        y -= heightmap_tile.placement.w;
+// Grid position of vertex `v` of a patch: (column, row, skirt flag). Skirt vertices come
+// in pairs per border segment, edges in the order near Z, far Z, near X, far X.
+fn grid_vertex(v: u32) -> vec3u {
+    let cells = layer.counts.x;
+    let n = cells + 1u;
+    if v < n * n {
+        return vec3u(v % n, v / n, 0u);
     }
-    let world = vec3f(
-        heightmap_tile.placement.x + f32(x) * spacing,
-        y,
-        heightmap_tile.placement.y + f32(z) * spacing,
-    );
-    var out: HeightmapVertex;
-    out.clip_position = frame.view_projection * vec4f(world, 1.0);
-    out.world_position = world;
-    out.world_normal = normal;
-    out.color = textureLoad(heightmap_colors, vec2i(x, z), 0).rgb;
-    out.current = heightmap_motion_cameras.current * vec4f(world, 1.0);
-    out.previous = heightmap_motion_cameras.previous * vec4f(world, 1.0);
-    out.level = firstTrailingBit(placement.z);
-    return out;
-}
-
-// Removes whole drawn quads that hold a hole or miss a corner, at the patch stride.
-fn heightmap_clip(world: vec3f, level: u32) {
-    let size = i32(heightmap_tile.grid_layout.x);
-    let local = (world.xz - heightmap_tile.placement.xy) / heightmap_tile.placement.z;
-    let quad = clamp(vec2i(floor(local)), vec2i(0), vec2i(size - 1));
-    if textureLoad(heightmap_holes, quad >> vec2u(level), i32(level)).x != 0u {
-        discard;
+    let s = v - n * n;
+    let segment = s / 2u;
+    let second = s % 2u == 1u;
+    let edge = segment / cells;
+    let k = segment % cells;
+    var first_end: vec2u;
+    var second_end: vec2u;
+    switch edge {
+        case 0u: { first_end = vec2u(k, 0u); second_end = vec2u(k + 1u, 0u); }
+        case 1u: { first_end = vec2u(k + 1u, cells); second_end = vec2u(k, cells); }
+        case 2u: { first_end = vec2u(0u, k + 1u); second_end = vec2u(0u, k); }
+        default: { first_end = vec2u(cells, k); second_end = vec2u(cells, k + 1u); }
     }
+    return vec3u(select(first_end, second_end, second), 1u);
 }
 
-// Hemispherical fill matching the legacy forward ambient.
-fn heightmap_fill(dir: vec3f) -> vec3f {
-    return frame.light_color_ambient.w * vec3f(0.7, 0.84, 0.99) * (0.82 + 0.18 * dir.y);
+@compute @workgroup_size(64)
+fn expand_vertices(@builtin(global_invocation_id) id: vec3u) {
+    let v = id.x;
+    if v >= layer.counts.y {
+        return;
+    }
+    let slot = tile.grid_layout.z + id.y;
+    let entry = patches[slot];
+    let g = grid_vertex(v);
+    let size = i32(tile.grid_layout.x);
+    let stride = i32(entry.z);
+    let x = min(i32(entry.x) + i32(g.x) * stride, size);
+    let z = min(i32(entry.y) + i32(g.y) * stride, size);
+    let spacing = tile.placement.z;
+    let dx = height_at(x + stride, z) - height_at(x - stride, z);
+    let dz = height_at(x, z + stride) - height_at(x, z - stride);
+    let normal = normalize(vec3f(-dx, 2.0 * spacing * f32(stride), -dz));
+    var y = height_at(x, z);
+    if g.z != 0u {
+        y -= layer.skirt.x;
+    }
+    let color = textureLoad(colors, vec2i(x, z), 0).rgb;
+    let base = (slot * layer.counts.y + v) * 9u;
+    vertices[base] = tile.placement.x + f32(x) * spacing;
+    vertices[base + 1u] = y;
+    vertices[base + 2u] = tile.placement.y + f32(z) * spacing;
+    vertices[base + 3u] = color.r;
+    vertices[base + 4u] = color.g;
+    vertices[base + 5u] = color.b;
+    vertices[base + 6u] = normal.x;
+    vertices[base + 7u] = normal.y;
+    vertices[base + 8u] = normal.z;
 }
 
-@fragment
-fn fs_heightmap(input: HeightmapVertex) -> @location(0) vec4f {
-    heightmap_clip(input.world_position, input.level);
-    let n = safe_unit(input.world_normal);
-    let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
-    let rgb = input.color * (heightmap_fill(n) + radiance * (max(dot(n, sun), 0.0) * media_sun(input.world_position)));
-    return encode_target(vec4f(media_surface(input.world_position, rgb), 1.0));
-}
-
-struct HeightmapTargets {
-    @location(0) normal: vec4f, // unit world normal, roughness
-    @location(1) albedo: vec4f, // linear base colour, metalness
-    @location(2) motion: vec2f, // screen UV now minus screen UV before
-}
-
-@fragment
-fn fs_heightmap_geometry(input: HeightmapVertex) -> HeightmapTargets {
-    heightmap_clip(input.world_position, input.level);
-    let now = input.current.xy / input.current.w;
-    let before = input.previous.xy / max(input.previous.w, 1e-6);
-    var output: HeightmapTargets;
-    output.normal = vec4f(safe_unit(input.world_normal), 1.0);
-    output.albedo = vec4f(clamp(input.color, vec3f(0.0), vec3f(1.0)), 0.0);
-    output.motion = (now - before) * vec2f(0.5, -0.5);
-    return output;
+// One invocation per quad, then one per skirt segment.
+@compute @workgroup_size(64)
+fn expand_indices(@builtin(global_invocation_id) id: vec3u) {
+    let cells = layer.counts.x;
+    let n = cells + 1u;
+    let item = id.x;
+    if item >= cells * cells + 4u * cells {
+        return;
+    }
+    let slot = tile.grid_layout.z + id.y;
+    let entry = patches[slot];
+    let stride = entry.z;
+    let level = firstTrailingBit(stride);
+    let first = slot * layer.counts.y;
+    let out = slot * layer.counts.z + item * 6u;
+    let skirt = item >= cells * cells;
+    var quad: vec2u;
+    var tri: array<u32, 6>;
+    if !skirt {
+        quad = vec2u(item % cells, item / cells);
+        let a = first + quad.y * n + quad.x;
+        let c = a + n;
+        tri = array(a, c, c + 1u, a, c + 1u, a + 1u);
+    } else {
+        let segment = item - cells * cells;
+        let edge = segment / cells;
+        let k = segment % cells;
+        switch edge {
+            case 0u: { quad = vec2u(k, 0u); }
+            case 1u: { quad = vec2u(k, cells - 1u); }
+            case 2u: { quad = vec2u(0u, k); }
+            default: { quad = vec2u(cells - 1u, k); }
+        }
+        let e0 = grid_vertex(n * n + segment * 2u);
+        let e1 = grid_vertex(n * n + segment * 2u + 1u);
+        let a = first + e0.y * n + e0.x;
+        let b = first + e1.y * n + e1.x;
+        let lowered = first + n * n + segment * 2u;
+        tri = array(a, b, lowered + 1u, a, lowered + 1u, lowered);
+    }
+    let qx = i32(entry.x + quad.x * stride);
+    let qz = i32(entry.y + quad.y * stride);
+    let open = textureLoad(holes, vec2i(qx, qz) >> vec2u(level), i32(level)).x != 0u;
+    // Removed quads, their skirts and skirts of depth zero become degenerate triangles.
+    let keep = !open && (!skirt || layer.skirt.x > 0.0);
+    for (var i = 0u; i < 6u; i++) {
+        indices[out + i] = select(first, tri[i], keep);
+    }
 }

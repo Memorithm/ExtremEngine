@@ -389,3 +389,107 @@ fn a_crowd_keeps_walking_after_an_obstacle_closes_its_way() {
     assert!(arrived, "walker did not reach the goal");
     assert!(furthest_z > 32.0, "walker never went round the wall");
 }
+
+#[test]
+fn zones_load_and_unload_without_voxelizing() {
+    let level = yard(11);
+    let config = config(Partition::Watershed);
+    let mut tiled = TiledNavMesh::build(&level.mesh(), &config, &settings()).unwrap();
+    let full = tiled.mesh().clone();
+    let (columns, rows) = tiled.tile_grid();
+    let from = [2.0, 0.0, 2.0];
+    let to = [37.0, 0.0, 37.0];
+    let whole = path_length(&full, from, to).unwrap();
+
+    // Keep only the zone around the start.
+    let zone = tiled.tiles_overlapping([0.0, 0.0], [12.0, 12.0]);
+    assert_eq!(zone, vec![(0, 0), (1, 0), (0, 1), (1, 1)]);
+    let mut stored = Vec::new();
+    for tz in 0..rows {
+        for tx in 0..columns {
+            if !zone.contains(&(tx, tz)) {
+                stored.push(tiled.unload_tile(tx, tz).unwrap());
+            }
+        }
+    }
+    assert!(tiled.unload_tile(columns - 1, rows - 1).is_none());
+    assert!(!tiled.is_up_to_date());
+    assert!(tiled.update().unwrap().is_empty());
+    assert!(tiled.is_up_to_date());
+    let size = tiled.tile_size();
+    assert!(!tiled.mesh().polygons().is_empty());
+    for v in tiled.mesh().vertices() {
+        assert!(
+            v[0] <= 2.0 * size + 0.01 && v[2] <= 2.0 * size + 0.01,
+            "{v:?}"
+        );
+    }
+    assert_well_formed(tiled.mesh());
+    assert!(path_length(tiled.mesh(), from, to).is_none());
+
+    // Bring everything back: no tile is rebuilt and the mesh is the same.
+    let loaded_again: Vec<(usize, usize)> = stored
+        .iter()
+        .map(|bytes| tiled.load_tile(bytes).unwrap())
+        .collect();
+    assert_eq!(loaded_again.len(), columns * rows - 4);
+    assert_eq!(
+        tiled.load_tile(&stored[0]),
+        Err(extrem_nav::NavDataError::Invalid("tile already loaded"))
+    );
+    assert!(tiled.update().unwrap().is_empty());
+    assert_eq!(tiled.mesh().vertices(), full.vertices());
+    assert_eq!(tiled.mesh().polygons(), full.polygons());
+    let back = path_length(tiled.mesh(), from, to).unwrap();
+    assert!((back - whole).abs() < 1e-3, "{back} vs {whole}");
+}
+
+#[test]
+fn a_tile_changed_while_unloaded_is_rebuilt_on_load() {
+    let level = yard(12);
+    let config = config(Partition::Watershed);
+    let mut tiled = TiledNavMesh::build(&level.mesh(), &config, &settings()).unwrap();
+    let far = tiled.unload_tile(3, 3).unwrap();
+    let near = tiled.unload_tile(0, 3).unwrap();
+    let (lo, hi) = tiled.tile_bounds(3, 3);
+    let pillar = Obstacle::Cylinder {
+        base: [(lo[0] + hi[0]) * 0.5, -0.5, (lo[1] + hi[1]) * 0.5],
+        radius: 1.5,
+        height: 3.0,
+    };
+    tiled.add_obstacle(pillar).unwrap();
+    // The obstacle waits for its tile to come back.
+    assert!(tiled.update().unwrap().is_empty());
+    assert_eq!(tiled.load_tile(&far).unwrap(), (3, 3));
+    assert_eq!(tiled.load_tile(&near).unwrap(), (0, 3));
+    assert_eq!(tiled.pending_tiles(), vec![(3, 3)]);
+    assert_eq!(tiled.update().unwrap(), vec![(3, 3)]);
+
+    let mut reference = TiledNavMesh::build(&level.mesh(), &config, &settings()).unwrap();
+    reference.add_obstacle(pillar).unwrap();
+    reference.update().unwrap();
+    assert_eq!(tiled.mesh().vertices(), reference.mesh().vertices());
+    assert_eq!(tiled.mesh().polygons(), reference.mesh().polygons());
+
+    // Tile data from another layout is refused.
+    let other = TiledNavMesh::build(
+        &level.mesh(),
+        &config,
+        &TileSettings {
+            tile_cells: 40,
+            ..settings()
+        },
+    )
+    .unwrap()
+    .unload_tile(0, 0)
+    .unwrap();
+    assert_eq!(
+        tiled.load_tile(&other),
+        Err(extrem_nav::NavDataError::Invalid("tile layout"))
+    );
+    let far = tiled.unload_tile(3, 3).unwrap();
+    assert_eq!(
+        tiled.load_tile(&far[..far.len() - 2]),
+        Err(extrem_nav::NavDataError::Truncated)
+    );
+}

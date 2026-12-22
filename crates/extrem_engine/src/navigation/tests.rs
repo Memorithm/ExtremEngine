@@ -387,3 +387,142 @@ fn debug_lines_show_edges_links_paths_and_velocities() {
     assert_eq!(first.from, lifted(movers.position(0).unwrap(), 0.05));
     assert_ne!(NavDebugKind::Link.color(), NavDebugKind::Path.color());
 }
+
+fn spawn_box(
+    world: &mut World,
+    cube: &std::sync::Arc<MeshData>,
+    center: Vec3,
+    size: Vec3,
+) -> Entity {
+    let entity = world
+        .try_spawn(Transform {
+            translation: center,
+            scale: size,
+            ..Transform::IDENTITY
+        })
+        .unwrap();
+    world
+        .insert(
+            entity,
+            MeshInstance {
+                geometry: cube.clone(),
+                color: [1.0; 4],
+                shininess: 0.0,
+            },
+        )
+        .unwrap();
+    entity
+}
+
+#[test]
+fn scene_meshes_become_walkable_ground_and_walls() {
+    let cube = MeshData::unit_cube().unwrap();
+    let mut world = World::new();
+    spawn_box(
+        &mut world,
+        &cube,
+        Vec3::new(0.0, -0.25, 0.0),
+        Vec3::new(20.0, 0.5, 20.0),
+    );
+    // A wall across most of the yard, open at the +z end.
+    spawn_box(
+        &mut world,
+        &cube,
+        Vec3::new(0.0, 1.0, -2.0),
+        Vec3::new(1.0, 2.0, 16.0),
+    );
+    // Decoration covering the whole yard, left out.
+    let canopy = spawn_box(
+        &mut world,
+        &cube,
+        Vec3::new(0.0, 1.2, 0.0),
+        Vec3::new(20.0, 0.2, 20.0),
+    );
+    world.insert(canopy, NavExclude).unwrap();
+    // A hidden crate still blocks.
+    let hidden = spawn_box(
+        &mut world,
+        &cube,
+        Vec3::new(-6.0, 0.5, 6.0),
+        Vec3::new(2.0, 1.0, 2.0),
+    );
+    world
+        .insert(hidden, extrem_scene::Visibility(false))
+        .unwrap();
+    let trap = spawn_box(
+        &mut world,
+        &cube,
+        Vec3::new(6.0, 0.6, 6.0),
+        Vec3::new(2.0, 1.2, 2.0),
+    );
+    world.insert(trap, NavArea(NULL_AREA)).unwrap();
+    // Blocks higher than a step keep their own area: the trap only blocks,
+    // the mud carries area 5. Within a step the floor's area wins, as on any
+    // ledge.
+    let mud = spawn_box(
+        &mut world,
+        &cube,
+        Vec3::new(7.0, 0.6, -7.0),
+        Vec3::new(4.0, 1.2, 4.0),
+    );
+    world.insert(mud, NavArea(5)).unwrap();
+    // No transform at all.
+    let lost = world.try_spawn(Transform::IDENTITY).unwrap();
+    world.remove::<Transform>(lost).unwrap();
+    world
+        .insert(
+            lost,
+            MeshInstance {
+                geometry: cube.clone(),
+                color: [1.0; 4],
+                shininess: 0.0,
+            },
+        )
+        .unwrap();
+
+    let mut geometry = NavGeometry::new();
+    let stats = geometry.add_scene_meshes(&world);
+    assert_eq!(
+        stats,
+        SceneMeshStats {
+            meshes: 5,
+            triangles: 60,
+            excluded: 1,
+            skipped: 1,
+        }
+    );
+    let mesh = geometry.build(&config(), &[]).unwrap();
+    let straight = 12.0;
+    let around = path_length(&mesh, [-6.0, 0.0, -4.0], [6.0, 0.0, -4.0]).unwrap();
+    assert!(around > straight + 8.0, "{around}");
+    let query = NavMeshQuery::new(&mesh, 256);
+    let filter = QueryFilter::default();
+    for blocked in [[-6.0, 1.0, 6.0], [6.0, 1.2, 6.0]] {
+        let found = query.find_nearest_polygon(blocked, [0.4, 2.0, 0.4], &filter);
+        assert!(found.is_none(), "{blocked:?} -> {found:?}");
+    }
+    let (mud_poly, _) = query
+        .find_nearest_polygon([7.0, 1.2, -7.0], [0.2, 0.3, 0.2], &filter)
+        .unwrap();
+    assert_eq!(mesh.polygons()[mud_poly as usize].area, 5);
+}
+
+#[test]
+fn mirrored_scene_meshes_keep_their_floor() {
+    let cube = MeshData::unit_cube().unwrap();
+    let mut geometry = NavGeometry::new();
+    let mirrored = Transform {
+        translation: Vec3::new(0.0, -0.25, 0.0),
+        scale: Vec3::new(-10.0, 0.5, 10.0),
+        ..Transform::IDENTITY
+    };
+    assert_eq!(geometry.add_mesh(&cube, &mirrored, WALKABLE_AREA), 12);
+    let broken = Transform {
+        translation: Vec3::new(f32::NAN, 0.0, 0.0),
+        ..Transform::IDENTITY
+    };
+    assert_eq!(geometry.add_mesh(&cube, &broken, WALKABLE_AREA), 0);
+    let mesh = geometry.build(&config(), &[]).unwrap();
+    let length = path_length(&mesh, [-3.0, 0.0, -3.0], [3.0, 0.0, 3.0]).unwrap();
+    assert!((length - 72f32.sqrt()).abs() < 0.1, "{length}");
+}

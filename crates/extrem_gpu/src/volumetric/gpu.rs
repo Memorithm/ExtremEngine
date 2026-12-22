@@ -7,7 +7,7 @@ const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 const NOISE_SIDE: u32 = 96;
 const ENVIRONMENT_SIDE: u32 = 256;
 /// First binding of the media in the frame group of the mesh shaders.
-const FIRST: u32 = 20;
+const FIRST: u32 = 21;
 
 pub(crate) const FOG_SHADER_TAIL: &str = include_str!("fog.wgsl");
 pub(crate) const CLOUD_SHADER: &str = concat!(
