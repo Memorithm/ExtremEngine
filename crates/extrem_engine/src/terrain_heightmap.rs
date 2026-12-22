@@ -97,6 +97,8 @@ impl TerrainHeightmap {
                     let dependencies = neighbourhood(terrain, patch.region);
                     let read = tile_rect(patch.region, size, apron);
                     let fresh = match self.tiles.get_mut(&patch.region) {
+                        // A tile built for a smaller apron cannot serve coarser patches.
+                        Some(cached) if cached.tile.apron() != apron => None,
                         Some(cached) if cached.dependencies == dependencies => {
                             Some(Arc::clone(&cached.tile))
                         }
@@ -371,6 +373,14 @@ mod tests {
         let (again, stats) = heightmap.layer(&terrain, camera).unwrap();
         assert_eq!(stats.rebuilt_tiles, 0);
         assert!(Arc::ptr_eq(&again.tiles[0], &layer.tiles[0]));
+
+        // Smaller patches mean coarser strides and a wider apron: tiles are rebuilt.
+        heightmap.settings.patch_cells = 8;
+        let (wider, stats) = heightmap.layer(&terrain, camera).unwrap();
+        assert_eq!(stats.rebuilt_tiles, 3);
+        assert_eq!(wider.tiles[0].apron(), 8);
+        heightmap.settings = settings();
+        heightmap.layer(&terrain, camera).unwrap();
 
         // An edit in the middle of region (0, 0) rebuilds that tile only.
         terrain

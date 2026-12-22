@@ -44,7 +44,7 @@ impl HeightmapTile {
     /// Validates a tile.
     ///
     /// - `origin`: world X/Z of sample `(0, 0)`; `spacing`: world distance between samples.
-    /// - `size`: quads per side; the tile holds `(size + 1)²` samples.
+    /// - `size`: quads per side, a power of two; the tile holds `(size + 1)²` samples.
     /// - `apron`: extra samples around the tile, read only for normals (use the largest patch
     ///   stride so coarse normals match the neighbouring data).
     /// - `heights`: `(size + 1 + 2 * apron)²` finite heights, row-major with Z rows; sample
@@ -64,7 +64,7 @@ impl HeightmapTile {
             return Err(MeshError::InvalidVertex);
         }
         let side = u64::from(size) + 1 + 2 * u64::from(apron);
-        if size == 0 || side > u64::from(MAX_HEIGHTMAP_TEXTURE_SIDE) {
+        if !size.is_power_of_two() || side > u64::from(MAX_HEIGHTMAP_TEXTURE_SIDE) {
             return Err(MeshError::InvalidExtent);
         }
         let samples = (u64::from(size) + 1).pow(2);
@@ -168,7 +168,11 @@ impl HeightmapLayer {
                 .get(patch.tile)
                 .ok_or(MeshError::IndexOutOfBounds)?;
             let span = u64::from(patch.stride) * u64::from(self.cells);
-            if patch.stride == 0
+            // Strides are powers of two and origins are stride-aligned, as in the level of
+            // detail quadtree, so a coarse quad is one texel of a hole mip level.
+            if !patch.stride.is_power_of_two()
+                || patch.origin[0] % patch.stride != 0
+                || patch.origin[1] % patch.stride != 0
                 || u64::from(patch.origin[0]) + span > u64::from(tile.size)
                 || u64::from(patch.origin[1]) + span > u64::from(tile.size)
             {
@@ -554,11 +558,24 @@ fn upload_tile(
             wgpu::TextureFormat::Rgba8UnormSrgb,
             &colors,
         ),
-        make(
-            "Heightmap holes",
-            tile.size,
-            wgpu::TextureFormat::R8Uint,
-            &tile.holes,
+        device.create_texture_with_data(
+            queue,
+            &wgpu::TextureDescriptor {
+                label: Some("Heightmap holes"),
+                size: wgpu::Extent3d {
+                    width: tile.size,
+                    height: tile.size,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: tile.size.ilog2() + 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Uint,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &hole_levels(tile.size, &tile.holes).concat(),
         ),
     ];
     let views: Vec<wgpu::TextureView> = textures
@@ -593,6 +610,27 @@ fn upload_tile(
         _uniforms: uniforms,
         _textures: textures,
     })
+}
+
+/// Hole mip chain: texel `(x, z)` of level `k` is non-zero when any quad of the aligned
+/// `2^k × 2^k` block is open, which is how the CPU mesher rejects a coarse quad.
+pub(crate) fn hole_levels(size: u32, holes: &[u8]) -> Vec<Vec<u8>> {
+    let mut levels = vec![holes.iter().map(|h| u8::from(*h != 0)).collect::<Vec<u8>>()];
+    let mut side = size as usize;
+    while side > 1 {
+        let previous = levels.last().map(Vec::as_slice).unwrap_or_default();
+        let half = side / 2;
+        let mut next = vec![0u8; half * half];
+        for z in 0..half {
+            for x in 0..half {
+                let at = |dx: usize, dz: usize| previous[(2 * z + dz) * side + 2 * x + dx];
+                next[z * half + x] = at(0, 0) | at(1, 0) | at(0, 1) | at(1, 1);
+            }
+        }
+        levels.push(next);
+        side = half;
+    }
+    levels
 }
 
 /// Shared grid of `(cells + 1)²` surface vertices plus one lowered copy of every border
@@ -726,11 +764,29 @@ mod tests {
         layer.patches[0].stride = 2;
         assert_eq!(layer.validate(), Err(MeshError::IndexOutOfBounds));
         layer.patches[0] = HeightmapPatch {
+            tile: 0,
+            origin: [2, 0],
+            stride: 4,
+        };
+        layer.cells = 1;
+        assert_eq!(layer.validate(), Err(MeshError::IndexOutOfBounds));
+        layer.cells = 4;
+        layer.patches[0] = HeightmapPatch {
             tile: 1,
             origin: [0, 0],
             stride: 1,
         };
         assert_eq!(layer.validate(), Err(MeshError::IndexOutOfBounds));
+    }
+
+    #[test]
+    fn hole_levels_mark_every_block_holding_an_open_quad() {
+        let mut holes = vec![0u8; 16];
+        holes[2 * 4 + 3] = 1;
+        let levels = hole_levels(4, &holes);
+        assert_eq!(levels.len(), 3);
+        assert_eq!(levels[1], vec![0, 0, 0, 1]);
+        assert_eq!(levels[2], vec![1]);
     }
 
     #[test]

@@ -3,8 +3,9 @@
 //! 1. Opt-in: a renderer that received a heightmap layer and then `None` produces images,
 //!    depth and geometry planes bit-identical to a renderer that never used the feature.
 //! 2. Geometry: a terrain drawn from height textures matches, depth for depth, the same
-//!    terrain meshed on the CPU (same triangulation, mixed strides, skirts and holes) and
-//!    drawn through the regular mesh path.
+//!    terrain meshed on the CPU (same triangulation, mixed strides, skirts and holes, a hole
+//!    in a coarse patch removing its whole coarse quad) and drawn through the regular mesh
+//!    path.
 //! 3. Prepass: base colour, normals and static-camera motion of the heightmap draws.
 //!
 //! A missing adapter is an error.
@@ -92,8 +93,10 @@ fn height(x: i32, z: i32) -> f32 {
     0.6 * (0.7 * wx).sin() + 0.4 * (0.9 * wz).cos() - 1.0
 }
 
+/// Holes in a stride-1 patch and one single quad inside the stride-2 patch, which must
+/// remove the whole coarse quad around it.
 fn is_hole(x: u32, z: u32) -> bool {
-    (20..23).contains(&x) && (19..22).contains(&z)
+    ((20..23).contains(&x) && (19..22).contains(&z)) || (x, z) == (5, 21)
 }
 
 fn tile() -> HeightmapTile {
@@ -205,7 +208,8 @@ fn reference_mesh() -> Arc<MeshData> {
             for i in 0..n - 1 {
                 let qx = patch.origin[0] + (i * stride) as u32;
                 let qz = patch.origin[1] + (j * stride) as u32;
-                if patch.stride == 1 && is_hole(qx, qz) {
+                let stride = patch.stride;
+                if (0..stride).any(|dz| (0..stride).any(|dx| is_hole(qx + dx, qz + dz))) {
                     continue;
                 }
                 let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i, j + 1), at(i + 1, j + 1));

@@ -63,8 +63,11 @@ des patches, couleurs déjà ombrées par la palette (`Rgba8UnormSrgb`) et masqu
 de trous (`R8Uint`). Une grille de patch partagée (quads, diagonale du coin
 minimal au coin maximal, jupes) est déplacée dans le vertex shader ; les patches
 ne sont plus maillés sur le CPU. Les normales sont des différences centrales au
-pas du patch, comme dans le maillage CPU. Un quad troué ou auquel il manque un
-coin est retiré par le fragment shader.
+pas du patch, comme dans le maillage CPU. Comme lui, le fragment shader retire
+tout quad dessiné qui contient un trou ou à qui il manque un coin, au pas du
+patch : le masque de trous porte une chaîne de mips où chaque niveau marque les
+blocs alignés de 2^k quads contenant un quad ouvert. Une tuile est reconstruite
+si la marge requise change (patches plus petits, donc pas plus grossiers).
 
 Le mode est strictement opt-in : aucun pipeline ni ressource n'est créé tant
 qu'une couche avec des patches n'a pas été fournie, et les passes existantes ne

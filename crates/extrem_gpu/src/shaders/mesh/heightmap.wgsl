@@ -16,7 +16,8 @@ struct HeightmapTileUniforms {
 @group(1) @binding(17) var heightmap_heights: texture_2d<f32>;
 // (size + 1)^2 sRGB colours, one per sample.
 @group(1) @binding(18) var heightmap_colors: texture_2d<f32>;
-// size^2 quads; non-zero removes the quad whose minimum corner is (x, z).
+// size^2 quads; non-zero removes the quad whose minimum corner is (x, z). Mip level k
+// marks aligned 2^k blocks holding an open quad.
 @group(1) @binding(19) var heightmap_holes: texture_2d<u32>;
 
 struct HeightmapVertex {
@@ -26,6 +27,8 @@ struct HeightmapVertex {
     @location(2) color: vec3f,
     @location(3) current: vec4f,
     @location(4) previous: vec4f,
+    // log2 of the patch stride: the hole mip level of one drawn quad.
+    @location(5) @interpolate(flat) level: u32,
 }
 
 fn heightmap_height(x: i32, z: i32) -> f32 {
@@ -68,15 +71,16 @@ fn vs_heightmap(
     out.color = textureLoad(heightmap_colors, vec2i(x, z), 0).rgb;
     out.current = out.clip_position;
     out.previous = heightmap_previous_view_projection * vec4f(world, 1.0);
+    out.level = firstTrailingBit(placement.z);
     return out;
 }
 
-// Removes fragments over holes and over quads with a missing corner.
-fn heightmap_clip(world: vec3f) {
+// Removes whole drawn quads that hold a hole or miss a corner, at the patch stride.
+fn heightmap_clip(world: vec3f, level: u32) {
     let size = i32(heightmap_tile.grid_layout.x);
     let local = (world.xz - heightmap_tile.placement.xy) / heightmap_tile.placement.z;
     let quad = clamp(vec2i(floor(local)), vec2i(0), vec2i(size - 1));
-    if textureLoad(heightmap_holes, quad, 0).x != 0u {
+    if textureLoad(heightmap_holes, quad >> vec2u(level), i32(level)).x != 0u {
         discard;
     }
 }
@@ -88,7 +92,7 @@ fn heightmap_fill(dir: vec3f) -> vec3f {
 
 @fragment
 fn fs_heightmap(input: HeightmapVertex) -> @location(0) vec4f {
-    heightmap_clip(input.world_position);
+    heightmap_clip(input.world_position, input.level);
     let n = safe_unit(input.world_normal);
     let sun = safe_unit(frame.light_direction_intensity.xyz);
     let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
@@ -104,7 +108,7 @@ struct HeightmapTargets {
 
 @fragment
 fn fs_heightmap_geometry(input: HeightmapVertex) -> HeightmapTargets {
-    heightmap_clip(input.world_position);
+    heightmap_clip(input.world_position, input.level);
     let now = input.current.xy / input.current.w;
     let before = input.previous.xy / max(input.previous.w, 1e-6);
     var output: HeightmapTargets;
