@@ -1,0 +1,203 @@
+// Imported glTF surfaces: textured metal/roughness materials shaded with the
+// layered model of pbr.wgsl, in the main opaque pass and the geometry prepass.
+// Appended after the forward source and the material bindings (group 2).
+// Motion compares the previous view with the current one without the
+// sub-pixel jitter of temporal anti-aliasing; rasterization stays jittered.
+struct ImportedMotionCameras {
+    previous: mat4x4f,
+    current: mat4x4f,
+}
+@group(0) @binding(1) var<uniform> imported_motion_cameras: ImportedMotionCameras;
+@group(0) @binding(8) var imported_lut: texture_2d<f32>;
+@group(0) @binding(9) var imported_lut_sampler: sampler;
+// Opaque scene behind transparent surfaces, captured after the opaque pass.
+@group(1) @binding(30) var imported_background: texture_2d<f32>;
+@group(1) @binding(31) var imported_background_sampler: sampler;
+@group(1) @binding(32) var<uniform> imported_view: vec4f; // captured, 1/width, 1/height, unused
+
+struct ImportedVertex {
+    @builtin(position) clip_position: vec4f,
+    @location(0) world_position: vec3f,
+    @location(1) world_normal: vec3f,
+    @location(2) world_tangent: vec4f,
+    @location(3) uv0: vec2f,
+    @location(4) uv1: vec2f,
+    @location(5) current: vec4f,
+    @location(6) previous: vec4f,
+}
+
+@vertex
+fn vs_imported(
+    @location(0) position: vec3f,
+    @location(1) normal: vec3f,
+    @location(2) uv0: vec2f,
+    @location(3) uv1: vec2f,
+    @location(4) tangent: vec4f,
+    @location(5) model_0: vec4f,
+    @location(6) model_1: vec4f,
+    @location(7) model_2: vec4f,
+    @location(8) model_3: vec4f,
+    @location(9) previous_0: vec4f,
+    @location(10) previous_1: vec4f,
+    @location(11) previous_2: vec4f,
+    @location(12) previous_3: vec4f,
+) -> ImportedVertex {
+    let model = mat4x4f(model_0, model_1, model_2, model_3);
+    let c0 = model_0.xyz;
+    let c1 = model_1.xyz;
+    let c2 = model_2.xyz;
+    let orientation = select(-1.0, 1.0, dot(c0, cross(c1, c2)) >= 0.0);
+    let normal_matrix = mat3x3f(cross(c1, c2), cross(c2, c0), cross(c0, c1)) * orientation;
+    let world = model * vec4f(position, 1.0);
+    let previous = mat4x4f(previous_0, previous_1, previous_2, previous_3) * vec4f(position, 1.0);
+    var out: ImportedVertex;
+    out.clip_position = frame.view_projection * world;
+    out.world_position = world.xyz;
+    out.world_normal = normal_matrix * normal;
+    // A mirrored model flips the bitangent along with the winding.
+    out.world_tangent = vec4f(mat3x3f(c0, c1, c2) * tangent.xyz, tangent.w * orientation);
+    out.uv0 = uv0;
+    out.uv1 = uv1;
+    out.current = imported_motion_cameras.current * world;
+    out.previous = imported_motion_cameras.previous * previous;
+    return out;
+}
+
+struct ImportedShading {
+    sample: PbrMaterialSample,
+    normal: vec3f,
+    clearcoat_normal: vec3f,
+}
+
+fn imported_shading(input: ImportedVertex, front: bool) -> ImportedShading {
+    let m = pbr_material_surface(input.uv0, input.uv1);
+    // Mask coverage; blended materials keep their alpha for the transparent pass.
+    if pbr_material.extra.y == 1.0 && m.surface.alpha < pbr_material.extra.z {
+        discard;
+    }
+    var n = safe_unit(input.world_normal);
+    var t = input.world_tangent;
+    if !front && pbr_material.extra.w > 0.0 {
+        n = -n;
+        t = vec4f(t.xyz, -t.w);
+    }
+    if dot(t.xyz, t.xyz) < 1e-12 {
+        t = vec4f(select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.9), 1.0);
+    }
+    return ImportedShading(m, pbr_perturb(n, t, m.normal), pbr_perturb(n, t, m.clearcoat_normal));
+}
+
+// Hemispherical fill matching the legacy forward ambient, used until
+// environment probes exist: sky blue above, slightly darker below.
+fn imported_fill(dir: vec3f) -> vec3f {
+    return frame.light_color_ambient.w * vec3f(0.7, 0.84, 0.99) * (0.82 + 0.18 * dir.y);
+}
+
+@fragment
+fn fs_imported(input: ImportedVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let shading = imported_shading(input, front);
+    let s = shading.sample.surface;
+    let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
+    let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
+    let env = PbrAmbient(
+        imported_fill(shading.normal),
+        imported_fill(reflect(-view, shading.normal)),
+        imported_fill(reflect(-view, shading.clearcoat_normal)),
+        imported_fill(-view) * s.base_color,
+    );
+    let sun = safe_unit(frame.light_direction_intensity.xyz);
+    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
+    rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
+    return encode_target(vec4f(rgb, 1.0));
+}
+
+struct ImportedTargets {
+    @location(0) normal: vec4f, // unit world shading normal, roughness
+    @location(1) albedo: vec4f, // linear base colour, metalness
+    @location(2) motion: vec2f, // screen UV now minus screen UV before
+}
+
+@fragment
+fn fs_imported_geometry(input: ImportedVertex, @builtin(front_facing) front: bool) -> ImportedTargets {
+    let shading = imported_shading(input, front);
+    let s = shading.sample.surface;
+    let now = input.current.xy / input.current.w;
+    let before = input.previous.xy / max(input.previous.w, 1e-6);
+    var output: ImportedTargets;
+    output.normal = vec4f(shading.normal, clamp(s.roughness, 0.0, 1.0));
+    output.albedo = vec4f(clamp(s.base_color, vec3f(0.0), vec3f(1.0)), clamp(s.metallic, 0.0, 1.0));
+    output.motion = (now - before) * vec2f(0.5, -0.5);
+    return output;
+}
+
+// Inverse of the storage transfer applied by encode_target. Linear and hardware
+// sRGB storage round-trip exactly; gamma storage is undone; the display toe of
+// tone-mapped frames is not inverted (blending then happens in display space).
+fn imported_decode_target(c: vec3f) -> vec3f {
+    if frame.options.y == 0.0 {
+        return pow(max(c, vec3f(0.0)), vec3f(2.2));
+    }
+    return c;
+}
+
+// Background radiance around `uv`, widened with roughness by a fixed 9-tap disc.
+fn imported_background_at(uv: vec2f, roughness: f32) -> vec3f {
+    let radius = roughness * roughness * 0.04;
+    var sum = textureSampleLevel(imported_background, imported_background_sampler, uv, 0.0).rgb;
+    for (var i = 0u; i < 8u; i++) {
+        let a = f32(i) * 0.78539816;
+        let offset = vec2f(cos(a), sin(a)) * radius * vec2f(imported_view.z / imported_view.y, 1.0);
+        sum += textureSampleLevel(imported_background, imported_background_sampler, uv + offset, 0.0).rgb;
+    }
+    return imported_decode_target(sum / 9.0);
+}
+
+fn imported_screen_uv(world: vec3f) -> vec2f {
+    let clip = frame.view_projection * vec4f(world, 1.0);
+    return clamp(clip.xy / max(clip.w, 1e-6) * vec2f(0.5, -0.5) + 0.5, vec2f(0.0), vec2f(1.0));
+}
+
+// Blended and transmissive surfaces, drawn back to front after the opaque pass
+// with premultiplied alpha. Transmission refracts the captured opaque scene;
+// without a capture it lets the destination through by its transmittance.
+@fragment
+fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    // Without depth writes the far side would blend over the near side: single-sided
+    // materials keep only front faces here.
+    if !front && pbr_material.extra.w == 0.0 {
+        discard;
+    }
+    let shading = imported_shading(input, front);
+    let s = shading.sample.surface;
+    let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
+    let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
+    let captured = imported_view.x > 0.0;
+    var transmitted = vec3f(0.0);
+    if s.transmission > 0.0 && captured {
+        // Thin-walled bend: follow the refracted ray a short way into the surface.
+        let refracted = refract(-view, shading.normal, 1.0 / max(s.ior, 1.0));
+        let bent = input.world_position + (refracted + view) * 0.35;
+        transmitted = imported_background_at(imported_screen_uv(bent), s.roughness);
+    }
+    let env = PbrAmbient(
+        imported_fill(shading.normal),
+        imported_fill(reflect(-view, shading.normal)),
+        imported_fill(reflect(-view, shading.clearcoat_normal)),
+        transmitted,
+    );
+    let sun = safe_unit(frame.light_direction_intensity.xyz);
+    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
+    rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
+    let blended = pbr_material.extra.y == 2.0;
+    let coverage = select(1.0, clamp(s.alpha, 0.0, 1.0), blended);
+    var through = 0.0;
+    if s.transmission > 0.0 && !captured {
+        through = clamp(s.transmission * (1.0 - s.metallic), 0.0, 1.0);
+    }
+    let encoded = encode_target(vec4f(rgb, 1.0)).rgb;
+    // Premultiplied: reflected light is added, the destination is kept by 1 - alpha.
+    let alpha = coverage * (1.0 - through);
+    return vec4f(encoded * coverage, alpha);
+}

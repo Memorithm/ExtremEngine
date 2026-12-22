@@ -9,6 +9,10 @@ use crate::{RenderGraph, RenderGraphError, RenderPassId};
 /// One stage of a lit mesh frame, in canonical catalogue order.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FramePass {
+    /// Local lights binned into the main camera's view clusters.
+    LightClusters,
+    /// Depth seen from one opt-in spotlight.
+    SpotShadow,
     /// Depth and reflected flux seen from the directional light.
     SunShadow,
     /// One diffuse bounce gathered from the sun flux.
@@ -32,7 +36,9 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 9] = [
+    pub const ALL: [FramePass; 11] = [
+        FramePass::LightClusters,
+        FramePass::SpotShadow,
         FramePass::SunShadow,
         FramePass::LightTransport,
         FramePass::PoolReflection,
@@ -47,7 +53,9 @@ impl FramePass {
     /// Stable label for diagnostics.
     pub fn name(self) -> &'static str {
         match self {
+            FramePass::LightClusters => "light clusters",
             FramePass::SunShadow => "sun shadow",
+            FramePass::SpotShadow => "spot shadow",
             FramePass::LightTransport => "light transport",
             FramePass::PoolReflection => "pool reflection",
             FramePass::SubmergedSurfaces => "submerged surfaces",
@@ -63,12 +71,21 @@ impl FramePass {
     pub fn reads(self) -> &'static [FrameResource] {
         use FrameResource as R;
         match self {
-            FramePass::SunShadow | FramePass::GeometryPrepass => &[],
+            FramePass::LightClusters
+            | FramePass::SpotShadow
+            | FramePass::SunShadow
+            | FramePass::GeometryPrepass => &[],
             FramePass::LightTransport => &[R::SunDepth, R::SunFlux],
-            FramePass::PoolReflection | FramePass::SubmergedSurfaces => {
-                &[R::SunDepth, R::SunFlux, R::Bounce]
-            }
+            FramePass::PoolReflection | FramePass::SubmergedSurfaces => &[
+                R::LightClusters,
+                R::SpotDepth,
+                R::SunDepth,
+                R::SunFlux,
+                R::Bounce,
+            ],
             FramePass::Opaque => &[
+                R::LightClusters,
+                R::SpotDepth,
                 R::SunDepth,
                 R::SunFlux,
                 R::Bounce,
@@ -85,6 +102,8 @@ impl FramePass {
     pub fn writes(self) -> &'static [FrameResource] {
         use FrameResource as R;
         match self {
+            FramePass::LightClusters => &[R::LightClusters],
+            FramePass::SpotShadow => &[R::SpotDepth],
             FramePass::SunShadow => &[R::SunDepth, R::SunFlux],
             FramePass::LightTransport => &[R::Bounce],
             FramePass::PoolReflection => &[R::Reflection],
@@ -100,6 +119,9 @@ impl FramePass {
 /// Named frame resources exchanged between passes.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum FrameResource {
+    /// Per-cluster local light lists of the main camera.
+    LightClusters,
+    SpotDepth,
     SunDepth,
     SunFlux,
     Bounce,
@@ -117,7 +139,10 @@ pub enum FrameResource {
 /// Which optional passes a frame needs. `Default` is a single opaque pass.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct FramePassRequest {
+    /// Bins local lights into view clusters before any shaded pass.
+    pub light_clusters: bool,
     pub sun_shadow: bool,
+    pub spot_shadow: bool,
     /// Ignored without `sun_shadow`, which produces its input.
     pub light_transport: bool,
     pub pool_reflection: bool,
@@ -164,7 +189,9 @@ impl FramePassPlan {
     /// ```
     pub fn new(request: FramePassRequest) -> Result<Self, RenderGraphError> {
         let enabled = |pass: FramePass| match pass {
+            FramePass::LightClusters => request.light_clusters,
             FramePass::SunShadow => request.sun_shadow,
+            FramePass::SpotShadow => request.spot_shadow,
             FramePass::LightTransport => request.sun_shadow && request.light_transport,
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
@@ -250,7 +277,9 @@ mod tests {
     #[test]
     fn full_frame_keeps_the_established_encoding_order() {
         let all = FramePassRequest {
+            light_clusters: true,
             sun_shadow: true,
+            spot_shadow: true,
             light_transport: true,
             pool_reflection: true,
             submerged_surfaces: true,
@@ -288,7 +317,9 @@ mod tests {
     #[test]
     fn every_read_follows_its_writer() {
         let all = FramePassRequest {
+            light_clusters: true,
             sun_shadow: true,
+            spot_shadow: true,
             light_transport: true,
             pool_reflection: true,
             submerged_surfaces: true,
@@ -317,6 +348,20 @@ mod tests {
         assert_eq!(
             plan(request),
             [P::PoolReflection, P::GeometryPrepass, P::Opaque]
+        );
+    }
+
+    #[test]
+    fn light_clusters_precede_every_shaded_view() {
+        let request = FramePassRequest {
+            light_clusters: true,
+            pool_reflection: true,
+            lens: true,
+            ..FramePassRequest::default()
+        };
+        assert_eq!(
+            plan(request),
+            [P::LightClusters, P::PoolReflection, P::Opaque, P::Lens]
         );
     }
 

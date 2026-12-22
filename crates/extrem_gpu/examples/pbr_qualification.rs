@@ -9,9 +9,13 @@
 //! Usage: `cargo run -p extrem_gpu --example pbr_qualification -- [out.ppm]`
 use extrem_gpu::brdf::{AmbientLight, ShadingFrame, evaluate_ambient, evaluate_direct};
 use extrem_gpu::{
-    Clearcoat, GltfMaterial, GpuContext, GpuMaterial, MaterialTexture, MipChain, PbrLutTexture,
-    SamplerDesc, Sheen, SurfaceSample, TextureColorSpace, TextureData, TextureRole,
+    AlphaMode, Clearcoat, GltfMaterial, GpuContext, GpuMaterial, MaterialTexture, MipChain,
+    PbrLutTexture, SamplerDesc, Sheen, SurfaceSample, TextureColorSpace, TextureData, TextureRole,
     TextureTransform, Transmission, WrapMode, material_bind_group_layout, material_shader_source,
+};
+use extrem_gpu::{
+    GeometryPlane, ImportedDraw, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex,
+    TexturedGeometry,
 };
 use std::error::Error;
 use std::sync::{Arc, mpsc};
@@ -89,6 +93,9 @@ fn main() -> Result<()> {
     let material = textured_material();
     material_parity(&context, &material)?;
     render(&context, out.as_deref())?;
+    drop(context);
+    scene(out.as_deref())?;
+    transparency(out.as_deref())?;
     println!("PASS pbr qualification");
     Ok(())
 }
@@ -885,5 +892,408 @@ fn render(context: &GpuContext, out: Option<&str>) -> Result<()> {
     if !failures.is_empty() {
         return Err(failures.join("; ").into());
     }
+    Ok(())
+}
+
+/// UV sphere with seam duplication: positions, UV0 (top-left origin) and indices.
+fn sphere(rings: u32, segments: u32) -> Result<Arc<TexturedGeometry>> {
+    let mut vertices = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    for r in 0..=rings {
+        let v = r as f32 / rings as f32;
+        let theta = v * std::f32::consts::PI;
+        for k in 0..=segments {
+            let u = k as f32 / segments as f32;
+            let phi = u * std::f32::consts::TAU;
+            let n = [
+                theta.sin() * phi.cos(),
+                theta.cos(),
+                -theta.sin() * phi.sin(),
+            ];
+            vertices.push(MeshVertex {
+                position: n,
+                color: [1.0; 3],
+            });
+            normals.push(n);
+            uvs.push([u, v]);
+        }
+    }
+    let mut indices = Vec::new();
+    let row = segments + 1;
+    for r in 0..rings {
+        for k in 0..segments {
+            let a = r * row + k;
+            let b = a + row;
+            indices.extend_from_slice(&[a, b, a + 1, a + 1, b, b + 1]);
+        }
+    }
+    let mesh = MeshData::new_with_normals(vertices, normals, indices)?;
+    Ok(TexturedGeometry::new(mesh, uvs)?)
+}
+
+fn multiply(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+    std::array::from_fn(|i| {
+        let (col, row) = (i / 4, i % 4);
+        (0..4).map(|k| a[k * 4 + row] * b[col * 4 + k]).sum()
+    })
+}
+
+fn camera(eye: [f32; 3], aspect: f32) -> [f32; 16] {
+    // Looking down -Z from `eye`; right-handed, depth in [0, 1].
+    let (near, far, f) = (0.1f32, 50.0f32, 1.0 / (0.45f32).tan());
+    let projection = [
+        f / aspect,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        f,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        far / (near - far),
+        -1.0,
+        0.0,
+        0.0,
+        near * far / (near - far),
+        0.0,
+    ];
+    let view = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -eye[0], -eye[1], -eye[2], 1.0,
+    ];
+    multiply(&projection, &view)
+}
+
+fn translate(x: f32, y: f32, z: f32, scale: f32) -> [f32; 16] {
+    [
+        scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, x, y, z, 1.0,
+    ]
+}
+
+/// Imported surfaces inside a real frame: opt-in, depth-tested against regular draws and
+/// written to the geometry prepass.
+fn scene(out: Option<&str>) -> Result<()> {
+    let (width, height) = (320u32, 200u32);
+    let mut renderer = MeshRenderer::headless(width, height)?;
+    let view = camera([0.0, 0.0, 4.0], width as f32 / height as f32);
+    let light = MeshLight {
+        direction_to_light: normalize([0.4, 0.7, 0.6]),
+        color: [1.0, 0.96, 0.9],
+        intensity: 1.1,
+        ambient: 0.35,
+        specular_intensity: 0.0,
+    };
+    let cube = sphere(6, 8)?;
+    let blocker = MeshDraw {
+        mesh: Arc::clone(cube.mesh()),
+        model: translate(1.6, 0.0, 1.0, 0.35),
+        color: [0.2, 0.8, 0.3, 1.0],
+        shininess: 0.0,
+    };
+    let legacy = [blocker];
+    renderer.render_lit(Some(view), [0.0, 0.0, 4.0], light, &legacy)?;
+    let baseline = renderer.read_rgba()?;
+
+    let ball = sphere(48, 96)?;
+    let material = Arc::new(textured_material());
+    let draws = [
+        ImportedDraw {
+            geometry: Arc::clone(&ball),
+            material: Arc::clone(&material),
+            model: translate(-0.9, 0.0, 0.0, 1.0),
+        },
+        ImportedDraw {
+            geometry: Arc::clone(&ball),
+            material: Arc::new(GltfMaterial {
+                base_color_factor: [1.0, 0.77, 0.34, 1.0],
+                metallic_factor: 1.0,
+                roughness_factor: 0.3,
+                ..GltfMaterial::default()
+            }),
+            // Partly behind the regular sphere, which must stay in front.
+            model: translate(1.3, 0.0, 0.0, 0.8),
+        },
+    ];
+    renderer.set_geometry_buffers(true)?;
+    renderer.set_imported_draws(&draws)?;
+    renderer.render_lit(Some(view), [0.0, 0.0, 4.0], light, &legacy)?;
+    let image = renderer.read_rgba()?;
+    let px = |img: &[u8], x: u32, y: u32| {
+        let i = ((y * width + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]]
+    };
+    let mut failures = Vec::new();
+    // Screen position of a world point.
+    let project = |p: [f32; 3]| {
+        let c: [f32; 4] = std::array::from_fn(|r| {
+            (0..3).map(|k| view[k * 4 + r] * p[k]).sum::<f32>() + view[12 + r]
+        });
+        (
+            ((c[0] / c[3] * 0.5 + 0.5) * width as f32) as u32,
+            ((0.5 - c[1] / c[3] * 0.5) * height as f32) as u32,
+        )
+    };
+    let (bx, by) = project([-0.9, 0.0, 1.0]);
+    let (gx, gy) = project([1.3, 0.3, 0.8]);
+    let (ox, oy) = project([1.6, 0.0, 1.35]);
+    let mut reds = Vec::new();
+    for y in by - 20..by + 20 {
+        for x in bx - 20..bx + 20 {
+            reds.push(i32::from(px(&image, x, y)[0]));
+        }
+    }
+    let spread = reds.iter().max().unwrap_or(&0) - reds.iter().min().unwrap_or(&0);
+    // Away from the sun highlight, on the lower left of the metal sphere.
+    let (wx, wy) = project([0.9, -0.32, 0.62]);
+    let gold = px(&image, wx, wy);
+    let front = px(&image, ox, oy);
+    println!(
+        "scene: textured spread {spread}, gold {gold:?}, regular sphere in front {front:?} (was {:?})",
+        px(&baseline, ox, oy)
+    );
+    if spread < 30 {
+        failures.push("imported textured sphere shows no texture detail");
+    }
+    if u16::from(gold[0]) <= u16::from(gold[2]) + 30 {
+        failures.push("imported gold is not warm");
+    }
+    if front != px(&baseline, ox, oy) {
+        failures.push("imported surface drew over a nearer regular draw");
+    }
+    let normal = renderer.read_geometry(GeometryPlane::Normal)?;
+    let albedo = renderer.read_geometry(GeometryPlane::Albedo)?;
+    let at = |plane: &[f32], x: u32, y: u32| {
+        let i = ((y * width + x) * 4) as usize;
+        [plane[i], plane[i + 1], plane[i + 2], plane[i + 3]]
+    };
+    let g_normal = at(&normal, gx, gy);
+    let g_albedo = at(&albedo, gx, gy);
+    println!("geometry planes at gold: normal+rough {g_normal:?}, albedo+metal {g_albedo:?}");
+    let length = (g_normal[0].powi(2) + g_normal[1].powi(2) + g_normal[2].powi(2)).sqrt();
+    if (length - 1.0).abs() > 0.02 || (g_normal[3] - 0.3).abs() > 0.01 {
+        failures.push("imported normal/roughness plane is wrong");
+    }
+    if (g_albedo[0] - 1.0).abs() > 0.01 || (g_albedo[2] - 0.34).abs() > 0.01 || g_albedo[3] < 0.99 {
+        failures.push("imported albedo/metal plane is wrong");
+    }
+    if let Some(path) = out {
+        let path = path.replace(".ppm", "-scene.ppm");
+        let mut file = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for p in image.chunks_exact(4) {
+            file.extend_from_slice(&p[..3]);
+        }
+        std::fs::write(&path, file)?;
+        println!("wrote {path}");
+    }
+    // Removing every imported draw restores the regular image exactly.
+    renderer.set_imported_draws(&[])?;
+    renderer.set_geometry_buffers(false)?;
+    renderer.render_lit(Some(view), [0.0, 0.0, 4.0], light, &legacy)?;
+    if renderer.read_rgba()? != baseline {
+        failures.push("frame without imported draws differs from the baseline");
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    println!("scene: imported surfaces are opt-in, depth-tested and in the geometry planes");
+    Ok(())
+}
+
+/// Blended and transmissive imported surfaces: back-to-front order independent of the list,
+/// screen-space refraction of the opaque scene, and no trace in the geometry planes.
+fn transparency(out: Option<&str>) -> Result<()> {
+    let (width, height) = (320u32, 200u32);
+    let mut renderer = MeshRenderer::headless(width, height)?;
+    let eye = [0.0, 0.0, 4.0];
+    let view = camera(eye, width as f32 / height as f32);
+    let light = MeshLight {
+        direction_to_light: normalize([0.3, 0.8, 0.5]),
+        color: [1.0, 0.97, 0.92],
+        intensity: 1.0,
+        ambient: 0.45,
+        specular_intensity: 0.0,
+    };
+    let project = |p: [f32; 3]| {
+        let c: [f32; 4] = std::array::from_fn(|r| {
+            (0..3).map(|k| view[k * 4 + r] * p[k]).sum::<f32>() + view[12 + r]
+        });
+        (
+            ((c[0] / c[3] * 0.5 + 0.5) * width as f32) as u32,
+            ((0.5 - c[1] / c[3] * 0.5) * height as f32) as u32,
+        )
+    };
+    let px = |img: &[u8], (x, y): (u32, u32)| {
+        let i = ((y * width + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]]
+    };
+    let ball = sphere(48, 96)?;
+    let mut failures = Vec::new();
+
+    // Blend: a red sphere in front of a green one, both half covered, in either list order.
+    let tinted = |color: [f32; 3], x: f32, z: f32| ImportedDraw {
+        geometry: Arc::clone(&ball),
+        material: Arc::new(GltfMaterial {
+            base_color_factor: [color[0], color[1], color[2], 0.5],
+            metallic_factor: 0.0,
+            roughness_factor: 0.6,
+            alpha_mode: AlphaMode::Blend,
+            ..GltfMaterial::default()
+        }),
+        model: translate(x, 0.0, z, 0.5),
+    };
+    let near = tinted([0.9, 0.05, 0.05], -0.25, 1.2);
+    let far = tinted([0.05, 0.9, 0.05], 0.25, 0.2);
+    renderer.render_lit(Some(view), eye, light, &[])?;
+    let empty = renderer.read_rgba()?;
+    renderer.set_imported_draws(&[near.clone(), far.clone()])?;
+    renderer.render_lit(Some(view), eye, light, &[])?;
+    let near_first = renderer.read_rgba()?;
+    renderer.set_imported_draws(&[far, near])?;
+    renderer.render_lit(Some(view), eye, light, &[])?;
+    let far_first = renderer.read_rgba()?;
+    let overlap = project([0.0, 0.0, 1.2]);
+    let red_only = project([-0.6, 0.0, 1.2]);
+    let o = px(&near_first, overlap);
+    let r = px(&near_first, red_only);
+    let behind = px(&empty, red_only);
+    println!(
+        "transparency: blend overlap {o:?}, red alone {r:?}, background {behind:?}, \
+         list order changes the frame: {}",
+        near_first != far_first
+    );
+    if near_first != far_first {
+        failures.push("blended frame depends on the draw list order");
+    }
+    if o[0] <= o[1] {
+        failures.push("nearer blended surface does not dominate the overlap");
+    }
+    let green_over_blue = |p: [u8; 3]| i32::from(p[1]) - i32::from(p[2]);
+    if green_over_blue(o) < green_over_blue(r) + 8 {
+        failures.push("farther blended surface is not visible through the nearer one");
+    }
+    if r == behind || r[0] <= r[2] {
+        failures.push("blended surface does not tint the background");
+    }
+    if r[2] < behind[2] / 4 {
+        failures.push("half-covered surface hides the background");
+    }
+
+    // Transmission: a clear glass sphere in front of two coloured regular spheres.
+    renderer.set_imported_draws(&[])?;
+    let backdrop = sphere(24, 48)?;
+    let regular = |x: f32, color: [f32; 4]| MeshDraw {
+        mesh: Arc::clone(backdrop.mesh()),
+        model: translate(x, 0.0, -1.5, 0.9),
+        color,
+        shininess: 0.0,
+    };
+    let legacy = [
+        regular(-1.0, [0.85, 0.15, 0.1, 1.0]),
+        regular(1.0, [0.1, 0.25, 0.85, 1.0]),
+    ];
+    renderer.set_geometry_buffers(true)?;
+    renderer.render_lit(Some(view), eye, light, &legacy)?;
+    let baseline = renderer.read_rgba()?;
+    let baseline_albedo = renderer.read_geometry(GeometryPlane::Albedo)?;
+    let glass = |ior: f32| ImportedDraw {
+        geometry: Arc::clone(&ball),
+        material: Arc::new(GltfMaterial {
+            base_color_factor: [1.0, 1.0, 1.0, 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 0.05,
+            ior,
+            transmission: Some(Transmission {
+                factor: 1.0,
+                texture: None,
+            }),
+            ..GltfMaterial::default()
+        }),
+        model: translate(0.0, 0.0, 1.0, 0.9),
+    };
+    let (cx, cy) = project([0.0, 0.0, 1.0]);
+    let (ex, _) = project([0.9, 0.0, 1.0]);
+    let radius = (ex - cx) as f32 * 0.8;
+    let class = |p: [u8; 3]| {
+        let (red, blue) = (i32::from(p[0]), i32::from(p[2]));
+        if red > blue + 20 {
+            1
+        } else if blue > red + 20 {
+            2
+        } else {
+            0
+        }
+    };
+    // Share of backdrop pixels inside the glass that changed colour class or strongly
+    // changed value, and the light kept relative to the bare backdrop.
+    let compare = |image: &[u8]| {
+        let (mut inside, mut moved, mut lit_now, mut lit_before) = (0u32, 0u32, 0u64, 0u64);
+        for y in 0..height {
+            for x in 0..width {
+                let (dx, dy) = (x as f32 - cx as f32, y as f32 - cy as f32);
+                if dx * dx + dy * dy > radius * radius {
+                    continue;
+                }
+                inside += 1;
+                let (a, b) = (px(&baseline, (x, y)), px(image, (x, y)));
+                let change: i32 = (0..3)
+                    .map(|k| (i32::from(a[k]) - i32::from(b[k])).abs())
+                    .sum();
+                moved += u32::from(class(a) != class(b) || change > 90);
+                lit_now += b.iter().map(|&v| u64::from(v)).sum::<u64>();
+                lit_before += a.iter().map(|&v| u64::from(v)).sum::<u64>();
+            }
+        }
+        (
+            moved as f32 / inside.max(1) as f32,
+            lit_now as f32 / lit_before.max(1) as f32,
+        )
+    };
+    // Index of refraction 1 bends nothing: the control for what refraction moves.
+    renderer.set_imported_draws(&[glass(1.0)])?;
+    renderer.render_lit(Some(view), eye, light, &legacy)?;
+    let (straight_share, _) = compare(&renderer.read_rgba()?);
+    renderer.set_imported_draws(&[glass(1.5)])?;
+    renderer.render_lit(Some(view), eye, light, &legacy)?;
+    let image = renderer.read_rgba()?;
+    let albedo = renderer.read_geometry(GeometryPlane::Albedo)?;
+    let (moved_share, transmitted) = compare(&image);
+    let i = ((cy * width + cx) * 4) as usize;
+    let plane_kept = albedo[i..i + 4] == baseline_albedo[i..i + 4];
+    println!(
+        "transparency: glass (ior 1.5) moves {:.1}% of the backdrop pixels against {:.1}% at \
+         ior 1, keeps {:.0}% of its light, geometry planes untouched: {plane_kept}",
+        moved_share * 100.0,
+        straight_share * 100.0,
+        transmitted * 100.0
+    );
+    if moved_share < straight_share * 2.0 + 0.03 {
+        failures.push("glass does not refract the scene behind it");
+    }
+    if !(0.5..=1.6).contains(&transmitted) {
+        failures.push("glass does not let the scene through");
+    }
+    if !plane_kept {
+        failures.push("transparent surface wrote the geometry planes");
+    }
+    if let Some(path) = out {
+        let path = path.replace(".ppm", "-glass.ppm");
+        let mut file = format!("P6\n{width} {height}\n255\n").into_bytes();
+        for p in image.chunks_exact(4) {
+            file.extend_from_slice(&p[..3]);
+        }
+        std::fs::write(&path, file)?;
+        println!("wrote {path}");
+    }
+    renderer.set_imported_draws(&[])?;
+    renderer.render_lit(Some(view), eye, light, &legacy)?;
+    if renderer.read_rgba()? != baseline {
+        failures.push("frame without transparent draws differs from the baseline");
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; ").into());
+    }
+    println!("transparency: sorted blend, screen-space refraction, opaque planes kept");
     Ok(())
 }

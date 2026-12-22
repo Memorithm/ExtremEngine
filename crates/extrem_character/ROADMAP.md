@@ -38,10 +38,33 @@ keypoints, depth), never as a hard dependency.
 - Bent limbs are fitted so that the elbow or knee bend is a pure rotation
   about that joint's hinge axis: the bind pose stays inside every limit.
 
+## Step 3: welded body
+
+- Trunk, neck, head, arms, legs and feet become one signed distance field,
+  joined with a smooth union; a single closed, consistently wound surface is
+  extracted on a regular grid (one vertex per boundary cell), with normals
+  from the field gradient.
+- Skin weights blend the joint chains of the two nearest parts, so they stay
+  continuous where parts meet. Palms and fingers, thinner than the grid,
+  remain tubes.
+- `MeshStyle::Tubes` keeps the step-1 surface.
+
+## Step 4: side and back views
+
+- `character_from_views` takes an optional side view (facing left or
+  right) and an optional back view next to the front view.
+- The side view gives the front and back of the body at every height; the
+  trunk, neck and head take that depth (implausible measures fall back to
+  the front-view estimate).
+- The back view fills the right half of the texture; each triangle uses the
+  picture it faces and seam vertices are duplicated.
+- Example: `--side side.png [--side-faces-left] --back back.png`.
+
 ## Known limits
 
-- No depth information: depths come from fixed width ratios; the back reuses
-  the front colours.
+- Without a side view, depths come from fixed width ratios; without a back
+  view, the back reuses the front colours. Limb depths always come from the
+  front view.
 - Knees are only bent when keypoints say so (legs seen from the front
   rarely show their bend).
 - Hands and fingers are generic; their size follows arm length.
@@ -49,10 +72,9 @@ keypoints, depth), never as a hard dependency.
 
 ## Next steps
 
-1. Optional side or back picture for real depths and a true back texture.
-2. Mesh quality: welded single-surface body, subdivision, face detail.
-3. Corrective blend shapes and face geometry driven by the face joints;
+1. Mesh quality: adaptive sampling for hands, face detail, decimation.
+2. Corrective blend shapes and face geometry driven by the face joints;
    retargeting of clips onto the fitted rig through anatomical roles.
-4. Optional learned reconstruction backend behind a feature flag, with the
+3. Optional learned reconstruction backend behind a feature flag, with the
    parametric fit kept as fail-closed fallback.
-5. Studio integration: drop an image, preview, export.
+4. Studio integration: drop an image, preview, export.

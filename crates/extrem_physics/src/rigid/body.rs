@@ -29,6 +29,16 @@ pub enum MotionType {
     Dynamic,
 }
 
+/// How collisions are detected for a moving body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MotionQuality {
+    /// Contacts are found at the poses of each step; very fast thin bodies may tunnel.
+    #[default]
+    Discrete,
+    /// Fast moves are swept against the other bodies so the body stops at the first impact.
+    LinearCast,
+}
+
 /// One of 32 collision layers. Which layers collide is set on the world.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CollisionLayer(pub u8);
@@ -67,6 +77,11 @@ pub struct BodySettings {
     pub max_angular_velocity: f32,
     /// Free value for the game, returned in queries.
     pub user_data: u64,
+    /// A sensor reports overlaps in the contact events but never pushes or is pushed.
+    pub is_sensor: bool,
+    pub motion_quality: MotionQuality,
+    /// Keeps a dynamic body upright: contacts and constraints never rotate it.
+    pub lock_rotation: bool,
 }
 
 impl BodySettings {
@@ -90,6 +105,9 @@ impl BodySettings {
             max_linear_velocity: 500.0,
             max_angular_velocity: 0.25 * std::f32::consts::PI * 60.0,
             user_data: 0,
+            is_sensor: false,
+            motion_quality: MotionQuality::Discrete,
+            lock_rotation: false,
         }
     }
 
@@ -147,6 +165,21 @@ impl BodySettings {
 
     pub fn with_user_data(mut self, user_data: u64) -> Self {
         self.user_data = user_data;
+        self
+    }
+
+    pub fn with_sensor(mut self, is_sensor: bool) -> Self {
+        self.is_sensor = is_sensor;
+        self
+    }
+
+    pub fn with_rotation_locked(mut self, locked: bool) -> Self {
+        self.lock_rotation = locked;
+        self
+    }
+
+    pub fn with_motion_quality(mut self, quality: MotionQuality) -> Self {
+        self.motion_quality = quality;
         self
     }
 
@@ -217,6 +250,8 @@ pub struct Body {
     pub(crate) force: Vec3,
     pub(crate) torque: Vec3,
     pub(crate) user_data: u64,
+    pub(crate) is_sensor: bool,
+    pub(crate) motion_quality: MotionQuality,
 }
 
 impl Body {
@@ -233,6 +268,11 @@ impl Body {
         };
         let (inv_mass, inv_inertia_local) = if settings.motion_type == MotionType::Dynamic {
             let inv = mass.inertia.inverse().ok_or(RigidError::InvalidMass)?;
+            let inv = if settings.lock_rotation {
+                Mat3::ZERO
+            } else {
+                inv
+            };
             (1.0 / mass.mass, inv)
         } else {
             (0.0, Mat3::ZERO)
@@ -272,6 +312,8 @@ impl Body {
             force: Vec3::ZERO,
             torque: Vec3::ZERO,
             user_data: settings.user_data,
+            is_sensor: settings.is_sensor,
+            motion_quality: settings.motion_quality,
         })
     }
 
@@ -322,6 +364,14 @@ impl Body {
 
     pub fn user_data(&self) -> u64 {
         self.user_data
+    }
+
+    pub fn is_sensor(&self) -> bool {
+        self.is_sensor
+    }
+
+    pub fn motion_quality(&self) -> MotionQuality {
+        self.motion_quality
     }
 
     pub(crate) fn is_dynamic(&self) -> bool {

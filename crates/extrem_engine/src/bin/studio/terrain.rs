@@ -94,6 +94,59 @@ pub(super) fn center(index: usize) -> f32 {
     -HALF + (index as f32 + 0.5) * SIZE
 }
 
+/// A terrace brush changes only the picked fixed tile, in 25 cm steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Brush {
+    Raise,
+    Lower,
+}
+
+impl Brush {
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Raise => "Terrain : cliquez une tuile pour monter de 25 cm / Échap termine",
+            Self::Lower => "Terrain : cliquez une tuile pour creuser de 25 cm / Échap termine",
+        }
+    }
+
+    pub fn sculpt(
+        self,
+        name: &str,
+        role: super::BodyRole,
+        mut pose: super::Transform,
+    ) -> Option<super::Transform> {
+        tile(name, role, pose)?;
+        let delta = if self == Self::Raise { 0.25 } else { -0.25 };
+        let height = (pose.scale.y + delta).clamp(0.25, 16.);
+        pose.translation.y += (height - pose.scale.y) * 0.5;
+        pose.scale.y = height;
+        Some(pose)
+    }
+}
+
+pub(super) fn tile(
+    name: &str,
+    role: super::BodyRole,
+    pose: super::Transform,
+) -> Option<(usize, usize)> {
+    let (_, suffix) = name.split_once(" Tuile ")?;
+    let (row, col) = suffix.split_once('-')?;
+    let (row, col) = (row.parse::<usize>().ok()?, col.parse::<usize>().ok()?);
+    if role != super::BodyRole::Fixed
+        || !(1..=SIDE).contains(&row)
+        || !(1..=SIDE).contains(&col)
+        || pose.rotation != super::Quat::IDENTITY
+        || pose.scale.x != SIZE
+        || pose.scale.z != SIZE
+        || pose.translation.x != center(col - 1)
+        || pose.translation.z != center(row - 1)
+        || pose.translation.y - pose.scale.y * 0.5 != -1.
+    {
+        return None;
+    }
+    Some((col - 1, row - 1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

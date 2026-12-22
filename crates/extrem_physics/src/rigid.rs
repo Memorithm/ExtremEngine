@@ -10,15 +10,19 @@
 //! The staged plan for the remaining capabilities is in `docs/CORPS_RIGIDES.md`.
 
 mod body;
+mod character;
 mod collide;
 mod heightfield;
 mod joint;
 mod math;
 mod mesh;
+mod ragdoll;
 mod shape;
+mod vehicle;
 mod world;
 
-pub use body::{Body, BodyId, BodySettings, CollisionLayer, MotionType};
+pub use body::{Body, BodyId, BodySettings, CollisionLayer, MotionQuality, MotionType};
+pub use character::{Character, CharacterSettings, GroundInfo, GroundState};
 pub use collide::{ContactManifold, ContactPoint};
 pub use heightfield::HeightField;
 pub use joint::{
@@ -26,11 +30,16 @@ pub use joint::{
 };
 pub use math::{Aabb, Mat3};
 pub use mesh::TriangleMesh;
+pub use ragdoll::{Ragdoll, RagdollJoint, RagdollPart, RagdollSettings};
 pub use shape::{
     Compound, CompoundChild, ConvexHull, DEFAULT_BOX_CONVEX_RADIUS, HullFace,
     MAX_COMPOUND_CHILDREN, MAX_HULL_POINTS, MassProperties, Shape,
 };
-pub use world::{CollisionLayers, Contact, RayHit, RigidWorld, StepStats, WorldSettings};
+pub use vehicle::{Vehicle, VehicleInput, VehicleSettings, WheelSettings, WheelState};
+pub use world::{
+    CollisionLayers, Contact, ContactEvent, ContactEventKind, RayHit, RigidWorld, ShapeCastHit,
+    ShapeContact, StepStats, WorldSettings,
+};
 
 use std::fmt;
 
@@ -78,6 +87,12 @@ impl std::error::Error for RigidError {}
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_character;
+#[cfg(test)]
 mod tests_joints;
 #[cfg(test)]
+mod tests_queries;
+#[cfg(test)]
 mod tests_terrain;
+#[cfg(test)]
+mod tests_vehicle;

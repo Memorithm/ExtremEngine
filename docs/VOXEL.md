@@ -53,12 +53,12 @@ Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_pe
 
 `VoxelLodTerrain` gère plusieurs niveaux. Au niveau `l`, un bloc garde le même nombre de voxels mais chaque voxel couvre `2^l` voxels du niveau 0. Autour du joueur, un octree part du niveau le plus grossier : un nœud se divise en huit tant que le joueur est plus proche que `split_ratio` fois sa taille. Les feuilles couvrent l'espace sans trou ni chevauchement (testé) et chacune est maillée à son niveau.
 
-- Raccords : une feuille lisse voisine d'une feuille d'un autre niveau prolonge sa surface d'un voxel au-delà de la face commune. Les deux surfaces se recouvrent au lieu de laisser une fente. Ce recouvrement masque les fentes mais ne recoud pas les sommets.
+- Raccords : près d'un changement de niveau, chaque cellule appartient à la feuille qui contient son centre et elle est évaluée au niveau de cette feuille. Une seule fonction distance sert à tout le monde : un point du réseau prend la valeur de la feuille la plus grossière qui le touche, interpolée dans son niveau. Une arête n'est maillée que par le niveau le plus fin qui la borde, et les sommets de bord sont calculés de façon identique des deux côtés. Les niveaux se raccordent sans fente ni recouvrement : des tests vérifient qu'aucune arête ouverte ne reste à l'intérieur du terrain, sur sol plat et sur relief. Une cellule grossière qui ne voit pas un détail plus fin qu'elle n'a pas de sommet, et le polygone qui en dépend est omis. Cela peut laisser un trou plus petit qu'un voxel grossier autour de détails plus fins que l'échantillonnage grossier.
 - Transitions : quand une zone change de niveau, les anciens maillages restent visibles jusqu'à ce que toutes les feuilles qui les remplacent soient maillées.
 - Édition : `edit_sphere` et `edit_box` modifient le niveau 0, puis recopient un voxel sur deux vers les niveaux grossiers chargés. Chaque niveau modifié est sauvegardé.
 - Requêtes : `is_solid`, `raycast` et `collect_triangles(.., max_lod = 0)` utilisent les données du niveau 0 près du joueur, pour la navigation et les collisions.
 
-Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
+Le mode cubes accepte plusieurs niveaux, sans traitement particulier des raccords.
 
 ## Collisions et objets posés
 
@@ -70,6 +70,14 @@ Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
 
 `extrem_engine::voxel_render::voxel_mesh_data` convertit le maillage d'un bloc en `MeshData` validé : la couleur de chaque sommet est l'occlusion ambiante multipliée par une palette par type de voxel, et les normales du mailleur sont conservées. `VoxelRenderSync` garde une entité par bloc visible (`Transform` à l'origine du bloc et `MeshInstance`). Il suit `TerrainUpdate` ou `LodUpdate`, si bien que le terrain passe par le même rendu éclairé que les autres maillages du moteur.
 
+### Matériaux PBR
+
+`extrem_engine::voxel_material` affiche le terrain avec les matériaux PBR (`GltfMaterial`) du rendu importé. `VoxelMaterials` choisit le matériau de chaque triangle : d'abord celui de la surface du maillage (matériaux par face des modèles blocky), puis celui du type de voxel du triangle (le type porté par au moins deux de ses sommets), sinon le matériau par défaut. Pour un terrain lisse, seuls les types comptent : la surface 0 du mailleur lisse ne doit pas recevoir de matériau de surface.
+
+`voxel_material_draws` découpe le maillage d'un bloc en une géométrie texturée par matériau. Les coordonnées de texture sont projetées depuis la position monde selon l'axe le plus proche de la normale du triangle, divisées par `tile_size`. La texture se répète donc sans couture d'un bloc à l'autre, et les sommets partagés par des triangles projetés sur des axes différents sont dupliqués. Seule la position de l'origine du bloc dans une période de texture est conservée, ce qui garde des coordonnées petites loin de l'origine du monde. Les tangentes sont calculées pour les cartes de normales. `VoxelMaterialSync` garde les tracés de chaque bloc visible à jour (`TerrainUpdate` ou `LodUpdate`) et `draws()` renvoie la liste complète, dans un ordre de blocs stable, pour `MeshRenderer::set_imported_draws`.
+
+Limites : l'occlusion ambiante calculée par le mailleur blocky n'est pas transmise (l'occlusion vient de la texture du matériau), la frontière entre deux matériaux est franche (pas de mélange), et le rendu importé accepte au plus `MAX_IMPORTED_DRAWS` tracés.
+
 ## Persistance
 
 `VoxelStream` abstrait le stockage, bloc par bloc et niveau par niveau. `MemoryStream` garde les blocs encodés en mémoire. `FileStream` écrit un fichier par bloc, `<racine>/lod<l>/<x>_<y>_<z>.exvb`. Il écrit d'abord un fichier temporaire puis le renomme, pour qu'un arrêt brutal ne laisse jamais un bloc à moitié écrit. Il refuse les fichiers de plus de 16 Mio. Le format binaire (`EXVB`, version 1) code chaque canal en valeur unique ou en plages. Le décodage refuse toute troncature, octet en trop, taille hors limites, plage incohérente ou distance non finie.
@@ -77,10 +85,11 @@ Le mode cubes accepte plusieurs niveaux, mais sans recouvrement aux raccords.
 ## Étapes suivantes
 
 1. Outil d'édition voxel dans Studio.
-2. Textures par matériau et mélange dans le shader à partir des types portés par les sommets.
+2. Mélange des matériaux dans le shader à partir des types portés par les sommets, et projection sur trois axes pondérée pour les pentes du terrain lisse.
 
 ## Vérification
 
 ```sh
 cargo test --locked -p extrem_voxel
+cargo test --locked -p extrem_engine --lib voxel_
 ```

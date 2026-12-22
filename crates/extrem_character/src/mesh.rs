@@ -59,11 +59,31 @@ impl SkinnedMesh {
         (min, max)
     }
 
-    fn push_vertex(&mut self, position: Vec3, influences: &[(JointId, f32)]) -> u32 {
+    /// Copy vertex `index` and return the copy's index.
+    pub(crate) fn duplicate_vertex(&mut self, index: u32) -> u32 {
+        let i = index as usize;
+        self.positions.push(self.positions[i]);
+        self.normals.push(self.normals[i]);
+        self.uvs.push(self.uvs[i]);
+        self.joints.push(self.joints[i]);
+        self.weights.push(self.weights[i]);
+        (self.positions.len() - 1) as u32
+    }
+
+    pub(crate) fn push_vertex(&mut self, position: Vec3, influences: &[(JointId, f32)]) -> u32 {
+        // Merge repeated joints, then keep the four strongest.
+        let mut merged: Vec<(JointId, f32)> = Vec::with_capacity(influences.len());
+        for &(joint, weight) in influences {
+            match merged.iter_mut().find(|(j, _)| *j == joint) {
+                Some(entry) => entry.1 += weight,
+                None => merged.push((joint, weight)),
+            }
+        }
+        merged.sort_by(|a, b| b.1.total_cmp(&a.1));
         let mut joints = [0u16; 4];
         let mut weights = [0.0f32; 4];
         let mut used = 0;
-        for &(joint, weight) in influences {
+        for &(joint, weight) in &merged {
             if weight <= 0.0 {
                 continue;
             }
@@ -90,6 +110,8 @@ impl SkinnedMesh {
         (self.positions.len() - 1) as u32
     }
 
+    /// Face-averaged normals for every vertex (used before welded parts,
+    /// which carry their own normals, are appended).
     fn finish_normals(&mut self) {
         let mut acc = vec![Vec3::ZERO; self.positions.len()];
         let point = |p: [f32; 3]| Vec3::new(p[0], p[1], p[2]);
@@ -110,7 +132,7 @@ impl SkinnedMesh {
 
 /// Joint chain used to derive smooth weights along a body part. The last
 /// entry is the end of the final bone and is owned by the previous joint.
-struct Chain {
+pub(crate) struct Chain {
     joints: Vec<JointId>,
     points: Vec<Vec3>,
 }
@@ -127,7 +149,7 @@ impl Chain {
     }
 
     /// Influences for `p`, blending across joints within `blend` of a segment.
-    fn weights(&self, p: Vec3) -> Vec<(JointId, f32)> {
+    pub(crate) fn weights(&self, p: Vec3) -> Vec<(JointId, f32)> {
         const BLEND: f32 = 0.25;
         let mut best = (f32::MAX, 0usize, 0.0f32);
         for i in 0..self.joints.len() {
@@ -155,45 +177,91 @@ impl Chain {
 
 /// One cross-section of a tube.
 #[derive(Clone, Copy)]
-struct Ring {
-    center: Vec3,
+pub(crate) struct Ring {
+    pub(crate) center: Vec3,
     /// Radius along the tube's reference direction and the one across it.
-    radius_ref: f32,
-    radius_cross: f32,
+    pub(crate) radius_ref: f32,
+    pub(crate) radius_cross: f32,
 }
 
-struct TubeBuilder<'a> {
-    mesh: &'a mut SkinnedMesh,
-    segments: usize,
-}
-
-impl TubeBuilder<'_> {
-    /// Emit a closed tube through `rings`; `reference` orients ellipses.
-    fn tube(&mut self, rings: &[Ring], reference: Vec3, chain: &Chain) {
-        let n = self.segments;
-        let count = rings.len();
-        let mut starts = Vec::with_capacity(count);
-        let mut tangents = Vec::with_capacity(count);
-        for i in 0..count {
+/// Per ring: ellipse axes `(u, v)` and tangent, with `u × v` along the tube.
+pub(crate) fn ring_frames(rings: &[Ring], reference: Vec3) -> Vec<(Vec3, Vec3, Vec3)> {
+    let count = rings.len();
+    (0..count)
+        .map(|i| {
             let prev = rings[i.saturating_sub(1)].center;
             let next = rings[(i + 1).min(count - 1)].center;
-            tangents.push((next - prev).normalized());
-        }
-        for (ring, t) in rings.iter().zip(&tangents) {
-            let mut u = reference - *t * reference.dot(*t);
+            let t = (next - prev).normalized();
+            let mut u = reference - t * reference.dot(t);
             if u.length() < 1e-4 {
-                u = Vec3::X - *t * t.x;
+                u = Vec3::X - t * t.x;
             }
             let u = u.normalized();
-            let v = t.cross(u);
-            starts.push(self.mesh.positions.len() as u32);
+            (u, t.cross(u), t)
+        })
+        .collect()
+}
+
+/// How the body surface is built.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeshStyle {
+    /// Separate closed tubes per body part, overlapping at the joints.
+    Tubes,
+    /// One welded surface for trunk, head and limbs; hands stay as tubes.
+    /// `cell` and `blend` are fractions of the body height: the sampling
+    /// step and the radius of the smooth union between parts.
+    Welded { cell: f32, blend: f32 },
+}
+
+impl Default for MeshStyle {
+    fn default() -> Self {
+        Self::Welded {
+            cell: 0.008,
+            blend: 0.012,
+        }
+    }
+}
+
+struct PartSpec {
+    rings: Vec<Ring>,
+    reference: Vec3,
+    chain: Chain,
+    weld: bool,
+}
+
+struct TubeBuilder {
+    parts: Vec<PartSpec>,
+    weld: bool,
+}
+
+impl TubeBuilder {
+    /// Record a body part through `rings`; `reference` orients ellipses.
+    fn tube(&mut self, rings: &[Ring], reference: Vec3, chain: Chain) {
+        self.parts.push(PartSpec {
+            rings: rings.to_vec(),
+            reference,
+            chain,
+            weld: self.weld,
+        });
+    }
+}
+
+/// Emit a closed tube with `n` vertices per ring.
+fn emit_tube(mesh: &mut SkinnedMesh, n: usize, rings: &[Ring], reference: Vec3, chain: &Chain) {
+    let count = rings.len();
+    let frames = ring_frames(rings, reference);
+    let tangents: Vec<Vec3> = frames.iter().map(|f| f.2).collect();
+    let mut starts = Vec::with_capacity(count);
+    {
+        for (ring, &(u, v, _)) in rings.iter().zip(&frames) {
+            starts.push(mesh.positions.len() as u32);
             for k in 0..n {
                 let angle = std::f32::consts::TAU * k as f32 / n as f32;
                 let p = ring.center
                     + u * (ring.radius_ref * angle.cos())
                     + v * (ring.radius_cross * angle.sin());
                 let w = chain.weights(ring.center);
-                self.mesh.push_vertex(p, &w);
+                mesh.push_vertex(p, &w);
             }
         }
         for i in 0..count - 1 {
@@ -203,7 +271,7 @@ impl TubeBuilder<'_> {
                 let b = starts[i] + k1 as u32;
                 let c = starts[i + 1] + k1 as u32;
                 let d = starts[i + 1] + k as u32;
-                self.mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
+                mesh.indices.extend_from_slice(&[a, b, c, a, c, d]);
             }
         }
         // Rounded caps: a centre vertex pushed slightly beyond each end.
@@ -212,17 +280,33 @@ impl TubeBuilder<'_> {
             let bulge = ring.radius_ref.min(ring.radius_cross) * 0.5;
             let centre_pos = ring.center + tangents[end] * (outward * bulge);
             let w = chain.weights(ring.center);
-            let centre = self.mesh.push_vertex(centre_pos, &w);
+            let centre = mesh.push_vertex(centre_pos, &w);
             for k in 0..n {
                 let a = starts[end] + k as u32;
                 let b = starts[end] + ((k + 1) % n) as u32;
                 if outward > 0.0 {
-                    self.mesh.indices.extend_from_slice(&[centre, a, b]);
+                    mesh.indices.extend_from_slice(&[centre, a, b]);
                 } else {
-                    self.mesh.indices.extend_from_slice(&[centre, b, a]);
+                    mesh.indices.extend_from_slice(&[centre, b, a]);
                 }
             }
         }
+    }
+}
+
+/// Centre depth and half-depth at height `y`: from the side view when one
+/// was measured and plausible, otherwise the front-view estimate.
+fn side_depth(m: &BodyMeasurements, y: f32, z: f32, half_depth: f32) -> (f32, f32) {
+    match m.depth.as_ref().and_then(|d| d.at(y)) {
+        Some((front, back)) => {
+            let measured = (front - back) * 0.5;
+            if measured > half_depth * 0.3 && measured < half_depth * 2.5 {
+                ((front + back) * 0.5, measured)
+            } else {
+                (z, half_depth)
+            }
+        }
+        None => (z, half_depth),
     }
 }
 
@@ -272,12 +356,17 @@ fn rings_along(points: &[Vec3], radii: &[(f32, f32)], per_segment: usize) -> Vec
 }
 
 /// Build the textured, skinned body for `m` around `rig`.
-pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize) -> SkinnedMesh {
+pub fn build_body_mesh(
+    m: &BodyMeasurements,
+    rig: &CharacterRig,
+    segments: usize,
+    style: MeshStyle,
+) -> SkinnedMesh {
     let mut mesh = SkinnedMesh::default();
     let segments = segments.max(6);
     let mut tb = TubeBuilder {
-        mesh: &mut mesh,
-        segments,
+        parts: Vec::new(),
+        weld: true,
     };
     let h = m.height;
     let pos = |name: &str| rig.position(name).expect("rig joint");
@@ -307,14 +396,15 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
         .map(|i| {
             let y = lerp(y0, y1, i as f32 / 14.0);
             let half = profile(&width, y);
+            let (z, depth) = side_depth(m, y, -0.008 * h, half * profile(&depth_ratio, y));
             Ring {
-                center: Vec3::new(0.0, y, -0.008 * h),
+                center: Vec3::new(0.0, y, z),
                 radius_ref: half,
-                radius_cross: half * profile(&depth_ratio, y),
+                radius_cross: depth,
             }
         })
         .collect();
-    tb.tube(&rings, Vec3::X, &torso_chain);
+    tb.tube(&rings, Vec3::X, torso_chain);
 
     // Neck and head.
     let mut neck_names = vec!["chest".to_string()];
@@ -326,11 +416,18 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
         Vec3::new(0.0, m.shoulder_y - 0.01 * h, -0.008 * h),
         Vec3::new(0.0, m.neck_y + 0.025 * h, 0.0),
     ];
-    tb.tube(
-        &rings_along(&neck, &[(neck_r * 1.1, neck_r), (neck_r, neck_r)], 4),
-        Vec3::X,
-        &neck_chain,
-    );
+    let neck_rings: Vec<Ring> = rings_along(&neck, &[(neck_r * 1.1, neck_r), (neck_r, neck_r)], 4)
+        .into_iter()
+        .map(|ring| {
+            let (z, depth) = side_depth(m, ring.center.y, ring.center.z, ring.radius_cross);
+            Ring {
+                center: Vec3::new(ring.center.x, ring.center.y, z),
+                radius_cross: depth,
+                ..ring
+            }
+        })
+        .collect();
+    tb.tube(&neck_rings, Vec3::X, neck_chain);
     let head_rx = m.head_half_width;
     let head_ry = (m.head_top_y - m.neck_y) * 0.55;
     let head_rz = m.head_half_width * 1.12;
@@ -339,15 +436,17 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
         .map(|i| {
             let phi = std::f32::consts::PI * (0.04 + 0.92 * i as f32 / 12.0);
             let s = phi.sin();
+            let center = head_c + Vec3::Y * (-head_ry * phi.cos());
+            let (z, depth) = side_depth(m, center.y, center.z, head_rz * s);
             Ring {
-                center: head_c + Vec3::Y * (-head_ry * phi.cos()),
+                center: Vec3::new(center.x, center.y, z),
                 radius_ref: head_rx * s,
-                radius_cross: head_rz * s,
+                radius_cross: depth,
             }
         })
         .collect();
     let head_only = Chain::new(rig, &["head".to_string()], tip("head"));
-    tb.tube(&head_rings, Vec3::X, &head_only);
+    tb.tube(&head_rings, Vec3::X, head_only);
 
     // Arms with twist joints, palms and fingers.
     for side in Side::BOTH {
@@ -384,9 +483,11 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
                 4,
             ),
             back,
-            &arm_chain,
+            arm_chain,
         );
 
+        // Palms and fingers are thinner than the welding grid: keep tubes.
+        tb.weld = false;
         let index_base = pos(&n("index.0"));
         let little_base = pos(&n("little.0"));
         let knuckles = index_base.lerp(little_base, 0.5);
@@ -401,7 +502,7 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
                 3,
             ),
             back,
-            &palm_chain,
+            palm_chain,
         );
         for finger in FINGERS {
             let joints: Vec<String> = (0..3).map(|i| n(&format!("{finger}.{i}"))).collect();
@@ -421,9 +522,11 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
                     (fr * k, fr * k)
                 })
                 .collect();
-            tb.tube(&rings_along(&pts, &radii, 2), back, &chain);
+            tb.tube(&rings_along(&pts, &radii, 2), back, chain);
         }
     }
+
+    tb.weld = true;
 
     // Legs and feet.
     for side in Side::BOTH {
@@ -451,7 +554,7 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
                 3,
             ),
             Vec3::X,
-            &leg_chain,
+            leg_chain,
         );
         let foot_chain = Chain::new(rig, &[n("shin"), n("foot"), n("toes")], toe);
         let foot_w = cr * 0.95;
@@ -471,11 +574,33 @@ pub fn build_body_mesh(m: &BodyMeasurements, rig: &CharacterRig, segments: usize
                 3,
             ),
             Vec3::X,
-            &foot_chain,
+            foot_chain,
         );
     }
 
+    // Separate tubes first (face normals), then the welded surface, whose
+    // vertices carry normals from the distance field.
+    for part in &tb.parts {
+        if !part.weld || style == MeshStyle::Tubes {
+            emit_tube(
+                &mut mesh,
+                segments,
+                &part.rings,
+                part.reference,
+                &part.chain,
+            );
+        }
+    }
     mesh.finish_normals();
+    if let MeshStyle::Welded { cell, blend } = style {
+        let parts: Vec<crate::weld::Part<'_>> = tb
+            .parts
+            .iter()
+            .filter(|p| p.weld)
+            .map(|p| crate::weld::Part::new(&p.rings, p.reference, &p.chain))
+            .collect();
+        crate::weld::weld(&parts, cell.max(0.002) * h, blend.max(0.0) * h, &mut mesh);
+    }
     let uvs: Vec<[f32; 2]> = mesh
         .positions
         .iter()

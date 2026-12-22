@@ -453,3 +453,220 @@ fn keypoints_override_the_silhouette() {
     });
     assert!(character_from_image(&image, &options).is_err());
 }
+
+#[test]
+fn welded_body_is_one_closed_oriented_surface() {
+    use extrem_character::MeshStyle;
+    use std::collections::HashMap;
+    let welded = character_from_image(&figure(false), &CharacterOptions::default()).unwrap();
+    let tubes = character_from_image(
+        &figure(false),
+        &CharacterOptions {
+            mesh_style: MeshStyle::Tubes,
+            ..CharacterOptions::default()
+        },
+    )
+    .unwrap();
+    let mesh = &welded.mesh;
+    // Every directed edge appears once and its reverse once: closed and
+    // consistently wound.
+    let mut directed: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in mesh.indices.chunks_exact(3) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            *directed.entry((a, b)).or_default() += 1;
+        }
+    }
+    let bad = directed
+        .iter()
+        .filter(|((a, b), n)| **n != 1 || directed.get(&(*b, *a)) != Some(&1))
+        .count();
+    assert_eq!(bad, 0, "{bad} open or non-manifold edges");
+    // Same body, within a few percent of the volume of the overlapping tubes
+    // (which count overlaps twice, so they are larger).
+    let (vw, vt) = (mesh.signed_volume(), tubes.mesh.signed_volume());
+    assert!(
+        vw > 0.0 && vw < vt * 1.05 && vw > vt * 0.6,
+        "welded {vw} tubes {vt}"
+    );
+    for (w, n) in mesh.weights.iter().zip(&mesh.normals) {
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        assert!((len - 1.0).abs() < 1e-3);
+    }
+    assert!(
+        character_from_image(
+            &figure(false),
+            &CharacterOptions {
+                mesh_style: MeshStyle::Welded {
+                    cell: 0.0,
+                    blend: 0.01
+                },
+                ..CharacterOptions::default()
+            }
+        )
+        .is_err()
+    );
+}
+
+/// Side view facing right: torso deeper at the belly than at the chest.
+fn side_figure() -> RgbaImage {
+    let mut image = RgbaImage::filled(W, 640, [245, 245, 240, 255]).unwrap();
+    let skin = [205, 150, 120, 255];
+    let cloth = [40, 90, 170, 255];
+    let zc = CX;
+    capsule(
+        &mut image,
+        (zc + 0.01 * H, f(0.06)),
+        (zc + 0.01 * H, f(0.075)),
+        0.055 * H,
+        skin,
+    );
+    capsule(&mut image, (zc, f(0.12)), (zc, f(0.17)), 0.03 * H, skin);
+    for y in f(0.17) as u32..=f(0.52) as u32 {
+        let fy = (y as f32 + 0.5 - TOP) / H;
+        let belly = 0.035 * (1.0 - ((fy - 0.40) / 0.07).powi(2)).max(0.0);
+        let front = 0.065 + belly;
+        let back = 0.06;
+        for x in (zc - back * H) as u32..=(zc + front * H) as u32 {
+            image.set_pixel(x, y, cloth);
+        }
+    }
+    capsule(&mut image, (zc, f(0.5)), (zc, f(0.965)), 0.05 * H, cloth);
+    capsule(
+        &mut image,
+        (zc - 0.02 * H, f(0.98)),
+        (zc + 0.1 * H, f(0.98)),
+        0.02 * H,
+        [20, 20, 20, 255],
+    );
+    image
+}
+
+#[test]
+fn side_view_gives_the_body_its_depth() {
+    use extrem_character::{SideView, Views, character_from_views};
+    let front = figure(false);
+    let side = side_figure();
+    let options = CharacterOptions::default();
+    let flat = character_from_image(&front, &options).unwrap();
+    let deep = character_from_views(
+        &Views {
+            front: &front,
+            side: Some(SideView {
+                image: &side,
+                faces_right: true,
+            }),
+            back: None,
+        },
+        &options,
+    )
+    .unwrap();
+    let profile = deep.measurements.depth.as_ref().unwrap();
+    let m = &deep.measurements;
+    let belly_y = m.frame.world_y(f(0.40));
+    let chest_y = m.frame.world_y(f(0.25));
+    let (bf, bb) = profile.at(belly_y).unwrap();
+    let (cf, cb) = profile.at(chest_y).unwrap();
+    assert!(
+        bf - bb > cf - cb + 0.03,
+        "belly {} chest {}",
+        bf - bb,
+        cf - cb
+    );
+    let front_at = |c: &extrem_character::Character, y: f32| {
+        c.mesh
+            .positions
+            .iter()
+            .filter(|p| p[0].abs() < 0.04 && (p[1] - y).abs() < 0.015)
+            .map(|p| p[2])
+            .fold(f32::MIN, f32::max)
+    };
+    let belly_front = front_at(&deep, belly_y);
+    assert!(
+        (belly_front - bf).abs() < 0.025,
+        "mesh {belly_front} profile {bf}"
+    );
+    assert!(belly_front > front_at(&flat, belly_y) + 0.02);
+    // Mirrored picture with the opposite facing gives the same profile.
+    let mut mirrored = side.clone();
+    for y in 0..side.height() {
+        for x in 0..side.width() {
+            mirrored.set_pixel(side.width() - 1 - x, y, side.pixel(x, y));
+        }
+    }
+    let other = character_from_views(
+        &Views {
+            front: &front,
+            side: Some(SideView {
+                image: &mirrored,
+                faces_right: false,
+            }),
+            back: None,
+        },
+        &options,
+    )
+    .unwrap();
+    let (of, ob) = other
+        .measurements
+        .depth
+        .as_ref()
+        .unwrap()
+        .at(belly_y)
+        .unwrap();
+    assert!((of - bf).abs() < 0.01 && (ob - bb).abs() < 0.01);
+}
+
+#[test]
+fn back_view_colours_the_back() {
+    use extrem_character::{Views, character_from_views};
+    let front = figure(false);
+    let mut back = figure(false);
+    for y in 0..back.height() {
+        for x in 0..back.width() {
+            if back.pixel(x, y) == [40, 90, 170, 255] {
+                back.set_pixel(x, y, [30, 160, 60, 255]);
+            }
+        }
+    }
+    let c = character_from_views(
+        &Views {
+            front: &front,
+            side: None,
+            back: Some(&back),
+        },
+        &CharacterOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        c.texture.width(),
+        2 * c.texture.height() * front.width() / front.height()
+    );
+    let chest_y = c.measurements.frame.world_y(f(0.3));
+    let sample = |i: usize| {
+        let [u, v] = c.mesh.uvs[i];
+        let x = ((u * c.texture.width() as f32) as u32).min(c.texture.width() - 1);
+        let y = ((v * c.texture.height() as f32) as u32).min(c.texture.height() - 1);
+        c.texture.pixel(x, y)
+    };
+    let (mut front_hits, mut back_hits) = (0, 0);
+    for (i, p) in c.mesh.positions.iter().enumerate() {
+        if p[0].abs() > 0.05 || (p[1] - chest_y).abs() > 0.03 {
+            continue;
+        }
+        let n = c.mesh.normals[i];
+        let colour = sample(i);
+        if n[2] > 0.8 {
+            assert_eq!(colour, [40, 90, 170, 255]);
+            front_hits += 1;
+        } else if n[2] < -0.8 {
+            assert_eq!(colour, [30, 160, 60, 255]);
+            back_hits += 1;
+        }
+    }
+    assert!(front_hits > 5 && back_hits > 5, "{front_hits} {back_hits}");
+    // Duplicated seam vertices keep the skin and the surface intact.
+    for w in &c.mesh.weights {
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+    }
+    assert!(c.mesh.signed_volume() > 0.0);
+}

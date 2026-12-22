@@ -1,26 +1,35 @@
 //! Native volume editor. Scene roots are the only authored objects.
 mod assets;
 mod camera;
+mod character_export;
 mod depth;
 mod forecast;
+mod heightmap;
 mod landforms;
 mod lens;
 mod lighting;
+mod local_model;
 mod material_bake;
 mod material_editor;
 mod material_lab;
 mod negative;
 mod play;
 mod pointer;
+mod procedural_slots;
 mod projects;
-use extrem_scene::{Appearance, BodyRole, Finish, Sun};
+mod rig_preview;
+use extrem_scene::{Appearance, BodyRole, CharacterLink, Finish, Sun};
 mod model;
 mod olive;
+mod scene_edit_plan;
 mod starter;
 mod terrain;
 mod ui;
 mod underground;
 mod vegetation;
+mod viewport_capture;
+mod viewport_clip;
+mod voxel_volume;
 mod workbench;
 mod world_mcp;
 use camera::Orbit;
@@ -48,11 +57,29 @@ enum Action {
     Projects(projects::Command),
     Inspector(bool),
     CycleRole,
+    MarkNpc(bool),
+    MarkNpcPatrol,
+    LinkNpcCharacter(bool),
+    CharacterExport,
+    RigPreviewOpen,
+    RigPreviewClose,
+    RigPreview(rig_preview::Command),
+    CaptureViewport,
+    AiPreview,
+    LocalModelPreview,
+    AiEditPreview,
+    AiEditApply,
+    AiPublish,
+    AiDiscard,
+    CaptureClip,
+    PlacePhysical(BodyRole),
+    PlaceLight(lighting::LampKind),
     Play,
     Pause,
     Stop,
     NextFrame,
     Skeleton,
+    NavigationOverlay,
     SavePoint,
     RestorePoint,
     Again,
@@ -70,6 +97,10 @@ enum Action {
     Place(usize),
     MovePointer,
     PaintPointer,
+    TerrainBrush(terrain::Brush),
+    VoxelBrush(voxel_volume::Brush),
+    ExportHeightmap,
+    ImportHeightmap,
     Drag(usize),
     Undo,
     Redo,
@@ -111,7 +142,9 @@ struct Studio {
     scene: Scene,
     sun: Entity,
     image: Option<lighting::Image>,
+    procedural: procedural_slots::Slots,
     shading: bool,
+    shadow_quality: lighting::ShadowQuality,
     catalog: assets::Catalog,
     shelf: bool,
     hide_scene: bool,
@@ -132,10 +165,12 @@ struct Studio {
     dir: PathBuf,
     project: Option<projects::Entry>,
     drag: Option<Drag>,
+    voxel_history: voxel_volume::History,
 }
 impl Studio {
     fn view_preferences(&self) -> workbench::Preferences {
         let mut preferences = workbench::Preferences::new(self.grid, self.snap, self.shelf);
+        preferences.shadow_quality = self.shadow_quality;
         preferences.hide_scene = self.hide_scene;
         preferences.hide_inspector = self.hide_inspector;
         preferences
@@ -154,6 +189,7 @@ impl Studio {
         self.grid = preferences.grid;
         self.snap = preferences.snap;
         self.shelf = preferences.shelf;
+        self.shadow_quality = preferences.shadow_quality;
         self.hide_scene = preferences.hide_scene;
         self.hide_inspector = preferences.hide_inspector;
         Ok(())
@@ -207,6 +243,7 @@ impl Studio {
             if key.starts_with('@') {
                 let asset = catalog.find(key)?;
                 model::mesh(w, id, &asset.geometry, 0xffffff)?;
+                asset.bind_materials(w, id)?;
             } else {
                 let m = material(key);
                 let shape = if m == olive::INDEX { &olive } else { &cube };
@@ -221,6 +258,9 @@ impl Studio {
         let settings = w.remove_resource::<Sun>().unwrap_or_default();
         w.insert(sun, Appearance::Light(settings))?;
         let image = w.remove_resource::<lighting::Image>();
+        let procedural = w
+            .remove_resource::<procedural_slots::Slots>()
+            .unwrap_or_default();
         let mut lines = Vec::new();
         for i in -20..=20 {
             for (a, b) in [(Vec3::X, Vec3::Z), (Vec3::Z, Vec3::X)] {
@@ -237,7 +277,9 @@ impl Studio {
             scene,
             sun,
             image,
+            procedural,
             shading: false,
+            shadow_quality: lighting::ShadowQuality::default(),
             catalog,
             shelf: true,
             hide_scene: false,
@@ -258,6 +300,7 @@ impl Studio {
             confirm: None,
             status: status.into(),
             drag: None,
+            voxel_history: Default::default(),
         })
     }
     fn add(&mut self, w: &mut World, m: usize, t: Transform) -> Result<()> {
@@ -281,7 +324,7 @@ impl Studio {
             &self.cube
         };
         model::mesh(w, id, shape, MATERIALS[m].1)?;
-        self.editor.clear_history();
+        self.clear_history(w);
         self.editor.selection = Some(id);
         self.scroll = self.scene.roots.len() - 1;
         self.status = "Volume créé   /   Historique réinitialisé".into();
@@ -292,22 +335,31 @@ impl Studio {
             return Err("limite".into());
         }
         let asset = &self.catalog.items[index];
+        asset.check_material_capacity(w)?;
         let id = self.scene.spawn_entity(w, asset.key.clone(), t)?;
         model::mesh(w, id, &asset.geometry, 0xffffff)?;
+        asset.bind_materials(w, id)?;
+        let status = format!("{}   /   Modèle placé", assets::label(&asset.key));
         self.scene.name = "Studio 3".into();
-        self.editor.clear_history();
+        self.clear_history(w);
         self.editor.selection = Some(id);
         self.scroll = self.scene.roots.len() - 1;
-        self.status = format!("{}   /   Modèle placé", assets::label(&asset.key));
+        self.status = status;
+        Ok(())
+    }
+    fn apply_edit(&mut self, w: &mut World, command: EditorCommand) -> Result<()> {
+        self.editor.apply(w, command)?;
+        self.reconcile_voxels(w);
         Ok(())
     }
     fn set(&mut self, w: &mut World, entity: Entity, transform: Transform) -> Result<()> {
+        if voxel_volume::marked(w, entity) {
+            return Err("Éditez ce cube via les outils voxel".into());
+        }
         if !model::valid(transform) {
             return Err("dimensions".into());
         }
-        self.editor
-            .apply(w, EditorCommand::SetTransform { entity, transform })?;
-        Ok(())
+        self.apply_edit(w, EditorCommand::SetTransform { entity, transform })
     }
     fn action(&mut self, w: &mut World, a: Action) -> Result<()> {
         use Action::*;
@@ -317,10 +369,12 @@ impl Studio {
             return Ok(());
         }
         let previous_pointer = self.pending.take();
-        if self.confirm.take() != Some(a) && matches!(a, Load | Delete) {
+        if self.confirm.take() != Some(a) && matches!(a, Load | Delete | ImportHeightmap) {
             self.confirm = Some(a);
             self.status = if a == Load {
                 "Recliquez pour remplacer la scène par la dernière sauvegarde"
+            } else if a == ImportHeightmap {
+                "Confirmez via Monde : import et remise à zéro de l’historique"
             } else {
                 "Recliquez pour supprimer et vider l'historique"
             }
@@ -331,30 +385,84 @@ impl Studio {
         match a {
             Undo => {
                 if !self.editor.undo(w)? {
-                    self.status = "Rien à annuler".into()
+                    self.status = "Rien à annuler".into();
+                } else {
+                    self.reconcile_voxels(w);
                 }
             }
             Redo => {
                 if !self.editor.redo(w)? {
-                    self.status = "Rien à rétablir".into()
+                    self.status = "Rien à rétablir".into();
+                } else {
+                    self.reconcile_voxels(w);
                 }
             }
-            CycleRole => {
+            PlaceLight(spot) => {
+                self.pending = Some(pointer::Mode::Light(spot));
+                self.status = "Cliquez une surface pour placer la lumière / Échap annule".into();
+            }
+            PlacePhysical(role @ (BodyRole::Vehicle | BodyRole::Ragdoll)) => {
+                self.pending = Some(pointer::Mode::Physical(role));
+                self.status = "Cliquez sur le sol pour placer l’objet / Échap annule".into();
+            }
+            CycleRole | MarkNpc(_) | MarkNpcPatrol => {
                 let entity = self.editor.selection.ok_or("sélectionnez un objet")?;
-                let value = match w.get::<BodyRole>(entity).unwrap() {
-                    BodyRole::Fixed => BodyRole::Heavy,
-                    BodyRole::Heavy => BodyRole::Floating,
-                    BodyRole::Floating => BodyRole::Hearth,
-                    BodyRole::Hearth => BodyRole::Start,
-                    BodyRole::Start => BodyRole::Goal,
-                    BodyRole::Goal => BodyRole::Decoration,
-                    BodyRole::Decoration => BodyRole::Fixed,
+                if w.get::<lighting::Lamp>(entity).is_some() {
+                    return Err("Une lumière n’a pas de rôle physique".into());
+                }
+                if voxel_volume::marked(w, entity) {
+                    return Err("Une cellule voxel doit rester fixe".into());
+                }
+                let current = w
+                    .get::<BodyRole>(entity)
+                    .ok_or("Objet sans rôle physique")?;
+                let value = match (a, current) {
+                    (MarkNpc(false), _) => BodyRole::Npc,
+                    (MarkNpc(true), _) => BodyRole::NpcGoal,
+                    (MarkNpcPatrol, _) => BodyRole::NpcPatrol,
+                    (_, BodyRole::Fixed) => BodyRole::Heavy,
+                    (_, BodyRole::Heavy) => BodyRole::Floating,
+                    (_, BodyRole::Floating) => BodyRole::Hearth,
+                    (_, BodyRole::Hearth) => BodyRole::Start,
+                    (_, BodyRole::Start) => BodyRole::Goal,
+                    (_, BodyRole::Goal) => BodyRole::Decoration,
+                    (_, BodyRole::Decoration) => BodyRole::Npc,
+                    (_, BodyRole::Npc) => BodyRole::NpcGoal,
+                    (_, BodyRole::NpcGoal) => BodyRole::NpcPatrol,
+                    (_, BodyRole::NpcPatrol | BodyRole::Vehicle | BodyRole::Ragdoll) => {
+                        BodyRole::Fixed
+                    }
                 };
-                self.editor
-                    .apply(w, EditorCommand::SetBodyRole { entity, value })?;
+                self.apply_edit(w, EditorCommand::SetBodyRole { entity, value })?;
                 self.status = "Physique   /   Cliquez sur Jouer pour tester".into();
             }
-            Inspector(shading) => self.shading = shading,
+            LinkNpcCharacter(link) => {
+                self.check_access(Action::Load)?;
+                if self.project.is_none() {
+                    return Err("Ouvrez d’abord un projet nommé".into());
+                }
+                let entity = self.editor.selection.ok_or("Sélectionnez un PNJ")?;
+                let value = if link {
+                    if w.get::<BodyRole>(entity) != Some(&BodyRole::Npc) {
+                        return Err("Transformez d’abord la sélection en PNJ".into());
+                    }
+                    let value = rig_preview::latest_link(&self.dir)?;
+                    rig_preview::validate_play_skin(&self.dir, value)?;
+                    Some(value)
+                } else {
+                    None
+                };
+                self.editor
+                    .apply(w, EditorCommand::SetCharacterLink { entity, value })?;
+                self.status = value.map_or_else(
+                    || "Personnage délié".into(),
+                    |value| format!("Export-{:03} lié au PNJ / F5 pour jouer", value.slot()),
+                );
+            }
+            Inspector(shading) => {
+                self.shading = shading;
+                self.hide_inspector = false;
+            }
             Tune(field, d) => self.tune(w, field, d)?,
             Shelf => self.shelf = !self.shelf,
             ScenePanel => self.hide_scene = !self.hide_scene,
@@ -426,7 +534,10 @@ impl Studio {
             Select(id) => self.editor.selection = Some(id),
             Show(entity) => {
                 let show = !visible(w, entity);
-                self.editor.apply(
+                if voxel_volume::marked(w, entity) {
+                    return Err("Utilisez l’outil voxel pour retirer une cellule".into());
+                }
+                self.apply_edit(
                     w,
                     EditorCommand::SetVisible {
                         entity,
@@ -443,6 +554,25 @@ impl Studio {
                     self.pending = Some(pointer::Mode::Move);
                     self.status = "Glissez un objet horizontalement   /   Échap termine".into();
                 }
+            }
+            ExportHeightmap => {
+                heightmap::export(self, w)?;
+                self.status = format!("Relief exporté : Assets/{}", heightmap::FILE);
+            }
+            ImportHeightmap => {
+                self.status = if heightmap::import(self, w)? {
+                    "Relief importé / Historique vidé / Ctrl+S pour enregistrer".into()
+                } else {
+                    "Relief identique / Aucun changement".into()
+                };
+            }
+            VoxelBrush(brush) => {
+                self.pending = Some(pointer::Mode::Voxel(brush));
+                self.status = brush.status().into();
+            }
+            TerrainBrush(brush) => {
+                self.pending = Some(pointer::Mode::Terrain(brush));
+                self.status = brush.status().into();
             }
             PaintPointer => {
                 if !matches!(previous_pointer, Some(pointer::Mode::Paint(_))) {
@@ -472,11 +602,17 @@ impl Studio {
                     Delete => {
                         self.editor.apply(w, EditorCommand::Delete(id))?;
                         self.scene.prune_roots(w);
+                        self.clear_history(w);
                         self.status = "Volume supprimé   /   Historique réinitialisé".into()
                     }
                     Copy => {
                         let key = &w.get::<Name>(id).unwrap().0;
                         t.translation += Vec3::X * 0.5;
+                        if let Some(mut lamp) = w.get::<lighting::Lamp>(id).copied() {
+                            lamp.shadow = false;
+                            self.insert_lamp(w, lamp, t)?;
+                            return Ok(());
+                        }
                         if key.starts_with('@') {
                             let index = self
                                 .catalog
@@ -575,6 +711,9 @@ impl Studio {
                 Some(Action::Drag(i)) => {
                     self.confirm = None;
                     let id = self.editor.selection.unwrap();
+                    if voxel_volume::marked(w, id) {
+                        return Err("Éditez ce cube via les outils voxel".into());
+                    }
                     let start = *w.get::<Transform>(id).unwrap();
                     let axis = AXIS[i];
                     let Some((dir, k)) = self.orbit.axis(start.translation, axis, size) else {
@@ -639,6 +778,14 @@ struct App {
     ui: ui::Ui,
     workbench: workbench::Workbench,
     materials: Option<material_editor::Editor>,
+    character_export: Option<character_export::Job>,
+    rig_preview: Option<rig_preview::Preview>,
+    capture_viewport: bool,
+    capture_status_dirty: bool,
+    ai_draft: Option<projects::AiDraft>,
+    local_model: Option<local_model::Pending>,
+    ai_edit: Option<scene_edit_plan::Draft>,
+    capture_clip: Option<viewport_clip::Clip>,
     extent: (u32, u32),
     cursor: (f32, f32),
     last_frame: std::time::Instant,
@@ -673,6 +820,14 @@ impl App {
             ui: ui::Ui::new(),
             workbench: workbench::Workbench::default(),
             materials: None,
+            character_export: None,
+            rig_preview: None,
+            capture_viewport: false,
+            capture_status_dirty: false,
+            ai_draft: None,
+            local_model: None,
+            ai_edit: None,
+            capture_clip: None,
             extent: (0, 0),
             cursor: (0.0, 0.0),
             last_frame: std::time::Instant::now(),
@@ -697,9 +852,22 @@ impl App {
         self.advance(width, height, input, dt)
     }
     fn advance(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
+        let completed = self
+            .character_export
+            .as_ref()
+            .and_then(character_export::Job::poll);
+        let changed = completed.is_some();
+        if let Some(result) = completed {
+            self.character_export = None;
+            self.studio.status = match result {
+                Ok(name) => format!("Personnage exporté : Assets/Personnages/{name}"),
+                Err(error) => format!("Export personnage refusé : {error}"),
+            };
+        }
         let moving = self.projects.browser.is_none()
             && self.workbench.panel == workbench::Panel::Closed
             && self.materials.is_none()
+            && self.rig_preview.is_none()
             && self.session.is_none()
             && self.studio.orbit.fly
             && self.studio.drag.is_none()
@@ -711,7 +879,10 @@ impl App {
             self.studio.orbit.travel(input, dt)
         }
         // The GPU retains the last UI batch. Only rebuild it for input or layout changes.
-        if moving
+        if changed
+            || std::mem::take(&mut self.capture_status_dirty)
+            || moving
+            || self.rig_preview.as_ref().is_some_and(|p| p.playing)
             || self.projects.browser.is_some()
             || self.session.is_some()
             || input.keys.just_pressed(KeyCode::F5)
@@ -727,12 +898,93 @@ impl App {
             self.cursor = input.mouse.position;
             self.update_view(width, height, input, dt)?;
         }
+        let capture = std::mem::take(&mut self.capture_viewport);
+        let clip_due = self.capture_clip.as_ref().map(|clip| {
+            if input.keys.just_pressed(KeyCode::Escape) {
+                return Err("Capture annulée".into());
+            }
+            clip.due(self.studio.dir.parent(), (width, height))
+        });
+        let capture_clip = match clip_due {
+            Some(Ok(due)) => due && !capture,
+            Some(Err(error)) => {
+                self.capture_clip = None;
+                self.studio.status = format!("Vidéo non enregistrée : {error}");
+                self.capture_status_dirty = true;
+                false
+            }
+            None => false,
+        };
+        let wants_capture = if capture || capture_clip {
+            match self
+                .engine
+                .renderer_mut()
+                .gpu_mut()
+                .request_viewport_capture()
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    self.studio.status = format!("Capture indisponible : {error}");
+                    if capture_clip {
+                        self.capture_clip = None;
+                    }
+                    self.capture_status_dirty = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
         self.engine.tick(0.0)?;
         self.engine
             .renderer()
             .last_mesh_result()
             .ok_or("missing frame")?
             .clone()?;
+        if wants_capture && capture_clip {
+            let outcome = self
+                .engine
+                .renderer_mut()
+                .gpu_mut()
+                .take_viewport_capture()
+                .map_err(|error| -> Box<dyn std::error::Error> { Box::new(error) })
+                .and_then(|pixels| {
+                    self.capture_clip
+                        .as_mut()
+                        .expect("active recording")
+                        .push(pixels)
+                });
+            match outcome {
+                Ok(None) => (),
+                Ok(Some(name)) => {
+                    self.capture_clip = None;
+                    self.studio.status = format!("Vidéo enregistrée : Captures/{name}");
+                    self.capture_status_dirty = true;
+                }
+                Err(error) => {
+                    self.capture_clip = None;
+                    self.studio.status = format!("Vidéo non enregistrée : {error}");
+                    self.capture_status_dirty = true;
+                }
+            }
+        }
+        if wants_capture && capture {
+            let result = (|| -> Result<String> {
+                let folder = self.studio.dir.parent().ok_or("Projet absent")?;
+                let pixels = self
+                    .engine
+                    .renderer_mut()
+                    .gpu_mut()
+                    .take_viewport_capture()?;
+                viewport_capture::save(folder, width, height, pixels)
+            })();
+            self.studio.status = match result {
+                Ok(name) => format!("Image enregistrée : Captures/{name}"),
+                Err(error) => format!("Capture indisponible : {error}"),
+            };
+            // Publish the notification even with no mouse movement.
+            self.capture_status_dirty = true;
+        }
         Ok(())
     }
     fn update_view(&mut self, width: u32, height: u32, input: &Input, dt: f32) -> Result<()> {
@@ -778,13 +1030,61 @@ impl App {
         let mut click = hit.filter(|_| input.mouse_buttons.just_pressed(MouseButton::Left));
         let browsing = self.projects.browser.is_some();
         let mut overlay_input = false;
-        if let Some(editor) = &mut self.materials {
+        if let Some(edit) = &self.ai_edit {
+            overlay_input = true;
+            if input.keys.just_pressed(KeyCode::Escape) || click == Some(Action::AiDiscard) {
+                self.ai_edit = None;
+                self.studio.status = "Déplacement proposé annulé".into();
+            } else if click == Some(Action::AiEditApply) {
+                match edit.apply(&mut self.studio, world) {
+                    Ok(()) => {
+                        self.ai_edit = None;
+                        self.studio.status = "Déplacement appliqué / Annuler pour revenir".into();
+                    }
+                    Err(error) => self.studio.status = format!("Déplacement refusé : {error}"),
+                }
+            }
+            click = None;
+        } else if self.ai_draft.is_some() {
+            overlay_input = true;
+            if input.keys.just_pressed(KeyCode::Escape) || click == Some(Action::AiDiscard) {
+                self.ai_draft = None;
+                self.studio.status = "Aperçu IA annulé / aucun projet créé".into();
+            } else if click == Some(Action::AiPublish) {
+                match self
+                    .projects
+                    .publish_ai_plan(self.ai_draft.as_ref().unwrap())
+                {
+                    Ok(name) => {
+                        self.ai_draft = None;
+                        self.studio.status = format!("{name} créé / ouvrez-le depuis Projets");
+                    }
+                    Err(error) => self.studio.status = format!("Création refusée : {error}"),
+                }
+            }
+            click = None;
+        } else if let Some(preview) = &mut self.rig_preview {
+            overlay_input = true;
+            if input.keys.just_pressed(KeyCode::Escape) || click == Some(Action::RigPreviewClose) {
+                self.rig_preview = None;
+            } else if let Some(Action::RigPreview(command)) = click {
+                preview.command(command);
+            } else {
+                preview.advance(dt);
+            }
+            click = None;
+        } else if let Some(editor) = &mut self.materials {
             use material_editor::Command;
             overlay_input = true;
             if input.keys.just_pressed(KeyCode::Escape)
                 || click == Some(Action::Material(Command::Close))
             {
                 self.materials = None;
+            } else if click == Some(Action::Material(Command::Apply)) {
+                editor.status = match self.studio.apply_material_graph(world, &editor.graph) {
+                    Ok(()) => "Appliqué à l’objet ; sauvegardez la scène".into(),
+                    Err(error) => format!("Refus : {error}"),
+                };
             } else if let Some(Action::Material(command)) = click {
                 let allowed = if matches!(command, Command::Save | Command::Restore) {
                     if self.studio.project.is_none() {
@@ -816,6 +1116,74 @@ impl App {
                 self.studio.status = format!("Préférences indisponibles   /   {err}");
             }
         }
+        if let Some(pending) = self.local_model.as_ref().filter(|_| {
+            !browsing
+                && self.session.is_none()
+                && self.studio.drag.is_none()
+                && self.ai_draft.is_none()
+                && self.ai_edit.is_none()
+                && self.materials.is_none()
+                && self.rig_preview.is_none()
+        }) {
+            use std::sync::mpsc::TryRecvError::{Disconnected, Empty};
+            let reply = match pending.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(Disconnected) => Some(Err("Le modèle local n’a pas répondu")),
+                Err(Empty) => None,
+            };
+            if let Some(reply) = reply {
+                self.local_model = None;
+                overlay_input = true;
+                click = None;
+                self.studio.status = match reply {
+                    Ok(raw) => match projects::AiDraft::validate(raw) {
+                        Ok(draft) => {
+                            self.ai_draft = Some(draft);
+                            "Plan du modèle validé. Aucun projet créé.".into()
+                        }
+                        Err(_) => "Le modèle a retourné un plan de monde invalide".into(),
+                    },
+                    Err(error) => error.into(),
+                };
+            }
+        }
+        if click == Some(Action::LocalModelPreview) {
+            click = None;
+            overlay_input = true;
+            self.studio.status = if self.local_model.is_some() {
+                "Un modèle local est déjà en cours".into()
+            } else {
+                match local_model::start() {
+                    Ok(pending) => {
+                        self.local_model = Some(pending);
+                        "Brief envoyé au modèle local…".into()
+                    }
+                    Err(error) => error.into(),
+                }
+            };
+        }
+        if click == Some(Action::AiEditPreview) {
+            click = None;
+            overlay_input = true;
+            match scene_edit_plan::Draft::from_project(&self.studio, world) {
+                Ok(edit) => {
+                    self.ai_edit = Some(edit);
+                    self.studio.status = "Déplacement validé. La scène est encore intacte.".into();
+                }
+                Err(error) => self.studio.status = format!("Proposition IA refusée : {error}"),
+            }
+        }
+        if click == Some(Action::AiPreview) {
+            click = None;
+            overlay_input = true;
+            match self.projects.preview_ai_plan() {
+                Ok(draft) => {
+                    self.ai_draft = Some(draft);
+                    self.studio.status = "Plan validé. Aucun projet créé.".into();
+                }
+                Err(error) => self.studio.status = format!("Aperçu IA refusé : {error}"),
+            }
+        }
         if click == Some(Action::Material(material_editor::Command::Open))
             && !browsing
             && self.session.is_none()
@@ -824,6 +1192,22 @@ impl App {
             self.materials = Some(material_editor::Editor::new()?);
             click = None;
             overlay_input = true;
+        }
+        if click == Some(Action::RigPreviewOpen) {
+            click = None;
+            overlay_input = true;
+            self.studio.status = match self.studio.check_access(Action::Load).and_then(|_| {
+                if self.studio.project.is_none() {
+                    return Err("Ouvrez d’abord un projet nommé".into());
+                }
+                rig_preview::Preview::open(&self.studio.dir)
+            }) {
+                Ok(preview) => {
+                    self.rig_preview = Some(preview);
+                    "Aperçu du personnage / Échap pour fermer".into()
+                }
+                Err(error) => format!("Aperçu indisponible : {error}"),
+            };
         }
         let launch = self.session.is_none()
             && self.studio.drag.is_none()
@@ -916,9 +1300,16 @@ impl App {
             let weather = run.weather(world);
             let contacts = run.contacts(world);
             self.ui.simulation(run, world, size, p, &self.point);
+            let imported = assets::draws(world)?;
             let gpu = self.engine.renderer_mut().gpu_mut();
+            gpu.set_imported_draws(&imported)?;
+            self.studio.procedural.upload(gpu)?;
             gpu.resize(width, height)?;
             gpu.set_landscape(run.bounce, run.sway);
+            gpu.set_local_lights(lighting::local_lights(&self.edit, &self.studio.scene))?;
+            self.studio
+                .shadow_quality
+                .upload(gpu, self.studio.sun_settings(&self.edit).shadows)?;
             gpu.set_surface_history(&run.surface_marks(), &contacts)?;
             gpu.set_atmosphere(run.climate.sky.atmosphere(run.climate.front()))?;
             gpu.set_physical_sky(run.climate.sky.physical())?;
@@ -950,6 +1341,55 @@ impl App {
             gpu.set_weather(Some(weather), &run.climate.field, &run.climate.sprites)?;
             gpu.set_overlay(&self.ui.rects)?;
             return Ok(());
+        }
+        if click == Some(Action::CaptureClip) {
+            click = None;
+            if self.capture_clip.is_some() {
+                self.capture_clip = None;
+                self.studio.status = "Capture vidéo annulée".into();
+            } else if self.studio.project.is_none() {
+                self.studio.status = "Ouvrez un projet avant de filmer la vue".into();
+            } else {
+                let ready = self.studio.check_access(Action::Load).and_then(|_| {
+                    let folder = self.studio.dir.parent().ok_or("Projet absent")?;
+                    viewport_clip::Clip::new(folder.to_owned(), (width, height))
+                });
+                match ready {
+                    Ok(clip) => {
+                        self.capture_clip = Some(clip);
+                        self.studio.status = "Vidéo en cours / Échap annule".into();
+                    }
+                    Err(error) => self.studio.status = format!("Vidéo indisponible : {error}"),
+                }
+            }
+        }
+        if click == Some(Action::CaptureViewport) {
+            click = None;
+            if self.studio.project.is_none() {
+                self.studio.status = "Ouvrez un projet avant de capturer la vue".into();
+            } else if let Err(error) = self.studio.check_access(Action::Load) {
+                self.studio.status = format!("Capture refusée : {error}");
+            } else {
+                self.capture_viewport = true;
+            }
+        }
+        if click == Some(Action::CharacterExport) {
+            click = None;
+            self.studio.status = if self.character_export.is_some() {
+                "Un export de personnage est déjà en cours".into()
+            } else if self.studio.project.is_none() {
+                "Ouvrez un projet ; ajoutez Assets/Personnage-face.png".into()
+            } else {
+                match self.studio.check_access(Action::Load).and_then(|_| {
+                    character_export::Job::start(self.studio.dir.with_file_name("Assets"))
+                }) {
+                    Ok(job) => {
+                        self.character_export = Some(job);
+                        "Export du personnage en cours…".into()
+                    }
+                    Err(error) => format!("Export personnage refusé : {error}"),
+                }
+            };
         }
         let edit_input = if start || stop || project_input {
             Ok(())
@@ -995,8 +1435,23 @@ impl App {
         if let Some(editor) = &self.materials {
             self.ui.material_editor(editor, size, p);
         }
+        if let Some(preview) = &self.rig_preview {
+            self.ui.rig_preview(preview, size);
+        }
+        let local = lighting::local_lights(world, &self.studio.scene);
+        let imported = assets::draws(world)?;
+        if let Some(draft) = &self.ai_draft {
+            self.ui.ai_draft(draft, &self.studio.status, size);
+        }
+        if let Some(edit) = &self.ai_edit {
+            self.ui.ai_edit(edit, &self.studio.status, size);
+        }
         let gpu = self.engine.renderer_mut().gpu_mut();
+        gpu.set_imported_draws(&imported)?;
+        self.studio.procedural.upload(gpu)?;
         gpu.set_landscape(true, false);
+        gpu.set_local_lights(local)?;
+        self.studio.shadow_quality.upload(gpu, shadows)?;
         gpu.set_material_maps(
             self.studio
                 .image
@@ -1652,6 +2107,15 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let mode = args.next();
     let demo = match mode.as_deref() {
+        Some("--verify-citizen-scene") => {
+            let path = args.next().ok_or("Dossier d’essai manquant")?;
+            if args.next().is_some() {
+                return Err("Options d’essai non reconnues".into());
+            }
+            play::verify_citizen_scene(PathBuf::from(path))?;
+            println!("STUDIO_CITIZEN_SCENE_OK");
+            return Ok(());
+        }
         Some("--materiau") => {
             let input = args
                 .next()

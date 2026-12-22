@@ -1,0 +1,435 @@
+//! Non-destructive preview of a project's exported native rig.
+mod native_mesh;
+mod preview_clips;
+
+pub(crate) use preview_clips::{ClipSlot, Command};
+
+use super::{Result, projects::plain_project_entry};
+use extrem_animation::affine_skinning::AffinePalette;
+use extrem_animation::rig::{Rig, RigDefinition};
+use extrem_animation::{AnimationClip, LocalPose, ModelPose, sample_clip};
+use extrem_math::Vec3;
+use std::io::Read;
+use std::path::Path;
+
+const MAX_BYTES: u64 = 512 * 1024;
+
+type MeshFrame = (Vec<[Vec3; 3]>, usize);
+
+pub(super) struct Preview {
+    rig: Rig,
+    walk: AnimationClip,
+    wave: Option<AnimationClip>,
+    custom: Option<AnimationClip>,
+    custom_invalid: bool,
+    selection: ClipSlot,
+    mesh: Option<native_mesh::Mesh>,
+    pub source: String,
+    pub time: f32,
+    pub playing: bool,
+}
+
+fn export_root(scene_dir: &Path) -> Result<std::path::PathBuf> {
+    let assets = scene_dir.with_file_name("Assets");
+    let root = assets.join("Personnages");
+    for dir in [&assets, &root] {
+        let meta = dir.symlink_metadata()?;
+        if !meta.is_dir() || !plain_project_entry(&meta) {
+            return Err("Dossier d’export invalide".into());
+        }
+    }
+    Ok(root)
+}
+
+fn read_native(path: &Path, max: u64) -> Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || !plain_project_entry(&meta) || meta.len() > max {
+        return Err("Fichier de personnage invalide".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err("Fichier de personnage trop grand".into());
+    }
+    Ok(bytes)
+}
+
+fn check_directory(meta: &std::fs::Metadata) -> Result<()> {
+    if !meta.is_dir() || !plain_project_entry(meta) {
+        return Err("Dossier d’export invalide".into());
+    }
+    Ok(())
+}
+
+pub(super) fn latest_link(scene_dir: &Path) -> Result<extrem_scene::CharacterLink> {
+    let root = export_root(scene_dir)?;
+    for slot in (1..=128).rev() {
+        let dir = root.join(format!("Export-{slot:03}"));
+        match dir.symlink_metadata() {
+            Ok(meta) => {
+                check_directory(&meta)?;
+                return Ok(extrem_scene::CharacterLink::try_from(slot)?);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err("Exportez d’abord un personnage".into())
+}
+
+pub(super) struct PlaySkin {
+    pub(super) rest: std::sync::Arc<extrem_engine::MeshData>,
+    pub(super) walk: [std::sync::Arc<extrem_engine::MeshData>; 8],
+}
+
+fn play_source(
+    scene_dir: &Path,
+    link: extrem_scene::CharacterLink,
+) -> Result<(Rig, native_mesh::Source)> {
+    let dir = export_root(scene_dir)?.join(format!("Export-{:03}", link.slot()));
+    check_directory(&dir.symlink_metadata()?)?;
+    let spec: RigDefinition =
+        serde_json::from_slice(&read_native(&dir.join("Personnage.rig.json"), MAX_BYTES)?)?;
+    let rig = Rig::from_definition(spec)?;
+    let glb = read_native(&dir.join("Personnage.glb"), native_mesh::MAX_GLB)?;
+    let source = native_mesh::Source::decode(&glb, rig.definition(), rig.skeleton())?;
+    Ok((rig, source))
+}
+
+pub(super) fn validate_play_skin(
+    scene_dir: &Path,
+    link: extrem_scene::CharacterLink,
+) -> Result<()> {
+    let (rig, source) = play_source(scene_dir, link)?;
+    source.normalizer()?;
+    preview_clips::walk(&rig)?;
+    Ok(())
+}
+
+pub(super) fn play_skin(scene_dir: &Path, link: extrem_scene::CharacterLink) -> Result<PlaySkin> {
+    let (rig, source) = play_source(scene_dir, link)?;
+    let (center, scale) = source.normalizer()?;
+    let clip = preview_clips::walk(&rig)?;
+    let build = |mut pose: LocalPose| -> Result<_> {
+        rig.constrain(&mut pose)?;
+        let palette = AffinePalette::from_local_pose(rig.skeleton(), &pose)?;
+        source.runtime_mesh(palette.skin_matrices(), center, scale)
+    };
+    let rest = build(LocalPose::from_bind_pose(rig.skeleton()))?;
+    let mut frames = Vec::with_capacity(8);
+    for step in 0..8 {
+        frames.push(build(sample_clip(
+            &clip,
+            rig.skeleton(),
+            step as f32 / 8.,
+            false,
+        )?)?);
+    }
+    let walk = frames
+        .try_into()
+        .map_err(|_| "Images d’animation incohérentes")?;
+    Ok(PlaySkin { rest, walk })
+}
+
+impl Preview {
+    pub fn open(scene_dir: &Path) -> Result<Self> {
+        let name = format!("Export-{:03}", latest_link(scene_dir)?.slot());
+        let dir = export_root(scene_dir)?.join(&name);
+        check_directory(&dir.symlink_metadata()?)?;
+        let bytes = read_native(&dir.join("Personnage.rig.json"), MAX_BYTES)?;
+        let mut preview = Self::decode(&bytes, name)?;
+        let mesh = dir.join("Personnage.glb");
+        match mesh.symlink_metadata() {
+            Ok(_) => preview.ingest_mesh(&read_native(&mesh, native_mesh::MAX_GLB)?)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error.into()),
+        }
+        match preview_clips::load(&dir, &preview.rig) {
+            Ok(clip) => preview.custom = clip,
+            Err(_) => preview.custom_invalid = true,
+        }
+        Ok(preview)
+    }
+
+    fn decode(bytes: &[u8], source: String) -> Result<Self> {
+        let spec: RigDefinition = serde_json::from_slice(bytes)?;
+        let rig = Rig::from_definition(spec)?;
+        let walk = preview_clips::walk(&rig)?;
+        let wave = preview_clips::wave(&rig)?;
+        let preview = Self {
+            rig,
+            walk,
+            wave,
+            custom: None,
+            custom_invalid: false,
+            selection: ClipSlot::Walk,
+            mesh: None,
+            source,
+            time: 0.,
+            playing: true,
+        };
+        preview.points()?;
+        Ok(preview)
+    }
+
+    pub fn clip(&self, slot: ClipSlot) -> Option<&AnimationClip> {
+        match slot {
+            ClipSlot::Walk => Some(&self.walk),
+            ClipSlot::Wave => self.wave.as_ref(),
+            ClipSlot::Custom => self.custom.as_ref(),
+        }
+    }
+
+    pub fn active(&self) -> ClipSlot {
+        self.selection
+    }
+
+    pub fn custom_invalid(&self) -> bool {
+        self.custom_invalid
+    }
+
+    pub fn duration(&self) -> f32 {
+        self.clip(self.selection).unwrap_or(&self.walk).duration
+    }
+
+    pub fn command(&mut self, command: Command) {
+        match command {
+            Command::Toggle => self.playing = !self.playing,
+            Command::Choose(slot) if self.clip(slot).is_some() => {
+                self.selection = slot;
+                self.time = 0.;
+            }
+            Command::Choose(_) => (),
+            Command::Seek(percent) => {
+                self.time = self.duration() * f32::from(percent.min(100)) / 100.;
+                self.playing = false;
+            }
+        }
+    }
+
+    pub fn advance(&mut self, dt: f32) {
+        if self.playing && dt.is_finite() {
+            self.time = (self.time + dt.clamp(0., 0.1)).rem_euclid(self.duration());
+        }
+    }
+
+    fn pose(&self) -> Result<LocalPose> {
+        let clip = self.clip(self.selection).unwrap_or(&self.walk);
+        let mut pose = sample_clip(clip, self.rig.skeleton(), self.time, false)?;
+        self.rig.constrain(&mut pose)?;
+        Ok(pose)
+    }
+
+    fn ingest_mesh(&mut self, glb: &[u8]) -> Result<()> {
+        self.mesh = Some(
+            native_mesh::Source::decode(glb, self.rig.definition(), self.rig.skeleton())?.sample(),
+        );
+        Ok(())
+    }
+
+    pub fn mesh_triangles(&self) -> Result<Option<MeshFrame>> {
+        let Some(mesh) = &self.mesh else {
+            return Ok(None);
+        };
+        let palette = AffinePalette::from_local_pose(self.rig.skeleton(), &self.pose()?)?;
+        Ok(Some((mesh.posed(palette.skin_matrices())?, mesh.total)))
+    }
+
+    pub fn points(&self) -> Result<Vec<(Vec3, Option<usize>)>> {
+        let skeleton = self.rig.skeleton();
+        let pose = self.pose()?;
+        let model = ModelPose::from_local_pose(&pose, skeleton)?;
+        if model.transforms.iter().any(|t| {
+            let p = t.translation;
+            [p.x, p.y, p.z]
+                .into_iter()
+                .any(|coordinate| coordinate.abs() > 10_000.)
+        }) {
+            return Err("Squelette hors limites de l’aperçu".into());
+        }
+        Ok(model
+            .transforms
+            .iter()
+            .zip(skeleton.joints())
+            .map(|(t, j)| (t.translation, j.parent.map(|p| p.0)))
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extrem_animation::rig::templates::humanoid;
+
+    #[test]
+    fn rig_preview_loads_latest_project_export_and_operates_clip_controls() -> Result<()> {
+        struct Cleanup(std::path::PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let data = Cleanup(
+            std::env::temp_dir().join(format!("extrem-rig-{}-{unique}", std::process::id())),
+        );
+        let exports = data.0.join("Assets/Personnages");
+        let run = exports.join("Export-001");
+        std::fs::create_dir_all(&run)?;
+        std::fs::write(
+            run.join("Personnage.rig.json"),
+            serde_json::to_vec(&humanoid(Default::default()))?,
+        )?;
+        let scenes = data.0.join("Scenes");
+        assert_eq!(Preview::open(&scenes)?.source, "Export-001");
+        let path = run.join("Personnage.clip.json");
+        let clip = br#"{
+            "version":1,"name":"Pas test","duration_seconds":3,
+            "rotations":[{"joint":"thigh.L","keys":[
+                {"at":0,"delta_xyzw":[0,0,0,1]},
+                {"at":3,"delta_xyzw":[0.24740396,0,0,0.96891242]}
+            ]}]
+        }"#;
+        std::fs::write(&path, clip)?;
+        let mut preview = Preview::open(&scenes)?;
+        let size = Vec3::new(800., 640., 0.);
+        let at = |x, y| Vec3::new(x + (size.x - 540.) * 0.5, y + (size.y - 570.) * 0.5, 0.);
+        let use_ui = |p: &mut Preview, mouse| -> Result<()> {
+            let mut ui = crate::ui::Ui::new();
+            ui.rig_preview(p, size);
+            let Some(crate::Action::RigPreview(command)) = ui.hit(mouse) else {
+                return Err("Commande de clip inaccessible dans Studio".into());
+            };
+            p.command(command);
+            Ok(())
+        };
+        use_ui(&mut preview, at(208., 95.))?;
+        assert_eq!(preview.active(), ClipSlot::Wave);
+        let start = preview.points()?;
+        use_ui(&mut preview, at(259., 480.))?;
+        assert_eq!(preview.time, 1.);
+        assert!(!preview.playing);
+        assert_ne!(preview.points()?, start);
+
+        use_ui(&mut preview, at(390., 95.))?;
+        assert_eq!(preview.active(), ClipSlot::Custom);
+        assert_eq!(preview.duration(), 3.);
+        let start = preview.points()?;
+        use_ui(&mut preview, at(490., 480.))?;
+        assert_eq!(preview.time, 3.);
+        assert_ne!(preview.points()?, start);
+        use_ui(&mut preview, at(42., 529.))?;
+        assert!(preview.playing);
+        preview.advance(0.05);
+        assert!(preview.time > 0. && preview.time < 0.1);
+
+        for replacement in [
+            ("thigh.L", "unknown"),
+            ("0.96891242", "3"),
+            (r#""at":3"#, r#""at":0"#),
+        ] {
+            let invalid = std::str::from_utf8(clip)?.replace(replacement.0, replacement.1);
+            std::fs::write(&path, invalid)?;
+            let p = Preview::open(&scenes)?;
+            assert!(p.custom_invalid());
+            assert!(p.clip(ClipSlot::Custom).is_none());
+        }
+        let broken = exports.join("Export-002");
+        std::fs::create_dir(&broken)?;
+        std::fs::write(broken.join("Personnage.rig.json"), b"broken")?;
+        assert!(Preview::open(&scenes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rig_preview_animates_the_native_glb_mesh_and_rejects_malformed_skin() -> Result<()> {
+        use extrem_character::{CharacterOptions, RgbaImage, character_from_image};
+        let mut image = RgbaImage::filled(192, 224, [248, 248, 248, 255])?;
+        for (x0, x1, y0, y1) in [
+            (83, 109, 16, 44),
+            (90, 102, 43, 61),
+            (72, 120, 55, 121),
+            (20, 72, 61, 76),
+            (120, 172, 61, 76),
+            (72, 91, 119, 197),
+            (101, 120, 119, 197),
+        ] {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    image.set_pixel(x, y, [43, 76, 130, 255]);
+                }
+            }
+        }
+        let character = character_from_image(&image, &CharacterOptions::default())?;
+        let glb = character.to_glb("Personnage")?;
+        let mut preview = Preview::decode(character.rig_json()?.as_bytes(), "Export-001".into())?;
+        preview.ingest_mesh(&glb)?;
+        let (bind, total) = preview.mesh_triangles()?.ok_or("Maillage requis")?;
+        assert_eq!(total, character.mesh.indices.len() / 3);
+        assert_eq!(bind.len(), total.min(512));
+        let sample_idx = (0..total)
+            .find(|i| total <= 512 || i * 512 / total != (i + 1) * 512 / total)
+            .ok_or("Pas de triangle")?;
+        for (a, &idx) in bind[0]
+            .iter()
+            .zip(&character.mesh.indices[sample_idx * 3..][..3])
+        {
+            let [x, y, z] = character.mesh.positions[idx as usize];
+            assert!((*a - Vec3::new(x, y, z)).length() < 1e-4);
+        }
+        for _ in 0..5 {
+            preview.advance(0.05);
+        }
+        assert_ne!(preview.mesh_triangles()?.ok_or("Maillage requis")?.0, bind);
+        preview.command(Command::Choose(ClipSlot::Wave));
+        let wave_rest = preview.mesh_triangles()?.ok_or("Maillage requis")?.0;
+        preview.command(Command::Seek(50));
+        assert_ne!(
+            preview.mesh_triangles()?.ok_or("Maillage requis")?.0,
+            wave_rest
+        );
+        assert!(preview.ingest_mesh(&glb[..glb.len() - 1]).is_err());
+        let json_len = u32::from_le_bytes(glb[12..16].try_into()?) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len])?;
+        for attr in ["JOINTS_0", "WEIGHTS_0", "indices"] {
+            let prim = &json["meshes"][0]["primitives"][0];
+            let idx = if attr == "indices" {
+                &prim[attr]
+            } else {
+                &prim["attributes"][attr]
+            };
+            let view =
+                &json["accessors"][idx.as_u64().ok_or("Accesseur requis")? as usize]["bufferView"];
+            let offset =
+                json["bufferViews"][view.as_u64().ok_or("Vue requise")? as usize]["byteOffset"]
+                    .as_u64()
+                    .ok_or("Position requise")? as usize;
+            let mut corrupted = glb.clone();
+            corrupted[28 + json_len + offset..][..4].fill(0xff);
+            assert!(preview.ingest_mesh(&corrupted).is_err(), "{attr}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rig_preview_uses_the_export_format_and_actually_moves_joints() -> Result<()> {
+        let bytes = serde_json::to_vec(&humanoid(Default::default()))?;
+        let mut preview = Preview::decode(&bytes, "Export-001".into())?;
+        let bind = preview.points()?;
+        assert!(bind.len() >= 20);
+        for _ in 0..5 {
+            preview.advance(0.05);
+        }
+        assert_ne!(preview.points()?, bind);
+        preview.playing = false;
+        let paused = preview.points()?;
+        preview.advance(0.1);
+        assert_eq!(preview.points()?, paused);
+        assert!(Preview::decode(b"{}", "défectueux".into()).is_err());
+        Ok(())
+    }
+}

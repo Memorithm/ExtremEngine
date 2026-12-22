@@ -1,6 +1,7 @@
 use super::*;
 mod material_view;
 mod projects_view;
+mod rig_preview_view;
 mod session;
 mod workbench_view;
 use extrem_gpu::OverlayRect;
@@ -333,6 +334,52 @@ impl Ui {
 
     fn appearance(&mut self, app: &Studio, w: &World, x: f32) {
         if let Some(id) = app.editor.selection {
+            if let Some(lamp) = w.get::<lighting::Lamp>(id) {
+                self.text(
+                    x,
+                    122.,
+                    match lamp.kind() {
+                        lighting::LampKind::Point => "LUMIÈRE PONCTUELLE",
+                        lighting::LampKind::Spot => "SPOT",
+                        lighting::LampKind::Rectangle => "PANNEAU LUMINEUX",
+                    },
+                    INK,
+                );
+                self.setting(x, 154., 12, "Flux (lm)", &lamp.lumens.to_string());
+                self.setting(x, 190., 13, "Portée (m)", &lamp.range.to_string());
+                if let Some(rect) = lamp.rect {
+                    self.setting(
+                        x,
+                        226.,
+                        15,
+                        "Largeur (m)",
+                        &format!("{:.2}", f32::from(rect.width) / 4.),
+                    );
+                    self.setting(
+                        x,
+                        262.,
+                        16,
+                        "Hauteur (m)",
+                        &format!("{:.2}", f32::from(rect.height) / 4.),
+                    );
+                    self.text(x, 302., "Objet : rotation du panneau", DIM);
+                } else if lamp.spot {
+                    self.setting(x, 226., 14, "Cône (°)", &lamp.cone.to_string());
+                    self.text(x, 266., "Objet : rotation du spot", DIM);
+                    self.button(
+                        [x, 293., 204., 30.],
+                        if lamp.shadow {
+                            "Ombre du spot : oui"
+                        } else {
+                            "Ombre du spot : non"
+                        },
+                        Action::Tune(17, 1),
+                        lamp.shadow,
+                    );
+                    self.text(x, 331., "Un seul spot avec ombres", DIM);
+                }
+                return;
+            }
             let f = lighting::surface(w, id);
             let [r, g, b] = f.rgb;
             self.rect([x, 122.0, 25.0, 21.0], u32::from_be_bytes([0, r, g, b]));
@@ -367,7 +414,7 @@ impl Ui {
                     },
                 );
             }
-            self.setting(x, 337.0, 5, "Motif", lighting::NAMES[f.pattern as usize]);
+            self.setting(x, 337.0, 5, "Motif", lighting::label(f));
             self.setting(
                 x,
                 372.0,
@@ -763,6 +810,11 @@ fn w_role(world: &World, id: Entity) -> &'static str {
         BodyRole::Start => "Départ   >",
         BodyRole::Goal => "Arrivée   >",
         BodyRole::Decoration => "Décor   >",
+        BodyRole::Npc => "PNJ   >",
+        BodyRole::NpcGoal => "But PNJ   >",
+        BodyRole::NpcPatrol => "Patrouille PNJ   >",
+        BodyRole::Vehicle => "Véhicule",
+        BodyRole::Ragdoll => "Mannequin articulé",
     }
 }
 

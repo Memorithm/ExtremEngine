@@ -24,12 +24,14 @@
 pub mod brush;
 pub mod collision;
 pub mod control;
+pub mod format;
 pub mod geometry;
+pub mod height_image;
 pub mod instancer;
 pub mod lod;
 pub mod region;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 use extrem_math::Vec3;
@@ -38,7 +40,9 @@ use serde::{Deserialize, Serialize};
 pub use brush::{Brush, BrushOp, EditRecord, Falloff};
 pub use collision::HeightfieldTile;
 pub use control::{ControlFields, ControlWord, MAX_TEXTURE_ID};
+pub use format::{BINARY_VERSION, FormatError};
 pub use geometry::{GeometryFilter, GeometryRequest, TerrainGeometry, TriangleFlags};
+pub use height_image::{HeightExport, HeightImage, HeightImageError};
 pub use instancer::{InstanceCell, InstanceLayer, InstanceTransform, Instancer, ScatterSettings};
 pub use lod::{LodSettings, PatchMesh, TerrainPalette, TerrainPatch};
 pub use region::{DEFAULT_COLOR, Region, RegionCoord, VertexColor};
@@ -279,7 +283,75 @@ pub struct Terrain {
     regions: BTreeMap<RegionCoord, Region>,
     revisions: BTreeMap<RegionCoord, u64>,
     next_revision: u64,
+    changes: VecDeque<Change>,
+    /// Changes at or below this revision were dropped from the log.
+    change_floor: u64,
 }
+
+/// Inclusive rectangle of global vertex indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VertexRect {
+    pub min: (i64, i64),
+    pub max: (i64, i64),
+}
+
+impl VertexRect {
+    pub fn new(min: (i64, i64), max: (i64, i64)) -> Self {
+        Self { min, max }
+    }
+
+    /// A single vertex.
+    pub fn point(gx: i64, gz: i64) -> Self {
+        Self::new((gx, gz), (gx, gz))
+    }
+
+    pub fn intersects(&self, other: &VertexRect) -> bool {
+        self.min.0 <= other.max.0
+            && other.min.0 <= self.max.0
+            && self.min.1 <= other.max.1
+            && other.min.1 <= self.max.1
+    }
+
+    /// Whether `other` lies entirely inside this rectangle.
+    pub fn contains(&self, other: &VertexRect) -> bool {
+        self.min.0 <= other.min.0
+            && self.min.1 <= other.min.1
+            && other.max.0 <= self.max.0
+            && other.max.1 <= self.max.1
+    }
+
+    /// Vertices covered.
+    pub fn area(&self) -> u128 {
+        let width = (i128::from(self.max.0) - i128::from(self.min.0) + 1).max(0) as u128;
+        let depth = (i128::from(self.max.1) - i128::from(self.min.1) + 1).max(0) as u128;
+        width * depth
+    }
+
+    pub fn union(&self, other: &VertexRect) -> VertexRect {
+        VertexRect::new(
+            (self.min.0.min(other.min.0), self.min.1.min(other.min.1)),
+            (self.max.0.max(other.max.0), self.max.1.max(other.max.1)),
+        )
+    }
+}
+
+/// One entry of the change log: the vertices of `region` touched up to
+/// `revision`.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    revision: u64,
+    region: RegionCoord,
+    rect: VertexRect,
+}
+
+/// Entries kept in the change log before the oldest are dropped.
+const CHANGE_LOG_CAPACITY: usize = 1024;
+/// Recent entries searched for one of the same region to merge into.
+const CHANGE_MERGE_WINDOW: usize = 8;
+/// Largest merged rectangle, in vertices. Merging bumps the entry's
+/// revision, so a large entry would make a small later edit look like a
+/// large one; past this size a new entry starts instead.
+const CHANGE_MERGE_AREA: u128 = 1024;
 
 impl PartialEq for Terrain {
     fn eq(&self, other: &Self) -> bool {
@@ -294,6 +366,8 @@ impl Terrain {
             regions: BTreeMap::new(),
             revisions: BTreeMap::new(),
             next_revision: 0,
+            changes: VecDeque::new(),
+            change_floor: 0,
         }
     }
 
@@ -304,9 +378,72 @@ impl Terrain {
         self.revisions.get(&coord).copied()
     }
 
+    /// Latest revision handed out by any change, `0` for a terrain never
+    /// changed.
+    pub fn revision(&self) -> u64 {
+        self.next_revision
+    }
+
+    /// Rectangles of vertices changed after `revision`, so caches can
+    /// rebuild only what a brush touched. Removed regions count as fully
+    /// changed. Returns `None` when the log no longer reaches back that
+    /// far; callers must then treat every region as changed.
+    pub fn changes_since(&self, revision: u64) -> Option<Vec<VertexRect>> {
+        if revision < self.change_floor {
+            return None;
+        }
+        Some(
+            self.changes
+                .iter()
+                .filter(|change| change.revision > revision)
+                .map(|change| change.rect)
+                .collect(),
+        )
+    }
+
+    fn region_rect(&self, coord: RegionCoord) -> VertexRect {
+        let size = i64::from(self.config.region_size);
+        let x0 = i64::from(coord.x) * size;
+        let z0 = i64::from(coord.z) * size;
+        VertexRect::new((x0, z0), (x0 + size - 1, z0 + size - 1))
+    }
+
     fn touch(&mut self, coord: RegionCoord) {
+        let rect = self.region_rect(coord);
+        self.touch_rect(coord, rect);
+    }
+
+    fn touch_rect(&mut self, coord: RegionCoord, rect: VertexRect) {
         self.next_revision += 1;
-        self.revisions.insert(coord, self.next_revision);
+        let revision = self.next_revision;
+        self.revisions.insert(coord, revision);
+        // An entry may absorb the new rectangle when the result stays small,
+        // or when the new rectangle already covers it.
+        if let Some(change) = self
+            .changes
+            .iter_mut()
+            .rev()
+            .take(CHANGE_MERGE_WINDOW)
+            .find(|change| {
+                change.region == coord
+                    && (rect.contains(&change.rect)
+                        || change.rect.union(&rect).area() <= CHANGE_MERGE_AREA)
+            })
+        {
+            change.rect = change.rect.union(&rect);
+            change.revision = revision;
+            return;
+        }
+        if self.changes.len() >= CHANGE_LOG_CAPACITY {
+            if let Some(dropped) = self.changes.pop_front() {
+                self.change_floor = self.change_floor.max(dropped.revision);
+            }
+        }
+        self.changes.push_back(Change {
+            revision,
+            region: coord,
+            rect,
+        });
     }
 
     pub fn config(&self) -> &TerrainConfig {
@@ -348,8 +485,12 @@ impl Terrain {
     }
 
     pub fn remove_region(&mut self, coord: RegionCoord) -> Option<Region> {
+        let removed = self.regions.remove(&coord);
+        if removed.is_some() {
+            self.touch(coord);
+        }
         self.revisions.remove(&coord);
-        self.regions.remove(&coord)
+        removed
     }
 
     pub fn region(&self, coord: RegionCoord) -> Option<&Region> {
@@ -478,7 +619,7 @@ impl Terrain {
         if !self.regions.contains_key(&coord) {
             return Err(TerrainError::MissingRegion(coord));
         }
-        self.touch(coord);
+        self.touch_rect(coord, VertexRect::point(gx, gz));
         let region = self
             .regions
             .get_mut(&coord)

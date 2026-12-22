@@ -2,7 +2,7 @@
 use super::*;
 use model::versions::{self, Revision};
 use std::path::Path;
-mod catalog;
+pub(super) mod catalog;
 pub(super) use catalog::TEMPLATES;
 pub(super) use catalog::{Entry, plain};
 
@@ -359,7 +359,14 @@ impl Studio {
     }
 
     pub(super) fn check_access(&self, a: Action) -> Result<()> {
-        if matches!(a, Action::Load | Action::Refresh | Action::Tune(..)) {
+        if matches!(
+            a,
+            Action::Load
+                | Action::Refresh
+                | Action::Tune(..)
+                | Action::ExportHeightmap
+                | Action::ImportHeightmap
+        ) {
             self.check_project()?;
         }
         Ok(())
@@ -367,6 +374,8 @@ impl Studio {
 }
 
 struct Scratch(PathBuf);
+pub(super) use catalog::plain as plain_project_entry;
+
 impl Scratch {
     fn new() -> Result<Self> {
         let dir = std::env::temp_dir().join(format!(
@@ -478,6 +487,100 @@ pub(super) fn verify(app: &mut App, path: &str) -> Result<()> {
     Ok(())
 }
 
+const MAX_AI_PLAN: u64 = 65_536;
+
+pub(super) struct AiDraft {
+    plan: starter::Plan,
+    pub name: String,
+    pub template: &'static str,
+    pub scenario: &'static str,
+    pub entities: usize,
+}
+
+impl AiDraft {
+    pub(super) fn validate(raw: serde_json::Value) -> Result<Self> {
+        if !world_mcp::valid_args("world_preview", &raw) {
+            return Err("Plan IA hors format ou hors limites".into());
+        }
+        let plan: starter::Plan = serde_json::from_value(raw)?;
+        let template_index = plan.template()?;
+        let entry = Entry::new(&plan.name, template_index)?;
+        let mut world = World::new();
+        let scene = starter::build(&mut world, template_index, &plan.objects, plan.options())?;
+        let template = starter::PRESETS
+            .iter()
+            .find(|(_, _, i)| *i == template_index)
+            .map(|(_, label, _)| *label)
+            .ok_or("Modèle absent")?;
+        Ok(Self {
+            name: entry.name,
+            template,
+            scenario: plan.scenario.label(),
+            entities: scene.roots.len(),
+            plan,
+        })
+    }
+
+    fn from_file(path: &Path) -> Result<Self> {
+        use std::io::Read;
+        let info = path.symlink_metadata().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(error.kind(), "Ajoutez Plan-IA.json dans ExtremStudio")
+            } else {
+                error
+            }
+        })?;
+        if !info.is_file() || !catalog::plain(&info) || info.len() > MAX_AI_PLAN {
+            return Err("Plan-IA.json doit être un fichier normal de 64 Kio maximum".into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(MAX_AI_PLAN + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_AI_PLAN {
+            return Err("Plan IA trop grand".into());
+        }
+        Self::validate(serde_json::from_slice(&bytes)?)
+    }
+
+    fn receipt(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name, "template": self.template,
+            "scenario": self.scenario, "entities": self.entities,
+            "published": false
+        })
+    }
+}
+
+impl Manager {
+    pub(super) fn preview_ai_plan(&self) -> Result<AiDraft> {
+        let home = self
+            .root
+            .as_deref()
+            .and_then(Path::parent)
+            .ok_or("Dossier Studio absent")?;
+        let meta = home.symlink_metadata().map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                std::io::Error::new(
+                    error.kind(),
+                    "Créez le dossier ExtremStudio dans votre dossier personnel",
+                )
+            } else {
+                error
+            }
+        })?;
+        if !meta.is_dir() || !catalog::plain(&meta) {
+            return Err("Dossier Studio invalide".into());
+        }
+        AiDraft::from_file(&home.join("Plan-IA.json"))
+    }
+
+    pub(super) fn publish_ai_plan(&self, draft: &AiDraft) -> Result<String> {
+        let root = self.root.as_deref().ok_or("Dossier Studio absent")?;
+        Ok(publish_starter(root, &draft.plan)?.name)
+    }
+}
+
 pub(super) fn serve_worlds() -> std::io::Result<()> {
     let manager = Manager::default();
     let mut created = 0;
@@ -487,6 +590,9 @@ pub(super) fn serve_worlds() -> std::io::Result<()> {
                 "templates": starter::PRESETS.map(|(id, label, _)| serde_json::json!({"id": id, "label": label}))
             }))
         }
+        "world_preview" => AiDraft::validate(args)
+            .map(|draft| draft.receipt())
+            .map_err(|e| e.to_string()),
         "world_create" if created < 8 => {
             let plan: starter::Plan = serde_json::from_value(args)
                 .map_err(|_| "Paramètres de création invalides".to_string())?;
@@ -675,6 +781,88 @@ mod tests {
 mod starter_roundtrip {
     use super::*;
     use crate::ui::Ui;
+
+    #[test]
+    fn heightmap_roundtrip_requires_confirmation_and_preserves_scene() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let plan = serde_json::from_value(serde_json::json!({
+            "name": "Relief mesuré", "template": "montagne", "objects": []
+        }))?;
+        let entry = publish_starter(&root, &plan)?;
+        let (mut studio, mut world, _) = load(&root, &entry)?;
+        let path = studio
+            .dir
+            .with_file_name("Assets")
+            .join(crate::heightmap::FILE);
+        let before = lighting::encode(&studio, &world)?;
+        studio.action(&mut world, Action::ExportHeightmap)?;
+        let original = std::fs::read(&path)?;
+        assert!(studio.action(&mut world, Action::ExportHeightmap).is_err());
+        assert_eq!(std::fs::read(&path)?, original);
+
+        let tile = studio
+            .scene
+            .roots
+            .iter()
+            .copied()
+            .find(|&id| {
+                world
+                    .get::<Name>(id)
+                    .is_some_and(|name| name.0.ends_with("Tuile 05-05"))
+            })
+            .ok_or("tuile centrale")?;
+        let source = *world.get::<Transform>(tile).ok_or("position")?;
+        let changed = crate::terrain::Brush::Raise
+            .sculpt("Terre Tuile 05-05", crate::BodyRole::Fixed, source)
+            .ok_or("sculpture")?;
+        studio.set(&mut world, tile, changed)?;
+        studio.action(&mut world, Action::ImportHeightmap)?;
+        assert_eq!(world.get::<Transform>(tile), Some(&changed));
+        studio.action(&mut world, Action::ImportHeightmap)?;
+        assert_eq!(lighting::encode(&studio, &world)?, before);
+        assert_eq!(studio.editor.undo_len(), 0);
+
+        // A foreign image with wrong dimensions must not touch the scene.
+        std::fs::write(&path, b"P5\n1 1\n255\n\0")?;
+        studio.action(&mut world, Action::ImportHeightmap)?;
+        assert!(studio.action(&mut world, Action::ImportHeightmap).is_err());
+        assert_eq!(lighting::encode(&studio, &world)?, before);
+
+        #[cfg(unix)]
+        {
+            // Neither import nor export follows an existing file alias.
+            let outside = temp.0.join("original.pgm");
+            std::fs::write(&outside, &original)?;
+            std::fs::remove_file(&path)?;
+            std::os::unix::fs::symlink(&outside, &path)?;
+            studio.action(&mut world, Action::ImportHeightmap)?;
+            assert!(studio.action(&mut world, Action::ImportHeightmap).is_err());
+            assert!(studio.action(&mut world, Action::ExportHeightmap).is_err());
+            assert_eq!(std::fs::read(&outside)?, original);
+            assert_eq!(lighting::encode(&studio, &world)?, before);
+            std::fs::remove_file(&path)?;
+        }
+
+        // External 8-bit PGM sets the first tile to 15 m, leaving other columns at -0.75 m.
+        let mut external = b"P5\n9 9\n255\n".to_vec();
+        external.extend([255].into_iter().chain([0; 80]));
+        std::fs::write(&path, external)?;
+        studio.action(&mut world, Action::ImportHeightmap)?;
+        studio.action(&mut world, Action::ImportHeightmap)?;
+        let edited = lighting::encode(&studio, &world)?;
+        assert_ne!(edited, before);
+        studio.action(&mut world, Action::Save)?;
+        let (reopened, staged, _) = load(&root, &entry)?;
+        assert_eq!(lighting::encode(&reopened, &staged)?, edited);
+        let (_, runtime) = play::Session::start(&reopened, &staged)?;
+        assert!(
+            runtime
+                .iter::<extrem_engine::BoxCollider>()
+                .any(|(_, c)| c.half_extents.y == 8.)
+        );
+        Ok(())
+    }
 
     #[test]
     fn published_worlds_reopen_and_win_in_a_separate_session() -> Result<()> {
@@ -897,6 +1085,244 @@ mod starter_roundtrip {
                 "{name:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn material_lab_selection_roundtrips_into_the_scene_without_replacing_assets() -> Result<()> {
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let entry = Entry::new("Materiau", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (mut studio, mut world, _) = load(&root, &entry)?;
+        let first = studio.scene.roots[0];
+        let second = studio.scene.roots[1];
+        let draft = crate::material_editor::Editor::new()?;
+        let baseline = lighting::encode(&studio, &world)?;
+        let assets = studio.dir.with_file_name("Assets");
+        let albedo = assets.join("Albedo.bmp");
+        let relief = assets.join("Relief.bmp");
+        std::fs::write(&albedo, b"existing albedo")?;
+        std::fs::write(&relief, b"existing texture")?;
+        let expect_first = draft.graph.bake([128; 2])?;
+        let mut another = draft.graph.clone();
+        another.nodes[another.outputs.albedo] = crate::material_lab::Node::Color([0.1, 0.6, 0.8]);
+        let expect_second = another.bake([128; 2])?;
+        studio.editor.selection = Some(first);
+        studio.apply_material_graph(&mut world, &draft.graph)?;
+        assert_eq!(lighting::surface(&world, first).procedural_slot(), Some(0));
+        studio.action(&mut world, Action::Undo)?;
+        assert_eq!(lighting::encode(&studio, &world)?, baseline);
+        studio.action(&mut world, Action::Redo)?;
+        studio.editor.selection = Some(second);
+        studio.apply_material_graph(&mut world, &another)?;
+        studio.apply_material_graph(&mut world, &another)?;
+        assert_eq!(lighting::surface(&world, second).procedural_slot(), Some(1));
+        assert_eq!(studio.procedural.choices().collect::<Vec<_>>(), vec![0, 1]);
+        assert_eq!(std::fs::read(&albedo)?, b"existing albedo");
+        assert_eq!(std::fs::read(&relief)?, b"existing texture");
+        let maps = studio.procedural.maps();
+        assert_ne!(
+            maps[0].as_ref().unwrap().albedo.rgba8(),
+            maps[1].as_ref().unwrap().albedo.rgba8()
+        );
+        for (index, expected) in [(0, expect_first), (1, expect_second)] {
+            let map = maps[index].as_ref().unwrap();
+            assert_eq!(map.albedo.rgba8(), expected.albedo.as_flattened());
+            let pixel = |i: usize| {
+                [
+                    expected.normal[i][0],
+                    expected.normal[i][1],
+                    expected.roughness[i][0],
+                    expected.metallic[i][0],
+                ]
+            };
+            assert_eq!(&map.detail.rgba8()[..4], &pixel(0));
+        }
+
+        let revised = lighting::encode(&studio, &world)?;
+        assert!(revised.starts_with("// Extrem Studio 9\n"));
+        assert_ne!(baseline, revised);
+        studio.write_version(&world)?;
+        let (opened, scene, _) = load(&root, &entry)?;
+        assert_eq!(
+            lighting::surface(&scene, opened.scene.roots[0]).procedural_slot(),
+            Some(0)
+        );
+        assert_eq!(
+            lighting::surface(&scene, opened.scene.roots[1]).procedural_slot(),
+            Some(1)
+        );
+        assert_eq!(lighting::encode(&opened, &scene)?, revised);
+        let reopened = opened.procedural.maps();
+        for i in 0..2 {
+            assert_eq!(
+                reopened[i].as_ref().unwrap().albedo.rgba8(),
+                maps[i].as_ref().unwrap().albedo.rgba8()
+            );
+        }
+        let (_, runtime) = play::Session::start(&opened, &scene)?;
+        for i in 0..2 {
+            assert!(
+                runtime
+                    .iter::<extrem_gpu::PbrMaterial>()
+                    .any(|(_, mat)| { mat.pattern == extrem_gpu::SurfacePattern::Procedural(i) })
+            );
+        }
+        let graph_file = std::fs::read_dir(assets)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("Graphe-")
+            })
+            .unwrap();
+        std::fs::write(graph_file, b"changed")?;
+        assert!(load(&root, &entry).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a native renderer adapter"]
+    fn material_lab_gui_two_graphs_through_real_buttons_and_play() -> Result<()> {
+        use crate::material_editor::{Command as Mat, Field as MatField};
+        use crate::workbench::{Command as Editor, Item, Menu};
+
+        let temp = Scratch::new()?;
+        let root = temp.root();
+        let entry = Entry::new("Materiaux", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (studio, world, _) = load(&root, &entry)?;
+        let [first, second] = [studio.scene.roots[0], studio.scene.roots[1]];
+        let mut app = App::new(MeshRenderer::headless(WIDTH, HEIGHT)?, Demo::Pavilion)?;
+        app.studio = studio;
+        *app.engine.world_mut() = world;
+        app.advance(WIDTH, HEIGHT, &Input::default(), 0.)?;
+        let click = |app: &mut App, action: Action| -> Result<()> {
+            let (x, y) = app
+                .ui
+                .target(action)
+                .ok_or_else(|| format!("{action:?} absent"))?;
+            assert_eq!(app.ui.hit(Vec3::new(x, y, 0.)), Some(action));
+            let mut input = Input::default();
+            input.mouse.move_to(x, y);
+            input.mouse_buttons.press(MouseButton::Left);
+            app.advance(WIDTH, HEIGHT, &input, 0.)
+        };
+        let open = |app: &mut App| -> Result<()> {
+            click(app, Action::Workbench(Editor::Menu(Menu::File)))?;
+            click(app, Action::Workbench(Editor::Invoke(Item::Materials)))
+        };
+        click(&mut app, Action::Select(first))?;
+        open(&mut app)?;
+        click(&mut app, Action::Material(Mat::Apply))?;
+        click(&mut app, Action::Material(Mat::Close))?;
+        click(&mut app, Action::Select(second))?;
+        open(&mut app)?;
+        click(&mut app, Action::Material(Mat::Adjust(MatField::Seed, 1)))?;
+        click(&mut app, Action::Material(Mat::Apply))?;
+        click(&mut app, Action::Material(Mat::Close))?;
+        for (index, entity) in [first, second].into_iter().enumerate() {
+            assert_eq!(
+                lighting::surface(app.engine.world(), entity).procedural_slot(),
+                Some(index)
+            );
+        }
+        let editor_pixels = app.engine.renderer().gpu().read_rgba()?;
+        assert_eq!(editor_pixels.len(), (WIDTH * HEIGHT * 4) as usize);
+
+        let mut start = Input::default();
+        start.keys.press(KeyCode::F5);
+        app.advance(WIDTH, HEIGHT, &start, 0.)?;
+        assert!(app.session.is_some());
+        assert_eq!(
+            app.engine.renderer().gpu().read_rgba()?.len(),
+            editor_pixels.len()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ai_preview_is_read_only_and_confirmation_uses_the_validated_plan() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let root = scratch.root();
+        let home = root.parent().ok_or("dossier")?;
+        std::fs::create_dir(home)?;
+        let file = home.join("Plan-IA.json");
+        std::fs::write(
+            &file,
+            r#"{"name":"Cour IA","template":"cour","scenario":"parcours"}"#,
+        )?;
+        let manager = Manager {
+            root: Some(root.clone()),
+            browser: None,
+        };
+        let draft = manager.preview_ai_plan()?;
+        assert_eq!(draft.name, "Cour IA");
+        assert!(draft.entities > 0);
+        assert!(!root.exists());
+        drop(manager.preview_ai_plan()?);
+        assert!(!root.exists());
+        std::fs::write(&file, r#"{"name":"Autre","template":"grotte"}"#)?;
+        assert_eq!(manager.publish_ai_plan(&draft)?, "Cour IA");
+        assert!(!root.join("Autre").exists());
+        assert!(manager.publish_ai_plan(&draft).is_err());
+        let entries = catalog::scan(&root)?;
+        assert_eq!(entries.len(), 1);
+        let (studio, authored, _) = load(&root, &entries[0])?;
+        assert_eq!(studio.scene.roots.len(), draft.entities);
+        let (run, _) = play::Session::start(&studio, &authored)?;
+        assert!(run.has_goal());
+        std::fs::write(
+            &file,
+            r#"{"name":"Refuse","template":"cour","objects":[{"kind":"tree","x":31,"z":0}]}"#,
+        )?;
+        assert!(manager.preview_ai_plan().is_err());
+        assert_eq!(catalog::scan(&root)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn ai_scene_edit_requires_confirmation_and_is_undoable() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let root = scratch.root();
+        let entry = Entry::new("Cour", 0)?;
+        entry.create(&root, |dir| create_scene(dir, 0))?;
+        let (mut studio, mut world, _) = load(&root, &entry)?;
+        let id = studio.editor.selection.ok_or("sélection")?;
+        let object = &world.get::<Name>(id).ok_or("nom")?.0;
+        let actual = *world.get::<Transform>(id).ok_or("position")?;
+        let file = studio
+            .dir
+            .with_file_name("Assets")
+            .join("Modification-IA.json");
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&serde_json::json!({
+                "version":1,"project":"Cour","object":object,"translation_delta":[1,0,0]
+            }))?,
+        )?;
+        let proposal = crate::scene_edit_plan::Draft::from_project(&studio, &world)?;
+        assert_eq!(world.get::<Transform>(id), Some(&actual));
+        studio.set(
+            &mut world,
+            id,
+            Transform {
+                translation: actual.translation + Vec3::Z,
+                ..actual
+            },
+        )?;
+        assert!(proposal.apply(&mut studio, &mut world).is_err());
+        studio.action(&mut world, Action::Undo)?;
+        let proposal = crate::scene_edit_plan::Draft::from_project(&studio, &world)?;
+        std::fs::write(&file, b"broken after preview")?;
+        proposal.apply(&mut studio, &mut world)?;
+        let moved = world.get::<Transform>(id).unwrap();
+        assert_eq!(moved.translation, actual.translation + Vec3::X);
+        assert!(proposal.apply(&mut studio, &mut world).is_err());
+        studio.action(&mut world, Action::Undo)?;
+        assert_eq!(world.get::<Transform>(id), Some(&actual));
         Ok(())
     }
 

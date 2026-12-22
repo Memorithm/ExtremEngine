@@ -305,3 +305,43 @@ fn removing_visibility_preserves_an_explicit_false_value_on_undo() {
     assert!(editor.redo(&mut world).unwrap());
     assert!(world.get::<Visibility>(entity).is_none());
 }
+
+#[test]
+fn visibility_batch_is_one_reversible_edit_and_rejects_without_partial_writes() {
+    use extrem_editor::EditorCommand::SetVisibilityBatch;
+    let mut world = World::new();
+    let a = world.spawn(Visibility(true));
+    let b = world.spawn(Visibility(false));
+    let c = world.spawn_empty();
+    let mut editor = EditorState::default();
+
+    for invalid in [vec![(a, false), (c, true)], vec![(a, false), (a, true)]] {
+        assert!(
+            editor
+                .apply(&mut world, SetVisibilityBatch(invalid))
+                .is_err()
+        );
+        assert_eq!(world.get::<Visibility>(a), Some(&Visibility(true)));
+        assert_eq!(world.get::<Visibility>(b), Some(&Visibility(false)));
+        assert_eq!(editor.undo_len(), 0);
+    }
+    editor
+        .apply(&mut world, SetVisibilityBatch(vec![(a, false), (b, true)]))
+        .unwrap();
+    assert_eq!(editor.undo_len(), 1);
+    world.remove::<Visibility>(b).unwrap();
+    assert!(editor.undo(&mut world).is_err());
+    assert_eq!(world.get::<Visibility>(a), Some(&Visibility(false)));
+    assert_eq!(editor.undo_len(), 1);
+    world.insert(b, Visibility(true)).unwrap();
+    assert!(editor.undo(&mut world).unwrap());
+    assert_eq!(world.get::<Visibility>(a), Some(&Visibility(true)));
+    assert_eq!(world.get::<Visibility>(b), Some(&Visibility(false)));
+    assert_eq!(
+        editor.visibility_batch_entities().collect::<Vec<_>>(),
+        vec![a, b]
+    );
+    assert!(editor.redo(&mut world).unwrap());
+    assert_eq!(world.get::<Visibility>(a), Some(&Visibility(false)));
+    assert_eq!(world.get::<Visibility>(b), Some(&Visibility(true)));
+}

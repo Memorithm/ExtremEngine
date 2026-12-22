@@ -23,8 +23,23 @@ pub use mesh_data::{
 };
 mod weather;
 pub use weather::{Particle, ParticleKind, Weather};
+pub mod local_light;
 mod surface_light;
-pub use surface_light::{PbrMaterial, SurfacePattern};
+pub use local_light::{
+    CLUSTER_GRID, LightColor, LightPower, LocalLight, LocalLightKind, LocalLights,
+    MAX_LIGHTS_PER_CLUSTER, MAX_LOCAL_LIGHTS,
+};
+mod light_clusters;
+pub use surface_light::{
+    PROCEDURAL_EDGE, PROCEDURAL_SLOTS, PbrMaterial, ProceduralMaps, SurfacePattern,
+};
+mod cascades;
+pub use cascades::{CascadeFrame, ContactShadows, MAX_SHADOW_CASCADES, ShadowCascades};
+mod shadow_atlas;
+pub use shadow_atlas::{
+    AtlasTile, CUBE_FACES, LocalShadow, LocalShadowKind, LocalShadowRequest, ShadowAtlas,
+    ShadowView,
+};
 mod geometry;
 mod temporal;
 pub use temporal::{
@@ -70,3 +85,5 @@ pub use pbr_gpu::{
     material_bind_group_layout, material_shader_source, pack_material_uniform, sampler_descriptor,
     upload_material_texture,
 };
+mod imported;
+pub use imported::{ImportedDraw, MAX_IMPORTED_DRAWS};

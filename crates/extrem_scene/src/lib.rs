@@ -17,10 +17,41 @@ pub enum BodyRole {
     Start,
     Goal,
     Decoration,
+    Npc,
+    NpcGoal,
+    Vehicle,
+    Ragdoll,
+    NpcPatrol,
+}
+
+/// References an exact native Studio character export slot in the same project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "u8", into = "u8")]
+pub struct CharacterLink(u8);
+
+impl CharacterLink {
+    pub fn slot(self) -> u8 {
+        self.0
+    }
+}
+impl TryFrom<u8> for CharacterLink {
+    type Error = &'static str;
+
+    fn try_from(slot: u8) -> Result<Self, Self::Error> {
+        (1..=128)
+            .contains(&slot)
+            .then_some(Self(slot))
+            .ok_or("Numero d'export invalide")
+    }
+}
+impl From<CharacterLink> for u8 {
+    fn from(link: CharacterLink) -> Self {
+        link.slot()
+    }
 }
 
 mod appearance;
-pub use appearance::{Appearance, Finish, Sun};
+pub use appearance::{Appearance, Finish, PROCEDURAL_PATTERN_BASE, PROCEDURAL_SLOTS, Sun};
 mod extras;
 pub use extras::{VisibilityScratch, is_hierarchically_visible};
 mod propagation;

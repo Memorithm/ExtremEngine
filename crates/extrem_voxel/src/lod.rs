@@ -6,9 +6,9 @@
 //! children while the viewer is closer to it than `split_ratio` times its size. The
 //! leaves partition the loaded space exactly; each is meshed at its own level.
 //!
-//! Smooth leaves next to a leaf of another level extend their surface one voxel past
-//! the shared face, so the coarse and fine surfaces overlap instead of leaving a gap.
-//! While a region changes level, the previous meshes stay visible until every leaf
+//! Smooth leaves next to a leaf of another level are meshed with minimal-edge
+//! ownership across the level change (see [`crate::seam`]): border vertices are shared
+//! exactly, so levels join without cracks or overlap. While a region changes level, the previous meshes stay visible until every leaf
 //! replacing them is meshed.
 //!
 //! Edits are applied at level 0 and propagated to coarser levels by decimation, so
@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::blocky::{BlockyLibrary, FACE_NORMALS, mesh_blocky};
+use crate::blocky::{BlockyLibrary, mesh_blocky};
 use crate::buffer::VoxelBuffer;
 use crate::edit::{EditMode, EditReport, VoxelTool};
 use crate::generator::VoxelGenerator;
@@ -24,7 +24,8 @@ use crate::map::VoxelMap;
 use crate::mesh::{TriangleSoup, VoxelMesh};
 use crate::parallel::parallel_map;
 use crate::raycast::{RayHit, raycast_blocky, raycast_sdf, sample_sdf};
-use crate::smooth::mesh_smooth_with_overlap;
+use crate::seam::{SeamContext, mesh_leaf_with_seams};
+use crate::smooth::mesh_smooth;
 use crate::stream::VoxelStream;
 use crate::terrain::MesherKind;
 use crate::{BlockPos, SDF_CLAMP, VoxelError, VoxelPos};
@@ -124,9 +125,14 @@ pub struct LodUpdate {
     pub errors: Vec<(LodKey, VoxelError)>,
 }
 
+/// Level of the leaves around a leaf, per neighbour direction: 0 when the same-level
+/// block is a leaf, `k + 1` when a coarser leaf of level `k` covers it, `u8::MAX` when
+/// finer leaves (or nothing) cover it.
+pub type NeighbourSignature = [u8; 26];
+
 struct LodMesh {
     mesh: VoxelMesh,
-    overlap: [bool; 6],
+    seam: bool,
 }
 
 /// Streamed, editable voxel terrain with octree levels of detail.
@@ -137,8 +143,8 @@ pub struct VoxelLodTerrain<G> {
     library: BlockyLibrary,
     stream: Option<Box<dyn VoxelStream>>,
     leaves: BTreeSet<LodKey>,
-    /// Leaves meshed with their current overlap flags, empty or not.
-    ready: HashMap<LodKey, [bool; 6]>,
+    /// Leaves meshed with their current neighbour signature, empty or not.
+    ready: HashMap<LodKey, NeighbourSignature>,
     meshes: HashMap<LodKey, LodMesh>,
 }
 
@@ -317,39 +323,41 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
             .enumerate()
             .flat_map(|(lod, map)| map.dirty_blocks().map(move |b| (lod as u8, b)))
             .collect();
-        let mut candidates: Vec<(f32, LodKey, [bool; 6])> = Vec::new();
+        let mut candidates: Vec<(f32, LodKey, NeighbourSignature)> = Vec::new();
         for &key in &self.leaves {
-            let overlap = self.overlap_flags(key);
-            let stale = dirty.contains(&key) || self.ready.get(&key) != Some(&overlap);
-            if stale && self.neighbourhood_loaded(key) {
-                candidates.push((distance_to(self, key), key, overlap));
+            let signature = self.neighbour_signature(key);
+            let stale = dirty.contains(&key) || self.ready.get(&key) != Some(&signature);
+            if stale && self.seam_inputs_loaded(key, &signature) {
+                candidates.push((distance_to(self, key), key, signature));
             }
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
         report.pending += candidates
             .len()
             .saturating_sub(self.settings.max_meshes_per_update);
-        let batch: Vec<(LodKey, [bool; 6])> = candidates
+        let batch: Vec<(LodKey, NeighbourSignature)> = candidates
             .into_iter()
             .take(self.settings.max_meshes_per_update)
-            .map(|(_, key, overlap)| (key, overlap))
+            .map(|(_, key, signature)| (key, signature))
             .collect();
-        let (maps, library, settings) = (&self.maps, &self.library, &self.settings);
-        let built = parallel_map(&batch, settings.worker_threads, |&(key, overlap)| {
-            build_mesh(maps, library, settings, key, overlap)
+        let (maps, library, settings, leaves) =
+            (&self.maps, &self.library, &self.settings, &self.leaves);
+        let built = parallel_map(&batch, settings.worker_threads, |&(key, signature)| {
+            build_mesh(maps, library, settings, leaves, key, &signature)
         });
-        for ((key, overlap), mesh) in batch.into_iter().zip(built) {
+        for ((key, signature), mesh) in batch.into_iter().zip(built) {
             self.maps[usize::from(key.0)].clear_dirty(key.1);
             match mesh {
                 Ok(mesh) => {
                     report.meshed.push(key);
-                    self.ready.insert(key, overlap);
+                    self.ready.insert(key, signature);
                     if mesh.is_empty() {
                         if self.meshes.remove(&key).is_some() {
                             report.mesh_removed.push(key);
                         }
                     } else {
-                        self.meshes.insert(key, LodMesh { mesh, overlap });
+                        let seam = needs_seams(self.settings.mesher, &signature);
+                        self.meshes.insert(key, LodMesh { mesh, seam });
                     }
                 }
                 Err(error) => report.errors.push((key, error)),
@@ -414,15 +422,62 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
         }
     }
 
-    /// A face overlaps its neighbour unless the same-level block beyond it is a leaf.
-    pub fn overlap_flags(&self, key: LodKey) -> [bool; 6] {
-        if self.settings.mesher == MesherKind::Blocky {
-            return [false; 6];
+    /// Levels of the leaves around `key` (see [`NeighbourSignature`]).
+    pub fn neighbour_signature(&self, (lod, b): LodKey) -> NeighbourSignature {
+        let mut signature = [u8::MAX; 26];
+        let mut slot = 0;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    let n = [b[0] + dx, b[1] + dy, b[2] + dz];
+                    signature[slot] = if self.leaves.contains(&(lod, n)) {
+                        0
+                    } else {
+                        (lod + 1..self.settings.lod_count)
+                            .find(|&k| self.leaves.contains(&(k, n.map(|v| v >> (k - lod)))))
+                            .map_or(u8::MAX, |k| k + 1)
+                    };
+                    slot += 1;
+                }
+            }
         }
-        FACE_NORMALS.map(|n| {
-            let neighbour = [key.1[0] + n[0], key.1[1] + n[1], key.1[2] + n[2]];
-            !self.leaves.contains(&(key.0, neighbour))
-        })
+        signature
+    }
+
+    /// True when the leaf and every coarser leaf it borrows cells from are loaded.
+    fn seam_inputs_loaded(&self, (lod, b): LodKey, signature: &NeighbourSignature) -> bool {
+        if !self.neighbourhood_loaded((lod, b)) {
+            return false;
+        }
+        let mut slot = 0;
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if (dx, dy, dz) == (0, 0, 0) {
+                        continue;
+                    }
+                    let entry = signature[slot];
+                    slot += 1;
+                    if entry == 0 || entry == u8::MAX {
+                        continue;
+                    }
+                    let k = entry - 1;
+                    let n = [b[0] + dx, b[1] + dy, b[2] + dz].map(|v| v >> (k - lod));
+                    if !self.neighbourhood_loaded((k, n)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// True when a visible mesh was built with cross-level seams.
+    pub fn has_seam(&self, key: LodKey) -> Option<bool> {
+        self.meshes.get(&key).map(|entry| entry.seam)
     }
 
     fn neighbourhood_loaded(&self, (lod, b): LodKey) -> bool {
@@ -616,26 +671,35 @@ impl<G: VoxelGenerator> VoxelLodTerrain<G> {
         hit.point *= scale;
         Some(hit)
     }
+}
 
-    /// Overlap flags a visible mesh was built with.
-    pub fn mesh_overlap(&self, key: LodKey) -> Option<[bool; 6]> {
-        self.meshes.get(&key).map(|entry| entry.overlap)
-    }
+fn needs_seams(mesher: MesherKind, signature: &NeighbourSignature) -> bool {
+    mesher == MesherKind::Smooth && signature.iter().any(|&entry| entry != 0)
 }
 
 fn build_mesh(
     maps: &[VoxelMap],
     library: &BlockyLibrary,
     settings: &LodSettings,
+    leaves: &BTreeSet<LodKey>,
     (lod, block): LodKey,
-    overlap: [bool; 6],
+    signature: &NeighbourSignature,
 ) -> Result<VoxelMesh, VoxelError> {
+    if needs_seams(settings.mesher, signature) {
+        let context = SeamContext {
+            maps,
+            leaves,
+            block_size_po2: settings.block_size_po2,
+            voxel_size: settings.voxel_size,
+        };
+        return Ok(mesh_leaf_with_seams(&context, (lod, block)));
+    }
     let map = &maps[usize::from(lod)];
     let padded = map.padded_block(block)?;
     let scale = settings.voxel_size * (1u32 << lod) as f32;
     Ok(match settings.mesher {
         MesherKind::Blocky => mesh_blocky(&padded, map.block_size(), library, scale),
-        MesherKind::Smooth => mesh_smooth_with_overlap(&padded, map.block_size(), scale, overlap),
+        MesherKind::Smooth => mesh_smooth(&padded, map.block_size(), scale),
     })
 }
 
@@ -720,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn meshes_every_level_and_overlaps_level_changes() {
+    fn meshes_every_level_with_seams_at_level_changes() {
         let mut terrain = VoxelLodTerrain::new(settings(), flat()).unwrap();
         let report = terrain.update(Vec3::new(3.0, 2.0, 5.0));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -736,16 +800,114 @@ mod tests {
                 }
             }
         }
-        let boundary = terrain
-            .visible_meshes()
-            .filter_map(|(key, _)| terrain.mesh_overlap(key))
-            .any(|flags| flags.iter().any(|&f| f));
-        assert!(boundary);
+        assert!(
+            terrain
+                .visible_meshes()
+                .any(|(key, _)| terrain.has_seam(key) == Some(true))
+        );
         assert!(
             terrain
                 .collect_triangles(Vec3::new(-8.0, -8.0, -8.0), Vec3::new(16.0, 16.0, 16.0), 0)
                 .triangle_count()
                 > 0
+        );
+    }
+
+    /// Undirected edges used by exactly one triangle, and edges used by more than two.
+    fn open_and_overused_edges<G: VoxelGenerator>(
+        terrain: &VoxelLodTerrain<G>,
+    ) -> (Vec<[[i64; 3]; 2]>, usize) {
+        let mut edges: HashMap<[[i64; 3]; 2], usize> = HashMap::new();
+        for (key, mesh) in terrain.visible_meshes() {
+            let origin = terrain.block_world_origin(key);
+            for surface in mesh.surfaces.values() {
+                let world = |i: u32| {
+                    let p = surface.positions[i as usize];
+                    [0, 1, 2].map(|a| ((p[a] + origin[a]) * 1000.0).round() as i64)
+                };
+                for tri in surface.indices.chunks_exact(3) {
+                    for e in 0..3 {
+                        let (a, b) = (world(tri[e]), world(tri[(e + 1) % 3]));
+                        if a != b {
+                            *edges
+                                .entry(if a < b { [a, b] } else { [b, a] })
+                                .or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let open = edges
+            .iter()
+            .filter(|(_, n)| **n == 1)
+            .map(|(e, _)| *e)
+            .collect();
+        let overused = edges.values().filter(|n| **n > 2).count();
+        (open, overused)
+    }
+
+    #[test]
+    fn level_changes_are_watertight() {
+        for viewer in [Vec3::new(3.0, 2.0, 5.0), Vec3::new(-11.0, 3.0, 20.0)] {
+            let mut terrain = VoxelLodTerrain::new(settings(), flat()).unwrap();
+            terrain.update(viewer);
+            let levels: BTreeSet<u8> = terrain.visible_meshes().map(|(key, _)| key.0).collect();
+            assert!(levels.len() >= 2);
+            let (open, overused) = open_and_overused_edges(&terrain);
+            assert_eq!(overused, 0);
+            // Only the outer rim of the loaded region may be open.
+            let side = terrain.block_side(2);
+            let center = [viewer.x, viewer.z].map(|c| (c / side as f32).floor() as i64);
+            let lo = center.map(|c| (c - 1) * side * 1000);
+            let hi = center.map(|c| (c + 2) * side * 1000);
+            let margin = 6_000;
+            for edge in &open {
+                let near_rim = edge.iter().any(|p| {
+                    (p[0] - lo[0]).abs() < margin
+                        || (p[0] - hi[0]).abs() < margin
+                        || (p[2] - lo[1]).abs() < margin
+                        || (p[2] - hi[1]).abs() < margin
+                });
+                assert!(near_rim, "crack inside the terrain at {edge:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_terrain_is_watertight_across_levels() {
+        let generator = crate::generator::NoiseHeightmapGenerator {
+            noise: crate::noise::Fractal {
+                seed: 3,
+                frequency: 1.0 / 24.0,
+                ..crate::noise::Fractal::default()
+            },
+            base_height: 2.0,
+            amplitude: 6.0,
+            strata: crate::generator::Strata::single(1),
+        };
+        let mut terrain = VoxelLodTerrain::new(settings(), generator).unwrap();
+        let viewer = Vec3::new(5.0, 2.0, 7.0);
+        terrain.update(viewer);
+        // Surfaces passing exactly through samples can share an edge between more than
+        // two triangles in uniform meshing too; only open edges reveal cracks here.
+        let (open, _) = open_and_overused_edges(&terrain);
+        let side = terrain.block_side(2);
+        let lo = -side * 1000;
+        let hi = 2 * side * 1000;
+        let interior_edges: Vec<_> = open
+            .iter()
+            .filter(|edge| {
+                edge.iter().all(|p| {
+                    (p[0] - lo).abs() > 6_000
+                        && (p[0] - hi).abs() > 6_000
+                        && (p[2] - lo).abs() > 6_000
+                        && (p[2] - hi).abs() > 6_000
+                })
+            })
+            .collect();
+        assert!(
+            interior_edges.is_empty(),
+            "open edges inside the terrain: {interior_edges:?}"
         );
     }
 
