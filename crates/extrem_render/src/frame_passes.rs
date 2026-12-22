@@ -39,7 +39,7 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 11] = [
+    pub const ALL: [FramePass; 12] = [
         FramePass::LightClusters,
         FramePass::LocalShadows,
         FramePass::SunShadow,
