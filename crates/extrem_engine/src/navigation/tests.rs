@@ -317,3 +317,73 @@ fn characters_cross_links_between_separate_floors() {
     }
     assert!(movers.arrived(0, 1), "stopped at {:?}", movers.position(0));
 }
+
+#[test]
+fn debug_lines_show_edges_links_paths_and_velocities() {
+    let mut geometry = NavGeometry::new();
+    let low = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 8.0],
+        [8.0, 0.0, 8.0],
+        [8.0, 0.0, 0.0],
+    ];
+    let high = [
+        [12.0, 2.0, 0.0],
+        [12.0, 2.0, 8.0],
+        [20.0, 2.0, 8.0],
+        [20.0, 2.0, 0.0],
+    ];
+    geometry.add_triangles(&low, &[[0, 1, 2], [0, 2, 3]], WALKABLE_AREA);
+    geometry.add_triangles(&high, &[[0, 1, 2], [0, 2, 3]], WALKABLE_AREA);
+    geometry.add_link(extrem_nav::OffMeshLink {
+        start: [7.0, 0.0, 4.0],
+        end: [13.0, 2.0, 4.0],
+        radius: 1.0,
+        bidirectional: true,
+        area: WALKABLE_AREA,
+        user_id: 0,
+    });
+    let mesh = geometry.build(&config(), &[]).unwrap();
+    let mut lines = Vec::new();
+    mesh_debug_lines(&mesh, 0.05, &mut lines);
+    let count = |lines: &[NavDebugLine], kind| lines.iter().filter(|l| l.kind == kind).count();
+    let edges: usize = mesh.polygons().iter().map(|p| p.vertices.len()).sum();
+    let shared: usize = mesh
+        .polygons()
+        .iter()
+        .map(|p| p.neighbors.iter().flatten().count())
+        .sum();
+    assert_eq!(count(&lines, NavDebugKind::SharedEdge) * 2, shared);
+    assert_eq!(count(&lines, NavDebugKind::BoundaryEdge), edges - shared);
+    assert_eq!(count(&lines, NavDebugKind::Link), 8);
+    // The arc starts and ends on the link and rises above both ends.
+    let arc: Vec<_> = lines
+        .iter()
+        .filter(|l| l.kind == NavDebugKind::Link)
+        .collect();
+    let link = mesh.links()[0];
+    assert_eq!(arc[0].from, lifted(link.start, 0.05));
+    assert_eq!(arc[7].to, lifted(link.end, 0.05));
+    assert!(arc[4].from[1] > link.end[1] + 0.05);
+    assert!(lines.iter().all(|l| l.from[1] >= -1e-3 && l.to[1] >= -1e-3));
+
+    let mut movers = NpcMovers::new(&mesh, 2);
+    movers.set_place(1, [18.0, 2.0, 4.0]);
+    movers
+        .add(0u8, [2.0, 0.0, 4.0], AgentParams::default())
+        .unwrap();
+    movers.follow(0, Order::Approach(1)).unwrap();
+    for _ in 0..10 {
+        movers.update(1.0 / 30.0).unwrap();
+    }
+    let mut agents = Vec::new();
+    crowd_debug_lines(movers.crowd(), 0.05, &mut agents);
+    assert!(count(&agents, NavDebugKind::Path) >= 1);
+    assert_eq!(count(&agents, NavDebugKind::Velocity), 1);
+    let first = agents
+        .iter()
+        .find(|l| l.kind == NavDebugKind::Path)
+        .unwrap();
+    assert_eq!(first.from, lifted(movers.position(0).unwrap(), 0.05));
+    assert_ne!(NavDebugKind::Link.color(), NavDebugKind::Path.color());
+}
