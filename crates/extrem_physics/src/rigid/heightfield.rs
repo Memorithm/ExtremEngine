@@ -76,6 +76,14 @@ impl HeightField {
         self.spacing
     }
 
+    pub(crate) fn heights(&self) -> &[f32] {
+        &self.heights
+    }
+
+    pub(crate) fn holes(&self) -> &[bool] {
+        &self.holes
+    }
+
     pub fn height(&self, x: u32, z: u32) -> f32 {
         self.heights[(z * self.columns + x) as usize]
     }
