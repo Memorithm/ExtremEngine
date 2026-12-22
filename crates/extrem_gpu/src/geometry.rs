@@ -145,7 +145,7 @@ impl Geometry {
         });
         let previous_models = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine previous model matrices"),
-            size: (MAX_FRAME_DRAWS * MODEL_BYTES) as u64,
+            size: ((MAX_FRAME_DRAWS + 1) * MODEL_BYTES) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });

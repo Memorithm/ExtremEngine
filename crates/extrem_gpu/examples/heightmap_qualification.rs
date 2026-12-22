@@ -9,11 +9,15 @@
 //! 3. Partial updates: a dirty-rectangle upload gives the same frame as a full upload, and
 //!    a dirty rectangle against a tile the GPU no longer holds falls back to a full upload.
 //! 4. Prepass: base colour, normals and static-camera motion of the heightmap draws.
+//! 5. Full lighting: with a material, the heightmap terrain goes through the same pipelines
+//!    as any draw, so cascaded sun shadows (cast and received), clustered local lights and
+//!    the material model give the frame of the CPU mesh drawn with the same material.
 //!
 //! A missing adapter is an error.
 use extrem_gpu::{
-    GeometryPlane, HeightmapLayer, HeightmapPatch, HeightmapTile, MeshData, MeshDraw, MeshLight,
-    MeshRenderer, MeshVertex,
+    GeometryPlane, HeightmapLayer, HeightmapPatch, HeightmapTile, LocalLight, LocalLights,
+    MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, ShadowCascades,
+    SurfacePattern,
 };
 use std::sync::Arc;
 
@@ -154,6 +158,8 @@ fn layer() -> HeightmapLayer {
         patches: patches(),
         cells: CELLS,
         skirt_depth: SKIRT,
+        material: None,
+        shininess: 0.0,
     }
 }
 
@@ -531,6 +537,191 @@ fn main() -> Result<(), String> {
         motion == 0.0,
         format!("a static camera gives zero motion ({motion})"),
     )?;
+    lighting()?;
     println!("heightmap qualification passed");
+    Ok(())
+}
+
+fn material() -> Option<PbrMaterial> {
+    Some(PbrMaterial {
+        roughness: 0.7,
+        metallic: 0.0,
+        repeat: 1.0,
+        pattern: SurfacePattern::Plain,
+    })
+}
+
+/// Unit cube centred on the origin.
+fn cube() -> Arc<MeshData> {
+    let mut vertices = Vec::new();
+    let mut normals = Vec::new();
+    let mut indices = Vec::new();
+    let faces: [([f32; 3], [f32; 3], [f32; 3]); 6] = [
+        ([1., 0., 0.], [0., 1., 0.], [0., 0., 1.]),
+        ([-1., 0., 0.], [0., 0., 1.], [0., 1., 0.]),
+        ([0., 1., 0.], [0., 0., 1.], [1., 0., 0.]),
+        ([0., -1., 0.], [1., 0., 0.], [0., 0., 1.]),
+        ([0., 0., 1.], [1., 0., 0.], [0., 1., 0.]),
+        ([0., 0., -1.], [0., 1., 0.], [1., 0., 0.]),
+    ];
+    for (n, u, v) in faces {
+        let base = vertices.len() as u32;
+        for (a, b) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)] {
+            let position = [0, 1, 2].map(|i| 0.5 * n[i] + 0.5 * a * u[i] + 0.5 * b * v[i]);
+            vertices.push(MeshVertex {
+                position,
+                color: [0.6, 0.6, 0.6],
+            });
+            normals.push(n);
+        }
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData::new_with_normals(vertices, normals, indices).expect("cube")
+}
+
+fn lit_renderer() -> Result<MeshRenderer, String> {
+    let mut renderer = MeshRenderer::headless(W, H).map_err(|e| e.to_string())?;
+    renderer
+        .set_surface_maps(None, true)
+        .map_err(|e| e.to_string())?;
+    renderer.set_landscape(false, false);
+    renderer
+        .set_shadow_cascades(Some(ShadowCascades::default()))
+        .map_err(|e| e.to_string())?;
+    renderer
+        .set_local_lights(Some(LocalLights {
+            lights: vec![LocalLight::point([2.0, -0.3, -6.0], 20_000.0, 5.0)],
+            ..LocalLights::default()
+        }))
+        .map_err(|e| e.to_string())?;
+    Ok(renderer)
+}
+
+fn lit_frame(
+    renderer: &mut MeshRenderer,
+    eye: [f32; 3],
+    draws: &[MeshDraw],
+) -> Result<(Vec<u8>, Vec<f32>), String> {
+    let materials = vec![material(); draws.len()];
+    let light = MeshLight {
+        direction_to_light: [0.6, 0.45, 0.2],
+        ..sun()
+    };
+    renderer
+        .render_materials(Some(camera(eye, 0.45)), eye, light, draws, &materials)
+        .map_err(|e| e.to_string())?;
+    Ok((
+        renderer.read_rgba().map_err(|e| e.to_string())?,
+        renderer.read_depth().map_err(|e| e.to_string())?,
+    ))
+}
+
+/// Average of the three colour channels over terrain pixels of `rgba` where `mask` is set.
+fn mean(rgba: &[u8], mask: impl Fn(usize) -> bool) -> f32 {
+    let (sum, n) = (0..rgba.len() / 4)
+        .filter(|&i| mask(i))
+        .fold((0.0, 0u32), |(s, n), i| {
+            let v = (0..3).map(|c| f32::from(rgba[i * 4 + c])).sum::<f32>() / 3.0;
+            (s + v, n + 1)
+        });
+    sum / n.max(1) as f32
+}
+
+/// Section 5: cascades, clustered local lights and the material model on heightmap terrain.
+fn lighting() -> Result<(), String> {
+    let eye = [0.0, 3.0, 2.0];
+    let caster = MeshDraw {
+        mesh: cube(),
+        model: [
+            1.2, 0., 0., 0., 0., 0.3, 0., 0., 0., 0., 1.2, 0., -1.0, 0.6, -5.0, 1.,
+        ],
+        color: [1.0; 4],
+        shininess: 0.0,
+    };
+    let mut lit = layer();
+    lit.material = material();
+    let mut gpu = lit_renderer()?;
+    gpu.set_heightmap(Some(&lit)).map_err(|e| e.to_string())?;
+    let (terrain, terrain_depth) = lit_frame(&mut gpu, eye, std::slice::from_ref(&caster))?;
+    let (open, _) = lit_frame(&mut gpu, eye, &[])?;
+    let mut cpu = lit_renderer()?;
+    let reference = MeshDraw {
+        mesh: reference_mesh(),
+        model: translation(0.0, 0.0, 0.0),
+        color: [1.0; 4],
+        shininess: 0.0,
+    };
+    let (mesh, mesh_depth) = lit_frame(&mut cpu, eye, &[reference.clone(), caster])?;
+    let (mesh_open, _) = lit_frame(&mut cpu, eye, &[reference])?;
+
+    let pixels = (W * H) as usize;
+    let both: Vec<usize> = (0..pixels)
+        .filter(|&i| terrain_depth[i] < 1.0 && mesh_depth[i] < 1.0)
+        .collect();
+    let mut errors: Vec<u8> = both
+        .iter()
+        .map(|&i| {
+            (0..3)
+                .map(|c| terrain[i * 4 + c].abs_diff(mesh[i * 4 + c]))
+                .max()
+                .unwrap_or(0)
+        })
+        .collect();
+    errors.sort_unstable();
+    let p99 = errors[errors.len() * 99 / 100];
+    let max = *errors.last().unwrap_or(&0);
+    let close = errors.iter().filter(|e| **e <= 2).count();
+    println!(
+        "      lit terrain: {} px, colour diff <= 2 on {close}, p99 {p99}, max {max}",
+        both.len()
+    );
+    check(
+        close * 100 >= both.len() * 99 && p99 <= 4,
+        format!(
+            "lit heightmap terrain matches the CPU mesh within 2/255 on 99% of pixels (p99 {p99})"
+        ),
+    )?;
+    // The caster's shadow and the point light reach the heightmap terrain as they reach the
+    // CPU mesh.
+    let shaded = |with: &[u8], without: &[u8]| {
+        both.iter()
+            .filter(|&&i| (0..3).any(|c| with[i * 4 + c] + 8 < without[i * 4 + c]))
+            .count()
+    };
+    let (gpu_shadow, cpu_shadow) = (shaded(&terrain, &open), shaded(&mesh, &mesh_open));
+    check(
+        gpu_shadow > 100 && gpu_shadow.abs_diff(cpu_shadow) * 20 <= cpu_shadow,
+        format!(
+            "the caster's shadow falls on the heightmap terrain ({gpu_shadow} px, CPU mesh {cpu_shadow} px)"
+        ),
+    )?;
+    let mut dark = layer();
+    dark.material = material();
+    let mut unlit = MeshRenderer::headless(W, H).map_err(|e| e.to_string())?;
+    unlit
+        .set_surface_maps(None, true)
+        .map_err(|e| e.to_string())?;
+    unlit.set_landscape(false, false);
+    unlit
+        .set_shadow_cascades(Some(ShadowCascades::default()))
+        .map_err(|e| e.to_string())?;
+    unlit
+        .set_heightmap(Some(&dark))
+        .map_err(|e| e.to_string())?;
+    let (no_local, _) = lit_frame(&mut unlit, eye, &[])?;
+    let brightened = |with: &[u8], without: &[u8]| {
+        both.iter()
+            .filter(|&&i| (0..3).all(|c| with[i * 4 + c] > without[i * 4 + c] + 8))
+            .count()
+    };
+    let lit_px = brightened(&open, &no_local);
+    let near_light = |i: usize| terrain_depth[i] < 1.0 && open[i * 4] > no_local[i * 4] + 8;
+    let (with_light, without_light) = (mean(&open, near_light), mean(&no_local, near_light));
+    check(
+        lit_px > 200,
+        format!(
+            "the clustered point light brightens {lit_px} px of heightmap terrain ({without_light:.1} -> {with_light:.1})"
+        ),
+    )?;
     Ok(())
 }
