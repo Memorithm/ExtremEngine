@@ -118,9 +118,16 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 ### Image de référence
 
 `reference_compare --environment [--occlusion] [--reflections]`, 320×180,
-@SPP@ échantillons par pixel, llvmpipe :
+512 échantillons par pixel, llvmpipe :
 
-@TABLE@
+| Mode | `terrasse` SSIM | ΔE moyen | ΔE p95 | PSNR | `alcove` SSIM | ΔE moyen | ΔE p95 | PSNR |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| environnement seul | 0,9745 | 1,60 | 7,59 | 31,7 dB | 0,9475 | 4,27 | 11,73 | 27,2 dB |
+| + occlusion | 0,9729 | 1,72 | 8,12 | 30,8 dB | 0,9508 | 4,20 | 10,77 | 27,7 dB |
+| + réflexions | 0,9810 | 1,23 | 6,15 | 33,4 dB | 0,9592 | 3,75 | 10,62 | 28,6 dB |
+| + les deux | 0,9809 | 1,29 | 6,29 | 33,6 dB | 0,9601 | 3,65 | 9,60 | 29,1 dB |
+
+Plancher de la CI pour les deux effets : SSIM ≥ 0,94 et ΔE moyen ≤ 4,5.
 
 L'occlusion seule dégrade légèrement `terrasse` : elle retire de la lumière que
 les rebonds réels remplacent en partie, ce que l'éclairage global apportera.
