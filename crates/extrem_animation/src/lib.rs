@@ -7,9 +7,15 @@ use std::fmt;
 pub mod affine_skinning;
 pub mod biped;
 pub mod blend;
+pub mod dual_quat;
+pub mod face;
 pub mod ik;
 pub mod layers;
+pub mod morph;
+pub mod procedural;
+pub mod retarget;
 pub mod rig;
+pub mod root_motion;
 pub mod skin;
 pub mod state_machine;
 

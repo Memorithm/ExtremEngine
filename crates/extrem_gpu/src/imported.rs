@@ -22,7 +22,7 @@ use wgpu::util::DeviceExt;
 
 /// Upper bound on imported draws in one frame.
 pub const MAX_IMPORTED_DRAWS: usize = 1024;
-const VERTEX_STRIDE: u64 = 56;
+const VERTEX_STRIDE: u64 = 72;
 const INSTANCE_STRIDE: u64 = 128;
 
 /// One imported primitive placed in the world.
@@ -201,7 +201,8 @@ impl Imported {
             immediate_size: 0,
         });
         let vertex_attributes = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 3 => Float32x2, 4 => Float32x4,
+            13 => Float32x4
         ];
         let instance_attributes = wgpu::vertex_attr_array![
             5 => Float32x4, 6 => Float32x4, 7 => Float32x4, 8 => Float32x4,
@@ -271,8 +272,11 @@ impl Imported {
         let transparent = pipeline(
             "ExtremEngine imported transparent surfaces",
             "fs_imported_transparent",
+            // Less-or-equal lets a blended layer drawn over identical opaque geometry
+            // (a material fade) pass the depth test.
             depth.map(|d| wgpu::DepthStencilState {
                 depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 ..d
             }),
             &[Some(wgpu::ColorTargetState {
@@ -371,8 +375,8 @@ impl Imported {
             &blank_uniform,
         );
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("Imported previous view projection"),
-            size: 64,
+            label: Some("Imported previous and unjittered view projections"),
+            size: 128,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -513,6 +517,7 @@ impl Imported {
         &mut self,
         queue: &wgpu::Queue,
         previous_camera: &[f32; 16],
+        current_camera: &[f32; 16],
         eye: [f32; 3],
     ) {
         if self.batches.is_empty() {
@@ -535,8 +540,10 @@ impl Imported {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.instances, 0, &bytes);
+        // The current camera is the unjittered one, so motion ignores jitter.
         let camera: Vec<u8> = previous_camera
             .iter()
+            .chain(current_camera)
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.previous_camera, 0, &camera);
@@ -719,15 +726,18 @@ fn upload(
             &generated
         }
     };
+    let colors = geometry.colors();
     let mut bytes = Vec::with_capacity(mesh.vertices().len() * VERTEX_STRIDE as usize);
     for i in 0..mesh.vertices().len() {
+        let color = colors.map_or(&[1.0; 4], |c| &c[i]);
         let values = mesh.vertices()[i]
             .position
             .iter()
             .chain(&mesh.normals()[i])
             .chain(&uv0[i])
             .chain(&uv1[i])
-            .chain(&tangents[i]);
+            .chain(&tangents[i])
+            .chain(color);
         for v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
@@ -839,5 +849,20 @@ mod tests {
         m[15] = 1.0;
         m[12] = 3.0;
         assert_eq!(transform_point(&m, [1.0, 2.0, 3.0]), [5.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn shader_source_validates_with_vertex_colours() {
+        use wgpu::naga;
+        let source = shader_source();
+        assert!(source.contains("@location(13) color: vec4f"));
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::CUBE_ARRAY_TEXTURES,
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{e:?}"));
     }
 }

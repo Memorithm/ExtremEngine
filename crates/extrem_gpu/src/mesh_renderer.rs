@@ -144,6 +144,10 @@ pub struct MeshRenderer {
     weather: Option<crate::Weather>,
     particles: Option<crate::weather::Layer>,
     geometry: Option<crate::geometry::Geometry>,
+    /// The caller asked for the geometry planes (the temporal resolve may
+    /// keep them allocated on its own).
+    geometry_requested: bool,
+    temporal: Option<crate::temporal::Temporal>,
     imported: Option<crate::imported::Imported>,
     heightmap: Option<crate::heightmap::Heightmap>,
     plan: Option<FramePassPlan>,
@@ -482,6 +486,8 @@ impl MeshRenderer {
             weather: None,
             particles: None,
             geometry: None,
+            geometry_requested: false,
+            temporal: None,
             imported: None,
             heightmap: None,
             plan: None,
@@ -1028,8 +1034,15 @@ impl MeshRenderer {
     /// are written for the main camera only, before and independently of the
     /// shaded passes, which neither read them nor change when they are enabled.
     /// Disabling releases the planes and the motion history.
+    /// While the temporal resolve is active the planes stay allocated, since
+    /// it reads them; they are released when both are off.
     pub fn set_geometry_buffers(&mut self, enabled: bool) -> Result<(), MeshError> {
-        if !enabled {
+        self.geometry_requested = enabled;
+        self.ensure_geometry()
+    }
+
+    fn ensure_geometry(&mut self) -> Result<(), MeshError> {
+        if !self.geometry_requested && self.temporal.is_none() {
             self.geometry = None;
         } else if self.geometry.is_none() {
             self.geometry = Some(crate::geometry::Geometry::new(
@@ -1135,9 +1148,79 @@ impl MeshRenderer {
 
     /// Forgets the previous camera, so the next frame reports only object
     /// motion. Use after a camera cut. Resizing also clears the history.
+    /// The temporal resolve also forgets its accumulated image.
     pub fn reset_motion_history(&mut self) {
         if let Some(geometry) = &mut self.geometry {
             geometry.history = None;
+        }
+        self.reset_temporal_history();
+    }
+
+    /// Opt in to temporal anti-aliasing on a developed renderer, or turn it
+    /// off with `None`. The main camera is jittered by a sub-pixel sequence,
+    /// drawn at `render_scale` of the output extent, and accumulated at the
+    /// output extent before the lens, reprojected by the geometry prepass's
+    /// motion. Without this call every image is unchanged.
+    ///
+    /// Renderers without development return `MeshError::InvalidColor`, as do
+    /// invalid settings. Changing settings, including the render scale chosen
+    /// by a dynamic resolution controller, keeps the accumulated history.
+    /// While the capture lens is active the render scale is treated as 1,
+    /// because the lens reads the output-resolution depth.
+    pub fn set_temporal(
+        &mut self,
+        settings: Option<crate::TemporalSettings>,
+    ) -> Result<(), MeshError> {
+        if self.develop.is_none() {
+            return Err(MeshError::InvalidColor);
+        }
+        match (settings, &mut self.temporal) {
+            (None, _) => self.temporal = None,
+            (Some(settings), Some(temporal)) => temporal.configure(settings)?,
+            (Some(settings), None) => {
+                self.temporal = Some(crate::temporal::Temporal::new(
+                    self.context.device(),
+                    settings,
+                )?);
+            }
+        }
+        self.ensure_geometry()
+    }
+
+    /// Current temporal settings, or `None` when the resolve is off.
+    pub fn temporal(&self) -> Option<crate::TemporalSettings> {
+        self.temporal
+            .as_ref()
+            .map(crate::temporal::Temporal::settings)
+    }
+
+    /// The next frame starts a new accumulation from its own samples. Use
+    /// after a camera cut or a scene change that motion cannot describe.
+    pub fn reset_temporal_history(&mut self) {
+        if let Some(temporal) = &mut self.temporal {
+            temporal.reset();
+        }
+    }
+
+    /// Sub-pixel offset, in render pixels (X right, Y down), of the main view
+    /// of the last submitted frame. Zero without the temporal resolve.
+    pub fn last_jitter(&self) -> [f32; 2] {
+        match (&self.temporal, self.has_frame) {
+            (Some(temporal), true) => temporal.jitter(),
+            _ => [0.0, 0.0],
+        }
+    }
+
+    /// Extent at which the main view is shaded: the output extent, or its
+    /// scaled internal extent while the temporal resolve is active.
+    pub fn render_extent(&self) -> (u32, u32) {
+        let full = (self.width, self.height);
+        match &self.temporal {
+            Some(t) if self.objective.is_none() => t
+                .settings()
+                .render_extent(self.width, self.height)
+                .unwrap_or(full),
+            _ => full,
         }
     }
 
@@ -1419,6 +1502,9 @@ impl MeshRenderer {
         }
         self.color = color;
         self.objective = None;
+        if let Some(geometry) = &mut self.geometry {
+            geometry.history = None;
+        }
         self.depth = depth;
         self.width = width;
         self.height = height;
@@ -1493,8 +1579,17 @@ impl MeshRenderer {
         if !camera_position.iter().all(|value| value.is_finite()) {
             return Err(MeshError::InvalidMatrix);
         }
-        let camera = shifted(camera, self.sensor_offset);
-        validate_lit_frame(&camera, light, draws)?;
+        let unjittered = shifted(camera, self.sensor_offset);
+        validate_lit_frame(&unjittered, light, draws)?;
+        let extent = self.render_extent();
+        let camera = match &mut self.temporal {
+            Some(temporal) if self.width > 0 && self.height > 0 => {
+                let [x, y] = crate::temporal::jitter_ndc(temporal.next_jitter(), extent);
+                let o = self.sensor_offset;
+                shifted(camera, [o[0] + x, o[1] + y])
+            }
+            _ => unjittered,
+        };
         let mut sky_exposure = None;
         let light = match (&self.physical, &self.sky_tables) {
             (Some(sky), Some(tables)) => {
@@ -1659,6 +1754,15 @@ impl MeshRenderer {
             ),
             None => None,
         };
+        if let Some(temporal) = &mut self.temporal {
+            temporal.prepare(self.context.device(), (self.width, self.height), extent)?;
+        }
+        let jittered = self
+            .temporal
+            .as_ref()
+            .and_then(|t| Some((t.input()?.clone(), t.depth()?.clone())));
+        // Below the output extent annotations cannot share the scene depth.
+        let scaled = extent != (self.width, self.height);
         self.cached
             .retain(|entry| seen.contains(&Arc::as_ptr(&entry.source)));
         let mut uploaded = 0;
@@ -1732,8 +1836,8 @@ impl MeshRenderer {
                 }
             }
             let scene = [
-                self.width as f32,
-                self.height as f32,
+                extent.0 as f32,
+                extent.1 as f32,
                 if reflected.is_some() { 1.0 } else { 0.0 },
                 self.mirror.wet,
                 if self.mirror.active { 1.0 } else { 0.0 },
@@ -1828,7 +1932,7 @@ impl MeshRenderer {
                 self.context.device(),
                 &self.pipeline,
                 self.scene_format,
-                (self.width, self.height),
+                extent,
             );
             let mut bytes = frame_bytes;
             for (chunk, n) in bytes[..64].chunks_exact_mut(4).zip(vp) {
@@ -1878,10 +1982,10 @@ impl MeshRenderer {
                 &plan.uniform(self.cascades.local_layer(), self.cascades.local_side()),
             );
         }
-        if self.cascades.ensure_contact(
-            self.context.device(),
-            contact.then_some((self.width, self.height)),
-        ) {
+        if self
+            .cascades
+            .ensure_contact(self.context.device(), contact.then_some(extent))
+        {
             self.maps
                 .rebind(self.context.device(), &self.pipeline, &self.cascades);
         }
@@ -1890,7 +1994,7 @@ impl MeshRenderer {
             self.cascades.settings.as_ref(),
             cascade_frame.as_ref(),
             camera_position,
-            (self.width, self.height, pitch, contact),
+            (extent.0, extent.1, pitch, contact),
         );
         self.context
             .queue()
@@ -1900,28 +2004,28 @@ impl MeshRenderer {
         }
         self.cascades.last = cascade_frame;
         if let Some(geometry) = &mut self.geometry {
-            geometry.ensure_planes(self.context.device(), self.width, self.height)?;
+            geometry.ensure_planes(self.context.device(), extent.0, extent.1)?;
             let previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
                 .iter()
                 .map(|&i| previous_models.get(i).copied().unwrap_or(draws[i].model))
                 .collect();
-            geometry.upload(self.context.queue(), &camera, &previous);
+            geometry.upload(self.context.queue(), &unjittered, &previous);
         }
         let history = self
             .geometry
             .as_ref()
             .and_then(|g| g.history)
-            .unwrap_or(camera);
+            .unwrap_or(unjittered);
         if let Some(imported) = &mut self.imported {
-            imported.prepare(self.context.queue(), &history, camera_position);
+            imported.prepare(self.context.queue(), &history, &unjittered, camera_position);
         }
         if let Some(heightmap) = &self.heightmap {
             let history = self
                 .geometry
                 .as_ref()
                 .and_then(|g| g.history)
-                .unwrap_or(camera);
-            heightmap.prepare(self.context.queue(), &history);
+                .unwrap_or(unjittered);
+            heightmap.prepare(self.context.queue(), &history, &unjittered);
         }
         let mut encoder =
             self.context
@@ -1941,7 +2045,8 @@ impl MeshRenderer {
             irradiance_probes: !probe_batch.is_empty(),
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
-            geometry_prepass: self.geometry.is_some(),
+            geometry_prepass: self.geometry_requested,
+            temporal_resolve: self.temporal.is_some(),
             lens: self.objective.is_some() || self.develop.is_some(),
             annotations: self.overlay.is_some(),
         };
@@ -2082,14 +2187,22 @@ impl MeshRenderer {
                     }
                 }
                 FramePass::Opaque => {
-                    let color = scene_view
+                    let color = jittered
                         .as_ref()
+                        .map(|j| &j.0)
+                        .or(scene_view.as_ref())
                         .or(self.objective.as_ref().map(|o| &o.eye))
                         .unwrap_or(&view);
+                    // The lens reads the output depth, which keeps the output
+                    // extent whenever the lens is active.
+                    let depth = jittered
+                        .as_ref()
+                        .filter(|_| scaled)
+                        .map_or(&depth_view, |j| &j.1);
                     let view = SceneView {
                         label: "ExtremEngine lit opaque meshes",
                         color,
-                        depth: &depth_view,
+                        depth,
                         uniforms: &self.frame_bind,
                         groups: [
                             &mirror.unwrap_or(&self.mirror.blank).group,
@@ -2110,10 +2223,27 @@ impl MeshRenderer {
                             &self.context,
                             &mut encoder,
                             color,
-                            &depth_view,
+                            depth,
                             sampleable.then_some(color),
-                            (self.width, self.height),
+                            extent,
                         );
+                    }
+                }
+                FramePass::TemporalResolve => {
+                    let planes = self
+                        .geometry
+                        .as_ref()
+                        .and_then(crate::geometry::Geometry::planes);
+                    if let (Some(temporal), Some(planes), Some(output)) =
+                        (&mut self.temporal, planes, scene_view.as_ref())
+                    {
+                        temporal.record(
+                            self.context.device(),
+                            self.context.queue(),
+                            &mut encoder,
+                            planes,
+                            output,
+                        )?;
                     }
                 }
                 FramePass::Lens => {
@@ -2128,7 +2258,7 @@ impl MeshRenderer {
                 // Keep diagnostics sharp and out of the optical neighbourhood.
                 FramePass::Annotations => {
                     if let Some(layer) = &self.overlay {
-                        annotate(&mut encoder, &view, &depth_view, layer);
+                        annotate(&mut encoder, &view, &depth_view, layer, scaled);
                     }
                 }
             }
@@ -2175,7 +2305,7 @@ impl MeshRenderer {
             }
         }
         if let Some(geometry) = &mut self.geometry {
-            geometry.history = Some(camera);
+            geometry.history = Some(unjittered);
         }
         self.has_frame = true;
         Ok(MeshFrameReport {
@@ -2424,8 +2554,14 @@ impl MeshRenderer {
     /// Each value is projected depth in [0, 1], with 1 for untouched pixels.
     /// This is the depth attachment before lens processing, not a metric distance.
     /// Reading does not draw, present or advance the simulation.
+    ///
+    /// While the temporal resolve shades below the output extent there is no
+    /// output depth and this returns `MeshError::ReadbackUnavailable`.
     pub fn read_depth(&self) -> Result<Vec<f32>, MeshError> {
         self.offscreen_frame()?;
+        if self.render_extent() != (self.width, self.height) {
+            return Err(MeshError::ReadbackUnavailable);
+        }
         let mut pixels = Vec::with_capacity((self.width * self.height) as usize);
         self.read_rows(&self.depth, wgpu::TextureAspect::DepthOnly, |row| {
             for p in row.chunks_exact(4) {
@@ -2444,7 +2580,7 @@ impl MeshRenderer {
             .geometry
             .as_ref()
             .and_then(crate::geometry::Geometry::planes)
-            .filter(|p| self.has_frame && p.extent == (self.width, self.height))
+            .filter(|p| self.has_frame && p.extent == self.render_extent())
             .ok_or(MeshError::ReadbackUnavailable)?;
         let texture = planes.texture(plane);
         let mut values = Vec::new();
@@ -2495,13 +2631,14 @@ impl MeshRenderer {
         texel: u32,
         mut consume: impl FnMut(&[u8]),
     ) -> Result<(), MeshError> {
-        let row = self.width.checked_mul(texel).ok_or(MeshError::Capacity)?;
+        let (width, height) = (texture.width(), texture.height());
+        let row = width.checked_mul(texel).ok_or(MeshError::Capacity)?;
         let padded = row.div_ceil(256) * 256;
         let device = self.context.device();
         let scope = GpuScopes::new(device);
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine mesh readback"),
-            size: u64::from(padded) * u64::from(self.height),
+            size: u64::from(padded) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -2518,12 +2655,12 @@ impl MeshRenderer {
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(padded),
-                    rows_per_image: Some(self.height),
+                    rows_per_image: Some(height),
                 },
             },
             wgpu::Extent3d {
-                width: self.width,
-                height: self.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
         );
@@ -2603,10 +2740,17 @@ fn annotate(
     view: &wgpu::TextureView,
     depth_view: &wgpu::TextureView,
     layer: &crate::overlay::Overlay,
+    unoccluded: bool,
 ) {
     let keep = wgpu::Operations {
         load: wgpu::LoadOp::Load,
         store: wgpu::StoreOp::Store,
+    };
+    // A main view shaded below the output extent leaves no output depth.
+    let depth_load = if unoccluded {
+        wgpu::LoadOp::Clear(1.0)
+    } else {
+        wgpu::LoadOp::Load
     };
     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some("Studio capture annotations"),
@@ -2619,7 +2763,7 @@ fn annotate(
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: depth_view,
             depth_ops: Some(wgpu::Operations {
-                load: wgpu::LoadOp::Load,
+                load: depth_load,
                 store: wgpu::StoreOp::Store,
             }),
             stencil_ops: None,

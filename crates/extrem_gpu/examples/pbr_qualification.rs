@@ -5,6 +5,8 @@
 //!    `GltfMaterial::sample`, plus every uploaded mip level against the CPU mip chain.
 //! 3. A rendered row of spheres (textured, metal, coated paint, velvet, glass) written as PPM,
 //!    with pixel controls on the image.
+//! 4. Vertex colours: RGB darkens the base colour and alpha fades a blended layer drawn over
+//!    the same opaque quad.
 //!
 //! Usage: `cargo run -p extrem_gpu --example pbr_qualification -- [out.ppm]`
 use extrem_gpu::brdf::{AmbientLight, ShadingFrame, evaluate_ambient, evaluate_direct};
@@ -96,6 +98,7 @@ fn main() -> Result<()> {
     drop(context);
     scene(out.as_deref())?;
     transparency(out.as_deref())?;
+    vertex_fade()?;
     println!("PASS pbr qualification");
     Ok(())
 }
@@ -1296,4 +1299,103 @@ fn transparency(out: Option<&str>) -> Result<()> {
     }
     println!("transparency: sorted blend, screen-space refraction, opaque planes kept");
     Ok(())
+}
+
+/// A camera-facing quad, optionally with one RGBA multiplier per corner (left pair, right pair).
+fn quad(colors: Option<[[f32; 4]; 2]>) -> Result<Arc<TexturedGeometry>> {
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    let vertices = corners
+        .iter()
+        .map(|c| MeshVertex {
+            position: [c[0], c[1], 0.0],
+            color: [1.0; 3],
+        })
+        .collect();
+    let mesh =
+        MeshData::new_with_normals(vertices, vec![[0.0, 0.0, 1.0]; 4], vec![0, 1, 2, 0, 2, 3])?;
+    let uv = corners
+        .iter()
+        .map(|c| [c[0] * 0.5 + 0.5, 0.5 - c[1] * 0.5])
+        .collect();
+    let colors = colors.map(|[left, right]| vec![left, right, right, left]);
+    Ok(TexturedGeometry::with_vertex_colors(
+        mesh, uv, None, None, colors,
+    )?)
+}
+
+fn vertex_fade() -> Result<()> {
+    let (width, height) = (240u32, 120u32);
+    let mut renderer = MeshRenderer::headless(width, height)?;
+    let eye = [0.0, 0.0, 3.0];
+    let view = camera(eye, width as f32 / height as f32);
+    let light = MeshLight {
+        direction_to_light: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        intensity: 1.0,
+        ambient: 0.4,
+        specular_intensity: 0.0,
+    };
+    let flat = |color: [f32; 3], alpha_mode| {
+        Arc::new(GltfMaterial {
+            base_color_factor: [color[0], color[1], color[2], 1.0],
+            metallic_factor: 0.0,
+            roughness_factor: 1.0,
+            alpha_mode,
+            ..GltfMaterial::default()
+        })
+    };
+    let red = flat([0.8, 0.1, 0.1], AlphaMode::Opaque);
+    let blue = flat([0.1, 0.1, 0.8], AlphaMode::Blend);
+    let identity = translate(0.0, 0.0, 0.0, 1.0);
+    let draw = |geometry, material: &Arc<GltfMaterial>| ImportedDraw {
+        geometry,
+        material: Arc::clone(material),
+        model: identity,
+    };
+    let px = |img: &[u8], x: u32| {
+        let i = (((height / 2) * width + x) * 4) as usize;
+        [img[i], img[i + 1], img[i + 2]].map(i32::from)
+    };
+    // Screen column of a point on the quad's horizontal centre line.
+    let column = |x: f32| {
+        let c: [f32; 4] = std::array::from_fn(|r| view[r] * x + view[12 + r]);
+        ((c[0] / c[3] * 0.5 + 0.5) * width as f32) as u32
+    };
+    let (left, middle, right) = (column(-0.7), column(0.0), column(0.7));
+    let mut failures = Vec::new();
+
+    renderer.set_imported_draws(&[draw(quad(None)?, &red)])?;
+    renderer.render_lit(Some(view), eye, light, &[])?;
+    let plain = renderer.read_rgba()?;
+    renderer.set_imported_draws(&[draw(quad(Some([[0.5, 0.5, 0.5, 1.0]; 2]))?, &red)])?;
+    renderer.render_lit(Some(view), eye, light, &[])?;
+    let darkened = renderer.read_rgba()?;
+    let (p, d) = (px(&plain, middle), px(&darkened, middle));
+    println!("vertex colour: red {p:?}, at half colour {d:?}");
+    if d[0] + 10 >= p[0] || d[0] <= d[2] {
+        failures.push("vertex RGB does not scale the base colour");
+    }
+
+    let fade = quad(Some([[1.0, 1.0, 1.0, 0.0], [1.0; 4]]))?;
+    renderer.set_imported_draws(&[draw(quad(None)?, &red), draw(fade, &blue)])?;
+    renderer.render_lit(Some(view), eye, light, &[])?;
+    let faded = renderer.read_rgba()?;
+    let [l, m, r] = [left, middle, right].map(|x| px(&faded, x));
+    println!("vertex fade: left {l:?}, middle {m:?}, right {r:?}");
+    let blueness = |c: [i32; 3]| c[2] - c[0];
+    if l[0] <= l[2] {
+        failures.push("opaque material does not dominate where the layer alpha is low");
+    }
+    if r[2] <= r[0] {
+        failures.push("blended layer does not dominate where its alpha is high");
+    }
+    if !(blueness(l) < blueness(m) && blueness(m) < blueness(r)) {
+        failures.push("blend weight does not grow across the quad");
+    }
+    if failures.is_empty() {
+        println!("vertex colours: base colour scaled, coplanar layer fades with alpha");
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
 }

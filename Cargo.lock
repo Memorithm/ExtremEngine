@@ -573,6 +573,8 @@ dependencies = [
 name = "extrem_gpu"
 version = "0.1.0"
 dependencies = [
+ "extrem_animation",
+ "extrem_math",
  "extrem_reference",
  "extrem_render",
  "jpeg-decoder",

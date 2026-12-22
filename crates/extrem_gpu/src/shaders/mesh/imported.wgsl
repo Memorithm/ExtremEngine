@@ -1,7 +1,13 @@
 // Imported glTF surfaces: textured metal/roughness materials shaded with the
 // layered model of pbr.wgsl, in the main opaque pass and the geometry prepass.
 // Appended after the forward source and the material bindings (group 2).
-@group(0) @binding(1) var<uniform> imported_previous_view_projection: mat4x4f;
+// Motion compares the previous view with the current one without the
+// sub-pixel jitter of temporal anti-aliasing; rasterization stays jittered.
+struct ImportedMotionCameras {
+    previous: mat4x4f,
+    current: mat4x4f,
+}
+@group(0) @binding(1) var<uniform> imported_motion_cameras: ImportedMotionCameras;
 @group(0) @binding(8) var imported_lut: texture_2d<f32>;
 @group(0) @binding(9) var imported_lut_sampler: sampler;
 // Opaque scene behind transparent surfaces, captured after the opaque pass.
@@ -18,6 +24,7 @@ struct ImportedVertex {
     @location(4) uv1: vec2f,
     @location(5) current: vec4f,
     @location(6) previous: vec4f,
+    @location(7) color: vec4f,
 }
 
 @vertex
@@ -35,6 +42,7 @@ fn vs_imported(
     @location(10) previous_1: vec4f,
     @location(11) previous_2: vec4f,
     @location(12) previous_3: vec4f,
+    @location(13) color: vec4f,
 ) -> ImportedVertex {
     let model = mat4x4f(model_0, model_1, model_2, model_3);
     let c0 = model_0.xyz;
@@ -52,8 +60,9 @@ fn vs_imported(
     out.world_tangent = vec4f(mat3x3f(c0, c1, c2) * tangent.xyz, tangent.w * orientation);
     out.uv0 = uv0;
     out.uv1 = uv1;
-    out.current = out.clip_position;
-    out.previous = imported_previous_view_projection * previous;
+    out.current = imported_motion_cameras.current * world;
+    out.previous = imported_motion_cameras.previous * previous;
+    out.color = color;
     return out;
 }
 
@@ -64,7 +73,10 @@ struct ImportedShading {
 }
 
 fn imported_shading(input: ImportedVertex, front: bool) -> ImportedShading {
-    let m = pbr_material_surface(input.uv0, input.uv1);
+    var m = pbr_material_surface(input.uv0, input.uv1);
+    // Vertex colour multiplies base colour and coverage (white when the mesh has none).
+    m.surface.base_color *= input.color.rgb;
+    m.surface.alpha *= input.color.a;
     // Mask coverage; blended materials keep their alpha for the transparent pass.
     if pbr_material.extra.y == 1.0 && m.surface.alpha < pbr_material.extra.z {
         discard;
