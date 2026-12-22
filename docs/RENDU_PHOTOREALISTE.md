@@ -54,7 +54,7 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
 
 ### Vague 2 — lumière
 
-6. **Éclairage basé image.** Capture du ciel en cubemap, préfiltrage
+6. **Éclairage basé image** *(livré, voir [ECLAIRAGE_IBL.md](ECLAIRAGE_IBL.md))*. Capture du ciel en cubemap, préfiltrage
    spéculaire par échantillonnage d'importance GGX, irradiance en harmoniques
    sphériques, table BRDF, sondes de réflexion locales avec correction de
    parallaxe.
