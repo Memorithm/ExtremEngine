@@ -18,6 +18,7 @@ struct ImportedVertex {
     @location(4) uv1: vec2f,
     @location(5) current: vec4f,
     @location(6) previous: vec4f,
+    @location(7) color: vec4f,
 }
 
 @vertex
@@ -35,6 +36,7 @@ fn vs_imported(
     @location(10) previous_1: vec4f,
     @location(11) previous_2: vec4f,
     @location(12) previous_3: vec4f,
+    @location(13) color: vec4f,
 ) -> ImportedVertex {
     let model = mat4x4f(model_0, model_1, model_2, model_3);
     let c0 = model_0.xyz;
@@ -54,6 +56,7 @@ fn vs_imported(
     out.uv1 = uv1;
     out.current = out.clip_position;
     out.previous = imported_previous_view_projection * previous;
+    out.color = color;
     return out;
 }
 
@@ -64,7 +67,10 @@ struct ImportedShading {
 }
 
 fn imported_shading(input: ImportedVertex, front: bool) -> ImportedShading {
-    let m = pbr_material_surface(input.uv0, input.uv1);
+    var m = pbr_material_surface(input.uv0, input.uv1);
+    // Vertex colour multiplies base colour and coverage (white when the mesh has none).
+    m.surface.base_color *= input.color.rgb;
+    m.surface.alpha *= input.color.a;
     // Mask coverage; blended materials keep their alpha for the transparent pass.
     if pbr_material.extra.y == 1.0 && m.surface.alpha < pbr_material.extra.z {
         discard;
