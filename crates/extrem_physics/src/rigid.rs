@@ -6,12 +6,15 @@
 //! contact manifolds of up to four points, a warm-started sequential-impulse velocity solver
 //! with friction and restitution that also drives the constraints (joints, limits, motors,
 //! springs), a position correction pass, then island-based sleeping.
-//! Everything runs in a fixed order on one thread, so a replay is bit-identical.
+//! Work may be spread over several threads, but results are always combined in a fixed
+//! order, so a replay is bit-identical whatever the number of threads. The moving state can
+//! be saved to bytes and restored.
 //! The staged plan for the remaining capabilities is in `docs/CORPS_RIGIDES.md`.
 
 mod body;
 mod character;
 mod collide;
+mod fingerprint;
 mod heightfield;
 mod joint;
 mod math;
@@ -59,6 +62,7 @@ pub enum RigidError {
     InvalidConstraint,
     WrongMotionType,
     TooManyBodies,
+    InvalidState,
 }
 
 impl fmt::Display for RigidError {
@@ -79,6 +83,7 @@ impl fmt::Display for RigidError {
             }
             Self::WrongMotionType => "operation does not apply to this motion type",
             Self::TooManyBodies => "body storage is full",
+            Self::InvalidState => "saved state is damaged or belongs to another world",
         };
         f.write_str(text)
     }
@@ -96,6 +101,8 @@ mod tests_joints;
 mod tests_queries;
 #[cfg(test)]
 mod tests_soft;
+#[cfg(test)]
+mod tests_state;
 #[cfg(test)]
 mod tests_terrain;
 #[cfg(test)]
