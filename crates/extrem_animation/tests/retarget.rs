@@ -239,3 +239,43 @@ fn mirroring_swaps_sides_and_is_an_involution() {
     close_v(Vec3::new(-a.x, a.y, a.z), b, 1e-5);
     assert_eq!(mirror_pose(&rig, &mirrored).unwrap(), pose);
 }
+
+#[test]
+fn deserialized_root_motion_is_validated() {
+    use extrem_animation::root_motion::RootMotion;
+    let (_, motion) = extract_root_motion(&walking_clip(), JointId(0)).unwrap();
+    let json = serde_json::to_string(&motion).unwrap();
+    assert_eq!(serde_json::from_str::<RootMotion>(&json).unwrap(), motion);
+    let mut broken = motion.clone();
+    broken.translation.swap(0, 1);
+    let json = serde_json::to_string(&broken).unwrap();
+    assert!(serde_json::from_str::<RootMotion>(&json).is_err());
+}
+
+#[test]
+fn stepped_root_motion_keeps_its_jumps() {
+    let clip = AnimationClip::new(
+        "teleport",
+        1.,
+        vec![Track {
+            joint: JointId(0),
+            interpolation: InterpolationMode::Step,
+            keyframes: vec![
+                Keyframe {
+                    time: 0.,
+                    value: Vec3::ZERO,
+                },
+                Keyframe {
+                    time: 1.,
+                    value: Vec3::new(10., 0., 0.),
+                },
+            ],
+        }],
+        vec![],
+        vec![],
+    )
+    .unwrap();
+    let (_, motion) = extract_root_motion(&clip, JointId(0)).unwrap();
+    assert_eq!(motion.at(0.5).translation, Vec3::ZERO);
+    assert_eq!(motion.at(1.).translation, Vec3::new(10., 0., 0.));
+}

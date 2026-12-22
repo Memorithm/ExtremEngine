@@ -218,3 +218,49 @@ fn ragdoll_falls_within_limits_and_can_be_driven() {
     half.validate_for_skeleton(rig.skeleton()).unwrap();
     assert!(blend_with_physics(&rig.bind_pose(), &limp, 1.5).is_err());
 }
+
+#[test]
+fn bind_scale_is_applied_once() {
+    use extrem_engine::animation::rig::{
+        Archetype, BodyPart, JointLimit, JointRole, RigDefinition, RigJointDef, Side,
+    };
+    let joint = |name: &str, parent: Option<&str>, y: f32, scale: f32, part| RigJointDef {
+        name: name.into(),
+        parent: parent.map(Into::into),
+        bind: Transform {
+            translation: Vec3::new(0., y, 0.),
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE * scale,
+        },
+        limit: JointLimit::Free,
+        role: Some(JointRole::new(part, Side::Center)),
+        mirror: None,
+    };
+    let rig = Rig::from_definition(RigDefinition {
+        joints: vec![
+            joint("pelvis", None, 0.5, 2., BodyPart::Pelvis),
+            joint("spine", Some("pelvis"), 0.3, 1., BodyPart::Spine),
+            joint("head", Some("spine"), 0.2, 1., BodyPart::Head),
+            joint("top", Some("head"), 0.1, 1., BodyPart::Other),
+        ],
+        ..RigDefinition::new("scaled", Archetype::Custom)
+    })
+    .unwrap();
+    let ragdoll = RigRagdoll::build(&rig, RagdollOptions::default()).unwrap();
+    let targets = ragdoll
+        .body_targets(&rig, &rig.bind_pose(), Transform::IDENTITY)
+        .unwrap();
+    for (part, (p, _)) in ragdoll.settings.parts.iter().zip(&targets) {
+        assert!(
+            (part.position - *p).length() < 1e-5,
+            "{}: {:?} vs {p:?}",
+            part.name,
+            part.position
+        );
+    }
+    let back = ragdoll
+        .pose_from_bodies(&rig, &targets, Transform::IDENTITY, &rig.bind_pose())
+        .unwrap();
+    let pelvis = rig.joint("pelvis").unwrap();
+    assert!((back.transforms[pelvis.0].translation - Vec3::new(0., 0.5, 0.)).length() < 1e-5);
+}

@@ -78,7 +78,7 @@ impl std::error::Error for RagdollRigError {}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BodyBinding {
     pub joint: JointId,
-    /// Body origin in the joint's frame.
+    /// Body origin in the joint's frame, before the joint's model scale.
     pub offset: Vec3,
     /// Body rotation in the joint's frame.
     pub rotation: Quat,
@@ -210,9 +210,13 @@ impl RigRagdoll {
             let rotation_model = align(Vec3::Y, bone).map_err(|_| RagdollRigError::NoBody)?;
             let centre = positions[j] + bone * 0.5;
             let inv = joint_model.rotation.inverse();
+            // The offset lives in the joint's unscaled frame: transforms apply
+            // the joint's model scale again.
+            let local = inv.rotate_vec3(centre - positions[j]);
+            let s = joint_model.scale;
             bindings.push(BodyBinding {
                 joint: JointId(j),
-                offset: inv.rotate_vec3(centre - positions[j]),
+                offset: Vec3::new(local.x / s.x, local.y / s.y, local.z / s.z),
                 rotation: (inv * rotation_model).normalized(),
             });
             // Nearest ancestor carrying a body.
@@ -296,17 +300,23 @@ impl RigRagdoll {
             let s = world.scale;
             let local = to_model.rotate_vec3(p - world.translation);
             let body_model = Vec3::new(local.x / s.x, local.y / s.y, local.z / s.z);
-            let origin = body_model - rotation.rotate_vec3(b.offset);
-            wanted[b.joint.0] = Some((origin, rotation));
+            wanted[b.joint.0] = Some((body_model, rotation));
         }
         let first = self.bindings.first().map(|b| b.joint);
         let mut out = base.clone();
         let mut model: Vec<Transform> = Vec::with_capacity(rig.len());
         for (i, joint) in rig.skeleton().joints().iter().enumerate() {
             let parent = joint.parent.map_or(Transform::IDENTITY, |p| model[p.0]);
-            if let Some((origin, rotation)) = wanted[i] {
+            if let Some((body, rotation)) = wanted[i] {
                 out.transforms[i].rotation = (parent.rotation.inverse() * rotation).normalized();
                 if Some(JointId(i)) == first {
+                    let scale = parent.scale.component_mul(out.transforms[i].scale);
+                    let offset = self
+                        .bindings
+                        .iter()
+                        .find(|b| b.joint.0 == i)
+                        .map_or(Vec3::ZERO, |b| b.offset.component_mul(scale));
+                    let origin = body - rotation.rotate_vec3(offset);
                     let local = parent
                         .rotation
                         .inverse()

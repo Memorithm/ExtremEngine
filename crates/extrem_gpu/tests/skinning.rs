@@ -154,6 +154,18 @@ fn invalid_inputs_are_refused() {
         Err(SkinningError::Vertex(5, "weights do not sum to one"))
     );
     assert!(DualQuat::from_matrix(&Mat4::scale(Vec3::new(2., 1., 1.))).is_err());
+    // Equal weights on opposite half turns collapse the linear part.
+    let mut half = Mat4::IDENTITY.data;
+    half[0] = -1.;
+    half[5] = -1.;
+    let singular = [Mat4::IDENTITY.data, half];
+    let mut vertices = tube();
+    vertices.truncate(1);
+    vertices[0].weights = [0.5, 0.5, 0., 0.];
+    assert_eq!(
+        skin_cpu(&vertices, 2, SkinPalette::Matrices(&singular)),
+        Err(SkinningError::Vertex(0, "singular blended matrix"))
+    );
 }
 
 #[test]
@@ -185,6 +197,24 @@ fn gpu_pass_matches_the_cpu_arithmetic() {
             close(g.1, Vec3::new(c.1[0], c.1[1], c.1[2]), 1e-3);
         }
     }
+    assert_eq!(skin.read_rejected(ctx.device(), ctx.queue()).unwrap(), 0);
+    // A singular blend keeps the rest vertex and is counted.
+    let mut half = Mat4::IDENTITY.data;
+    half[0] = -1.;
+    half[5] = -1.;
+    let singular = [Mat4::IDENTITY.data, half];
+    let mut one = tube();
+    one.truncate(1);
+    one[0].weights = [0.5, 0.5, 0., 0.];
+    let mut lone = GpuSkin::new(ctx.device(), &one, 2).unwrap();
+    lone.upload(ctx.queue(), SkinPalette::Matrices(&singular))
+        .unwrap();
+    let mut encoder = ctx.device().create_command_encoder(&Default::default());
+    lone.encode(&mut encoder);
+    ctx.queue().submit([encoder.finish()]);
+    assert_eq!(lone.read_rejected(ctx.device(), ctx.queue()).unwrap(), 1);
+    let out = lone.read(ctx.device(), ctx.queue()).unwrap();
+    assert_eq!(out[0].0, one[0].position);
     // A refused palette leaves the previous one in place.
     let bad = vec![[f32::NAN; 16]; 2];
     assert!(

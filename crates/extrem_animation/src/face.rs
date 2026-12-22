@@ -296,8 +296,22 @@ pub enum Viseme {
     RoundU,
 }
 
-/// Timed visemes, keys strictly increasing in time.
+#[derive(Deserialize)]
+struct VisemeKeys {
+    keys: Vec<(f32, Viseme)>,
+}
+
+impl TryFrom<VisemeKeys> for VisemeTrack {
+    type Error = AnimationError;
+    fn try_from(raw: VisemeKeys) -> Result<Self, Self::Error> {
+        Self::new(raw.keys)
+    }
+}
+
+/// Timed visemes, keys strictly increasing in time. Deserialization goes
+/// through [`VisemeTrack::new`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "VisemeKeys")]
 pub struct VisemeTrack {
     pub keys: Vec<(f32, Viseme)>,
 }

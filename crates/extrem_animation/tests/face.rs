@@ -180,3 +180,13 @@ fn viseme_tracks_coarticulate() {
         Err(AnimationError::UnsortedKeyframes)
     );
 }
+
+#[test]
+fn deserialized_viseme_tracks_are_validated() {
+    assert!(
+        serde_json::from_str::<VisemeTrack>(r#"{"keys":[[0.5,"open_a"],[0.2,"mid_e"]]}"#).is_err()
+    );
+    let ok: VisemeTrack =
+        serde_json::from_str(r#"{"keys":[[0.2,"open_a"],[0.5,"mid_e"]]}"#).unwrap();
+    assert_eq!(ok.keys.len(), 2);
+}

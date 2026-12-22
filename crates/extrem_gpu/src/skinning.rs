@@ -21,6 +21,8 @@ pub const SKIN_VERTEX_BYTES: usize = 64;
 pub const SKINNED_VERTEX_BYTES: usize = 32;
 
 const WORKGROUP: u32 = 64;
+/// Relative determinant below which a blended linear map has no normal transform.
+const SINGULAR_EPSILON: f32 = 1e-6;
 const MAX_GROUPS_X: u32 = 65_535;
 
 /// Blending method of a palette.
@@ -189,7 +191,7 @@ pub fn skin_cpu(
         SkinPalette::DualQuaternions(q) => validate_dual_quaternions(q, joints)?,
     }
     let mut out = Vec::with_capacity(vertices.len());
-    for v in vertices {
+    for (index, v) in vertices.iter().enumerate() {
         let (p, n) = (v.position, v.normal);
         let result = match palette {
             SkinPalette::Matrices(m) => {
@@ -206,6 +208,11 @@ pub fn skin_cpu(
                 let position = add(add(add(mul(c0, p[0]), mul(c1, p[1])), mul(c2, p[2])), t);
                 let bc = cross(c1, c2);
                 let det = dot(c0, bc);
+                let scale = dot(c0, c0).sqrt() * dot(c1, c1).sqrt() * dot(c2, c2).sqrt();
+                if !det.is_finite() || det.abs() <= SINGULAR_EPSILON * scale.max(f32::MIN_POSITIVE)
+                {
+                    return Err(SkinningError::Vertex(index, "singular blended matrix"));
+                }
                 let normal = normalize(mul(
                     add(
                         add(mul(bc, n[0]), mul(cross(c2, c0), n[1])),
@@ -233,7 +240,7 @@ pub fn skin_cpu(
                 }
                 let len = real.iter().map(|x| x * x).sum::<f32>().sqrt();
                 if len <= 1e-6 {
-                    return Err(SkinningError::Palette(0, "opposite influences cancel"));
+                    return Err(SkinningError::Vertex(index, "opposite influences cancel"));
                 }
                 for k in 0..4 {
                     real[k] /= len;
@@ -257,6 +264,7 @@ pub struct GpuSkin {
     params: wgpu::Buffer,
     palette: wgpu::Buffer,
     output: wgpu::Buffer,
+    status: wgpu::Buffer,
     pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
     count: u32,
@@ -338,6 +346,14 @@ impl GpuSkin {
                 | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
+        let status = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Skinning status"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("Skinning"),
             source: wgpu::ShaderSource::Wgsl(include_str!("skinning.wgsl").into()),
@@ -358,12 +374,14 @@ impl GpuSkin {
                 entry(1, &input),
                 entry(2, &palette),
                 entry(3, &output),
+                entry(4, &status),
             ],
         });
         Ok(Self {
             params,
             palette,
             output,
+            status,
             pipeline,
             bind,
             count: vertices.len() as u32,
@@ -427,10 +445,14 @@ impl GpuSkin {
     }
 
     /// Records the skinning pass. Does nothing before the first palette.
+    /// Vertices whose blend has no defined result (a singular linear map, or
+    /// opposite dual quaternions that cancel) keep their rest position and
+    /// normal and are counted; see [`GpuSkin::read_rejected`].
     pub fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
         if self.method.is_none() {
             return;
         }
+        encoder.clear_buffer(&self.status, 0, None);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("Skinning"),
             timestamp_writes: None,
@@ -441,13 +463,41 @@ impl GpuSkin {
         pass.dispatch_workgroups(x, y, 1);
     }
 
+    /// Number of vertices rejected by the last pass (blocking readback).
+    pub fn read_rejected(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<u32, SkinningError> {
+        let bytes = read_buffer(device, queue, &self.status)?;
+        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
+
     /// Reads back the output (for tests and tools).
     pub fn read(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) -> Result<Vec<(V3, V3)>, SkinningError> {
-        let size = self.output.size();
+        let mapped = read_buffer(device, queue, &self.output)?;
+        let floats: Vec<f32> = mapped
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(floats
+            .chunks_exact(8)
+            .map(|c| ([c[0], c[1], c[2]], [c[4], c[5], c[6]]))
+            .collect())
+    }
+}
+
+fn read_buffer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: &wgpu::Buffer,
+) -> Result<Vec<u8>, SkinningError> {
+    {
+        let size = source.size();
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Skinned readback"),
             size,
@@ -455,7 +505,7 @@ impl GpuSkin {
             mapped_at_creation: false,
         });
         let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_buffer_to_buffer(&self.output, 0, &staging, 0, size);
+        encoder.copy_buffer_to_buffer(source, 0, &staging, 0, size);
         let submission = queue.submit([encoder.finish()]);
         let slice = staging.slice(..);
         let (send, receive) = std::sync::mpsc::channel();
@@ -475,15 +525,9 @@ impl GpuSkin {
         let mapped = slice
             .get_mapped_range()
             .map_err(|e| SkinningError::Gpu(e.to_string()))?;
-        let floats: Vec<f32> = mapped
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect();
+        let bytes = mapped.to_vec();
         drop(mapped);
         staging.unmap();
-        Ok(floats
-            .chunks_exact(8)
-            .map(|c| ([c[0], c[1], c[2]], [c[4], c[5], c[6]]))
-            .collect())
+        Ok(bytes)
     }
 }
