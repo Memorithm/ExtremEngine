@@ -22,6 +22,8 @@ pub enum SkinError {
     InvalidVertex,
     InvalidMatrix,
     Singular,
+    /// A dual-quaternion palette entry carries scale, shear or reflection.
+    NonRigid,
 }
 
 impl SkinVertex {
