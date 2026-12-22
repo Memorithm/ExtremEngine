@@ -15,7 +15,11 @@ use crate::{
 
 pub(crate) const MESH_MAGIC: [u8; 4] = *b"XNVM";
 pub(crate) const TILES_MAGIC: [u8; 4] = *b"XNVT";
+pub(crate) const TILE_MAGIC: [u8; 4] = *b"XNVC";
+/// Version of the mesh format.
 pub(crate) const VERSION: u32 = 1;
+/// Version of the tile set format (2: every tile keeps its own detail).
+pub(crate) const TILES_VERSION: u32 = 2;
 
 /// Failure while decoding navigation data.
 #[derive(Clone, Debug, PartialEq)]
@@ -125,12 +129,12 @@ impl<'a> Reader<'a> {
         }
     }
 
-    pub fn header(&mut self, magic: [u8; 4]) -> Result<(), NavDataError> {
+    pub fn header(&mut self, magic: [u8; 4], version: u32) -> Result<(), NavDataError> {
         if self.take(4)? != magic {
             return Err(NavDataError::WrongMagic);
         }
         match self.u32()? {
-            VERSION => Ok(()),
+            v if v == version => Ok(()),
             v => Err(NavDataError::UnsupportedVersion(v)),
         }
     }
@@ -390,7 +394,7 @@ impl NavMesh {
     /// Decodes a mesh written by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NavDataError> {
         let mut r = Reader::new(bytes);
-        r.header(MESH_MAGIC)?;
+        r.header(MESH_MAGIC, VERSION)?;
         let mesh = Self::read_body(&mut r)?;
         r.finish()?;
         Ok(mesh)
