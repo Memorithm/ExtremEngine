@@ -946,16 +946,9 @@ impl MeshRenderer {
         {
             return Err(MeshError::InvalidMatrix);
         }
-        self.context.queue().write_texture(
-            self.mirror.film.as_image_copy(),
-            field,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(extent.width * 4),
-                rows_per_image: Some(extent.height),
-            },
-            extent,
-        );
+        self.context
+            .queue()
+            .write_buffer(&self.mirror.film, 0, field);
         self.mirror.mapping = Some(mapping);
         Ok(())
     }
@@ -1094,6 +1087,7 @@ impl MeshRenderer {
                 self.context.queue(),
                 &self.frame_uniforms,
                 self.scene_format,
+                &self.ibl,
             )?);
         }
         if let Some(imported) = &mut self.imported {

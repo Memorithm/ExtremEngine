@@ -254,8 +254,8 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     }
     if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
         let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
-        if all(cell>=vec2i(0)) && all(cell<vec2i(textureDimensions(rain_film))) {
-            let height=dot(textureLoad(rain_film,cell,0).rg,vec2f(256,1))*(255.0/128.0);
+        if all(cell>=vec2i(0)) && all(cell<RAIN_FILM_SIZE) {
+            let height=dot(rain_texel(cell).rg,vec2f(256,1))*(255.0/128.0);
             if input.world_position.y>=height-0.012 {
                 base=mix(base,vec3f(0.86,0.92,1),frame.season.z*smoothstep(0.23,0.89,n.y));
             }

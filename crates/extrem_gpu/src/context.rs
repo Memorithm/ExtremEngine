@@ -150,19 +150,9 @@ fn request_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue)
     pollster::block_on(request_device_async(adapter))
 }
 
-/// Portable defaults, with more sampled textures per stage when the adapter
-/// offers them: the forward mesh pass binds more than the portable sixteen
-/// with every opt-in lighting mode compiled in. Adapters below that fail
-/// when the mesh pipeline is created, with a validation error.
-fn required_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
-    let mut limits = wgpu::Limits::default();
-    limits.max_sampled_textures_per_shader_stage = adapter
-        .limits()
-        .max_sampled_textures_per_shader_stage
-        .clamp(limits.max_sampled_textures_per_shader_stage, 32);
-    limits
-}
-
+/// Portable default limits: every mesh pipeline stays within sixteen sampled
+/// textures and eight storage buffers per stage, all opt-in modes included
+/// (checked by `mesh_shader` tests).
 async fn request_device_async(
     adapter: &wgpu::Adapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), GpuError> {
@@ -170,7 +160,6 @@ async fn request_device_async(
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("ExtremEngine device"),
             required_features: wgpu::Features::empty(),
-            required_limits: required_limits(adapter),
             ..Default::default()
         })
         .await
