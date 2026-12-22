@@ -2,7 +2,9 @@ use extrem_animation::JointId;
 use extrem_animation::dual_quat::{DualQuat, deform_dual_quaternion};
 use extrem_animation::skin::{SkinVertex, deform};
 use extrem_gpu::GpuContext;
-use extrem_gpu::skinning::{GpuSkin, SkinPalette, SkinVertexData, SkinningError, skin_cpu};
+use extrem_gpu::skinning::{
+    GpuSkin, MorphTargetData, SkinPalette, SkinVertexData, SkinningError, morph_cpu, skin_cpu,
+};
 use extrem_math::{Mat4, Quat, Transform, Vec3};
 
 /// Cylinder of radius 0.2 along +X from 0 to 2, bound to two joints that
@@ -276,4 +278,87 @@ fn previous_output_trails_by_one_pass_and_rest_vertices_can_change() {
             actual: vertices.len() - 1
         })
     );
+}
+
+/// Two targets on the tube: a bulge of the ring at x = 1 and a lift of
+/// the far end, which overlap on no vertex.
+fn targets(count: usize) -> Vec<MorphTargetData> {
+    let ring: Vec<u32> = (120..132).collect();
+    let end: Vec<u32> = ((count - 12) as u32..count as u32).collect();
+    vec![
+        MorphTargetData {
+            positions: ring.iter().map(|_| [0., 0.05, 0.]).collect(),
+            normals: ring.iter().map(|_| [0.3, 0., 0.]).collect(),
+            vertices: ring,
+        },
+        MorphTargetData {
+            positions: end.iter().map(|_| [0., 0.2, 0.]).collect(),
+            normals: end.iter().map(|_| [0., 0., 0.]).collect(),
+            vertices: end,
+        },
+    ]
+}
+
+#[test]
+fn morph_targets_are_validated_and_match_on_cpu() {
+    let vertices = tube();
+    let t = targets(vertices.len());
+    let morphed = morph_cpu(&vertices, &t, &[1., -0.5]).unwrap();
+    assert!((morphed[120].position[1] - (vertices[120].position[1] + 0.05)).abs() < 1e-6);
+    let n = morphed[120].normal;
+    assert!((n[0] * n[0] + n[1] * n[1] + n[2] * n[2] - 1.).abs() < 1e-5);
+    let last = vertices.len() - 1;
+    assert!((morphed[last].position[1] - (vertices[last].position[1] - 0.1)).abs() < 1e-6);
+    assert_eq!(morphed[0], vertices[0]);
+    assert_eq!(
+        morph_cpu(&vertices, &t, &[1.]),
+        Err(SkinningError::MorphWeightCount {
+            expected: 2,
+            actual: 1
+        })
+    );
+    let mut bad = t.clone();
+    bad[0].vertices.swap(0, 1);
+    assert_eq!(
+        morph_cpu(&vertices, &bad, &[0., 0.]),
+        Err(SkinningError::Morph(0, "vertices not strictly increasing"))
+    );
+    let mut bad = t.clone();
+    bad[1].vertices[11] = vertices.len() as u32;
+    assert_eq!(
+        morph_cpu(&vertices, &bad, &[0., 0.]),
+        Err(SkinningError::Morph(1, "vertex outside the mesh"))
+    );
+}
+
+#[test]
+fn gpu_morphs_then_skins_in_one_pass() {
+    let Ok(ctx) = GpuContext::headless() else {
+        eprintln!("no GPU adapter: skipping the morph check");
+        return;
+    };
+    let vertices = tube();
+    let t = targets(vertices.len());
+    let mut skin = GpuSkin::new(ctx.device(), &vertices, 2).unwrap();
+    assert!(skin.set_morph_weights(ctx.queue(), &[1.]).is_err());
+    skin.set_morph_targets(ctx.device(), &t).unwrap();
+    assert_eq!(skin.morph_target_count(), 2);
+    let (m, _) = palette(Quat::from_axis_angle(Vec3::Z, 0.7));
+    let flat: Vec<[f32; 16]> = m.iter().map(|m| m.data).collect();
+    skin.upload(ctx.queue(), SkinPalette::Matrices(&flat))
+        .unwrap();
+    for weights in [[0., 0.], [1., -0.5], [0.25, 1.]] {
+        skin.set_morph_weights(ctx.queue(), &weights).unwrap();
+        let mut encoder = ctx.device().create_command_encoder(&Default::default());
+        skin.encode(&mut encoder);
+        ctx.queue().submit([encoder.finish()]);
+        let gpu = skin.read(ctx.device(), ctx.queue()).unwrap();
+        let morphed = morph_cpu(&vertices, &t, &weights).unwrap();
+        let cpu = skin_cpu(&morphed, 2, SkinPalette::Matrices(&flat)).unwrap();
+        for (g, c) in gpu.iter().zip(&cpu) {
+            close(g.0, Vec3::new(c.0[0], c.0[1], c.0[2]), 1e-4);
+            close(g.1, Vec3::new(c.1[0], c.1[1], c.1[2]), 1e-3);
+        }
+    }
+    assert_eq!(skin.read_rejected(ctx.device(), ctx.queue()).unwrap(), 0);
 }

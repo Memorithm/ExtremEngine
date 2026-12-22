@@ -1,8 +1,9 @@
 //! Plays an imported skinned character on the GPU.
 //!
 //! [`SkinnedCharacter`] joins a [`SkinnedAsset`] read from a GLB to the GPU
-//! skinning pass: it uploads the rest vertices once, re-uploads them when
-//! morph weights change, and turns animation poses into palettes. The skinned vertices stay on the
+//! skinning pass: it uploads the rest vertices and the morph targets once,
+//! then per frame only morph weights and palettes, built from animation
+//! poses. Morphing and skinning run in the same GPU pass. The skinned vertices stay on the
 //! GPU in [`GpuSkin::output`], with the previous frame in
 //! [`GpuSkin::previous_output`] for motion vectors.
 use extrem_animation::dual_quat::DualQuat;
@@ -11,7 +12,9 @@ use extrem_animation::morph::MorphError;
 use extrem_animation::skin::SkinVertex;
 use extrem_animation::{AnimationClip, AnimationError, LocalPose, ModelPose, sample_clip};
 use extrem_gpu::GpuContext;
-use extrem_gpu::skinning::{GpuSkin, SkinPalette, SkinVertexData, SkinningError, SkinningMethod};
+use extrem_gpu::skinning::{
+    GpuSkin, MorphTargetData, SkinPalette, SkinVertexData, SkinningError, SkinningMethod,
+};
 use extrem_math::Vec3;
 
 /// Reason a character cannot be played.
@@ -110,11 +113,17 @@ pub struct SkinnedCharacter {
 }
 
 impl SkinnedCharacter {
-    /// Uploads the rest vertices, with the asset's default morph weights.
+    /// Uploads the rest vertices and morph targets, with the asset's default
+    /// morph weights.
     pub fn new(gpu: &GpuContext, asset: SkinnedAsset) -> Result<Self, CharacterPlaybackError> {
         let morph_weights = asset.morph_weights.clone();
-        let rest = morphed_vertices(&asset, &morph_weights)?;
-        let skin = GpuSkin::new(gpu.device(), &skin_vertex_data(&rest), asset.skeleton.len())?;
+        let mut skin = GpuSkin::new(
+            gpu.device(),
+            &skin_vertex_data(&asset.vertices),
+            asset.skeleton.len(),
+        )?;
+        skin.set_morph_targets(gpu.device(), &morph_target_data(&asset))?;
+        skin.set_morph_weights(gpu.queue(), &morph_weights)?;
         Ok(Self {
             asset,
             skin,
@@ -134,8 +143,8 @@ impl SkinnedCharacter {
         &self.morph_weights
     }
 
-    /// Applies new morph weights to the rest shape. Unchanged weights cost
-    /// nothing; on refusal the previous shape stays.
+    /// Uploads new morph weights, one per target. On refusal the previous
+    /// weights stay.
     pub fn set_morph_weights(
         &mut self,
         gpu: &GpuContext,
@@ -185,7 +194,23 @@ impl SkinnedCharacter {
     }
 }
 
-/// Rest vertices with `weights` applied to the asset's morph targets.
+/// The asset's morph targets in the GPU layout.
+pub fn morph_target_data(asset: &SkinnedAsset) -> Vec<MorphTargetData> {
+    let v3 = |v: &Vec3| [v.x, v.y, v.z];
+    asset
+        .morphs
+        .targets()
+        .iter()
+        .map(|t| MorphTargetData {
+            vertices: t.vertices.clone(),
+            positions: t.positions.iter().map(v3).collect(),
+            normals: t.normals.iter().map(v3).collect(),
+        })
+        .collect()
+}
+
+/// Rest vertices with `weights` applied to the asset's morph targets, on the
+/// CPU (reference for the GPU morph stage).
 pub fn morphed_vertices(
     asset: &SkinnedAsset,
     weights: &[f32],

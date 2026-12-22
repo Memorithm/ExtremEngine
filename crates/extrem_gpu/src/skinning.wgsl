@@ -22,6 +22,18 @@ struct Vertex {
 // Rejected vertices: singular blends keep their rest attributes.
 @group(0) @binding(4) var<storage, read_write> status: array<atomic<u32>, 4>;
 
+// Morph targets: per vertex a (start, count) range of offsets, each tagged
+// with its target; weights per target.
+struct MorphDelta {
+    position: vec3f,
+    target_index: u32,
+    normal: vec3f,
+    pad: u32,
+}
+@group(0) @binding(5) var<storage, read> morph_table: array<vec2u>;
+@group(0) @binding(6) var<storage, read> morph_deltas: array<MorphDelta>;
+@group(0) @binding(7) var<storage, read> morph_weights: array<f32>;
+
 const SINGULAR_EPSILON: f32 = 1e-6;
 
 struct Skinned {
@@ -102,7 +114,28 @@ fn skin(@builtin(global_invocation_id) id: vec3u) {
     if (index >= params.count) {
         return;
     }
-    let v = vertices[index];
+    var v = vertices[index];
+    let range = morph_table[index];
+    if (range.y > 0u) {
+        var p = v.position.xyz;
+        var n = v.normal.xyz;
+        var touched = false;
+        for (var k = range.x; k < range.x + range.y; k++) {
+            let d = morph_deltas[k];
+            let w = morph_weights[d.target_index];
+            if (w != 0.0) {
+                p += d.position * w;
+                n += d.normal * w;
+                touched = true;
+            }
+        }
+        if (touched) {
+            v.position = vec4f(p, 1.0);
+            if (dot(n, n) > 1e-12) {
+                v.normal = vec4f(normalize(n), 0.0);
+            }
+        }
+    }
     var out: Skinned;
     if (params.method == 1u) {
         out = dual_quaternion(v);

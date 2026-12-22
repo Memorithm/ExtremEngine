@@ -34,6 +34,22 @@ pub enum SkinningMethod {
     DualQuaternion,
 }
 
+/// Largest number of morph targets.
+pub const MAX_MORPH_TARGETS: usize = 256;
+/// Largest total of morph deltas over all targets.
+pub const MAX_MORPH_DELTAS: usize = 1 << 22;
+/// Bytes of one morph delta in the GPU buffer.
+const MORPH_DELTA_BYTES: usize = 32;
+
+/// Sparse morph target: offsets of some vertices at weight 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MorphTargetData {
+    /// Strictly increasing vertex indices.
+    pub vertices: Vec<u32>,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+}
+
 /// One rest vertex with up to four influences. Zero weights mark unused slots.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SkinVertexData {
@@ -54,6 +70,13 @@ pub enum SkinningError {
     /// Palette entry index and cause.
     Palette(usize, &'static str),
     PaletteLength {
+        expected: usize,
+        actual: usize,
+    },
+    /// Morph target index and cause.
+    Morph(usize, &'static str),
+    /// Morph weights differ in count from the targets.
+    MorphWeightCount {
         expected: usize,
         actual: usize,
     },
@@ -105,6 +128,131 @@ fn validate_vertices(vertices: &[SkinVertexData], joints: usize) -> Result<(), S
         }
     }
     Ok(())
+}
+
+fn validate_morphs(targets: &[MorphTargetData], vertices: usize) -> Result<usize, SkinningError> {
+    if targets.len() > MAX_MORPH_TARGETS {
+        return Err(SkinningError::Morph(targets.len(), "too many targets"));
+    }
+    let mut total = 0usize;
+    for (i, t) in targets.iter().enumerate() {
+        if t.positions.len() != t.vertices.len() || t.normals.len() != t.vertices.len() {
+            return Err(SkinningError::Morph(i, "lists differ in length"));
+        }
+        if t.vertices.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(SkinningError::Morph(i, "vertices not strictly increasing"));
+        }
+        if t.vertices.last().is_some_and(|&v| v as usize >= vertices) {
+            return Err(SkinningError::Morph(i, "vertex outside the mesh"));
+        }
+        if t.positions
+            .iter()
+            .chain(&t.normals)
+            .flatten()
+            .any(|x| !x.is_finite())
+        {
+            return Err(SkinningError::Morph(i, "non-finite offset"));
+        }
+        total += t.vertices.len();
+    }
+    if total > MAX_MORPH_DELTAS {
+        return Err(SkinningError::Morph(0, "too many offsets"));
+    }
+    Ok(total)
+}
+
+fn validate_morph_weights(weights: &[f32], targets: usize) -> Result<(), SkinningError> {
+    if weights.len() != targets {
+        return Err(SkinningError::MorphWeightCount {
+            expected: targets,
+            actual: weights.len(),
+        });
+    }
+    if let Some(i) = weights.iter().position(|w| !w.is_finite()) {
+        return Err(SkinningError::Morph(i, "non-finite weight"));
+    }
+    Ok(())
+}
+
+/// Per-vertex lists of `(target, position offset, normal offset)`, as the
+/// GPU reads them: a `(start, count)` pair per vertex and the offsets in
+/// vertex order.
+fn morph_tables(targets: &[MorphTargetData], vertices: usize) -> (Vec<u8>, Vec<u8>) {
+    let mut counts = vec![0u32; vertices];
+    for t in targets {
+        for &v in &t.vertices {
+            counts[v as usize] += 1;
+        }
+    }
+    let mut starts = Vec::with_capacity(vertices);
+    let mut running = 0u32;
+    for c in &counts {
+        starts.push(running);
+        running += c;
+    }
+    let mut cursor = starts.clone();
+    let mut deltas = vec![0u8; running as usize * MORPH_DELTA_BYTES];
+    // Targets in order, so each vertex's list is sorted by target.
+    for (target, t) in targets.iter().enumerate() {
+        for ((&v, p), n) in t.vertices.iter().zip(&t.positions).zip(&t.normals) {
+            let at = cursor[v as usize] as usize * MORPH_DELTA_BYTES;
+            cursor[v as usize] += 1;
+            let words: [u32; 8] = [
+                p[0].to_bits(),
+                p[1].to_bits(),
+                p[2].to_bits(),
+                target as u32,
+                n[0].to_bits(),
+                n[1].to_bits(),
+                n[2].to_bits(),
+                0,
+            ];
+            for (k, w) in words.iter().enumerate() {
+                deltas[at + k * 4..at + k * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+    let mut table = Vec::with_capacity(vertices * 8);
+    for (s, c) in starts.iter().zip(&counts) {
+        table.extend_from_slice(&s.to_le_bytes());
+        table.extend_from_slice(&c.to_le_bytes());
+    }
+    (table, deltas)
+}
+
+/// CPU evaluation of the morph stage of the GPU pass: weighted offsets are
+/// added in target order; a normal moved by a non-zero weight is
+/// renormalised, or keeps its rest value if the sum vanishes.
+pub fn morph_cpu(
+    vertices: &[SkinVertexData],
+    targets: &[MorphTargetData],
+    weights: &[f32],
+) -> Result<Vec<SkinVertexData>, SkinningError> {
+    validate_morphs(targets, vertices.len())?;
+    validate_morph_weights(weights, targets.len())?;
+    let mut out = vertices.to_vec();
+    let mut touched = vec![false; vertices.len()];
+    for (t, &w) in targets.iter().zip(weights) {
+        if w == 0. {
+            continue;
+        }
+        for ((&v, p), n) in t.vertices.iter().zip(&t.positions).zip(&t.normals) {
+            let o = &mut out[v as usize];
+            o.position = add(o.position, mul(*p, w));
+            o.normal = add(o.normal, mul(*n, w));
+            touched[v as usize] = true;
+        }
+    }
+    for ((o, rest), t) in out.iter_mut().zip(vertices).zip(touched) {
+        if t {
+            o.normal = if dot(o.normal, o.normal) > 1e-12 {
+                normalize(o.normal)
+            } else {
+                rest.normal
+            };
+        }
+    }
+    Ok(out)
 }
 
 fn validate_matrices(matrices: &[[f32; 16]], joints: usize) -> Result<(), SkinningError> {
@@ -276,6 +424,10 @@ pub struct GpuSkin {
     /// Whether `output` holds a result yet.
     primed: AtomicBool,
     status: wgpu::Buffer,
+    morph_table: wgpu::Buffer,
+    morph_deltas: wgpu::Buffer,
+    morph_weights: wgpu::Buffer,
+    morph_targets: usize,
     pipeline: wgpu::ComputePipeline,
     bind: wgpu::BindGroup,
     count: u32,
@@ -288,6 +440,57 @@ fn entry(binding: u32, buffer: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
         binding,
         resource: buffer.as_entire_binding(),
     }
+}
+
+fn bind_group(
+    device: &wgpu::Device,
+    pipeline: &wgpu::ComputePipeline,
+    buffers: [&wgpu::Buffer; 8],
+) -> wgpu::BindGroup {
+    let entries: Vec<_> = buffers
+        .iter()
+        .enumerate()
+        .map(|(i, b)| entry(i as u32, b))
+        .collect();
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Skinning"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &entries,
+    })
+}
+
+fn storage(device: &wgpu::Device, label: &str, size: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: size as u64,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
+}
+
+fn filled(
+    device: &wgpu::Device,
+    label: &str,
+    bytes: &[u8],
+    writable: bool,
+) -> Result<wgpu::Buffer, SkinningError> {
+    let mut usage = wgpu::BufferUsages::STORAGE;
+    if writable {
+        usage |= wgpu::BufferUsages::COPY_DST;
+    }
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: bytes.len() as u64,
+        usage,
+        mapped_at_creation: true,
+    });
+    buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .map_err(|e| SkinningError::Gpu(e.to_string()))?
+        .copy_from_slice(bytes);
+    buffer.unmap();
+    Ok(buffer)
 }
 
 fn dispatch_size(count: u32) -> (u32, u32) {
@@ -366,17 +569,33 @@ impl GpuSkin {
             compilation_options: Default::default(),
             cache: None,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Skinning"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[
-                entry(0, &params),
-                entry(1, &input),
-                entry(2, &palette),
-                entry(3, &output),
-                entry(4, &status),
-            ],
+        let morph_table = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Skin morph table"),
+            size: (vertices.len() * 8) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
         });
+        let morph_deltas = storage(device, "Skin morph offsets", MORPH_DELTA_BYTES);
+        let morph_weights = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Skin morph weights"),
+            size: 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = bind_group(
+            device,
+            &pipeline,
+            [
+                &params,
+                &input,
+                &palette,
+                &output,
+                &status,
+                &morph_table,
+                &morph_deltas,
+                &morph_weights,
+            ],
+        );
         Ok(Self {
             params,
             input,
@@ -385,6 +604,10 @@ impl GpuSkin {
             previous,
             primed: AtomicBool::new(false),
             status,
+            morph_table,
+            morph_deltas,
+            morph_weights,
+            morph_targets: 0,
             pipeline,
             bind,
             count: vertices.len() as u32,
@@ -412,6 +635,70 @@ impl GpuSkin {
     /// mesh that just appeared has no motion.
     pub fn previous_output(&self) -> &wgpu::Buffer {
         &self.previous
+    }
+
+    /// Uploads sparse morph targets, applied to the rest vertices before
+    /// skinning in the same pass. All weights start at zero. On refusal the
+    /// previous targets stay.
+    pub fn set_morph_targets(
+        &mut self,
+        device: &wgpu::Device,
+        targets: &[MorphTargetData],
+    ) -> Result<(), SkinningError> {
+        validate_morphs(targets, self.count as usize)?;
+        let (table, deltas) = morph_tables(targets, self.count as usize);
+        let morph_table = filled(device, "Skin morph table", &table, false)?;
+        let morph_deltas = if deltas.is_empty() {
+            storage(device, "Skin morph offsets", MORPH_DELTA_BYTES)
+        } else {
+            filled(device, "Skin morph offsets", &deltas, false)?
+        };
+        let morph_weights = filled(
+            device,
+            "Skin morph weights",
+            &vec![0u8; (targets.len() * 4).max(16)],
+            true,
+        )?;
+        self.morph_table = morph_table;
+        self.morph_deltas = morph_deltas;
+        self.morph_weights = morph_weights;
+        self.morph_targets = targets.len();
+        self.bind = bind_group(
+            device,
+            &self.pipeline,
+            [
+                &self.params,
+                &self.input,
+                &self.palette,
+                &self.output,
+                &self.status,
+                &self.morph_table,
+                &self.morph_deltas,
+                &self.morph_weights,
+            ],
+        );
+        Ok(())
+    }
+
+    /// Number of uploaded morph targets.
+    pub fn morph_target_count(&self) -> usize {
+        self.morph_targets
+    }
+
+    /// Uploads one weight per morph target; any finite value is accepted
+    /// (negative weights give corrective shapes). On refusal the previous
+    /// weights stay.
+    pub fn set_morph_weights(
+        &mut self,
+        queue: &wgpu::Queue,
+        weights: &[f32],
+    ) -> Result<(), SkinningError> {
+        validate_morph_weights(weights, self.morph_targets)?;
+        if !weights.is_empty() {
+            let bytes: Vec<u8> = weights.iter().flat_map(|w| w.to_le_bytes()).collect();
+            queue.write_buffer(&self.morph_weights, 0, &bytes);
+        }
+        Ok(())
     }
 
     /// Replaces the rest vertices, for instance after applying morph
