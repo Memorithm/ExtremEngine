@@ -48,6 +48,8 @@ pub(crate) struct Imported {
     geometry: wgpu::RenderPipeline,
     transparent: wgpu::RenderPipeline,
     frame_group: wgpu::BindGroup,
+    frame_layout: wgpu::BindGroupLayout,
+    frame: wgpu::Buffer,
     background_layout: wgpu::BindGroupLayout,
     background_sampler: wgpu::Sampler,
     /// Group 1 without a capture: a black texel and `captured = 0`.
@@ -61,7 +63,7 @@ pub(crate) struct Imported {
     material_layout: wgpu::BindGroupLayout,
     previous_camera: wgpu::Buffer,
     instances: wgpu::Buffer,
-    _lut: PbrLutTexture,
+    lut: PbrLutTexture,
     meshes: Vec<ResidentMesh>,
     materials: Vec<(Arc<GltfMaterial>, GpuMaterial)>,
     batches: Vec<(usize, usize)>,
@@ -126,6 +128,7 @@ impl Imported {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         frame: &wgpu::Buffer,
+        media: &crate::volumetric::gpu::MediaResources,
         scene_format: wgpu::TextureFormat,
     ) -> Result<Self, MeshError> {
         let scope = GpuScopes::new(device);
@@ -147,7 +150,7 @@ impl Imported {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Imported frame"),
-            entries: &[
+            entries: &frame_layout_entries(&[
                 uniform(0, both),
                 uniform(1, wgpu::ShaderStages::VERTEX),
                 wgpu::BindGroupLayoutEntry {
@@ -166,7 +169,7 @@ impl Imported {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-            ],
+            ]),
         });
         let background_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Imported background"),
@@ -377,28 +380,7 @@ impl Imported {
             mapped_at_creation: false,
         });
         let lut = PbrLutTexture::create(device, queue);
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Imported frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: previous_camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&lut.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::Sampler(&lut.sampler),
-                },
-            ],
-        });
+        let frame_group = frame_group(device, &frame_layout, frame, &previous_camera, &lut, media);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Imported instances"),
             size: MAX_IMPORTED_DRAWS as u64 * INSTANCE_STRIDE,
@@ -411,6 +393,8 @@ impl Imported {
             geometry,
             transparent,
             frame_group,
+            frame_layout,
+            frame: frame.clone(),
             background_layout,
             background_sampler,
             uncaptured,
@@ -423,7 +407,7 @@ impl Imported {
             material_layout,
             previous_camera,
             instances,
-            _lut: lut,
+            lut,
             meshes: Vec::new(),
             materials: Vec::new(),
             batches: Vec::new(),
@@ -432,6 +416,22 @@ impl Imported {
             models: Vec::new(),
             previous: Vec::new(),
         })
+    }
+
+    /// Rebuilds the frame group after the participating media changed.
+    pub(crate) fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        media: &crate::volumetric::gpu::MediaResources,
+    ) {
+        self.frame_group = frame_group(
+            device,
+            &self.frame_layout,
+            &self.frame,
+            &self.previous_camera,
+            &self.lut,
+            media,
+        );
     }
 
     /// Replaces the imported draw list. Unused meshes and materials are released; models of the
@@ -700,6 +700,46 @@ impl Imported {
         pass.set_bind_group(0, &source_group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// Layout entries of the frame group: the pipeline's own, then the media.
+fn frame_layout_entries(own: &[wgpu::BindGroupLayoutEntry]) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let media = crate::volumetric::gpu::MediaResources::layout_entries();
+    own.iter().chain(&media).copied().collect()
+}
+
+fn frame_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame: &wgpu::Buffer,
+    previous_camera: &wgpu::Buffer,
+    lut: &PbrLutTexture,
+    media: &crate::volumetric::gpu::MediaResources,
+) -> wgpu::BindGroup {
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: frame.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: previous_camera.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 8,
+            resource: wgpu::BindingResource::TextureView(&lut.view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 9,
+            resource: wgpu::BindingResource::Sampler(&lut.sampler),
+        },
+    ];
+    entries.extend(media.frame_entries());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Imported frame"),
+        layout,
+        entries: &entries,
+    })
 }
 
 fn upload(

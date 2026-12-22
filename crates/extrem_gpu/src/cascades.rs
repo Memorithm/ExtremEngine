@@ -168,7 +168,7 @@ fn lerp(a: V3, b: V3, t: f64) -> V3 {
 }
 
 /// Inverse of a column-major 4×4 matrix by Gauss-Jordan elimination.
-fn inverse(m: &[f32; 16]) -> Option<[f64; 16]> {
+pub(crate) fn inverse(m: &[f32; 16]) -> Option<[f64; 16]> {
     let mut a = [[0.0f64; 8]; 4];
     for (r, row) in a.iter_mut().enumerate() {
         for c in 0..4 {

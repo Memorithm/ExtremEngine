@@ -96,8 +96,8 @@ fn fs_heightmap(input: HeightmapVertex) -> @location(0) vec4f {
     let n = safe_unit(input.world_normal);
     let sun = safe_unit(frame.light_direction_intensity.xyz);
     let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
-    let rgb = input.color * (heightmap_fill(n) + radiance * max(dot(n, sun), 0.0));
-    return encode_target(vec4f(rgb, 1.0));
+    let rgb = input.color * (heightmap_fill(n) + radiance * (max(dot(n, sun), 0.0) * media_sun(input.world_position)));
+    return encode_target(vec4f(media_surface(input.world_position, rgb), 1.0));
 }
 
 struct HeightmapTargets {

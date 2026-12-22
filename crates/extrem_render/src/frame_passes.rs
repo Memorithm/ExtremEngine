@@ -23,6 +23,10 @@ pub enum FramePass {
     SubmergedSurfaces,
     /// Main-camera depth, normals, base colour and screen motion.
     GeometryPrepass,
+    /// Clouds marched for the main camera.
+    CloudView,
+    /// Fog froxels of the main camera, lit by the sun and the local lights.
+    FogVolume,
     /// Main-camera shaded opaque meshes and their layered effects.
     Opaque,
     /// Photographic development of the shaded scene (focus, exposure).
@@ -33,7 +37,7 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 10] = [
+    pub const ALL: [FramePass; 12] = [
         FramePass::LightClusters,
         FramePass::LocalShadows,
         FramePass::SunShadow,
@@ -41,6 +45,8 @@ impl FramePass {
         FramePass::PoolReflection,
         FramePass::SubmergedSurfaces,
         FramePass::GeometryPrepass,
+        FramePass::CloudView,
+        FramePass::FogVolume,
         FramePass::Opaque,
         FramePass::Lens,
         FramePass::Annotations,
@@ -56,6 +62,8 @@ impl FramePass {
             FramePass::PoolReflection => "pool reflection",
             FramePass::SubmergedSurfaces => "submerged surfaces",
             FramePass::GeometryPrepass => "geometry prepass",
+            FramePass::CloudView => "cloud view",
+            FramePass::FogVolume => "fog volume",
             FramePass::Opaque => "opaque",
             FramePass::Lens => "lens",
             FramePass::Annotations => "annotations",
@@ -69,7 +77,9 @@ impl FramePass {
             FramePass::LightClusters
             | FramePass::LocalShadows
             | FramePass::SunShadow
+            | FramePass::CloudView
             | FramePass::GeometryPrepass => &[],
+            FramePass::FogVolume => &[R::LightClusters, R::LocalShadowAtlas, R::SunDepth],
             FramePass::LightTransport => &[R::SunDepth, R::SunFlux],
             FramePass::PoolReflection | FramePass::SubmergedSurfaces => &[
                 R::LightClusters,
@@ -86,6 +96,8 @@ impl FramePass {
                 R::Bounce,
                 R::Reflection,
                 R::Submerged,
+                R::CloudView,
+                R::FogVolume,
             ],
             FramePass::Lens => &[R::SceneColor, R::SceneDepth],
             FramePass::Annotations => &[R::Output],
@@ -103,6 +115,8 @@ impl FramePass {
             FramePass::PoolReflection => &[R::Reflection],
             FramePass::SubmergedSurfaces => &[R::Submerged],
             FramePass::GeometryPrepass => &[R::GeometryBuffer],
+            FramePass::CloudView => &[R::CloudView],
+            FramePass::FogVolume => &[R::FogVolume],
             FramePass::Opaque => &[R::SceneColor, R::SceneDepth],
             FramePass::Lens | FramePass::Annotations => &[R::Output],
         }
@@ -123,6 +137,10 @@ pub enum FrameResource {
     Submerged,
     /// Prepass depth, normal, base colour and motion planes.
     GeometryBuffer,
+    /// Cloud radiance, transmittance and distance.
+    CloudView,
+    /// Fog radiance and transmittance integrated from the eye.
+    FogVolume,
     /// Shaded main view. Without a lens it is also the presented output.
     SceneColor,
     SceneDepth,
@@ -144,6 +162,8 @@ pub struct FramePassRequest {
     pub submerged_surfaces: bool,
     /// Keeps the geometry buffer as an observable frame product.
     pub geometry_prepass: bool,
+    pub cloud_view: bool,
+    pub fog_volume: bool,
     pub lens: bool,
     /// A separate pass only after a lens. Without a lens, annotations
     /// belong to the end of the opaque pass.
@@ -188,6 +208,8 @@ impl FramePassPlan {
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
             FramePass::GeometryPrepass => request.geometry_prepass,
+            FramePass::CloudView => request.cloud_view,
+            FramePass::FogVolume => request.fog_volume,
             FramePass::Opaque => true,
             FramePass::Lens => request.lens,
             FramePass::Annotations => request.lens && request.annotations,
@@ -272,6 +294,8 @@ mod tests {
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
+            cloud_view: true,
+            fog_volume: true,
             lens: true,
             annotations: true,
         };
@@ -311,6 +335,8 @@ mod tests {
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
+            cloud_view: true,
+            fog_volume: true,
             lens: true,
             annotations: true,
         };

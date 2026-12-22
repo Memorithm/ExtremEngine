@@ -100,10 +100,11 @@ fn fs_imported(input: ImportedVertex, @builtin(front_facing) front: bool) -> @lo
         imported_fill(-view) * s.base_color,
     );
     let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w
+        * media_sun(input.world_position);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
     rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
-    return encode_target(vec4f(rgb, 1.0));
+    return encode_target(vec4f(media_surface(input.world_position, rgb), 1.0));
 }
 
 struct ImportedTargets {
@@ -181,7 +182,8 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
         transmitted,
     );
     let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w
+        * media_sun(input.world_position);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
     rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
     let blended = pbr_material.extra.y == 2.0;
@@ -190,7 +192,7 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
     if s.transmission > 0.0 && !captured {
         through = clamp(s.transmission * (1.0 - s.metallic), 0.0, 1.0);
     }
-    let encoded = encode_target(vec4f(rgb, 1.0)).rgb;
+    let encoded = encode_target(vec4f(media_surface(input.world_position, rgb), 1.0)).rgb;
     // Premultiplied: reflected light is added, the destination is kept by 1 - alpha.
     let alpha = coverage * (1.0 - through);
     return vec4f(encoded * coverage, alpha);

@@ -265,6 +265,8 @@ pub(crate) struct Heightmap {
     forward: wgpu::RenderPipeline,
     geometry: wgpu::RenderPipeline,
     frame_group: wgpu::BindGroup,
+    frame_layout: wgpu::BindGroupLayout,
+    frame: wgpu::Buffer,
     tile_layout: wgpu::BindGroupLayout,
     previous_camera: wgpu::Buffer,
     patches: wgpu::Buffer,
@@ -284,10 +286,51 @@ pub(crate) fn shader_source() -> String {
     )
 }
 
+fn frame_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    frame: &wgpu::Buffer,
+    previous_camera: &wgpu::Buffer,
+    media: &crate::volumetric::gpu::MediaResources,
+) -> wgpu::BindGroup {
+    let mut entries = vec![
+        wgpu::BindGroupEntry {
+            binding: 0,
+            resource: frame.as_entire_binding(),
+        },
+        wgpu::BindGroupEntry {
+            binding: 1,
+            resource: previous_camera.as_entire_binding(),
+        },
+    ];
+    entries.extend(media.frame_entries());
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Heightmap frame"),
+        layout,
+        entries: &entries,
+    })
+}
+
 impl Heightmap {
+    /// Rebuilds the frame group after the participating media changed.
+    pub(crate) fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        media: &crate::volumetric::gpu::MediaResources,
+    ) {
+        self.frame_group = frame_group(
+            device,
+            &self.frame_layout,
+            &self.frame,
+            &self.previous_camera,
+            media,
+        );
+    }
+
     pub(crate) fn new(
         device: &wgpu::Device,
         frame: &wgpu::Buffer,
+        media: &crate::volumetric::gpu::MediaResources,
         scene_format: wgpu::TextureFormat,
     ) -> Result<Self, MeshError> {
         let scope = GpuScopes::new(device);
@@ -318,7 +361,10 @@ impl Heightmap {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Heightmap frame"),
-            entries: &[uniform(0, both), uniform(1, wgpu::ShaderStages::VERTEX)],
+            entries: &[uniform(0, both), uniform(1, wgpu::ShaderStages::VERTEX)]
+                .into_iter()
+                .chain(crate::volumetric::gpu::MediaResources::layout_entries())
+                .collect::<Vec<_>>(),
         });
         let tile_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Heightmap tile"),
@@ -412,20 +458,7 @@ impl Heightmap {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Heightmap frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: previous_camera.as_entire_binding(),
-                },
-            ],
-        });
+        let frame_group = frame_group(device, &frame_layout, frame, &previous_camera, media);
         let patches = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Heightmap patches"),
             size: MAX_HEIGHTMAP_PATCHES as u64 * PATCH_STRIDE,
@@ -437,6 +470,8 @@ impl Heightmap {
             forward,
             geometry,
             frame_group,
+            frame_layout,
+            frame: frame.clone(),
             tile_layout,
             previous_camera,
             patches,

@@ -107,12 +107,26 @@ impl Target {
         }
     }
 }
+fn frame_bind(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    camera: &wgpu::Buffer,
+    clusters: &crate::light_clusters::Clusters,
+    media: &crate::volumetric::gpu::MediaResources,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Reflected frame"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &crate::light_clusters::frame_group(camera, clusters, media),
+    })
+}
 impl Mirror {
     pub fn new(
         device: &wgpu::Device,
         pipeline: &wgpu::RenderPipeline,
         format: wgpu::TextureFormat,
         clusters: &crate::light_clusters::Clusters,
+        media: &crate::volumetric::gpu::MediaResources,
     ) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Reflected camera"),
@@ -120,11 +134,7 @@ impl Mirror {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Reflected frame"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &crate::light_clusters::frame_group(&camera, clusters),
-        });
+        let bind = frame_bind(device, pipeline, &camera, clusters, media);
         let volume = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Gas density and heat"),
             size: VOLUME,
@@ -169,6 +179,16 @@ impl Mirror {
             wet: 0.,
             enabled: true,
         }
+    }
+    /// Rebuilds the frame group after the participating media changed.
+    pub fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        clusters: &crate::light_clusters::Clusters,
+        media: &crate::volumetric::gpu::MediaResources,
+    ) {
+        self.bind = frame_bind(device, pipeline, &self.camera, clusters, media);
     }
     pub fn prepare(
         &mut self,

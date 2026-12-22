@@ -28,6 +28,7 @@ pub(crate) const UNIFORM_BYTES: u64 = DFG_OFFSET + 512 * 16;
 
 pub(crate) const SHADER: &str = concat!(
     include_str!("../sky/common.wgsl"),
+    include_str!("../volumetric/common.wgsl"),
     include_str!("bake.wgsl")
 );
 
@@ -199,6 +200,7 @@ impl IblResources {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         sky: &crate::sky::gpu::SkyTables,
+        media: &crate::volumetric::gpu::MediaResources,
         slot: u32,
     ) {
         let mut encoder = device.create_command_encoder(&Default::default());
@@ -224,6 +226,14 @@ impl IblResources {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::TextureView(&out),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(media.environment()),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: media.uniforms.as_entire_binding(),
                 },
             ],
             [n, n, FACE_COUNT as u32],

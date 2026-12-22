@@ -81,13 +81,14 @@ fn bounce_light(point:vec3f,n:vec3f)->vec3f{
         if all(mid>=vec2i(0)) && all(mid<size) && textureLoad(shadow_map,mid,0)+.07*lens.z<(d+pos.z)*.5 {continue;}
         sum+=path.rgb*match_depth*attenuation*(1.0-smoothstep(1.0,3.24,r2));
     }
-    return min(sum*.12,vec3f(.68));
+    return min(sum*.12,vec3f(.68))*media_sun(point);
 }
 
 fn visibility(point: vec3f, nl: f32) -> f32 {
-    if frame.options.x == 0.0 || nl <= 0.0 { return 1.0; }
-    if cascades.eye.w > 0.0 { return cascade_visibility(point, nl); }
-    return fitted_visibility(point, nl);
+    let above = media_sun(point);
+    if frame.options.x == 0.0 || nl <= 0.0 { return above; }
+    if cascades.eye.w > 0.0 { return cascade_visibility(point, nl) * above; }
+    return fitted_visibility(point, nl) * above;
 }
 
 // Scene-fitted sun map, also used beyond the last cascade.
