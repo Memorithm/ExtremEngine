@@ -76,6 +76,8 @@ pub struct MeshRenderer {
     width: u32,
     height: u32,
     color: Option<wgpu::Texture>,
+    capture_requested: bool,
+    captured_color: Option<wgpu::Texture>,
     depth: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
     sensor_offset: [f32; 2],
@@ -84,6 +86,7 @@ pub struct MeshRenderer {
     sun_pipeline: wgpu::RenderPipeline,
     sun_bind: wgpu::BindGroup,
     maps: crate::surface_light::Maps,
+    cascades: crate::cascades::CascadeMaps,
     scans: wgpu::TextureView,
     mirror: reflection::Mirror,
     optics: pool::Optics,
@@ -113,6 +116,8 @@ pub struct MeshRenderer {
     ibl: crate::ibl::gpu::IblResources,
     environment: Option<crate::EnvironmentLighting>,
     environment_stale: bool,
+    clusters: crate::light_clusters::Clusters,
+    local: Option<crate::LocalLights>,
 }
 
 impl MeshRenderer {
@@ -351,13 +356,11 @@ impl MeshRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let clusters = crate::light_clusters::Clusters::new(device);
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ExtremEngine mesh frame binding"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: frame_uniforms.as_entire_binding(),
-            }],
+            entries: &crate::light_clusters::frame_group(&frame_uniforms, &clusters),
         });
         let sun_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Sun uniforms"),
@@ -370,6 +373,7 @@ impl MeshRenderer {
         let scans = crate::surface_light::scans::upload(device, context.queue())?;
         let sky = crate::sky::gpu::SkyTables::new(device);
         let ibl = crate::ibl::gpu::IblResources::new(device, context.queue());
+        let cascades = crate::cascades::CascadeMaps::disabled(device);
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
@@ -378,9 +382,11 @@ impl MeshRenderer {
             None,
             None,
             false,
+            std::array::from_fn(|_| None),
+            &cascades,
         );
-        let optics = pool::Optics::new(device, &pipeline, scene_format);
-        let mirror = reflection::Mirror::new(device, &pipeline, scene_format);
+        let optics = pool::Optics::new(device, &pipeline, scene_format, &clusters);
+        let mirror = reflection::Mirror::new(device, &pipeline, scene_format, &clusters);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: (MAX_FRAME_DRAWS * INSTANCE_STRIDE) as u64,
@@ -402,6 +408,8 @@ impl MeshRenderer {
             width,
             height,
             color,
+            capture_requested: false,
+            captured_color: None,
             depth,
             pipeline,
             frame_uniforms,
@@ -409,6 +417,7 @@ impl MeshRenderer {
             sun_pipeline,
             sun_bind,
             maps,
+            cascades,
             scans,
             mirror,
             optics,
@@ -438,7 +447,29 @@ impl MeshRenderer {
             ibl,
             environment: None,
             environment_stale: false,
+            clusters,
+            local: None,
         })
+    }
+
+    /// Opt-in photometric local lights, binned into view clusters each frame.
+    /// `None` or an empty set leaves every shaded pixel unchanged.
+    pub fn set_local_lights(
+        &mut self,
+        lights: Option<crate::LocalLights>,
+    ) -> Result<(), MeshError> {
+        if let Some(lights) = &lights {
+            lights.validate()?;
+        }
+        self.local = lights.filter(|l| !l.lights.is_empty());
+        Ok(())
+    }
+
+    /// Per-cluster light counts and lists of the last binning pass, for
+    /// qualification against [`crate::local_light::bin_reference`].
+    pub fn read_light_clusters(&self) -> Result<(Vec<u32>, Vec<Vec<u32>>), MeshError> {
+        self.clusters
+            .read(self.context.device(), self.context.queue())
     }
 
     /// Optional shared albedo and shadow target. Unchanged settings reuse GPU resources.
@@ -649,6 +680,12 @@ impl MeshRenderer {
             )?;
         }
         let scope = GpuScopes::new(device);
+        crate::surface_light::validate_atlas(
+            device,
+            source.as_deref(),
+            detail.as_deref(),
+            &self.maps.procedural,
+        )?;
         let maps = crate::surface_light::Maps::create(
             device,
             self.context.queue(),
@@ -657,9 +694,35 @@ impl MeshRenderer {
             source,
             detail,
             shadows,
+            self.maps.procedural.clone(),
+            &self.cascades,
         );
         scope.check()?;
         self.maps = maps;
+        Ok(())
+    }
+
+    /// Update the reusable material texture arrays only when their inputs change.
+    pub fn set_procedural_materials(
+        &mut self,
+        maps: &[Option<crate::ProceduralMaps>; crate::PROCEDURAL_SLOTS],
+    ) -> Result<(), MeshError> {
+        let same = self
+            .maps
+            .procedural
+            .iter()
+            .zip(maps)
+            .all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => {
+                    Arc::ptr_eq(&a.albedo, &b.albedo) && Arc::ptr_eq(&a.detail, &b.detail)
+                }
+                (None, None) => true,
+                _ => false,
+            });
+        if !same {
+            self.maps
+                .set_procedural(&self.context, maps, &self.pipeline, &self.cascades)?;
+        }
         Ok(())
     }
 
@@ -840,6 +903,45 @@ impl MeshRenderer {
             )?);
         }
         Ok(())
+    }
+
+    /// Opt in to cascaded sun shadows (see [`crate::ShadowCascades`]). They
+    /// take effect only while the surface maps enable shadows and the frame
+    /// has materials; `None` restores the scene-fitted sun map alone, with
+    /// images identical to a renderer that never enabled cascades.
+    pub fn set_shadow_cascades(
+        &mut self,
+        settings: Option<crate::ShadowCascades>,
+    ) -> Result<(), MeshError> {
+        if let Some(s) = &settings {
+            s.validate()?;
+            let limit = self.context.device().limits().max_texture_array_layers;
+            if s.count > limit {
+                return Err(MeshError::InvalidLight);
+            }
+        }
+        if settings == self.cascades.settings {
+            return Ok(());
+        }
+        let device = self.context.device();
+        let scope = GpuScopes::new(device);
+        self.cascades
+            .configure(device, &self.frame_uniforms, settings);
+        if settings.is_none() {
+            self.cascades.ensure_contact(device, None);
+        }
+        self.maps.rebind(device, &self.pipeline, &self.cascades);
+        self.context.queue().write_buffer(
+            &self.cascades.uniforms,
+            0,
+            &[0u8; crate::cascades::UNIFORM_BYTES],
+        );
+        scope.check()
+    }
+
+    /// Cascades fitted by the last submitted frame, if any were rendered.
+    pub fn last_shadow_cascades(&self) -> Option<crate::CascadeFrame> {
+        self.cascades.last
     }
 
     /// Imported glTF surfaces drawn in every following frame, after the regular draws of the
@@ -1126,6 +1228,7 @@ impl MeshRenderer {
         }
         let camera = shifted(camera, self.sensor_offset);
         validate_lit_frame(&camera, light, draws)?;
+        let mut sky_exposure = None;
         let light = match (&self.physical, &self.sky_tables) {
             (Some(sky), Some(tables)) => {
                 let state = sky.evaluate_with(tables, camera_position[1])?;
@@ -1140,6 +1243,7 @@ impl MeshRenderer {
                     self.environment_stale = true;
                 }
                 scope.check()?;
+                sky_exposure = Some(state.exposure);
                 state.light(sky, light)
             }
             _ => light,
@@ -1189,7 +1293,29 @@ impl MeshRenderer {
         let reflected = level
             .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
             .map(|h| reflection::reflect(camera, h));
-        if shadows || reflected.is_some() || bed.is_some() {
+        let spot_matrix = self
+            .local
+            .as_ref()
+            .and_then(|lights| lights.lights.iter().find(|l| l.shadow == Some(0)))
+            .map(|light| {
+                let crate::LocalLightKind::Spot { axis, outer, .. } = light.kind else {
+                    return Err(MeshError::InvalidLight);
+                };
+                let len = axis.iter().map(|x| x * x).sum::<f32>().sqrt();
+                let request = crate::LocalShadowRequest {
+                    id: 0,
+                    kind: crate::LocalShadowKind::Spot {
+                        direction: axis.map(|x| x / len),
+                        outer,
+                    },
+                    position: light.position,
+                    range: light.range,
+                    importance: 1.0,
+                };
+                Ok(crate::shadow_atlas::matrices(&request)?[0])
+            })
+            .transpose()?;
+        if shadows || spot_matrix.is_some() || reflected.is_some() || bed.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
@@ -1202,7 +1328,7 @@ impl MeshRenderer {
                     }
                 }
             }
-            if shadows {
+            if shadows || spot_matrix.is_some() {
                 kept_indices
                     .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
             }
@@ -1211,6 +1337,15 @@ impl MeshRenderer {
             crate::surface_light::projection(draws, materials, light.direction_to_light)?
         } else {
             IDENTITY
+        };
+        let cascade_frame = match (&self.cascades.settings, shadows) {
+            (Some(settings), true) => crate::cascades::fit(
+                settings,
+                &camera,
+                camera_position,
+                &crate::surface_light::light_frame(draws, materials, light.direction_to_light)?,
+            ),
+            _ => None,
         };
         let mut seen = HashSet::new();
         let mut bytes = 0usize;
@@ -1408,6 +1543,16 @@ impl MeshRenderer {
         self.context
             .queue()
             .write_buffer(&self.frame_uniforms, 0, &frame_bytes);
+        let local_exposure = self
+            .local
+            .as_ref()
+            .map_or(1.0, |l| crate::local_light::exposure(l, sky_exposure));
+        self.clusters.upload(
+            self.context.queue(),
+            self.local.as_ref(),
+            camera,
+            local_exposure,
+        );
         if let Some(vp) = reflected {
             self.mirror.prepare(
                 self.context.device(),
@@ -1443,6 +1588,48 @@ impl MeshRenderer {
                 .queue()
                 .write_buffer(&self.instances, 0, &self.instance_bytes);
         }
+        let contact = cascade_frame.is_some()
+            && self.geometry.is_some()
+            && self.cascades.settings.is_some_and(|s| s.contact.is_some());
+        if self.cascades.configure_spot(
+            self.context.device(),
+            &self.frame_uniforms,
+            spot_matrix.is_some(),
+        ) {
+            self.maps
+                .rebind(self.context.device(), &self.pipeline, &self.cascades);
+        }
+        if let Some(matrix) = spot_matrix {
+            let mut bytes = [0u8; 80];
+            for (dst, v) in bytes[..64].chunks_exact_mut(4).zip(matrix) {
+                dst.copy_from_slice(&v.to_le_bytes());
+            }
+            bytes[64..68].copy_from_slice(&self.cascades.spot_layer().to_le_bytes());
+            self.context
+                .queue()
+                .write_buffer(&self.cascades.spot_uniform, 0, &bytes);
+        }
+        if self.cascades.ensure_contact(
+            self.context.device(),
+            contact.then_some((self.width, self.height)),
+        ) {
+            self.maps
+                .rebind(self.context.device(), &self.pipeline, &self.cascades);
+        }
+        let (_, _, pitch) = self.cascades.contact_layout;
+        let cascade_bytes = crate::cascades::uniform_bytes(
+            self.cascades.settings.as_ref(),
+            cascade_frame.as_ref(),
+            camera_position,
+            (self.width, self.height, pitch, contact),
+        );
+        self.context
+            .queue()
+            .write_buffer(&self.cascades.uniforms, 0, &cascade_bytes);
+        if let Some(frame) = &cascade_frame {
+            self.cascades.write_casters(self.context.queue(), frame);
+        }
+        self.cascades.last = cascade_frame;
         if let Some(geometry) = &mut self.geometry {
             geometry.ensure_planes(self.context.device(), self.width, self.height)?;
             let previous: Vec<[f32; 16]> = kept_indices[..kept.len()]
@@ -1451,13 +1638,13 @@ impl MeshRenderer {
                 .collect();
             geometry.upload(self.context.queue(), &camera, &previous);
         }
-        if let Some(imported) = &self.imported {
-            let history = self
-                .geometry
-                .as_ref()
-                .and_then(|g| g.history)
-                .unwrap_or(camera);
-            imported.prepare(self.context.queue(), &history);
+        let history = self
+            .geometry
+            .as_ref()
+            .and_then(|g| g.history)
+            .unwrap_or(camera);
+        if let Some(imported) = &mut self.imported {
+            imported.prepare(self.context.queue(), &history, camera_position);
         }
         let mut encoder =
             self.context
@@ -1470,7 +1657,9 @@ impl MeshRenderer {
         let mirror = self.mirror.current.as_ref().filter(|_| reflected.is_some());
         let bottom = self.optics.current.as_ref().filter(|_| bed.is_some());
         let request = FramePassRequest {
+            light_clusters: self.clusters.needs_binning(),
             sun_shadow: shadows,
+            spot_shadow: spot_matrix.is_some(),
             light_transport: self.bounce,
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
@@ -1486,7 +1675,46 @@ impl MeshRenderer {
         let mut encoded_draw_calls = 0;
         for &pass in plan.passes() {
             match pass {
-                FramePass::SunShadow => self.encode_sun(&mut encoder, &slots),
+                FramePass::LightClusters => self.clusters.encode(&mut encoder),
+                FramePass::SpotShadow => {
+                    self.cascades
+                        .encode_spot(&mut encoder, &self.instances, |pass| {
+                            visit_consecutive_batches(&slots, |slot, instances| {
+                                let mesh = &self.cached[slot];
+                                pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                                pass.set_index_buffer(
+                                    mesh.index.slice(..),
+                                    wgpu::IndexFormat::Uint32,
+                                );
+                                pass.draw_indexed(
+                                    0..mesh.source.indices().len() as u32,
+                                    0,
+                                    instances,
+                                );
+                            });
+                        });
+                }
+                FramePass::SunShadow => {
+                    self.encode_sun(&mut encoder, &slots);
+                    if let Some(frame) = &cascade_frame {
+                        self.cascades
+                            .encode(&mut encoder, frame.count, &self.instances, |pass| {
+                                visit_consecutive_batches(&slots, |slot, instances| {
+                                    let mesh = &self.cached[slot];
+                                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                                    pass.set_index_buffer(
+                                        mesh.index.slice(..),
+                                        wgpu::IndexFormat::Uint32,
+                                    );
+                                    pass.draw_indexed(
+                                        0..mesh.source.indices().len() as u32,
+                                        0,
+                                        instances,
+                                    );
+                                });
+                            });
+                    }
+                }
                 FramePass::LightTransport => self.maps.transport.gather(&mut encoder),
                 FramePass::PoolReflection => {
                     if let Some(t) = mirror {
@@ -1542,15 +1770,40 @@ impl MeshRenderer {
                                 }
                             },
                         );
+                        if let (true, Some(planes)) = (contact, geometry.planes()) {
+                            let (width, height, pitch) = self.cascades.contact_layout;
+                            encoder.copy_texture_to_buffer(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &planes.depth,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::DepthOnly,
+                                },
+                                wgpu::TexelCopyBufferInfo {
+                                    buffer: &self.cascades.contact,
+                                    layout: wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(pitch * 4),
+                                        rows_per_image: Some(height),
+                                    },
+                                },
+                                wgpu::Extent3d {
+                                    width,
+                                    height,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
                     }
                 }
                 FramePass::Opaque => {
+                    let color = scene_view
+                        .as_ref()
+                        .or(self.objective.as_ref().map(|o| &o.eye))
+                        .unwrap_or(&view);
                     let view = SceneView {
                         label: "ExtremEngine lit opaque meshes",
-                        color: scene_view
-                            .as_ref()
-                            .or(self.objective.as_ref().map(|o| &o.eye))
-                            .unwrap_or(&view),
+                        color,
                         depth: &depth_view,
                         uniforms: &self.frame_bind,
                         groups: [
@@ -1561,6 +1814,22 @@ impl MeshRenderer {
                         camera: SceneCamera::Main,
                     };
                     encoded_draw_calls = self.encode_scene(&mut encoder, view, layers);
+                    // Every intermediate and offscreen target is sampleable; a presented frame
+                    // only where the surface allows it.
+                    let sampleable = surface_texture.is_none()
+                        || scene_view.is_some()
+                        || self.objective.is_some()
+                        || self.surface.as_ref().is_some_and(|s| s.is_sampleable());
+                    if let Some(imported) = self.imported.as_mut().filter(|i| i.has_transparent()) {
+                        encoded_draw_calls += imported.encode_transparent(
+                            &self.context,
+                            &mut encoder,
+                            color,
+                            &depth_view,
+                            sampleable.then_some(color),
+                            (self.width, self.height),
+                        );
+                    }
                 }
                 FramePass::Lens => {
                     if let Some(develop) = &mut self.develop {
@@ -1578,6 +1847,27 @@ impl MeshRenderer {
                     }
                 }
             }
+        }
+        if std::mem::take(&mut self.capture_requested) {
+            let capture = self
+                .context
+                .device()
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Studio viewport capture"),
+                    size: texture.size(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.format,
+                    usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+            encoder.copy_texture_to_texture(
+                texture.as_image_copy(),
+                capture.as_image_copy(),
+                capture.size(),
+            );
+            self.captured_color = Some(capture);
         }
         self.plan = Some(plan);
         self.context.queue().submit(Some(encoder.finish()));
@@ -1715,6 +2005,54 @@ impl MeshRenderer {
             }
         }
         calls
+    }
+
+    /// Arms a bounded, single-frame copy before the surface frame is presented.
+    pub fn request_viewport_capture(&mut self) -> Result<(), MeshError> {
+        self.captured_color = None;
+        self.capture_requested = false;
+        if self.width == 0
+            || self.height == 0
+            || self.width > 4096
+            || self.height > 4096
+            || self.surface.as_ref().is_some_and(|s| !s.is_copyable())
+            || !matches!(
+                self.format,
+                wgpu::TextureFormat::Rgba8Unorm
+                    | wgpu::TextureFormat::Rgba8UnormSrgb
+                    | wgpu::TextureFormat::Bgra8Unorm
+                    | wgpu::TextureFormat::Bgra8UnormSrgb
+            )
+        {
+            return Err(MeshError::ReadbackUnavailable);
+        }
+        self.capture_requested = true;
+        Ok(())
+    }
+
+    /// Takes the requested frame, returning top-to-bottom RGBA8 pixels.
+    pub fn take_viewport_capture(&mut self) -> Result<Vec<u8>, MeshError> {
+        self.capture_requested = false;
+        let texture = self
+            .captured_color
+            .take()
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        if !self.has_frame || texture.width() != self.width || texture.height() != self.height {
+            return Err(MeshError::ReadbackUnavailable);
+        }
+        let mut pixels = Vec::with_capacity((self.width * self.height) as usize * 4);
+        self.read_rows(&texture, wgpu::TextureAspect::All, |row| {
+            pixels.extend_from_slice(row)
+        })?;
+        if matches!(
+            self.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        ) {
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(pixels)
     }
 
     /// Reads the last submitted offscreen RGBA8 image with padded GPU rows removed.
@@ -1949,10 +2287,9 @@ fn target(
     if readable {
         usage |= wgpu::TextureUsages::COPY_SRC;
     }
-    // Intermediate colour is sampled by the lens. Depth may also be copied out.
-    if !readable || format == DEPTH_FORMAT {
-        usage |= wgpu::TextureUsages::TEXTURE_BINDING;
-    }
+    // Intermediate colour is sampled by the lens, readable colour by the transparent pass
+    // capture, and depth may be copied out.
+    usage |= wgpu::TextureUsages::TEXTURE_BINDING;
     device.create_texture(&wgpu::TextureDescriptor {
         label: Some("ExtremEngine bounded mesh target"),
         size: wgpu::Extent3d {
@@ -2049,5 +2386,36 @@ mod tests {
             collect(&[2, 2, 1, 1, 1, 2]),
             (3, vec![(2, 0..2), (1, 2..5), (2, 5..6)])
         );
+    }
+}
+
+#[cfg(test)]
+mod viewport_capture_tests {
+    use super::*;
+
+    #[test]
+    fn viewport_capture_is_exact_one_shot_at_non_aligned_width() {
+        let mut renderer = match MeshRenderer::headless(17, 9) {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                assert!(
+                    std::env::var_os("EXTREM_REQUIRE_VIEWPORT_ADAPTER").is_none(),
+                    "{error}"
+                );
+                eprintln!("No GPU adapter for viewport capture: {error}");
+                return;
+            }
+        };
+        assert!(renderer.take_viewport_capture().is_err());
+        renderer.set_background([0.75, 0.125, 0.25]).unwrap();
+        renderer.request_viewport_capture().unwrap();
+        assert!(renderer.render(None, &[]).unwrap().submitted);
+        let reference = renderer.read_rgba().unwrap();
+        assert_eq!(reference.len(), 17 * 9 * 4);
+        assert!(reference[0] > reference[2] && reference[2] > reference[1]);
+        assert_eq!(renderer.take_viewport_capture().unwrap(), reference);
+        assert!(renderer.take_viewport_capture().is_err());
+        renderer.resize(0, 0).unwrap();
+        assert!(renderer.request_viewport_capture().is_err());
     }
 }

@@ -6,7 +6,8 @@ sur lesquels il peut marcher. Le décideur des personnages
 fournit le chemin puis le déplacement. Les cinq premiers lots couvrent la
 génération du maillage, ses trois partitions, le marquage des zones, le
 maillage de détail qui suit le relief, les requêtes (recherche de chemin,
-lancer de rayon, déplacement contraint) et le pilotage de groupes.
+lancer de rayon, déplacement contraint), le pilotage de groupes et les tuiles
+reconstruites à la volée autour des obstacles.
 
 ## Génération du maillage
 
@@ -143,6 +144,32 @@ partiel. `reset_move_target` l'arrête. Les erreurs sont typées : paramètres
 invalides, point hors maillage, foule pleine, agent ou filtre inconnu, pas de
 temps non fini ou négatif. Le calcul est séquentiel et reproductible.
 
+## Tuiles et obstacles
+
+`TiledNavMesh::build(input, config, settings)` découpe le niveau en tuiles
+carrées de `tile_cells` cellules. Chaque tuile voxelise son carré et une
+bordure assez large pour l'érosion et les filtres. Elle donne donc le même sol
+qu'une construction d'un seul tenant. La bordure est exclue de la partition et
+reçoit une région par côté. Les contours s'arrêtent ainsi exactement sur les
+côtés de la tuile, avec un sommet à chaque coin. Une région coupée par un côté
+n'est jamais retirée comme trop petite. À l'assemblage, chaque côté est
+découpé aux sommets de la tuile voisine : les deux tuiles partagent alors
+leurs arêtes et deviennent voisines. Le maillage de détail est recalculé pour
+les seules tuiles dont un côté a changé.
+
+Chaque tuile garde son sol érodé. `add_obstacle` et `remove_obstacle` posent
+ou retirent un cylindre ou une boîte, élargis du rayon de l'agent. Seules les
+tuiles dont l'obstacle recouvre le carré refont leur partition et leurs
+polygones. `replace_geometry` remplace la géométrie et ne revoxelise que les
+tuiles dont la bordure touche la zone modifiée. `update` applique les
+changements en attente et assemble un nouveau `NavMesh`. `bounds` réserve à
+l'avance la place d'une géométrie ajoutée plus tard.
+
+Une foule survit à la reconstruction : `Crowd::detach` libère le maillage en
+gardant agents et filtres, et `DetachedCrowd::attach` replace chaque agent sur
+le nouveau maillage puis replanifie son but. Un agent dont le sol a disparu
+dans un rayon de quelques rayons est retiré et rendu à l'appelant.
+
 ## Intégration au moteur
 
 `extrem_engine::navigation` relie la navigation aux mondes du moteur :
@@ -237,7 +264,18 @@ Côté moteur, un terrain par carte de hauteur en pente donne une traversée de
 terrain. Une bande non praticable ouverte à une extrémité impose un détour de
 plus de 80 m. Un terrain voxel plat donne un sol praticable à la bonne hauteur.
 Une routine envoie un personnage vers son activité, reçoit l'arrivée et
-termine l'activité. Aucune mesure de performance n'est
+termine l'activité.
+
+Les tests de tuiles comparent, sur 4 cours encombrées et pour les trois
+partitions, un maillage en tuiles de 8 m à une construction d'un seul tenant.
+La surface diffère de moins de 1 %, les chemins existent dans les mêmes cas et
+celui des tuiles n'est jamais plus long de 5 %. Un rayon traverse en diagonale
+huit côtés de tuiles sans rencontrer de mur. Un pilier posé dans un couloir
+ne reconstruit que sa tuile et allonge le chemin. Un mur le ferme, et le
+retrait des deux obstacles rend le chemin d'origine. Un mur ajouté à la
+géométrie ne revoxelise que la colonne de tuiles concernée. Un agent en marche
+contourne un mur posé devant lui, et un agent recouvert par une caisse est
+retiré. Aucune mesure de performance n'est
 revendiquée.
 
 ## Étapes suivantes
@@ -250,10 +288,35 @@ revendiquée.
 4. ~~Groupes de personnages.~~ Livré. Restent les liens hors maillage
    (sauts, échelles) et la recherche de voisins par grille pour les grandes
    foules.
-5. **Tuiles et obstacles dynamiques** : maillage découpé en tuiles
-   reconstruites séparément, obstacles cylindriques ou boîtes ajoutés en cours
-   de partie et sérialisation.
+5. ~~Tuiles et obstacles dynamiques.~~ Livré. Restent la sérialisation des
+   tuiles et le chargement par zones.
 6. **Intégration au moteur et au Studio** : terrains par carte de hauteur et
    voxel, et branchement de `npc::routine` sur les déplacements réels, livrés.
    Restent la génération depuis les maillages de la scène et l'affichage de
    débogage dans le Studio.
+
+### Diagnostic dans Studio
+
+Placez un PNJ et son objectif sur du sol praticable, lancez **F5**, puis
+activez **Navigation PNJ**. La vue d’ensemble est accessible avec **V**.
+Le vert représente les arêtes internes du maillage réellement utilisé, l’orange
+ses frontières (dont les bords autour des obstacles) et le bleu le trajet initial
+calculé jusqu’au but. Cette vue ne modifie ni la scène ni la simulation ;
+elle n’affiche pas le chemin réactualisé ni un outil de patrouille.
+
+### Faire patrouiller un PNJ
+
+1. Placez les PNJ sur un sol accessible et attribuez-leur le rôle PNJ.
+2. Placez deux repères au sol. Dans **Personnages**, attribuez au premier
+   **Définir la sélection comme objectif PNJ**, et au second **Définir le
+   retour de patrouille**. Les deux rôles et les positions sont enregistrés
+   avec la scène ; le second repère n'est pas un obstacle.
+3. Lancez **Jouer (F5)** : chaque PNJ se dirige vers l'objectif, puis alterne
+   entre les deux repères. Sans retour de patrouille, le comportement
+   antérieur vers l'objectif est conservé. La superposition Navigation PNJ
+   affiche également les chemins initiaux entre les deux repères.
+
+Cette première version gère une patrouille commune de deux points, avec au
+minimum un mètre entre leurs projections sur le sol et un chemin possible
+dans les deux sens. Pas encore de listes de points distinctes par PNJ ni de
+temps d'arrêt personnalisables.

@@ -10,9 +10,12 @@ mod avatar;
 mod checkpoint;
 mod climate;
 mod column;
+mod physical_props;
 pub(super) use checkpoint::Slot;
 mod citizens;
 pub(crate) mod impacts;
+#[cfg(test)]
+mod linked_character_tests;
 pub(crate) mod sky;
 pub(crate) mod studies;
 mod tracks;
@@ -208,6 +211,7 @@ pub(super) struct Session {
     view: viewpoint::Mode,
     pub panel: bool,
     pub skeleton: bool,
+    pub navigation_overlay: bool,
     pub bounce: bool,
     pub sway: bool,
     tracks: tracks::Tracks,
@@ -215,6 +219,7 @@ pub(super) struct Session {
     player: Entity,
     avatar: avatar::Pilot,
     props: Vec<Immersion>,
+    physical: Option<physical_props::Props>,
     cover: Vec<Bounds>,
     camera: Entity,
     sky: Entity,
@@ -247,6 +252,68 @@ impl Session {
         world.get::<Transform>(self.player).unwrap().translation
     }
 
+    pub(crate) fn has_navigation(&self) -> bool {
+        self.citizens.is_some()
+    }
+
+    pub(crate) fn navigation_lines(&self, world: &World, size: Vec3) -> Vec<(Vec3, Vec3, u32)> {
+        let mut result = Vec::new();
+        if !self.navigation_overlay {
+            return result;
+        }
+        let (Some(nav), Some(camera), Some(eye)) = (
+            self.citizens.as_ref(),
+            world.get::<Camera>(self.camera),
+            world.get::<Transform>(self.camera),
+        ) else {
+            return result;
+        };
+        let Projection::Perspective {
+            fov_y_radians,
+            near,
+            far,
+        } = camera.projection
+        else {
+            return result;
+        };
+        let focal = 0.5 * size.y / (0.5 * fov_y_radians).tan();
+        let inverse = eye.rotation.inverse();
+        let project = |at: Vec3| {
+            let d = inverse.rotate_vec3(at - eye.translation);
+            let depth = -d.z;
+            if !(near..=far).contains(&depth) {
+                return None;
+            }
+            let p = Vec3::new(
+                size.x * 0.5 + d.x * focal / depth,
+                size.y * 0.5 - d.y * focal / depth,
+                0.,
+            );
+            (p.x >= 0. && p.y >= 0. && p.x < size.x && p.y < size.y).then_some(p)
+        };
+        nav.for_debug_line(|a, b, color| {
+            if let (Some(a), Some(b)) = (project(a), project(b)) {
+                if (a - b).length() > 0.7 && result.len() < 2048 {
+                    result.push((a, b, color));
+                }
+            }
+        });
+        result
+    }
+
+    pub(super) fn physical_hint(&self) -> Option<&'static str> {
+        let props = self.physical.as_ref()?;
+        if props.fault {
+            Some("OBJETS RIGIDES : SIMULATION ARRÊTÉE")
+        } else if props.driver.is_some() {
+            Some("FLÈCHES : CONDUIRE / ESPACE : FREIN / Q : SORTIR")
+        } else if props.vehicle_count() > 0 {
+            Some("APPROCHEZ D’UN VÉHICULE / Q : MONTER")
+        } else {
+            None
+        }
+    }
+
     pub fn has_goal(&self) -> bool {
         self.goal.is_some()
     }
@@ -263,10 +330,15 @@ impl Session {
         let mut start = None;
         let mut goal = None;
         let mut npc_spawns = Vec::new();
+        let mut npc_skins = Vec::new();
+        let mut character_meshes =
+            std::collections::BTreeMap::<CharacterLink, Arc<rig_preview::PlaySkin>>::new();
         let mut npc_goal = None;
+        let mut npc_patrol = None;
+        let mut physical_markers = Vec::new();
         let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
-            if !visible(original, source) {
+            if !visible(original, source) || original.get::<lighting::Lamp>(source).is_some() {
                 continue;
             }
             let mut t = *original
@@ -323,22 +395,74 @@ impl Session {
             {
                 mesh.geometry = bevel.clone();
             }
+            let character = if let Some(link) = original
+                .get::<CharacterLink>(source)
+                .filter(|_| role == BodyRole::Npc)
+            {
+                if let Some(skin) = character_meshes.get(link) {
+                    Some(Arc::clone(skin))
+                } else {
+                    if character_meshes.len() >= 4 {
+                        return Err(
+                            "Au maximum quatre personnages exportés distincts par session".into(),
+                        );
+                    }
+                    let skin = Arc::new(
+                        rig_preview::play_skin(&studio.dir, *link)
+                            .map_err(|error| format!("PNJ Export-{:03} : {error}", link.slot()))?,
+                    );
+                    character_meshes.insert(*link, Arc::clone(&skin));
+                    Some(skin)
+                }
+            } else {
+                None
+            };
+            if let Some(skin) = &character {
+                mesh.geometry = Arc::clone(&skin.rest);
+                mesh.color = [1., 1., 1., 1.];
+                mat = PbrMaterial {
+                    pattern: SurfacePattern::Plain,
+                    roughness: 0.85,
+                    metallic: 0.,
+                    repeat: 1.,
+                };
+                t.scale = Vec3::ONE * (2. * b.half.y);
+                let heading = t.rotation.rotate_vec3(Vec3::Z);
+                t.rotation = Quat::from_axis_angle(Vec3::Y, heading.x.atan2(heading.z));
+            }
             let id = w.try_spawn(t)?;
             if let Some(base) = olive_base {
                 trees.push((base, t.scale.y, id));
             }
             w.insert(id, mesh)?;
+            if character.is_none() {
+                assets::copy_materials(original, source, w, id)?;
+            }
             w.insert(id, mat)?;
-            if role == BodyRole::Npc {
-                npc_spawns.push((id, t.translation - Vec3::Y * b.half.y, b.half.y));
+            if matches!(role, BodyRole::Vehicle | BodyRole::Ragdoll) {
+                physical_markers.push((id, role, t));
                 continue;
             }
-            if role == BodyRole::NpcGoal {
-                if npc_goal
-                    .replace(t.translation - Vec3::Y * b.half.y)
-                    .is_some()
-                {
-                    return Err("plusieurs buts de PNJ visibles".into());
+            if role == BodyRole::Npc {
+                npc_spawns.push((id, t.translation - Vec3::Y * b.half.y, b.half.y));
+                if let Some(skin) = character {
+                    npc_skins.push((id, skin));
+                }
+                continue;
+            }
+            if matches!(role, BodyRole::NpcGoal | BodyRole::NpcPatrol) {
+                let slot = if role == BodyRole::NpcGoal {
+                    &mut npc_goal
+                } else {
+                    &mut npc_patrol
+                };
+                if slot.replace(t.translation - Vec3::Y * b.half.y).is_some() {
+                    return Err(if role == BodyRole::NpcGoal {
+                        "plusieurs buts de PNJ visibles"
+                    } else {
+                        "plusieurs retours de patrouille visibles"
+                    }
+                    .into());
                 }
                 continue;
             }
@@ -480,7 +604,14 @@ impl Session {
         w.get_mut::<PbrMaterial>(sky).unwrap().pattern = SurfacePattern::Sky;
         // Descending heights let every droplet skip unrelated roofs.
         cover.sort_by(|a, b| b.top.total_cmp(&a.top));
-        let citizens = citizens::Preview::start(&cover, &npc_spawns, npc_goal)?;
+        let mut citizens = citizens::Preview::start(&cover, &npc_spawns, npc_goal, npc_patrol)?;
+        if let Some(citizens) = &mut citizens {
+            for (id, skin) in npc_skins {
+                citizens.attach_skin(id, skin)?;
+            }
+        }
+        let physical =
+            physical_props::Props::spawn(w, &cover, &physical_markers, &studio.cube, &round)?;
         let mut climate = Climate::new(pool, fire, &cover, pos)?;
         let selected = trees
             .into_iter()
@@ -516,6 +647,7 @@ impl Session {
                 view: viewpoint::Mode::Follow,
                 panel: true,
                 skeleton: false,
+                navigation_overlay: false,
                 bounce: true,
                 sway: true,
                 tracks: tracks::Tracks::default(),
@@ -523,6 +655,7 @@ impl Session {
                 player,
                 avatar,
                 props,
+                physical,
                 cover,
                 camera,
                 sky,
@@ -607,6 +740,9 @@ impl Session {
     pub fn control(&mut self, action: Action) {
         match action {
             Action::Skeleton => self.skeleton = !self.skeleton,
+            Action::NavigationOverlay if self.citizens.is_some() => {
+                self.navigation_overlay = !self.navigation_overlay;
+            }
             Action::View => {
                 self.view = self.view.next();
                 self.photo = false;
@@ -659,7 +795,12 @@ impl Session {
         }
         let g = GRAVITIES[self.gravity];
         w.insert_resource(Gravity(Vec3::Y * (-g)));
-        let keys = &input.keys;
+        if let Some(physical) = &mut self.physical {
+            physical.step(w, input, g);
+        }
+        let neutral = Input::default();
+        let driving = self.physical.as_ref().is_some_and(|p| p.driver.is_some());
+        let keys = if driving { &neutral.keys } else { &input.keys };
         let axis = |a, b| i32::from(keys.pressed(a) || keys.pressed(b)) as f32;
         use KeyCode::*;
         let wish = Vec3::new(
@@ -808,6 +949,20 @@ impl Session {
             self.photo = !self.photo;
         }
         if !self.paused {
+            if input.keys.just_pressed(KeyCode::Q) {
+                let player = w.get_mut::<Transform>(self.player).unwrap();
+                if let Some(props) = &mut self.physical {
+                    if let Some(exit) = props.switch_driver(player.translation, &self.cover) {
+                        player.translation = exit;
+                        w.get_mut::<Velocity>(self.player).unwrap().0 = Vec3::ZERO;
+                    }
+                    if props.driver.is_some() {
+                        self.view = viewpoint::Mode::Follow;
+                        self.close = false;
+                        self.photo = false;
+                    }
+                }
+            }
             if input.mouse_buttons.pressed(MouseButton::Right) {
                 self.yaw -= input.mouse.delta.0 * 0.005;
                 if self.view != viewpoint::Mode::Survey || self.diving {
@@ -816,7 +971,8 @@ impl Session {
                 }
             }
             self.distance = (self.distance - input.mouse.wheel * 0.43).clamp(2., 11.);
-            self.jump |= input.keys.just_pressed(KeyCode::Space);
+            self.jump |= input.keys.just_pressed(KeyCode::Space)
+                && self.physical.as_ref().is_none_or(|p| p.driver.is_none());
             self.accumulator += dt.clamp(0., 0.1);
             let mut n = 0;
             while self.accumulator >= STEP && n < 12 {
@@ -833,8 +989,18 @@ impl Session {
         }
         let p = w.get::<Transform>(self.player).unwrap().translation;
         self.avatar.pose(w, p);
-        self.avatar.show(w, self.show_pilot());
-        self.update_camera(w, p);
+        if let Some((seat, yaw, speed)) =
+            self.physical.as_ref().and_then(physical_props::Props::seat)
+        {
+            self.avatar.show(w, false);
+            self.yaw = yaw;
+            self.diving = false;
+            self.speed = speed;
+            self.update_camera(w, seat + Vec3::Y * 0.45);
+        } else {
+            self.avatar.show(w, self.show_pilot());
+            self.update_camera(w, p);
+        }
         let sun = w.get_mut::<DirectionalLight>(self.sun).unwrap();
         *sun = self
             .climate
@@ -865,6 +1031,8 @@ impl Session {
 }
 
 pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
+    // Never use an existing project as an installation-test fixture.
+    std::fs::create_dir(&dir)?;
     let mut world = World::new();
     let mut scene = Scene::new("Studio 1");
     for (name, pos, scale, role) in [
@@ -899,8 +1067,12 @@ pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
         world.insert(id, role)?;
     }
     let studio = Studio::install(&mut world, scene, dir.clone())?;
-    let source = lighting::encode(&studio, &world)?;
-    let (mut original, scene) = model::decode_revision(&dir, &source)?;
+    let revision = model::save(&studio, &world)?;
+    let source_path = dir.join(revision);
+    let source = std::fs::read(&source_path)?;
+    drop(studio);
+    drop(world);
+    let (mut original, scene) = model::latest(&dir)?;
     let actor = *scene
         .roots
         .iter()
@@ -910,6 +1082,28 @@ pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
     let restored = Studio::install(&mut original, scene, dir)?;
     restored.sync_lighting(&mut original)?;
     let (mut run, mut play_world) = Session::start(&restored, &original)?;
+    let size = Vec3::new(1440., 900., 48.);
+    let original_camera = *play_world.get::<Transform>(run.camera).unwrap();
+    *play_world.get_mut::<Transform>(run.camera).unwrap() = Transform {
+        translation: Vec3::Y * 22.,
+        rotation: Quat::from_axis_angle(Vec3::X, -std::f32::consts::FRAC_PI_2),
+        ..Transform::IDENTITY
+    };
+    let mut ui = ui::Ui::new();
+    ui.simulation(&run, &play_world, size, Vec3::ZERO, &Slot::default());
+    let command = ui
+        .hit(Vec3::new(866., 80., 0.))
+        .ok_or("bouton navigation absent")?;
+    assert_eq!(command, Action::NavigationOverlay);
+    assert!(run.navigation_lines(&play_world, size).is_empty());
+    run.control(command);
+    let lines = run.navigation_lines(&play_world, size);
+    assert!(lines.iter().any(|line| line.2 == 0xffae5a));
+    assert!(lines.iter().any(|line| line.2 == 0x72bcff));
+    assert_eq!(run.tick, 0);
+    run.control(command);
+    assert!(run.navigation_lines(&play_world, size).is_empty());
+    *play_world.get_mut::<Transform>(run.camera).unwrap() = original_camera;
     let input = Input::default();
     for _ in 0..18 {
         run.step(&mut play_world, &input);
@@ -937,6 +1131,7 @@ pub(super) fn verify_citizen_scene(dir: PathBuf) -> Result<()> {
     assert_eq!(run.citizens.as_ref().unwrap().completed(), 0);
     assert_eq!(finish(&mut run, &mut play_world), ending);
     assert_eq!(*original.get::<Transform>(actor).unwrap(), before);
+    assert_eq!(std::fs::read(source_path)?, source);
     Ok(())
 }
 
@@ -956,11 +1151,120 @@ mod tests {
     }
     #[test]
     fn saved_scene_runs_authored_npc_without_moving_editor_objects() -> Result<()> {
-        verify_citizen_scene(
-            std::env::temp_dir()
-                .join("studio-citizen-roundtrip")
-                .join("Scenes"),
-        )
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "studio-citizen-roundtrip-{}-{stamp}",
+            std::process::id()
+        ));
+        verify_citizen_scene(dir.clone())?;
+        let versions = model::versions::list(&dir)?;
+        assert_eq!(versions.len(), 1);
+        assert!(verify_citizen_scene(dir.clone()).is_err());
+        assert_eq!(model::versions::list(&dir)?, versions);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn authored_patrol_menu_saves_round_trip_and_runs_two_cycles() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .join("studio-patrol-test")
+            .join("Scenes");
+        let mut world = World::new();
+        let mut scene = Scene::new("Studio 1");
+        let mut spawn = |name, pos, scale, role| -> Result<Entity> {
+            let id = scene.spawn_entity(
+                &mut world,
+                name,
+                Transform {
+                    translation: pos,
+                    scale,
+                    ..Transform::IDENTITY
+                },
+            )?;
+            world.insert(id, role)?;
+            Ok(id)
+        };
+        spawn(
+            "Sol",
+            Vec3::new(0., -0.25, 0.),
+            Vec3::new(14., 0.5, 14.),
+            BodyRole::Fixed,
+        )?;
+        spawn(
+            "PNJ",
+            Vec3::new(0., 0.55, -3.),
+            Vec3::new(0.6, 1.1, 0.6),
+            BodyRole::Npc,
+        )?;
+        spawn(
+            "But",
+            Vec3::new(4., 0.1, -3.),
+            Vec3::new(0.3, 0.2, 0.3),
+            BodyRole::NpcGoal,
+        )?;
+        let marker = spawn(
+            "Retour",
+            Vec3::new(-4., 0.1, -3.),
+            Vec3::new(0.3, 0.2, 0.3),
+            BodyRole::Fixed,
+        )?;
+        let mut studio = Studio::install(&mut world, scene, dir.clone())?;
+        studio.editor.selection = Some(marker);
+        use crate::workbench::{Command, Menu, Panel};
+        let mut ui = ui::Ui::new();
+        ui.workbench(
+            &studio,
+            Vec3::new(1180., 730., 1.),
+            Panel::Menu(Menu::Characters),
+        );
+        let click = ui.hit(Vec3::new(663., 137., 0.));
+        let mut router = crate::workbench::Workbench::default();
+        router.route(
+            Some(Action::Workbench(Command::Menu(Menu::Characters))),
+            false,
+            studio.view_preferences(),
+        );
+        let mark = router.route(click, false, studio.view_preferences()).action;
+        assert_eq!(mark, Some(Action::MarkNpcPatrol));
+        studio.action(&mut world, mark.unwrap())?;
+        studio.action(&mut world, Action::Undo)?;
+        assert_eq!(world.get::<BodyRole>(marker), Some(&BodyRole::Fixed));
+        studio.action(&mut world, Action::Redo)?;
+        assert_eq!(world.get::<BodyRole>(marker), Some(&BodyRole::NpcPatrol));
+        let source = lighting::encode(&studio, &world)?;
+        let (mut original, scene) = model::decode_revision(&dir, &source)?;
+        let marker = *scene
+            .roots
+            .iter()
+            .find(|&&id| original.get::<BodyRole>(id) == Some(&BodyRole::NpcPatrol))
+            .ok_or("retour de patrouille non persisté")?;
+        assert_eq!(
+            original.get::<Transform>(marker).unwrap().translation.x,
+            -4.
+        );
+        let studio = Studio::install(&mut original, scene, dir)?;
+        studio.sync_lighting(&mut original)?;
+        let (mut run, mut play_world) = Session::start(&studio, &original)?;
+        let mut directions = Vec::new();
+        let input = Input::default();
+        for _ in 0..1800 {
+            run.step(&mut play_world, &input);
+            assert!(!run.npc_fault);
+            let residents = run.citizens.as_ref().unwrap();
+            if residents.completed() as usize > directions.len() {
+                let x = residents.poses(&play_world)[0].x;
+                assert!(x.abs() >= 3.4);
+                directions.push(x.signum() as i32);
+            }
+            if directions.len() == 4 {
+                break;
+            }
+        }
+        assert_eq!(directions, [1, -1, 1, -1]);
+        Ok(())
     }
 
     #[test]

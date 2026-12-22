@@ -13,9 +13,9 @@ struct IblUniforms {
     dfg:array<vec4f,512>,      // directional albedo (scale, bias), two texels per entry
 };
 
-@group(1) @binding(16) var<uniform> ibl:IblUniforms;
-@group(1) @binding(17) var ibl_cube:texture_cube_array<f32>;
-@group(1) @binding(18) var ibl_linear:sampler;
+@group(1) @binding(20) var<uniform> ibl:IblUniforms;
+@group(1) @binding(21) var ibl_cube:texture_cube_array<f32>;
+@group(1) @binding(22) var ibl_linear:sampler;
 
 const IBL_LUT:u32=32u;
 const IBL_MIN_ROUGHNESS:f32=0.03;

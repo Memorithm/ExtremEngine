@@ -212,13 +212,22 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         }
         let ember=vec3f(1.49,.082,.003)*residual*damage*(1.36-.9*pores)*(1.-smoothstep(.21,.32,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));
-        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember);
+        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember
+            +local_radiance(input.world_position,n,v,albedo,0.8,0.0,false));
     }
     let finish=pattern(uv,footprint,mode,input.surface.z,input.color.rgb);
     var micro=clamp(input.surface.y+finish.rough_delta,0.08,1.0);
     var slope=finish.slope;
-    if mode==5.0 && frame.landscape.z>0.0{
-        let detail=textureSampleLevel(detail_map,albedo_sampler,uv,0.0).rgb;
+    var metal = input.surface.z;
+    if mode>=9.0 && mode<=16.0 {
+        let art=atlas_uv(uv,mode,surface_atlas.legacy.zw,textureDimensions(detail_map));
+        let detail=textureSampleLevel(detail_map,albedo_sampler,art,0.0);
+        slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
+        micro=clamp(input.surface.y*detail.b,0.08,1.0);
+        metal*=detail.a;
+    } else if mode==5.0 && frame.landscape.z>0.0{
+        let art=atlas_uv(uv,mode,surface_atlas.legacy.zw,textureDimensions(detail_map));
+        let detail=textureSampleLevel(detail_map,albedo_sampler,art,0.0).rgb;
         slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
         micro=clamp(micro*detail.b,0.08,1.0);
     }
@@ -264,7 +273,6 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     let nh = clamp(dot(n,h),0.0,1.0);
     let vh = clamp(dot(v,h),0.0,1.0);
     let rough = mix(micro,max(0.085,micro*0.24),wet);
-    let metal = input.surface.z;
     let f0 = mix(vec3f(0.04),base,metal);
     let fresnel = f0 + (vec3f(1.0)-f0)*pow(1.0-vh,5.0);
     let a2 = rough*rough*rough*rough;
@@ -291,7 +299,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         ambient=ibl_ambient(input.world_position,n,v,base,metal,rough);
     }
     let indirect=diffuse*bounce_light(input.world_position,n);
-    var rgb=direct+ambient+indirect;
+    var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
     if frame.options.z>0.0 {
         if wet>0.001 {
             let ray=reflect(-v,n);

@@ -53,7 +53,7 @@ Quand le mode est actif :
 
 ## Liaisons et limites
 
-Groupe 1, bindings 16 (uniforme 9 120 octets), 17 (cube array) et 18
+Groupe 1, bindings 20 (uniforme 9 120 octets), 21 (cube array) et 22
 (échantillonneur trilinéaire). Le shader maillé dépasse alors les 16 textures
 échantillonnées par étage de la limite portable : `GpuContext` demande la
 limite de l'adaptateur, bornée à 32. Un adaptateur limité à 16 échoue à la

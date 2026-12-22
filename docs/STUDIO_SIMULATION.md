@@ -285,3 +285,39 @@ Cette prévisualisation accepte un but visible et jusqu’à 32 PNJ. Elle constr
 la navigation avec les colliders fixes du mode Jouer ; les objets mobiles et
 l’eau ne deviennent pas des surfaces de navigation. Un but ou un départ sans
 chemin empêche de lancer la prévisualisation au lieu de téléporter le PNJ.
+
+## Véhicules et mannequins articulés
+
+Dans **Monde → Ajouter un véhicule**, choisissez un point au sol à la souris.
+Dans **Personnages → Ajouter un mannequin articulé**, placez de la même façon
+un mannequin physique. Sauvegardez la scène pour conserver leurs positions.
+Les volumes d’édition servent de repères ; les roues et le mannequin assemblé
+se matérialisent en jeu.
+
+Dans **F5**, approchez-vous du véhicule et appuyez sur **Q** pour monter et
+descendre. Les flèches pilotent et **Espace** freine. Le mannequin tombe en
+utilisant les articulations physiques natives. **Échap** revient à l’éditeur
+sans enregistrer le déplacement des corps.
+
+Cette première version accepte huit véhicules ou mannequins au total et
+copie jusqu’à 512 obstacles fixes dans la simulation rigide. Elle ne relie
+pas encore les véhicules ni les mannequins au solveur des joueurs, de l’eau
+ou des éléments flottants. Le mannequin ne remplace pas le squelette animé
+d’un PNJ.
+
+## Capture de l’éditeur
+
+Dans un projet nommé, **Capture → Enregistrer la vue en PNG** copie l’image
+courante de l’éditeur, interface visible comprise, vers le dossier
+`Captures` du projet. Les captures n’écrasent pas les images précédentes et
+ne créent pas de révision de scène. Les dimensions sont limitées à 4096
+pixels par axe. Une surface graphique incompatible refuse l’opération sans
+publier d’image.
+
+**Capture → Filmer 5 s / arrêter (AVI)** enregistre la vue active à raison
+de 25 images, à 5 images par seconde dans le fichier, sans son et sans
+compression. La largeur et la hauteur sont bornées à 640 × 360 sans
+déformer le cadrage. Le fichier est créé après les 25 images ; **Échap**,
+un changement de projet ou de taille de fenêtre annule la capture. Si la
+fenêtre est trop lente pour livrer les images dans les 12 secondes, aucun
+fichier vidéo n’est créé. La capture n’avance pas la simulation à elle seule.

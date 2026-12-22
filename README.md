@@ -209,3 +209,14 @@ La feature optionnelle `elastic-quality` consomme des crates ElasticXxx sous `Po
 - `docs/MESH_RENDERING.md`
 - `docs/SECURITY.md`
 - `docs/TERRAIN.md`
+
+### Menus Monde et Personnages de Studio
+
+**Monde** rassemble les projets et leurs générateurs, l’actualisation des
+modèles 3D, la peinture de surfaces et l’inspecteur du soleil. **Personnages**
+donne accès aux rôles de scène et à l’export 3D local depuis des PNG. Le
+panneau explique les noms des vues à déposer dans les ressources du projet,
+puis lance le calcul sans monopoliser l’interface. Les fichiers GLB et
+`rig.json` sont conservés dans un nouveau sous-dossier
+`Assets/Personnages/Export-001`, sans remplacement. Cet export n’insère
+pas automatiquement un personnage animé dans le projet.

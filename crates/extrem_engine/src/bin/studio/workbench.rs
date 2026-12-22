@@ -1,4 +1,7 @@
-use super::Action;
+use super::{
+    Action, BodyRole,
+    lighting::{LampKind, ShadowQuality},
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -15,6 +18,8 @@ pub(super) struct Preferences {
     pub grid: bool,
     pub snap: bool,
     pub shelf: bool,
+    #[serde(default)]
+    pub shadow_quality: ShadowQuality,
     #[serde(default)]
     pub hide_scene: bool,
     #[serde(default)]
@@ -34,18 +39,24 @@ impl Preferences {
             grid,
             snap,
             shelf,
+            shadow_quality: ShadowQuality::default(),
             hide_scene: false,
             hide_inspector: false,
         }
     }
 
     fn set(&mut self, field: Field) {
+        if field == Field::Shadows {
+            self.shadow_quality = self.shadow_quality.next();
+            return;
+        }
         let value = match field {
             Field::Grid => &mut self.grid,
             Field::Snap => &mut self.snap,
             Field::Shelf => &mut self.shelf,
             Field::Scene => &mut self.hide_scene,
             Field::Inspector => &mut self.hide_inspector,
+            Field::Shadows => unreachable!(),
         };
         *value = !*value;
     }
@@ -126,6 +137,10 @@ pub(super) enum Menu {
     View,
     Play,
     Help,
+    World,
+    Characters,
+    Capture,
+    Ai,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +164,33 @@ pub(super) enum Item {
     Focus,
     Standard,
     Play,
+    Assets,
+    Paint,
+    Lighting,
+    PlacePoint,
+    PlaceSpot,
+    PlaceRectangle,
+    CharacterRole,
+    CharacterGoal,
+    CharacterPatrol,
+    CharacterLink,
+    CharacterUnlink,
+    CharacterExport,
+    RigPreview,
+    CaptureViewport,
+    AiPreview,
+    LocalModelPreview,
+    AiEditPreview,
+    CaptureClip,
+    Vehicle,
+    Ragdoll,
+    RaiseTerrain,
+    LowerTerrain,
+    SeedVoxel,
+    AddVoxel,
+    CarveVoxel,
+    ExportHeightmap,
+    ImportHeightmap,
 }
 
 impl Item {
@@ -173,12 +215,40 @@ impl Item {
             Self::Focus => Action::Panels(false),
             Self::Standard => Action::Panels(true),
             Self::Play => Action::Play,
+            Self::Assets => Action::Refresh,
+            Self::Paint => Action::PaintPointer,
+            Self::Lighting => Action::Inspector(true),
+            Self::PlacePoint => Action::PlaceLight(LampKind::Point),
+            Self::PlaceSpot => Action::PlaceLight(LampKind::Spot),
+            Self::PlaceRectangle => Action::PlaceLight(LampKind::Rectangle),
+            Self::CharacterRole => Action::MarkNpc(false),
+            Self::CharacterGoal => Action::MarkNpc(true),
+            Self::CharacterPatrol => Action::MarkNpcPatrol,
+            Self::CharacterLink => Action::LinkNpcCharacter(true),
+            Self::CharacterUnlink => Action::LinkNpcCharacter(false),
+            Self::CharacterExport => Action::CharacterExport,
+            Self::RigPreview => Action::RigPreviewOpen,
+            Self::CaptureViewport => Action::CaptureViewport,
+            Self::AiPreview => Action::AiPreview,
+            Self::LocalModelPreview => Action::LocalModelPreview,
+            Self::AiEditPreview => Action::AiEditPreview,
+            Self::CaptureClip => Action::CaptureClip,
+            Self::Vehicle => Action::PlacePhysical(BodyRole::Vehicle),
+            Self::RaiseTerrain => Action::TerrainBrush(super::terrain::Brush::Raise),
+            Self::LowerTerrain => Action::TerrainBrush(super::terrain::Brush::Lower),
+            Self::SeedVoxel => Action::VoxelBrush(super::voxel_volume::Brush::Seed),
+            Self::AddVoxel => Action::VoxelBrush(super::voxel_volume::Brush::Add),
+            Self::CarveVoxel => Action::VoxelBrush(super::voxel_volume::Brush::Carve),
+            Self::ExportHeightmap => Action::ExportHeightmap,
+            Self::ImportHeightmap => Action::ImportHeightmap,
+            Self::Ragdoll => Action::PlacePhysical(BodyRole::Ragdoll),
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Field {
+    Shadows,
     Grid,
     Snap,
     Shelf,
@@ -192,6 +262,7 @@ pub(super) enum Command {
     Invoke(Item),
     Preferences,
     Help,
+    CharacterHelp,
     Close,
     Hold,
     Toggle(Field),
@@ -206,6 +277,7 @@ pub(super) enum Panel {
     Menu(Menu),
     Preferences(Preferences),
     Help,
+    CharacterHelp,
 }
 
 #[derive(Default)]
@@ -262,12 +334,19 @@ impl Workbench {
                     Panel::Menu(menu)
                 };
             }
-            (Panel::Menu(_), Command::Invoke(item)) => {
+            (Panel::CharacterHelp, Command::Invoke(Item::CharacterExport))
+            | (Panel::Menu(_), Command::Invoke(_)) => {
+                let Command::Invoke(item) = command else {
+                    unreachable!()
+                };
                 self.panel = Panel::Closed;
                 out.action = Some(item.action());
             }
             (Panel::Menu(_), Command::Preferences) => self.panel = Panel::Preferences(live),
             (Panel::Menu(_), Command::Help) => self.panel = Panel::Help,
+            (Panel::Menu(Menu::Characters), Command::CharacterHelp) => {
+                self.panel = Panel::CharacterHelp
+            }
             (Panel::Preferences(mut draft), Command::Toggle(field)) => {
                 draft.set(field);
                 self.panel = Panel::Preferences(draft);
@@ -325,6 +404,9 @@ mod tests {
         let mut next = read(&path)?;
         next.set(Field::Scene);
         next.set(Field::Inspector);
+        next.set(Field::Shadows);
+        next.set(Field::Shadows);
+        assert_eq!(next.shadow_quality, ShadowQuality::Contact);
         write(&path, next)?;
         assert_eq!(read(&path)?, next);
         fs::remove_dir_all(dir)?;

@@ -549,6 +549,7 @@ dependencies = [
  "extrem_app",
  "extrem_assets",
  "extrem_audio",
+ "extrem_character",
  "extrem_ecs",
  "extrem_editor",
  "extrem_gpu",

@@ -19,6 +19,7 @@
 //! step. Neighbour search compares every pair of agents, which suits crowds
 //! of a few hundred; no throughput is claimed.
 
+use crate::NavMesh;
 use crate::query::{CornerKind, NavMeshQuery, PolyRef, QueryFilter};
 
 /// Neighbours considered by each agent.
@@ -187,6 +188,8 @@ pub type AgentId = usize;
 struct Corridor {
     position: [f32; 3],
     target: [f32; 3],
+    /// Target as requested, before snapping or a partial path.
+    requested: [f32; 3],
     path: Vec<PolyRef>,
 }
 
@@ -544,6 +547,66 @@ struct Snapshot {
     radius: f32,
 }
 
+/// Agents and filters of a [`Crowd`] without its mesh.
+#[derive(Clone, Debug)]
+pub struct DetachedCrowd {
+    max_nodes: usize,
+    filters: Vec<QueryFilter>,
+    agents: Vec<Option<Agent>>,
+    max_agents: usize,
+}
+
+impl DetachedCrowd {
+    /// Places the agents on `mesh` again and plans their moves anew. An
+    /// agent is snapped to the nearest polygon within a few radii; when none
+    /// is found (the floor under it was removed), it is taken out of the
+    /// crowd and returned with its id.
+    pub fn attach(self, mesh: &NavMesh) -> (Crowd<'_>, Vec<(AgentId, Agent)>) {
+        let mut crowd = Crowd {
+            query: NavMeshQuery::new(mesh, self.max_nodes),
+            filters: self.filters,
+            agents: self.agents,
+            max_agents: self.max_agents,
+        };
+        let mut lost = Vec::new();
+        for id in 0..crowd.agents.len() {
+            let Some(agent) = crowd.agents[id].as_ref() else {
+                continue;
+            };
+            let filter = crowd.filters[agent.params.filter].clone();
+            let (r, h) = (agent.params.radius, agent.params.height);
+            let found = [2.0f32, 8.0].iter().find_map(|&k| {
+                crowd
+                    .query
+                    .find_nearest_polygon(agent.position, [r * k, h * 0.75, r * k], &filter)
+            });
+            let Some((poly, snapped)) = found else {
+                lost.push((id, crowd.agents[id].take().expect("checked above")));
+                continue;
+            };
+            let agent = crowd.agents[id].as_mut().expect("checked above");
+            let (state, requested) = (agent.state, agent.corridor.requested);
+            agent.position = snapped;
+            agent.new_position = snapped;
+            agent.corridor = Corridor {
+                position: snapped,
+                target: snapped,
+                requested: snapped,
+                path: vec![poly],
+            };
+            agent.neighbors.clear();
+            agent.walls.clear();
+            agent.walls_center = None;
+            agent.corners.clear();
+            agent.state = MoveState::Idle;
+            if state != MoveState::Idle && crowd.request_move_target(id, requested).is_err() {
+                crowd.agents[id].as_mut().expect("checked above").velocity = [0.0; 3];
+            }
+        }
+        (crowd, lost)
+    }
+}
+
 /// Agents sharing one navigation mesh.
 #[derive(Clone, Debug)]
 pub struct Crowd<'a> {
@@ -607,6 +670,7 @@ impl<'a> Crowd<'a> {
             corridor: Corridor {
                 position: snapped,
                 target: snapped,
+                requested: snapped,
                 path: vec![poly],
             },
             params,
@@ -689,8 +753,22 @@ impl<'a> Crowd<'a> {
         let agent = self.agents[id].as_mut().ok_or(CrowdError::UnknownAgent)?;
         agent.corridor.path = path.polygons;
         agent.corridor.target = reached_target;
+        agent.corridor.requested = target;
         agent.state = state;
         Ok(state)
+    }
+
+    /// Releases the mesh, keeping the agents and filters, so that the mesh
+    /// can be rebuilt (for instance by
+    /// [`crate::TiledNavMesh::update`]). Polygon references are only
+    /// meaningful again after [`DetachedCrowd::attach`].
+    pub fn detach(self) -> DetachedCrowd {
+        DetachedCrowd {
+            max_nodes: self.query.max_nodes(),
+            filters: self.filters,
+            agents: self.agents,
+            max_agents: self.max_agents,
+        }
     }
 
     /// Stops the agent where it stands.

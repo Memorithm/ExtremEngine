@@ -18,6 +18,7 @@ extrem_animation = { path = "../extrem_animation" }
 extrem_app = { path = "../extrem_app" }
 extrem_assets = { path = "../extrem_assets" }
 extrem_audio = { path = "../extrem_audio" }
+extrem_character = { path = "../extrem_character" }
 extrem_ecs = { path = "../extrem_ecs" }
 extrem_editor = { path = "../extrem_editor" }
 extrem_input = { path = "../extrem_input" }

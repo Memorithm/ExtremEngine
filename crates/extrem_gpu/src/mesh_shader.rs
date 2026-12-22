@@ -6,7 +6,8 @@
 //! | --- | --- |
 //! | `frame` | Frame uniforms, shared bindings and the vertex interface |
 //! | `vertex` | Water displacement, foliage wind, burn front and `vs_main` |
-//! | `light` | Material bindings, sun shadow map, diffuse bounce, visibility |
+//! | `light` | Material bindings, sun shadow map and cascades, diffuse bounce, visibility |
+//! | `local` | Photometric local lights looked up through view clusters |
 //! | `pattern` | Procedural surface finishes and relief |
 //! | `sky` | Sky, celestial bodies, distant landscape and output encoding |
 //! | `fire` | Fire light, flames, smoke, gas and discharges |
@@ -23,6 +24,7 @@ pub(crate) const FORWARD: &str = concat!(
     include_str!("shaders/mesh/frame.wgsl"),
     include_str!("shaders/mesh/vertex.wgsl"),
     include_str!("shaders/mesh/light.wgsl"),
+    include_str!("shaders/mesh/local.wgsl"),
     include_str!("shaders/mesh/pattern.wgsl"),
     include_str!("shaders/mesh/sky.wgsl"),
     include_str!("shaders/mesh/fire.wgsl"),
@@ -40,6 +42,7 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("shaders/mesh/frame.wgsl"),
     include_str!("shaders/mesh/vertex.wgsl"),
     include_str!("shaders/mesh/light.wgsl"),
+    include_str!("shaders/mesh/local.wgsl"),
     include_str!("shaders/mesh/pattern.wgsl"),
     include_str!("shaders/mesh/sky.wgsl"),
     include_str!("shaders/mesh/fire.wgsl"),
@@ -54,6 +57,19 @@ pub(crate) const GEOMETRY: &str = concat!(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_forward_and_caster_shader_validates() {
+        use wgpu::naga;
+        let module = naga::front::wgsl::parse_str(super::FORWARD)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::FORWARD)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::FORWARD)));
+    }
+
     #[test]
     fn geometry_module_extends_the_forward_source_verbatim() {
         assert!(super::GEOMETRY.starts_with(super::FORWARD));

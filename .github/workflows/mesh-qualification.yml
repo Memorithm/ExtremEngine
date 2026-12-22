@@ -17,7 +17,7 @@ jobs:
   pixels:
     name: Indexed world mesh pixel qualification
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       ENCODE: ffmpeg
       PROBE: ffprobe
@@ -75,6 +75,8 @@ jobs:
           cargo run -p extrem_gpu --example geometry_prepass --locked -- evidence/geometry-prepass | tee evidence/geometry-prepass.txt
           cargo run -p extrem_gpu --example develop_qualification --locked | tee evidence/development.txt
           cargo run -p extrem_gpu --example pbr_qualification --locked -- evidence/pbr-spheres.ppm | tee evidence/pbr-checks.txt
+          cargo run -p extrem_gpu --example shadow_cascades --locked -- evidence/shadow-cascades | tee evidence/shadow-cascades.txt
+          cargo run -p extrem_gpu --example clustered_lights --locked -- evidence/local-lights | tee evidence/local-lights.txt
           cargo run --release -p extrem_gpu --example ibl_qualification --locked -- evidence/ibl | tee evidence/ibl-checks.txt
           cargo run -p extrem_engine --example mesh_scene --locked -- --headless evidence/mesh-cubes.ppm | tee evidence/cube-scene.txt
           cargo run -p extrem_engine --example relay --locked -- --headless evidence/relay.ppm | tee evidence/relay.txt

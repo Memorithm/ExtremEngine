@@ -35,8 +35,12 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     let illumination = ambient
         + frame.light_color_ambient.xyz * diffuse
         + frame.light_color_ambient.xyz * specular;
+    // Vertex-colour surfaces receive local lights as Lambertian reflectors.
+    let eye = normalize(frame.camera_position_specular.xyz - input.world_position);
+    let lit = input.color.rgb * illumination
+        + local_radiance(input.world_position, normal, eye, input.color.rgb, 1.0, 0.0, false);
     if frame.options.y == 2.0 {
-        return encode_target(vec4<f32>(input.color.rgb * illumination, 1.0));
+        return encode_target(vec4<f32>(lit, 1.0));
     }
-    return vec4<f32>(clamp(input.color.rgb * illumination, vec3<f32>(0.0), vec3<f32>(1.0)), input.color.a);
+    return vec4<f32>(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.0)), input.color.a);
 }

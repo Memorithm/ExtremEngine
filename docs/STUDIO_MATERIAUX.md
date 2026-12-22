@@ -57,5 +57,39 @@ projet ne sont pas modifiés. **Rouvrir dernière version** restaure le graphe
 dans le panneau. Le panneau peut être fermé avec **Échap** ; enregistrez avant
 de fermer pour garder le brouillon.
 
+**Appliquer à la sélection** attribue le graphe affiché à l’objet sélectionné.
+Ouvrez un projet nommé, choisissez un objet, puis cliquez sur ce bouton.
+Modifiez ou rouvrez un autre graphe et appliquez-le à un deuxième objet :
+les deux matériaux sont visibles simultanément, dans l’éditeur et en jeu.
+L’inspecteur affiche **Graphe 1** à **Graphe 8** et permet de réutiliser les
+graphes déjà chargés via **Motif**. Le relief de la normale, la rugosité et
+le métal sont échantillonnés avec l’albédo. Une carte de hauteur est
+exportable, mais ne déforme pas le maillage.
+
+Sauvegardez la scène pour conserver les liaisons. Une scène peut référencer
+jusqu’à huit graphes différents, sous forme de fichiers immuables
+`Assets/Graphe-<empreinte>.json`. Appliquer le même graphe à plusieurs
+objets réutilise le fichier et la même place. Annuler dans la scène annule
+l’attribution sans supprimer les fichiers ; rouvrir la scène ne recharge que
+les graphes utilisés par sa dernière version. Les anciens motifs BMP et
+les fichiers `Albedo.bmp` / `Relief.bmp` ne sont pas remplacés.
+L’enregistrement d’une version dans l’atelier reste indépendant de
+l’application d’un graphe à la scène.
+
 L’atelier ne propose pas encore de câbles déplaçables sur une toile, de
 prévisualisation interactive sur modèle 3D ou de peinture pixel par pixel.
+
+## Matériaux par primitive des GLB
+
+Dans un projet nommé, déposez un GLB statique dans `Assets`, actualisez les
+modèles 3D et placez-le à la souris. L'éditeur et le mode jeu conservent
+les matériaux des primitives importées (facteurs et textures validés par
+l'importeur). Les modèles GLB utilisent leurs propres matériaux, distincts
+des graphes attribués aux objets de l’atelier ; modifier un aspect dans l'inspecteur
+ne réécrit pas le GLB. La sélection conserve un maillage de repérage invisible
+au rendu. Les références aux fichiers Assets restent vérifiées à la réouverture.
+
+Les limites de l'import statique restent en vigueur : ni squelette, ni
+animation, ni morphing. Ce raccord affiche les matériaux d'un GLB ;
+il ne permet pas de modifier ses graphes PBR par primitive. Le chemin
+`.gltf` historique n'est pas changé par ce raccord.

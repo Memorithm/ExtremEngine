@@ -1,7 +1,12 @@
 //! Static mesh library. Scene references are matched against this catalog,
 //! never interpreted as filesystem paths.
 use super::*;
-use extrem_gpu::{ImportedStaticMesh, import_static_glb, import_static_gltf};
+use extrem_engine::ImportedMeshProxy;
+use extrem_gpu::{
+    ImportedDraw, ImportedGeometry, ImportedStaticMesh, TexturedGeometry, import_static_glb,
+    import_static_gltf,
+};
+use extrem_math::Mat4;
 use std::io::Read;
 use std::path::Path;
 
@@ -20,6 +25,7 @@ pub struct Asset {
     pub geometry: Arc<MeshData>,
     pub dimensions: Vec3,
     pub preview: Vec<u32>,
+    pbr: Option<NativeMaterials>,
 }
 pub struct Catalog {
     pub items: Vec<Asset>,
@@ -113,9 +119,13 @@ impl Catalog {
             .ok_or_else(|| "modèle absent ou modifié".into())
     }
     pub fn verify(&self, w: &World) -> Result<()> {
+        let mut primitive_count = 0;
         for (_, name) in w.iter::<Name>() {
             if name.0.starts_with('@') {
-                self.find(&name.0)?;
+                primitive_count += self.find(&name.0)?.native_count();
+                if primitive_count > extrem_gpu::MAX_IMPORTED_DRAWS {
+                    return Err("GLB : limite des primitives de scène atteinte".into());
+                }
             }
         }
         Ok(())
@@ -138,25 +148,157 @@ impl Asset {
             })?
         };
         let key = format!("@{hash:016x}:{name}");
-        let (geometry, dimensions) = combine(parts)?;
+        let (geometry, dimensions, normalize) = combine(&parts)?;
+        let pbr = if name.to_ascii_lowercase().ends_with(".glb") {
+            if parts.len() > 64 {
+                return Err("GLB : maximum 64 primitives".into());
+            }
+            check_texture_budget(&parts)?;
+            let mut draws = Vec::with_capacity(parts.len());
+            for part in parts {
+                let mesh = match part.geometry {
+                    ImportedGeometry::Textured(mesh) => mesh,
+                    ImportedGeometry::Untextured(mesh) => {
+                        let count = mesh.vertices().len();
+                        TexturedGeometry::new(mesh, vec![[0.; 2]; count])?
+                    }
+                };
+                draws.push(ImportedDraw {
+                    geometry: mesh,
+                    material: part.material,
+                    model: normalize.data,
+                });
+            }
+            Some(NativeMaterials(draws.into()))
+        } else {
+            None
+        };
         let preview = thumbnail(&geometry, dimensions);
         Ok(Self {
             key,
             geometry,
             dimensions,
             preview,
+            pbr,
         })
     }
+}
+
+// Keep decoded resident textures bounded independently of compressed file size.
+fn check_texture_budget(parts: &[ImportedStaticMesh]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for part in parts {
+        let m = &part.material;
+        for slot in [
+            m.base_color_texture.as_ref(),
+            m.metallic_roughness_texture.as_ref(),
+            m.normal_texture.as_ref(),
+            m.occlusion_texture.as_ref(),
+            m.emissive_texture.as_ref(),
+            m.clearcoat
+                .as_ref()
+                .and_then(|layer| layer.texture.as_ref()),
+            m.clearcoat
+                .as_ref()
+                .and_then(|layer| layer.roughness_texture.as_ref()),
+            m.clearcoat
+                .as_ref()
+                .and_then(|layer| layer.normal_texture.as_ref()),
+            m.sheen
+                .as_ref()
+                .and_then(|layer| layer.color_texture.as_ref()),
+            m.sheen
+                .as_ref()
+                .and_then(|layer| layer.roughness_texture.as_ref()),
+            m.transmission
+                .as_ref()
+                .and_then(|layer| layer.texture.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if seen.insert(Arc::as_ptr(&slot.texture)) {
+                total += slot.texture.payload_bytes();
+                if total > 16 * 1024 * 1024 {
+                    return Err("GLB : maximum 16 Mio de textures décodées par modèle".into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct NativeMaterials(Arc<[ImportedDraw]>);
+
+impl Asset {
+    fn native_count(&self) -> usize {
+        self.pbr.as_ref().map_or(0, |materials| materials.0.len())
+    }
+
+    pub(super) fn check_material_capacity(&self, world: &World) -> Result<()> {
+        let active = world
+            .iter::<NativeMaterials>()
+            .map(|(_, m)| m.0.len())
+            .sum::<usize>();
+        if active + self.native_count() > extrem_gpu::MAX_IMPORTED_DRAWS {
+            return Err("GLB : limite des primitives de scène atteinte".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn bind_materials(&self, world: &mut World, id: Entity) -> Result<()> {
+        if let Some(materials) = &self.pbr {
+            world.insert(id, materials.clone())?;
+            world.insert(id, ImportedMeshProxy)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn copy_materials(
+    source: &World,
+    id: Entity,
+    world: &mut World,
+    dest: Entity,
+) -> Result<()> {
+    if let Some(materials) = source.get::<NativeMaterials>(id) {
+        world.insert(dest, materials.clone())?;
+        world.insert(dest, ImportedMeshProxy)?;
+    }
+    Ok(())
+}
+
+pub(super) fn draws(world: &World) -> Result<Vec<ImportedDraw>> {
+    let mut draws = Vec::new();
+    for (id, materials) in world.iter::<NativeMaterials>() {
+        if !visible(world, id) {
+            continue;
+        }
+        let transform = world
+            .get::<Transform>(id)
+            .ok_or("GLB : transformation absente")?;
+        if draws.len() + materials.0.len() > extrem_gpu::MAX_IMPORTED_DRAWS {
+            return Err("GLB : limite des primitives visibles atteinte".into());
+        }
+        for draw in materials.0.iter() {
+            let mut draw = draw.clone();
+            draw.model = transform.to_mat4().multiply(Mat4 { data: draw.model }).data;
+            draws.push(draw);
+        }
+    }
+    Ok(draws)
 }
 
 // Rebase each primitive into the same unit bounds used by Studio's handles.
 // The object scale restores the original aspect ratio. Compensate normals
 // for this non-uniform change of coordinates before upload.
-fn combine(parts: Vec<ImportedStaticMesh>) -> Result<(Arc<MeshData>, Vec3)> {
+fn combine(parts: &[ImportedStaticMesh]) -> Result<(Arc<MeshData>, Vec3, Mat4)> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     let mut bytes = 0;
-    for part in &parts {
+    for part in parts {
         let mesh = part.geometry.mesh();
         bytes += mesh.payload_bytes();
         if bytes > FILE_LIMIT {
@@ -190,9 +332,16 @@ fn combine(parts: Vec<ImportedStaticMesh>) -> Result<(Arc<MeshData>, Vec3)> {
             normals.push([normal.x, normal.y, normal.z]);
         }
     }
+    let scale = inv * factor;
+    let normalized = Transform {
+        translation: (vector(lo) + extent * 0.5).component_mul(scale) * -1.0,
+        scale,
+        ..Transform::IDENTITY
+    };
     Ok((
         MeshData::new_with_normals(vertices, normals, indices)?,
         dimensions,
+        normalized.to_mat4(),
     ))
 }
 
@@ -272,4 +421,82 @@ pub fn triangle_hit(mesh: &MeshData, t: Transform, eye: Vec3, ray: Vec3) -> Opti
             (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && (0.1..=1000.0).contains(&z)).then_some(z)
         })
         .min_by(f32::total_cmp)
+}
+
+#[cfg(test)]
+mod native_material_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn two_material_glb() -> Vec<u8> {
+        let doc = json!({
+            "asset":{"version":"2.0"},
+            "meshes":[{"primitives":[
+                {"attributes":{"POSITION":0},"material":0},
+                {"attributes":{"POSITION":0},"material":1}
+            ]}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "buffers":[{"byteLength":36}],
+            "materials":[
+                {"pbrMetallicRoughness":{"metallicFactor":0.2,"roughnessFactor":0.7}},
+                {"pbrMetallicRoughness":{"metallicFactor":0.9,"roughnessFactor":0.1}}
+            ]
+        });
+        let mut bytes = serde_json::to_vec(&doc).unwrap();
+        bytes.resize(bytes.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        for integer in [2, (28 + bytes.len() + 36) as u32, bytes.len() as u32] {
+            glb.extend_from_slice(&integer.to_le_bytes());
+        }
+        glb.extend_from_slice(b"JSON");
+        glb.extend(bytes);
+        glb.extend_from_slice(&36u32.to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        for scalar in [2f32, 1., 0., 4., 1., 0., 2., 3., 0.] {
+            glb.extend_from_slice(&scalar.to_le_bytes());
+        }
+        glb
+    }
+
+    #[test]
+    fn native_materials_preserve_primitives_and_hide_the_picking_proxy_from_base_pass() -> Result<()>
+    {
+        let blob = two_material_glb();
+        let asset = Asset::decode("Two.glb", &blob, None)?;
+        assert_eq!(asset.key, Asset::decode("Two.glb", &blob, None)?.key);
+        let mut editor = World::new();
+        let transform = Transform {
+            translation: Vec3::new(1., 2., 3.),
+            scale: asset.dimensions,
+            ..Transform::IDENTITY
+        };
+        let id = editor.try_spawn(transform)?;
+        model::mesh(&mut editor, id, &asset.geometry, 0xffffff)?;
+        asset.bind_materials(&mut editor, id)?;
+        let materials = draws(&editor)?;
+        assert_eq!(materials.len(), 2);
+        assert_eq!(materials[0].material.metallic_factor, 0.2);
+        assert_eq!(materials[1].material.roughness_factor, 0.1);
+        let source = Vec3::new(2., 1., 0.);
+        let render_position = Mat4 {
+            data: materials[0].model,
+        }
+        .transform_point3(source);
+        let proxy_position = transform
+            .to_mat4()
+            .transform_point3(vector(asset.geometry.vertices()[0].position));
+        assert!((render_position - proxy_position).length() < 1e-5);
+        assert_eq!(materials[0].model, materials[1].model);
+        assert!(editor.get::<MeshInstance>(id).is_some());
+        let mut extractor = extrem_engine::MeshExtractor::default();
+        assert_eq!(extractor.extract(&editor)?.hidden, 1);
+        let mut preview = World::new();
+        let dest = preview.try_spawn(transform)?;
+        copy_materials(&editor, id, &mut preview, dest)?;
+        assert_eq!(draws(&preview)?[1].material.metallic_factor, 0.9);
+        preview.insert(dest, Visibility(false))?;
+        assert!(draws(&preview)?.is_empty());
+        Ok(())
+    }
 }

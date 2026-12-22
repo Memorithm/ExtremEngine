@@ -13,6 +13,7 @@ pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms,
 mod game;
 pub mod navigation;
 pub mod npc;
+pub mod voxel_material;
 pub mod voxel_physics;
 pub mod voxel_render;
 pub use extrem_nav as nav;
@@ -28,8 +29,8 @@ pub use terrain::{
 pub use terrain_physics::{TerrainColliderError, TerrainColliderStats, TerrainColliders};
 mod mesh;
 pub use mesh::{
-    DirectionalLight, MeshData, MeshError, MeshExtractionStats, MeshExtractor, MeshFrameReport,
-    MeshInstance, MeshVertex, WgpuMeshRenderer,
+    DirectionalLight, ImportedMeshProxy, MeshData, MeshError, MeshExtractionStats, MeshExtractor,
+    MeshFrameReport, MeshInstance, MeshVertex, WgpuMeshRenderer,
 };
 
 use extrem_app::{App, MinimalPlugins, UpdateReport};
