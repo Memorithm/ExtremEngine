@@ -545,10 +545,10 @@ fn analytic_fog(r: &mut MeshRenderer) -> Outcome {
             let end = std::array::from_fn(|i| eye[i] + ray[i] * span);
             let t = (-fog.optical_depth(eye, end)).exp();
             let tint = [0.75, 0.88, 1.0].map(|t| t * light.ambient);
-            for c in 0..3 {
+            for (c, &tint) in tint.iter().enumerate() {
                 // Sky above, a ground reflecting a fifth of its light below.
-                let lit = light.intensity * direction[1] / PI + tint[c];
-                let mist = 0.5 * (tint[c] + 0.2 * lit);
+                let lit = light.intensity * direction[1] / PI + tint;
+                let mist = 0.5 * (tint + 0.2 * lit);
                 let beam = light.intensity * phase(fog.anisotropy, dot(ray, direction));
                 let source = fog.albedo[c] * (beam + mist);
                 let expected = pixel(&clear, x, y)[c] * t + source * (1.0 - t);

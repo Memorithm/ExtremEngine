@@ -78,6 +78,7 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
     visibilité, mise à jour progressive, intégration au terrain et aux voxels.
 12. **Nuages et brouillard volumétriques.** Nuages raymarchés éclairés par
     l'atmosphère, brouillard en froxels avec ombres et lumières locales.
+    *Livré (opt-in), voir [NUAGES_ET_BROUILLARD.md](NUAGES_ET_BROUILLARD.md).*
 13. **Eau et océan.** Spectre de vagues par FFT, écume, caustiques,
     réfraction écran, transition sous-marine.
 14. **Végétation et terrain.** Instanciation GPU, LOD et imposteurs,

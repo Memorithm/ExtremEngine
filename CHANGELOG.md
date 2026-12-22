@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added opt-in volumetric media: froxel height fog lit by the shadowed sun and local lights, and a raymarched cloud layer with ground shadows that reaches reflections, image-based lighting and exposure (`MeshRenderer::set_volumetrics`, Studio **Nuages 3D** and **Brouillard**, docs/NUAGES_ET_BROUILLARD.md). The physical sky gained a moonlit night with stars (`PhysicalSky::moonlit`).
 - Added opt-in temporal anti-aliasing for developed renderers: sub-pixel projection jitter, reprojection along unjittered geometry-buffer motion, neighbourhood clipping, contrast-adaptive sharpening and reconstruction from a dynamic internal resolution (`MeshRenderer::set_temporal`, `FramePass::TemporalResolve`).
 - Added opt-in cascaded sun shadows with texel-snapped, rotation-stable cascades, cross-fading, a variable penumbra from the light size, screen-space contact shadows from the geometry prepass, and a shadow atlas planner for local lights (`MeshRenderer::set_shadow_cascades`, `ShadowAtlas`, docs/OMBRES.md).
 - Added an opt-in physical sky: transmittance, multiple-scattering, sky-view and aerial-perspective tables built on the GPU and checked against a CPU reference, a photometric sun and EV100 exposure (`MeshRenderer::set_physical_sky`, Studio **Physique**).
