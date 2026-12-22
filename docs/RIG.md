@@ -105,6 +105,13 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 - `extrem_gpu::skinning::GpuSkin` exécute le skinning dans une passe de calcul. Les sommets de repos (position, normale, quatre articulations et poids) sont validés puis téléversés une fois. À chaque image, `upload` reçoit soit des matrices (`modèle × inverse de liaison`, colonnes d'abord) soit des quaternions duaux (`[réel.xyzw, dual.xyzw]`), et `encode` enregistre la passe. La sortie contient deux `vec4` par sommet (position, normale) et sert aussi de tampon de sommets. Une palette refusée laisse la précédente en place. Jusqu'à 1 024 articulations et 1 048 576 sommets.
 - `skin_cpu` effectue exactement les mêmes calculs sur le processeur, avec les mêmes contrôles, pour les comparaisons et les hôtes sans carte graphique. Les tests comparent la passe GPU, `skin_cpu` et les références d'`extrem_animation`.
 
+## Visage
+
+- `face::MorphSet` regroupe des cibles de déformation creuses (indice de sommet, écart de position, écart de normale). Les indices doivent être strictement croissants et dans le maillage ; 256 cibles au plus. `apply` ajoute les écarts pondérés (poids dans [-1, 1], les poids négatifs servent aux formes correctives) et renormalise les normales touchées.
+- `Expression` combine des poids de cibles et des décalages d'articulations du visage (rotation appliquée après la rotation locale, translation ajoutée). `mix_expressions` additionne les cibles (bornées à [-1, 1]) et compose les décalages pondérés. `FacePose::apply_joints` les applique à une pose et, avec un rig, ramène les articulations du visage dans leurs limites.
+- `standard_expressions` fournit, pour tout rig doté des rôles du visage (mâchoire, paupières, sourcils, commissures), clignement, sourire, froncement, surprise, colère et une expression par visème (`viseme:open_a`…). Les articulations absentes sont ignorées.
+- `Viseme` décrit 15 formes de bouche (silence, bilabiale, labiodentale, dentale, alvéolaire, vélaire, postalvéolaire, sifflante, nasale, roulée, a, e, i, o, u). `VisemeTrack::weights` mélange chaque forme avec la suivante sur une durée de co-articulation ; les poids sont positifs et de somme 1.
+
 ## Feuille de route
 
 1. **Format de rig, rotules contraintes et gabarits** — livré.
@@ -112,6 +119,6 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
 5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
-6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage.
+6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques.

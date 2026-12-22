@@ -8,6 +8,7 @@ pub mod affine_skinning;
 pub mod biped;
 pub mod blend;
 pub mod dual_quat;
+pub mod face;
 pub mod ik;
 pub mod layers;
 pub mod retarget;
