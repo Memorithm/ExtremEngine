@@ -8,7 +8,7 @@
 //! fall limp, be driven toward its animation while reacting to hits, or blend
 //! back from physics into animation.
 use extrem_animation::ik::align;
-use extrem_animation::rig::{BodyPart, JointLimit, Rig};
+use extrem_animation::rig::{BodyPart, JointLimit, JointRole, Rig};
 use extrem_animation::{AnimationError, JointId, LocalPose, ModelPose, blend::blend_many};
 use extrem_math::{Quat, Transform, Vec3};
 use extrem_physics::rigid::{
@@ -284,6 +284,11 @@ impl RigRagdoll {
             }
         }
         Ok(settings)
+    }
+
+    /// Role of the joint carrying each body, in part order.
+    pub fn roles(&self, rig: &Rig) -> Vec<Option<JointRole>> {
+        self.bindings.iter().map(|b| rig.role(b.joint)).collect()
     }
 
     /// World poses of the bodies for an animation pose of the character

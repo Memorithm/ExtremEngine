@@ -1,5 +1,6 @@
 //! Connects authored PNJ roles to the same fixed-step play world as the camera.
 use super::*;
+use extrem_engine::get_up::GetUp;
 use extrem_engine::nav::{AgentParams, NavMeshConfig, NavMeshQuery, QueryFilter, WALKABLE_AREA};
 use extrem_engine::navigation::{
     NavDebugKind, NavGeometry, NpcMovers, crowd_debug_lines, mesh_debug_lines,
@@ -7,7 +8,7 @@ use extrem_engine::navigation::{
 use extrem_engine::npc::routine::{Activity, Book, Character, Order, Routine};
 use extrem_engine::npc::{Condition, Facts};
 use extrem_engine::npc_physics::{NpcBodies, NpcPhysicsSettings, NpcPosture};
-use extrem_physics::rigid::{BodyId, RagdollSettings, RigidWorld};
+use extrem_physics::rigid::{RagdollSettings, RigidWorld};
 
 const ARRIVED: u64 = 1;
 const ACTIVITY: u16 = 1;
@@ -28,7 +29,7 @@ struct Actor {
 #[derive(Clone)]
 struct Fall {
     settings: Arc<RagdollSettings>,
-    limbs: Vec<(Entity, BodyId)>,
+    limbs: Vec<Entity>,
 }
 
 /// Bodies of the actors, when the scene has loose objects or vehicles.
@@ -47,9 +48,11 @@ struct Visual {
     previous: Option<Vec3>,
     /// Steps until the limp mesh is built again.
     wait: u8,
+    /// The mesh follows a ragdoll or someone getting up.
+    limp: bool,
 }
 
-/// Steps between two meshes of a fallen character.
+/// Steps between two meshes of a character who fell or gets up.
 const DRAPE_EVERY: u8 = 4;
 
 impl Visual {
@@ -267,14 +270,23 @@ impl Preview {
             let height = 2. * a.half_height;
             let mass = 70. * (height / 1.8).powi(3);
             let mass = mass.clamp(5., 200.);
-            let settings = Arc::new(match &a.visual {
-                Some(v) => v
-                    .skin
-                    .limp
-                    .settings(height, mass, physical_props::LIMP_LAYER)?,
-                None => RagdollSettings::humanoid(height, mass)?,
-            });
-            bodies.add(world, &self.movers, a.object, height, Arc::clone(&settings))?;
+            let (settings, get_up) = match &a.visual {
+                Some(v) => {
+                    let limp = &v.skin.limp;
+                    let settings = limp.settings(height, mass, physical_props::LIMP_LAYER)?;
+                    let get_up = limp.get_up(&settings);
+                    (settings, get_up)
+                }
+                None => {
+                    let settings = RagdollSettings::humanoid(height, mass)?;
+                    let get_up = GetUp::humanoid(&settings);
+                    (settings, get_up)
+                }
+            };
+            let settings = Arc::new(settings);
+            let fall = Arc::clone(&settings);
+            let get_up = Arc::new(get_up);
+            bodies.add(world, &self.movers, a.object, height, fall, get_up)?;
             a.fall = Some(Fall {
                 settings,
                 limbs: Vec::new(),
@@ -300,8 +312,10 @@ impl Preview {
                 .find(|a| a.object == object)
                 .ok_or("PNJ non suivi")?;
             if let Some(v) = &mut actor.visual {
-                // The mesh itself goes limp: start from the pose on screen.
-                if let Some(ragdoll) = physics.bodies.ragdoll(object) {
+                // The mesh itself goes limp: start from the pose on screen, unless they
+                // fell while getting up and already have it.
+                let ragdoll = physics.bodies.ragdoll(object).filter(|_| !v.limp);
+                if let Some(ragdoll) = ragdoll {
                     let at = *world
                         .get::<Transform>(object)
                         .ok_or("Objet du PNJ absent")?;
@@ -310,13 +324,21 @@ impl Preview {
                         rigid.set_transform(id, position, rotation)?;
                     }
                 }
+                if posture == NpcPosture::Rose {
+                    let yaw = physics.bodies.yaw(object).ok_or("PNJ non suivi")?;
+                    world
+                        .get_mut::<Transform>(object)
+                        .ok_or("Objet du PNJ absent")?
+                        .rotation = Quat::from_axis_angle(Vec3::Y, yaw);
+                }
+                v.limp = posture == NpcPosture::Fell;
                 v.wait = 0;
                 v.previous = None;
                 v.stationary_ticks = 2;
                 continue;
             }
             let fall = actor.fall.as_mut().ok_or("PNJ non suivi")?;
-            for (limb, _) in fall.limbs.drain(..) {
+            for limb in fall.limbs.drain(..) {
                 world.despawn(limb)?;
             }
             if posture == NpcPosture::Fell {
@@ -327,7 +349,10 @@ impl Preview {
                     &physics.round,
                     &fall.settings,
                     ragdoll,
-                )?;
+                )?
+                .into_iter()
+                .map(|(limb, _)| limb)
+                .collect();
                 // The limbs look like the actor they stand for.
                 let color = world
                     .get::<MeshInstance>(object)
@@ -336,7 +361,7 @@ impl Preview {
                 let material = *world
                     .get::<PbrMaterial>(object)
                     .ok_or("Matériau de PNJ absent")?;
-                for &(limb, _) in &fall.limbs {
+                for &limb in &fall.limbs {
                     world.insert(limb, material)?;
                     if let Some(mesh) = world.get_mut::<MeshInstance>(limb) {
                         mesh.color = color;
@@ -364,6 +389,7 @@ impl Preview {
             stationary_ticks: 2,
             previous: None,
             wait: 0,
+            limp: false,
         });
         Ok(())
     }
@@ -432,22 +458,22 @@ impl Preview {
                 .ok_or("Simulation des objets arrêtée")?;
             physics.bodies.update(rigid, &mut self.movers, STEP)?;
             self.change_postures(world, rigid)?;
-            let limbs = self.actors.iter().filter_map(|a| a.fall.as_ref());
-            for &(limb, body) in limbs.flat_map(|fall| &fall.limbs) {
-                let body = rigid.body(body).ok_or("Membre de PNJ absent")?;
-                physical_props::sync_pose(world, limb, body.position(), body.rotation())?;
-            }
         }
         for a in &mut self.actors {
-            let down = self
-                .physics
-                .as_ref()
-                .and_then(|p| Some((p.bodies.ragdoll(a.object)?, p.bodies.position(a.object)?)));
-            if let Some((ragdoll, at)) = down {
+            let mut down = None;
+            if let Some(physics) = &self.physics {
                 let rigid = rigid.as_deref().ok_or("Simulation des objets arrêtée")?;
+                let bodies = &physics.bodies;
+                down = bodies.pose(rigid, a.object)?.zip(bodies.position(a.object));
+            }
+            if let Some((pose, at)) = down {
                 match &mut a.visual {
-                    Some(v) => v.drape(world, a.object, at, &ragdoll.pose(rigid)?)?,
+                    Some(v) => v.drape(world, a.object, at, &pose)?,
                     None => {
+                        let limbs = a.fall.iter().flat_map(|fall| &fall.limbs);
+                        for (&limb, &(position, rotation)) in limbs.zip(&pose) {
+                            physical_props::sync_pose(world, limb, position, rotation)?;
+                        }
                         world
                             .get_mut::<Transform>(a.object)
                             .ok_or("Objet du PNJ absent")?
