@@ -27,8 +27,8 @@ mod pool;
 #[path = "reflection.rs"]
 mod reflection;
 /// Bound on a frame's completion. The first draw of a pipeline can include
-/// tens of seconds of shader compilation on software adapters.
-const READBACK_TIMEOUT: Duration = Duration::from_secs(120);
+/// minutes of shader compilation on software adapters.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];

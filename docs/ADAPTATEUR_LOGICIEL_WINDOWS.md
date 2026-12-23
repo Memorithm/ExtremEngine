@@ -16,7 +16,9 @@ d'un bloc du shader à un autre.
 
 La première limite a été lue dans le code du pilote à l'endroit du plantage. La
 seconde est observée : le même shader était juste à 3842 entrées, irrégulier
-vers 4280 et toujours faux à partir de 4737. Sa valeur exacte n'est pas établie.
+vers 4280 et toujours faux à partir de 4737. Sa cause et sa
+valeur exacte ne sont pas établies : un petit shader synthétique gardant jusqu'à
+9000 valeurs ne la reproduit pas.
 
 Au départ, la passe principale demandait 14 898 entrées. Elle en demande
 désormais environ 3500, estimation tirée du même shader compilé hors ligne et
@@ -24,8 +26,7 @@ désormais environ 3500, estimation tirée du même shader compilé hors ligne e
 
 Ces limites appartiennent au compilateur de l'adaptateur logiciel. Un GPU réel
 utilise celui de son propre pilote, et n'est donc pas concerné. C'est une
-déduction : le moteur n'a
-pas été essayé ici sur un GPU physique sous Windows.
+déduction : le moteur n'a pas été essayé ici sur un GPU physique sous Windows.
 
 ## Écrire un shader qui reste petit
 
@@ -56,4 +57,4 @@ d'un niveau ; les sites où cela se voyait gardent `relief`.
   y sont compilés différemment.
 
 Le premier tracé peut demander plus d'une minute sur cet adaptateur, le temps
-de compiler. La relecture d'image attend donc jusqu'à deux minutes.
+de compiler. La relecture d'image attend donc jusqu'à cinq minutes.
