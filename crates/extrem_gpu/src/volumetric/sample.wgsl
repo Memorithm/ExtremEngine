@@ -37,14 +37,13 @@ fn media_cloud_view(uv:vec2f,layer:u32)->vec4f{
     return media_map(first,pitch,media.store_view.xy,uv);
 }
 
-fn media_main_camera()->bool{return frame.options.w==0.0 && media.grid.z>0.0;}
+fn media_main_camera()->bool{return (frame.options.w==0.0) & (media.grid.z>0.0);}
 
 // Fraction of sunlight crossing the clouds above a world position.
 fn cloud_shadow(p:vec3f)->f32{
-    if media.cloud_shadow.w<=0.0 {return 1.0;}
     let q=p*media.eye.w;
     let rise=media.cloud.x-(q.y+media.sun.w);
-    if rise< -media.cloud.y {return 1.0;}
+    if (media.cloud_shadow.w<=0.0) | (rise< -media.cloud.y) {return 1.0;}
     let at=q.xz+media.sun.xz*(max(rise,0.0)/max(media.sun.y,0.05));
     let local=(at-media.cloud_shadow.xy)/media.cloud_shadow.z;
     let s=media_map(MEDIA_SKY_SIDE*MEDIA_SKY_SIDE,MEDIA_SHADOW_SIDE,vec2f(f32(MEDIA_SHADOW_SIDE)),local*0.5+0.5).r;
@@ -56,9 +55,8 @@ fn cloud_shadow(p:vec3f)->f32{
 
 // Sunlight left by the clouds and the fog above a surface.
 fn media_sun(p:vec3f)->f32{
-    var lit=cloud_shadow(p);
-    if media.sun_light.w>0.0 {lit*=exp(-fog_sun_depth(media,p.y*media.eye.w));}
-    return lit;
+    let fog=exp(-fog_sun_depth(media,p.y*media.eye.w));
+    return cloud_shadow(p)*select(1.0,fog,media.sun_light.w>0.0);
 }
 
 fn media_uv(p:vec3f)->vec2f{
@@ -96,70 +94,54 @@ fn media_fog_at(uv:vec2f,w:f32)->vec4f{
 
 // Fog between the eye and a point `span` metres along the ray.
 fn media_fog_layer(uv:vec2f,ray:vec3f,span:f32,c:vec3f)->vec3f{
-    if media.sun_light.w<=0.0 {return c;}
-    let height=frame.camera_position_specular.y*media.eye.w;
-    if !media_main_camera() {
-        let layer=fog_analytic(media,height,ray,span,media.cloud_light.y);
-        return c*layer.a+layer.rgb;
-    }
-    let range=media.fog.w;
     var out=c;
-    if span>range {
+    if media.sun_light.w>0.0 {
+        // The froxels of the main camera cover the first metres, the
+        // closed-form layer everything beyond them.
+        let height=frame.camera_position_specular.y*media.eye.w;
+        let froxels=media_main_camera();
+        let range=select(0.0,media.fog.w,froxels);
         let far=fog_analytic(media,height+ray.y*range,ray,span-range,media.cloud_light.y);
-        out=out*far.a+far.rgb;
+        out=select(out,out*far.a+far.rgb,!froxels | (span>range));
+        if froxels {
+            // Slice k ends at range·(k/n)², stored at its texel centre.
+            let n=media.grid.z;
+            let k=n*sqrt(clamp(span/range,0.0,1.0));
+            let near=media_fog_at(uv,(max(k,1.0)-0.5)/n);
+            let start=clamp(k,0.0,1.0);
+            out=out*mix(1.0,near.a,start)+near.rgb*start;
+        }
     }
-    // Slice k ends at range·(k/n)², stored at its texel centre.
-    let n=media.grid.z;
-    let k=n*sqrt(clamp(span/range,0.0,1.0));
-    let near=media_fog_at(uv,(max(k,1.0)-0.5)/n);
-    let start=clamp(k,0.0,1.0);
-    return out*mix(1.0,near.a,start)+near.rgb*start;
+    return out;
 }
 
 // Clouds and fog in front of a surface, seen from the current camera.
 fn media_surface(p:vec3f,c:vec3f)->vec3f{
-    if media.sun_light.w<=0.0 && media.ambient.w<=0.0 {return c;}
     let delta=p-frame.camera_position_specular.xyz;
     let units=length(delta);
-    if units<=0.0 {return c;}
-    let span=units*media.eye.w;
-    let uv=media_uv(p);
     var out=c;
-    if media.ambient.w>0.0 && media_main_camera() {
-        let far=media_cloud_view(uv,1u).r*1000.0;
-        let behind=smoothstep(0.85,1.15,span/max(far,1.0));
-        if behind>0.0 {
+    if units>0.0 {
+        let span=units*media.eye.w;
+        let uv=media_uv(p);
+        if (media.ambient.w>0.0) & media_main_camera() {
+            let far=media_cloud_view(uv,1u).r*1000.0;
+            let behind=smoothstep(0.85,1.15,span/max(far,1.0));
             let cloud=media_cloud_view(uv,0u);
-            out=mix(out,out*cloud.a+cloud.rgb,behind);
+            out=select(out,mix(out,out*cloud.a+cloud.rgb,behind),behind>0.0);
         }
+        out=media_fog_layer(uv,delta/units,span,out);
     }
-    return media_fog_layer(uv,delta/units,span,out);
+    return out;
 }
 
 // Clouds and fog over the sky in any direction, from the environment map.
 fn media_environment(dir:vec3f,c:vec3f)->vec3f{
-    if media.ground.w<=0.0 {return c;}
-    let layer=media_map(0u,MEDIA_SKY_SIDE,vec2f(f32(MEDIA_SKY_SIDE)),octa_uv(dir));
-    return c*layer.a+layer.rgb;
+    var out=c;
+    if media.ground.w>0.0 {
+        let layer=media_map(0u,MEDIA_SKY_SIDE,vec2f(f32(MEDIA_SKY_SIDE)),octa_uv(dir));
+        out=c*layer.a+layer.rgb;
+    }
+    return out;
 }
 
 const FOG_HORIZON:f32=60000.0;
-
-// The sky dome of the main camera at full detail; other cameras read the map.
-fn media_dome(p:vec3f,dir:vec3f)->vec3f{
-    let physical=physical_sky_enabled();
-    let uv=media_uv(p);
-    var c:vec3f;
-    if physical && media_main_camera() {
-        c=physical_sky(dir,1./max(128.,frame.viewport.y));
-        if media.ambient.w>0.0 {
-            let cloud=media_cloud_view(uv,0u);
-            c=c*cloud.a+cloud.rgb;
-        }
-    } else {
-        // The authored sky keeps its own cloud deck and only receives the fog.
-        c=sky_color(dir);
-        if physical || media.sun_light.w<=0.0 {return c;}
-    }
-    return media_fog_layer(uv,dir,FOG_HORIZON,c);
-}

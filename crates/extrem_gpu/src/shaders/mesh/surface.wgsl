@@ -89,10 +89,21 @@ fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{
     return out;
 }
 
-fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
+// What the material stage of a surface or of a leaf hands to the lighting.
+struct SurfacePoint {
+    n:vec3f,
+    base:vec3f,
+    rough:f32,
+    metal:f32,
+    wet:f32,
+    film:f32,
+    // Leaves and trunks only.
+    green:f32,
+    marbling:f32,
+    ember:vec3f,
+}
+fn surface_point(input:VertexOutput,span:vec3f)->SurfacePoint{
     var n=safe_unit(input.world_normal);
-    let l=safe_unit(frame.light_direction_intensity.xyz);
-    let v=safe_unit(frame.camera_position_specular.xyz-input.world_position);
     let p=input.local*input.surface.x;
     let mode=input.surface.w;
     let w=abs(input.local_normal);
@@ -268,38 +279,62 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         }
         rough=mix(micro,max(0.085,micro*0.24),wet);
     }
-    // Both kinds of surface share one call to each lighting term: compilers
-    // expand every call in place (see `every_entry_point_stays_within_the_expansion_budget`).
+    return SurfacePoint(n,base,rough,metal,wet,film,green,marbling,ember);
+}
+
+// Reuse the pool reflection only on coplanar paving in the main view.
+fn surface_mirrors_pool(input:VertexOutput)->bool{
+    return (frame.options.w==0.0) & (frame.viewport.z>0.0) & (abs(input.world_position.y-frame.weather.w)<0.004);
+}
+// Wet, metal and glossy responses share one lookup of the reflected sky.
+fn surface_mirrors_sky(input:VertexOutput,s:SurfacePoint)->bool{
+    let polished=!ibl_enabled() & ((s.metal>0.54) | ((s.rough<0.25) & (input.surface.w==0.0)));
+    return (frame.options.z>0.0) & (polished | ((s.wet>0.001) & !surface_mirrors_pool(input)));
+}
+
+// Everything that reaches a shaded point, before its material responds.
+struct SceneLight {
+    sun:f32,            // sunlight left by shadows and media
+    open:f32,           // ambient visibility
+    bounced:vec3f,      // sunlight re-emitted by the sun map
+    local:vec3f,        // radiance reflected from the local lights
+    flame:vec3f,
+    grid:vec3f,         // probe grid irradiance about the normal
+    grid_reflected:vec3f, // and about the mirror direction
+    grid_weight:f32,
+    environment:EnvironmentLight,
+}
+
+fn leaf_color(s:SurfacePoint,v:vec3f,light:SceneLight)->vec3f{
+    let n=s.n;
+    let green=s.green;
+    let l=safe_unit(frame.light_direction_intensity.xyz);
     let ndl=dot(n,l);
-    let nl=clamp(ndl,0.0,1.0);
-    var facing=nl;
-    if foliage {facing=abs(ndl);}
-    let light=visibility(input.world_position,facing);
-    let bounced=bounce_light(input.world_position,n);
-    let open=ambient_visibility(input.clip_position);
-    let local=local_radiance(input.world_position,n,v,base,rough,metal,!foliage);
-    let flame=fire_light(input.world_position,n);
-    var grid:GiSample;
+    let transmission=pow(max(0.0,dot(-l,v)),3.0)*green;
+    let diffuse=mix(max(0.0,ndl),abs(ndl)*0.63+0.14,green);
+    let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light.sun;
+    var fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
+    var bounce=.84*light.bounced;
     if gi_enabled() {
-        var side=n;
-        if !foliage {side=safe_unit(input.world_normal);}
-        grid=gi_sample(input.world_position,side);
+        fill=mix(fill,light.grid,light.grid_weight);
+        bounce*=1.0-light.grid_weight;
     }
-    if foliage {
-        let transmission=pow(max(0.0,dot(-l,v)),3.0)*green;
-        let diffuse=mix(max(0.0,ndl),abs(ndl)*0.63+0.14,green);
-        let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light;
-        var fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
-        var bounce=.84*bounced;
-        if gi_enabled() {
-            fill=mix(fill,gi_irradiance(grid,n),grid.weight);
-            bounce*=1.0-grid.weight;
-        }
-        fill*=open;
-        let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
-        let light_leaf=bounce+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
-        return output_rgb(base*(light_leaf+flame)+sun*sheen*.096+ember+local);
-    }
+    fill*=light.open;
+    let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
+    let light_leaf=bounce+fill*(.81+.45*s.marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
+    return s.base*(light_leaf+light.flame)+sun*sheen*.096+s.ember+light.local;
+}
+
+fn surface_color(input:VertexOutput,s:SurfacePoint,v:vec3f,light:SceneLight,sky_seen:vec3f)->vec3f{
+    let n=s.n;
+    let base=s.base;
+    let rough=s.rough;
+    let metal=s.metal;
+    let wet=s.wet;
+    let film=s.film;
+    let mode=input.surface.w;
+    let l=safe_unit(frame.light_direction_intensity.xyz);
+    let nl=clamp(dot(n,l),0.0,1.0);
     let h = safe_unit(l+v);
     let nv = clamp(dot(n,v),0.0001,1.0);
     let nh = clamp(dot(n,h),0.0,1.0);
@@ -313,7 +348,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     let smith = 0.25/((nv*(1.0-k)+k)*(nl*(1.0-k)+k));
     let diffuse = (vec3f(1.0)-fresnel)*(1.0-metal)*base/3.14159265;
     let direct = (diffuse + distribution*smith*fresnel)*frame.light_color_ambient.rgb
-        * (nl * frame.light_direction_intensity.w * light);
+        * (nl * frame.light_direction_intensity.w * light.sun);
     var sky = mix(vec3f(0.52,0.48,0.45),vec3f(0.88,0.95,1.0),0.5+0.5*n.y);
     if frame.options.z>0.0 {
         // Cool skylight on tilted planes, earth bounce on their undersides.
@@ -323,38 +358,37 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let overcast=clamp(frame.weather.y,0.0,1.0);
         sky=mix(ambient_tint,sky,0.58*overcast+0.25*frame.season.z);
     }
-    let diffuse_open=diffuse_occlusion(open,base);
-    let specular_open=specular_occlusion(open,nv,rough);
+    let diffuse_open=diffuse_occlusion(light.open,base);
+    let specular_open=specular_occlusion(light.open,nv,rough);
     var ambient = (base*(1.0-metal)*diffuse_open+f0*(1.05-0.45*rough)*specular_open)*sky*frame.light_color_ambient.w;
     let environment=ibl_enabled();
+    let roughness=clamp(rough,IBL_MIN_ROUGHNESS,1.0);
     if environment {
         // Image-based split-sum response replaces the authored sky tint.
-        let lit=ibl_ambient(input.world_position,n,v,base,metal,rough,diffuse_open,specular_open);
+        let lit=ibl_response(n,v,base,metal,roughness,light.environment.toward*diffuse_open,
+            light.environment.specular*specular_open);
         ambient=lit.radiance;
         mirror_surface=vec4f(n,rough);
         mirror_weight=vec4f(lit.specular_weight,1.0);
         mirror_environment=vec4f(lit.specular,1.0);
     }
-    var indirect=diffuse*bounced;
+    var indirect=diffuse*light.bounced;
     if gi_enabled() {
         // The probe grid already holds the light bounced by the sun map.
-        let lit=gi_ambient(grid,input.world_position,n,v,base,metal,rough,diffuse_open,specular_open);
-        ambient=mix(ambient,lit.radiance,grid.weight);
+        let reflected=gi_mirrored(light.grid_reflected,light.environment.reflected,
+            light.environment.specular,roughness);
+        let lit=ibl_response(n,v,base,metal,roughness,light.grid*diffuse_open,reflected*specular_open);
+        ambient=mix(ambient,lit.radiance,light.grid_weight);
         // Both responses share their specular weight.
-        mirror_environment=mix(mirror_environment,vec4f(lit.specular,1.0),grid.weight);
-        indirect*=1.0-grid.weight;
+        mirror_environment=mix(mirror_environment,vec4f(lit.specular,1.0),light.grid_weight);
+        indirect*=1.0-light.grid_weight;
     }
-    var rgb=direct+ambient+indirect+local;
+    var rgb=direct+ambient+indirect+light.local;
     if frame.options.z>0.0 {
         let ray=reflect(-v,n);
-        // Reuse the pool reflection only on coplanar paving in the main view.
-        let mirrored=frame.options.w==0.0 && frame.viewport.z>0.0 && abs(input.world_position.y-frame.weather.w)<0.004;
-        let polished=!environment && (metal>0.54 || (rough<0.25 && input.surface.w==0.0));
-        // One lookup serves the wet, metal and glossy responses (see `forward`).
-        var mirrored_sky=vec3f(0);
-        if polished || (wet>0.001 && !mirrored) {mirrored_sky=sky_color(ray);}
+        let mirrored=surface_mirrors_pool(input);
         if wet>0.001 {
-            var sheen=mirrored_sky;
+            var sheen=sky_seen;
             if mirrored {sheen=mirror_color(input.clip_position.xy,n.xz*0.73);}
             let veil=film*(0.12+0.78*pow(1.0-nv,2.4));
             rgb=mix(rgb*(1.0-0.34*wet),sheen,veil);
@@ -365,15 +399,15 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         } else if metal>0.54 {
             let horizon=smoothstep(-0.19,0.11,ray.y);
             let broad=mix(vec3f(0.084,0.053,0.039),vec3f(0.45,0.61,0.77),horizon)*daylight();
-            let shine=mix(mirrored_sky,broad,smoothstep(0.12,0.54,rough));
+            let shine=mix(sky_seen,broad,smoothstep(0.12,0.54,rough));
             let edge=pow(1.0-nv,3.8);
             let patina=smooth_noise(input.world_position.xy*vec2f(22.,31.)+input.world_position.zy*13.);
             let brushed=smooth_noise(input.world_position.xy*vec2f(12.,613.)+input.world_position.zy*14.);
             rgb=(rgb*.69+shine*mix(base,vec3f(1),edge)*(.98-.63*rough))*(.64+.39*patina+.27*brushed);
         } else if rough<0.25 && input.surface.w==0.0 {
-            rgb=mix(rgb,mirrored_sky,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
+            rgb=mix(rgb,sky_seen,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
         }
-        rgb+=flame*(0.105+base);
+        rgb+=light.flame*(0.105+base);
         let pit=input.world_position-frame.flame.xyz;
         if !burning_tree() && frame.optics.w>0. && abs(pit.x)<.51 && abs(pit.z)<.50 && abs(pit.y)<.36 && mode!=1. {
             let iron=input.world_position;
@@ -398,5 +432,5 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             rgb+=vec3f(2.42,.19,.003)*coal*coal*(.022+line*grain*grain)*flicker;
         }
     }
-    return output_rgb(rgb);
+    return rgb;
 }

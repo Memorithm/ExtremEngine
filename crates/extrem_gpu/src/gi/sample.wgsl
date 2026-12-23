@@ -46,11 +46,10 @@ fn gi_oct_dir(uv:vec2f)->vec3f{
 
 fn gi_seen_texel(index:u32,at:vec2i)->vec2f{
     // Leaving an edge of the folded square re-enters the same edge mirrored.
-    var t=at;
-    if t.x<0 {t=vec2i(-1-t.x,GI_VIS-1-t.y);}
-    else if t.x>=GI_VIS {t=vec2i(2*GI_VIS-1-t.x,GI_VIS-1-t.y);}
-    if t.y<0 {t=vec2i(GI_VIS-1-t.x,-1-t.y);}
-    else if t.y>=GI_VIS {t=vec2i(GI_VIS-1-t.x,2*GI_VIS-1-t.y);}
+    let turned=vec2i(select(2*GI_VIS,0,at.x<0)-1-at.x,GI_VIS-1-at.y);
+    var t=select(at,turned,(at.x<0) | (at.x>=GI_VIS));
+    let raised=vec2i(GI_VIS-1-t.x,select(2*GI_VIS,0,t.y<0)-1-t.y);
+    t=select(t,raised,(t.y<0) | (t.y>=GI_VIS));
     return unpack2x16unorm(gi.probes[index].seen[u32(t.y*GI_VIS+t.x)]);
 }
 fn gi_seen(index:u32,d:vec3f)->vec2f{
@@ -129,20 +128,12 @@ fn gi_irradiance(s:GiSample,n:vec3f)->vec3f{return gi_eval(s,n)*gi.spacing.w;}
 // there is one, keeps its detail but is scaled to the light that arrives there;
 // otherwise the grid itself is the reflected radiance.
 fn gi_reflected(s:GiSample,p:vec3f,r:vec3f,roughness:f32)->vec3f{
-    let around=gi_irradiance(s,r);
-    if ibl_enabled() {
-        let open=ibl_irradiance(p,r);
-        let local=ibl_specular(p,r,roughness)*min(around/max(open,vec3f(1e-4)),vec3f(4));
-        return mix(local,around,smoothstep(0.35,0.85,roughness));
-    }
-    return around;
+    let distant=ibl_lookup(p,r,r,roughness);
+    return gi_mirrored(gi_irradiance(s,r),distant.reflected,distant.specular,roughness);
 }
-
-// Ambient response of a surface, dimmed by the ambient occlusion factors.
-fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
-              diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
-    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
-    let specular=gi_reflected(s,p,reflect(-v,n),roughness);
-    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n)*diffuse_open,
-        specular*specular_open);
+// The same from values already looked up: grid light around r, then the
+// irradiance and the specular radiance of the distant environment there.
+fn gi_mirrored(around:vec3f,open:vec3f,specular:vec3f,roughness:f32)->vec3f{
+    let local=specular*min(around/max(open,vec3f(1e-4)),vec3f(4));
+    return select(around,mix(local,around,smoothstep(0.35,0.85,roughness)),ibl_enabled());
 }

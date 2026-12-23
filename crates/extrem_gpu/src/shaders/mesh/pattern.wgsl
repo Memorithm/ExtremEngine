@@ -16,7 +16,6 @@ struct FinishSample {
 fn relief(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
     let span=footprint*rate;
     let weight=1.0-smoothstep(0.33,1.0,max(span.x,span.y));
-    if weight==0.0 {return vec3f(0);}
     let p=uv*rate;
     let a=floor(p);
     let f=fract(p);

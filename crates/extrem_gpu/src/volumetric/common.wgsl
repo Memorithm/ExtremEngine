@@ -33,8 +33,7 @@ fn henyey_greenstein(g:f32,c:f32)->f32{
 // Integral over height of the fog density profile, relative to the base: the
 // density is constant below it and decays exponentially above.
 fn fog_height_integral(v:VolumetricFrame,h:f32)->f32{
-    if h<=0.0 || v.fog.y<=0.0 {return h;}
-    return (1.0-exp(-h*v.fog.y))/v.fog.y;
+    return select((1.0-exp(-h*v.fog.y))/v.fog.y,h,(h<=0.0) | (v.fog.y<=0.0));
 }
 fn fog_extinction(v:VolumetricFrame,height:f32)->f32{
     return v.fog.x*exp(-max(height-v.fog.z,0.0)*v.fog.y);
@@ -42,16 +41,17 @@ fn fog_extinction(v:VolumetricFrame,height:f32)->f32{
 // Optical depth of a segment starting at `height` with vertical direction dy.
 fn fog_depth(v:VolumetricFrame,height:f32,dy:f32,span:f32)->f32{
     let rise=dy*span;
-    if abs(rise)<0.05 {return fog_extinction(v,height+0.5*rise)*span;}
+    let level=fog_extinction(v,height+0.5*rise)*span;
     let h=height-v.fog.z;
-    return v.fog.x*max((fog_height_integral(v,h+rise)-fog_height_integral(v,h))/dy,0.0);
+    let sloped=v.fog.x*max((fog_height_integral(v,h+rise)-fog_height_integral(v,h))/dy,0.0);
+    return select(sloped,level,abs(rise)<0.05);
 }
 // Fog between a height and the light. A layer without falloff has no top, so
 // it does not attenuate the light that reaches it.
 fn fog_sun_depth(v:VolumetricFrame,height:f32)->f32{
-    if v.sun_light.w<=0.0 || v.fog.y<=0.0 {return 0.0;}
     let h=height-v.fog.z;
-    return v.fog.x*(1.0/v.fog.y-fog_height_integral(v,h))/max(v.sun.y,0.05);
+    let depth=v.fog.x*(1.0/v.fog.y-fog_height_integral(v,h))/max(v.sun.y,0.05);
+    return select(depth,0.0,(v.sun_light.w<=0.0) | (v.fog.y<=0.0));
 }
 // Radiance scattered towards the eye per unit of optical depth. `c` is the
 // cosine between the view ray and the light, `lit` the fraction of it seen.
@@ -73,9 +73,8 @@ fn fog_analytic(v:VolumetricFrame,height:f32,dir:vec3f,span:f32,lit:f32)->vec4f{
 // Octahedral map of the sphere, Y up.
 fn octa_uv(d:vec3f)->vec2f{
     let n=d/(abs(d.x)+abs(d.y)+abs(d.z));
-    var p=n.xz;
-    if n.y<0.0 {p=(1.0-abs(n.zx))*select(vec2f(-1.0),vec2f(1.0),n.xz>=vec2f(0.0));}
-    return p*0.5+0.5;
+    let folded=(1.0-abs(n.zx))*select(vec2f(-1.0),vec2f(1.0),n.xz>=vec2f(0.0));
+    return select(n.xz,folded,n.y<0.0)*0.5+0.5;
 }
 fn octa_dir(uv:vec2f)->vec3f{
     let p=uv*2.0-1.0;

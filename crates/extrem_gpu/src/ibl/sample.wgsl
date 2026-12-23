@@ -25,9 +25,8 @@ fn ibl_enabled()->bool{return ibl.params.x>0.0;}
 fn ibl_probe_weight(k:u32,p:vec3f)->f32{
     let probe=ibl.probes[k];
     let depth=min(ibl_min3(p-probe.box_min.xyz),ibl_min3(probe.box_max.xyz-p));
-    if depth<0.0 {return 0.0;}
-    if probe.box_min.w<=0.0 {return 1.0;}
-    return min(depth/probe.box_min.w,1.0);
+    let inside=select(min(depth/probe.box_min.w,1.0),1.0,probe.box_min.w<=0.0);
+    return select(inside,0.0,depth<0.0);
 }
 fn ibl_min3(v:vec3f)->f32{return min(v.x,min(v.y,v.z));}
 
@@ -89,6 +88,32 @@ fn ibl_specular(p:vec3f,d:vec3f,roughness:f32)->vec3f{
     return c*ibl.params.y;
 }
 
+// The environment around a surface point, in one walk over the probes.
+struct EnvironmentLight {
+    toward:vec3f,    // irradiance about the normal
+    reflected:vec3f, // irradiance about the mirror direction
+    specular:vec3f,  // prefiltered radiance along the mirror direction
+}
+fn ibl_lookup(p:vec3f,n:vec3f,r:vec3f,roughness:f32)->EnvironmentLight{
+    var out:EnvironmentLight;
+    if ibl_enabled() {
+        let w=ibl_weights(p);
+        let lod=clamp(roughness,IBL_MIN_ROUGHNESS,1.0)*ibl.params.w;
+        for (var k=0u;k<=u32(ibl.params.z);k++) {
+            if k==0u || w[k]>0.0 {
+                let ray=select(r,ibl_parallax(max(k,1u)-1u,p,r),k>0u);
+                out.toward+=ibl_sh(k,n)*w[k];
+                out.reflected+=ibl_sh(k,r)*w[k];
+                out.specular+=textureSampleLevel(ibl_cube,ibl_linear,ray,i32(k),lod).rgb*w[k];
+            }
+        }
+        out.toward*=ibl.params.y;
+        out.reflected*=ibl.params.y;
+        out.specular*=ibl.params.y;
+    }
+    return out;
+}
+
 fn ibl_dfg_texel(x:u32,y:u32)->vec2f{
     let i=y*IBL_LUT+x;
     let e=ibl.dfg[i/2u];
@@ -131,12 +156,4 @@ fn ibl_response(n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness:f32,irradiance:ve
     let k_d=max(vec3f(1.0)-fss_ess-fms_ems,vec3f(0.0));
     return AmbientResponse(fss_ess*specular+fms_ems*irradiance+base*(1.0-metal)*k_d*irradiance,
         specular,fss_ess);
-}
-
-fn ibl_ambient(p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
-               diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
-    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
-    let r=reflect(-v,n);
-    return ibl_response(n,v,base,metal,roughness,ibl_irradiance(p,n)*diffuse_open,
-        ibl_specular(p,r,roughness)*specular_open);
 }

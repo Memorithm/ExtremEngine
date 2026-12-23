@@ -186,13 +186,21 @@ fn landscape_color(dir:vec3f,discs:bool)->vec3f{
     return sky;
 }
 
-fn sky_color(dir:vec3f)->vec3f{
-    if physical_sky_enabled() {return media_environment(dir,physical_sky(dir,1./max(128.,frame.viewport.y)));}
-    return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);
-}
-
-fn aerial_layer(p:vec3f,layer:vec4f)->vec4f{
-    return vec4f(media_surface(p,physical_aerial(p,layer.rgb)),layer.a);
+// Sky seen along a direction. The dome of the main camera shows the physical
+// sky and its clouds at full detail; every other ray reads the environment map.
+fn sky_color(dir:vec3f,uv:vec2f,detailed:bool)->vec3f{
+    var c:vec3f;
+    if physical_sky_enabled() {
+        c=physical_sky(dir,1./max(128.,frame.viewport.y));
+        if !detailed {c=media_environment(dir,c);}
+        else if media.ambient.w>0.0 {
+            let cloud=media_cloud_view(uv,0u);
+            c=c*cloud.a+cloud.rgb;
+        }
+    } else {
+        c=landscape_color(dir,(frame.options.w==0.0) | (frame.optics.x>0.0));
+    }
+    return c;
 }
 
 fn output_rgb(rgb:vec3f)->vec4f {

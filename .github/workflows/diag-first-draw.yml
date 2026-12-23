@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-f
+  group: diag-first-draw-g
   cancel-in-progress: true
 jobs:
   build:
@@ -17,13 +17,7 @@ jobs:
         with: { toolchain: stable }
       - run: cargo build --locked -p extrem_gpu --example first_draw
       - shell: bash
-        run: |
-          mkdir -p out/old out/new
-          cp target/debug/examples/first_draw.{exe,pdb} out/new/
-          git checkout 76676cf -- crates/extrem_gpu/src/shaders crates/extrem_gpu/src/volumetric crates/extrem_gpu/src/ibl
-          touch crates/extrem_gpu/src/lib.rs crates/extrem_gpu/src/mesh_shader.rs
-          cargo build --locked -p extrem_gpu --example first_draw
-          cp target/debug/examples/first_draw.{exe,pdb} out/old/
+        run: mkdir -p out/new && cp target/debug/examples/first_draw.{exe,pdb} out/new/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: probe
@@ -36,16 +30,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: new-plain, v: new }
-          - { name: new-pbr, v: new, arg: pbr }
-          - { name: new-ssr, v: new, arg: ssr }
-          - { name: old-plain, v: old }
-          - { name: old-pbr, v: old, arg: pbr }
-          - { name: old-ssr, v: old, arg: ssr }
-          - { name: new-k3, v: new, cdb: 1 }
-          - { name: new-k3-ssr, v: new, cdb: 1, arg: ssr }
-          - { name: old-k3, v: old, cdb: 1 }
-          - { name: old-k3-ssr, v: old, cdb: 1, arg: ssr }
+          - { name: plain-0, v: new, dbg: 0 }
+          - { name: pbr-0, v: new, dbg: 0, arg: pbr }
+          - { name: ssr-0, v: new, dbg: 0, arg: ssr }
+          - { name: k3-0, v: new, dbg: 0, cdb: 1 }
+          - { name: k3-ssr-0, v: new, dbg: 0, cdb: 1, arg: ssr }
+          - { name: plain-1, v: new, dbg: 1 }
+          - { name: pbr-1, v: new, dbg: 1, arg: pbr }
+          - { name: ssr-1, v: new, dbg: 1, arg: ssr }
+          - { name: k3-1, v: new, dbg: 1, cdb: 1 }
+          - { name: k3-ssr-1, v: new, dbg: 1, cdb: 1, arg: ssr }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -63,7 +57,7 @@ jobs:
           ARG: ${{ matrix.arg }}
           _NT_SYMBOL_PATH: srv*C:\sym*https://msdl.microsoft.com/download/symbols
           RUST_BACKTRACE: 1
-          WGPU_DEBUG: 0
+          WGPU_DEBUG: ${{ matrix.dbg }}
         run: |
           $dir = 'p/${{ matrix.v }}'
           Set-Location $dir

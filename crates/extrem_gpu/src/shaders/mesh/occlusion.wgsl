@@ -19,17 +19,17 @@ fn ambient_visibility(clip:vec4f)->f32{
 // Diffuse visibility with the light re-reflected inside the occluded part by
 // surfaces of a similar colour (cubic fit in visibility and albedo).
 fn diffuse_occlusion(visible:f32,albedo:vec3f)->vec3f{
-    if visible>=1.0 {return vec3f(1.0);}
     let a=2.0404*albedo-0.3324;
     let b=-4.7951*albedo+0.6417;
     let c=2.7552*albedo+0.6903;
-    return clamp(max(vec3f(visible),((visible*a+b)*visible+c)*visible),vec3f(0.0),vec3f(1.0));
+    let dimmed=clamp(max(vec3f(visible),((visible*a+b)*visible+c)*visible),vec3f(0.0),vec3f(1.0));
+    return select(dimmed,vec3f(1.0),visible>=1.0);
 }
 
 // Visibility of the specular lobe for a view angle and perceptual roughness.
 fn specular_occlusion(visible:f32,n_v:f32,roughness:f32)->f32{
-    if visible>=1.0 {return 1.0;}
-    return clamp(pow(clamp(n_v,0.0,1.0)+visible,exp2(-16.0*roughness*roughness-1.0))-1.0+visible,0.0,1.0);
+    let dimmed=clamp(pow(clamp(n_v,0.0,1.0)+visible,exp2(-16.0*roughness*roughness-1.0))-1.0+visible,0.0,1.0);
+    return select(dimmed,1.0,visible>=1.0);
 }
 
 // What the screen reflection pass needs to replace the environment specular

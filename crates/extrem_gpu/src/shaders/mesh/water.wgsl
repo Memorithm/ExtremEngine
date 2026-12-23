@@ -165,7 +165,27 @@ fn boil(uv:vec2f,t:f32,heat:f32)->vec4f{
     return domes;
 }
 
-fn shade_pool(input:VertexOutput)->vec4f{
+// Shape of the water surface at a point, ahead of the shared lighting stage.
+struct PoolPoint {
+    n:vec3f,
+    ray:vec3f,      // reflected, or refracted into the air from below
+    ripple:vec2f,
+    grad:vec2f,
+    wave:vec2f,
+    foam:f32,
+    pixel:f32,      // footprint in metres
+    frozen:f32,
+    ice:vec4f,      // age, ribs, seam, seed
+    peaks:vec4f,    // boiling domes
+}
+fn pool_submerged()->bool{return frame.landscape.w==2.0;}
+// Below the critical angle no sky reaches the eye from under water.
+fn pool_dark(s:PoolPoint)->bool{return pool_submerged() & (dot(s.ray,s.ray)<0.001);}
+fn pool_mirrors_sky(s:PoolPoint)->bool{
+    return (pool_submerged() | (frame.viewport.z==0.0)) & !pool_dark(s);
+}
+
+fn pool_point(input:VertexOutput,v:vec3f)->PoolPoint{
     let p=input.world_position;
     let t=frame.weather.x;
     let uv=input.local_normal.xy;
@@ -190,31 +210,36 @@ fn shade_pool(input:VertexOutput)->vec4f{
     let fetch=smoothstep(.1,8.,speed);
     let chop=sin(14.*x+1.6*sin(z*3.)-10.*t)+.67*sin(28.*x-7.*z-14.*t)+.29*sin(53.*x+14.*z-18.*t);
     var ripple=(grad*1.35+wave*.004+fetch*(tiny*.16+along*.063*chop))*(1.-frozen);
-    if frozen>0. {
-        let slope=vec2f(smooth_noise(p.xz*36.),smooth_noise(p.zx*31.))-.5;
-        ripple+=frozen*(slope*.021+vec2f(ice.w-.5,ice.y-.3)*.016);
-    }
+    let slope=vec2f(smooth_noise(p.xz*36.),smooth_noise(p.zx*31.))-.5;
+    ripple=select(ripple,ripple+frozen*(slope*.021+vec2f(ice.w-.5,ice.y-.3)*.016),frozen>0.);
     var peaks=vec4f(0.);
     if phase>0. {
-        peaks=boil(p.xz*8.,t,phase)+boil(p.xz*18.7+3.,t*1.33,phase)*.72;
+        // Two scales of domes.
+        for(var i=0u;i<2u;i++){
+            let fine=i==1u;
+            let domes=boil(p.xz*select(8.,18.7,fine)+select(0.,3.,fine),t*select(1.,1.33,fine),phase);
+            peaks=select(domes,peaks+domes*.72,fine);
+        }
         ripple+=peaks.xy+phase*(tiny*.18+wave*.045);
     }
     let n=normalize(vec3f(-ripple.x,1.0,-ripple.y));
-    let v=safe_unit(frame.camera_position_specular.xyz-p);
-    let submerged=frame.landscape.w==2.0;
-    var r=reflect(-v,n);
-    if submerged {
-        // Approximate the sky window and the dark region at grazing angles.
-        r=refract(-v,-n,1.333);
-        if dot(r,r)<0.001{return output_rgb(vec3f(0.024,0.24,0.31)*daylight());}
+    // From below, approximate the sky window and the dark region at grazing angles.
+    let ray=select(reflect(-v,n),refract(-v,-n,1.333),pool_submerged());
+    return PoolPoint(n,ray,ripple,grad,wave,state.a,pixel,frozen,ice,peaks);
+}
+
+fn pool_color(input:VertexOutput,s:PoolPoint,v:vec3f,shade:f32,sky:vec3f)->vec3f{
+    let p=input.world_position;
+    let n=s.n;
+    let r=s.ray;
+    let frozen=s.frozen;
+    if pool_submerged() {
+        let window=sky*0.84+vec3f(0.02,0.12,0.13)*daylight();
+        return select(window,vec3f(0.024,0.24,0.31)*daylight(),pool_dark(s));
     }
-    var reflected_light:vec3f;
-    if submerged || frame.viewport.z==0.0 {reflected_light=sky_color(r);}
-    else {reflected_light=mirror_color(input.clip_position.xy,ripple);}
-    if submerged {return output_rgb(reflected_light*0.84+vec3f(0.02,0.12,0.13)*daylight());}
+    let reflected_light=select(mirror_color(input.clip_position.xy,s.ripple),sky,frame.viewport.z==0.0);
     let l=normalize(frame.light_direction_intensity.xyz);
     let fresnel=0.072+0.89*pow(1.0-clamp(dot(v,n),0.0,1.0),3.6);
-    let shade=visibility(p,max(0.0,dot(n,l)));
     var pool=mix(vec3f(0.008,0.091,0.133),input.color.rgb,0.32)*(0.55+0.3*shade);
     if frame.volume.w>0.0{
         let dir=refract(-v,n,0.751);
@@ -226,19 +251,19 @@ fn shade_pool(input:VertexOutput)->vec4f{
     }
     var foam=0.0;
     if frame.volume.z>0.0 {
-        let bubbles=0.46*smooth_noise(p.xz*86.0+wave*0.64)+0.54*smooth_noise(p.xz*14.0+grad*1.4);
-        foam=smoothstep(0.035,0.69,state.a*(0.14+1.4*bubbles))*(0.33+0.67*smoothstep(0.24,0.67,bubbles));
+        let bubbles=0.46*smooth_noise(p.xz*86.0+s.wave*0.64)+0.54*smooth_noise(p.xz*14.0+s.grad*1.4);
+        foam=smoothstep(0.035,0.69,s.foam*(0.14+1.4*bubbles))*(0.33+0.67*smoothstep(0.24,0.67,bubbles));
     }
     let fire=fire_light(p,n)*(0.13+2.6*pow(max(0.0,dot(r,safe_unit(frame.flame.xyz+vec3f(0,0.55,0)-p))),64.0));
     let clear=mix(pool*daylight(),reflected_light,fresnel)+specular+fire;
     var result=mix(clear,vec3f(0.86,0.97,1)*(0.58+0.39*shade)*daylight(),foam*0.95);
     if frozen>0. {
-        let age=smoothstep(.0,.21,ice.x);
+        let age=smoothstep(.0,.21,s.ice.x);
         let under=p.xz-v.xz*.012;
         let cloud=smooth_noise(p.xz*15.)*.55+smooth_noise(p.xz*64.)*.3+smooth_noise(p.xz*317.)*.15;
-        let air=air_pockets(under*48.,pixel*48.)+.56*air_pockets(under*113.,pixel*113.);
-        let ridge=(1.-smoothstep(.0,.005,ice.x))*.25;
-        let vein=(.31*ice.y+.26*ice.z)*(.20+cloud)*(.98-.54*age)+ridge;
+        let air=air_pockets(under*48.,s.pixel*48.)+.56*air_pockets(under*113.,s.pixel*113.);
+        let ridge=(1.-smoothstep(.0,.005,s.ice.x))*.25;
+        let vein=(.31*s.ice.y+.26*s.ice.z)*(.20+cloud)*(.98-.54*age)+ridge;
         let light=daylight()*(.52+.48*shade);
         let haze=age*(.08+.64*cloud*cloud);
         let glass=mix(pool*vec3f(.49,.72,.90)*daylight(),reflected_light,.15+.72*fresnel);
@@ -246,8 +271,8 @@ fn shade_pool(input:VertexOutput)->vec4f{
         let inclusion=(.03+.48*age)*air*(.08+cloud);
         result=mix(result,slab+vec3f(.77,.94,1.)*light*(vein+inclusion),frozen);
     }
-    if phase>0. {result=result*(1.-.4*min(1.,peaks.z))+peaks.w*vec3f(.83,.94,1.);}
-    return output_rgb(result);
+    let boiling=result*(1.-.4*min(1.,s.peaks.z))+s.peaks.w*vec3f(.83,.94,1.);
+    return select(result,boiling,frame.optics.z>0.);
 }
 
 // Fetch depth only for the upper receiver of each column. Never blend
