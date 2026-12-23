@@ -323,7 +323,9 @@ poupée articulée ; un personnage exporté garde son propre maillage. Ils se
 relèvent après quelques secondes, dès qu’il y a de la place, et reprennent leur
 trajet. Le relevage dure un peu plus de deux secondes et dépend de
 la chute : à quatre pattes puis sur un genou depuis le ventre, assis puis
-accroupi depuis le dos. Un PNJ encerclé d’objets lourds reste bloqué : son
+accroupi depuis le dos. Un personnage exporté se tient au repos les bras le
+long du corps, quelle que soit sa pose sur l’image, balance les bras en marchant
+et finit son relevage dans cette posture. Un PNJ encerclé d’objets lourds reste bloqué : son
 chemin n’est calculé que sur le décor fixe.
 
 ## Capture de l’éditeur
