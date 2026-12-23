@@ -1,6 +1,6 @@
 
-fn reflection_color(pixel:vec2f,distortion:vec2f,ray:vec3f)->vec3f{
-    if frame.viewport.z==0.0{return sky_color(ray);}
+// Pool reflection of the current pixel, valid while viewport.z is not zero.
+fn mirror_color(pixel:vec2f,distortion:vec2f)->vec3f{
     let uv=pixel/frame.viewport.xy;
     let edge=min(uv,vec2f(1)-uv);
     let factor=smoothstep(0.0,0.08,min(edge.x,edge.y));
@@ -201,13 +201,17 @@ fn shade_pool(input:VertexOutput)->vec4f{
     }
     let n=normalize(vec3f(-ripple.x,1.0,-ripple.y));
     let v=safe_unit(frame.camera_position_specular.xyz-p);
-    if frame.landscape.w==2.0 {
+    let submerged=frame.landscape.w==2.0;
+    var r=reflect(-v,n);
+    if submerged {
         // Approximate the sky window and the dark region at grazing angles.
-        let up=refract(-v,-n,1.333);
-        if dot(up,up)<0.001{return output_rgb(vec3f(0.024,0.24,0.31)*daylight());}
-        return output_rgb(sky_color(up)*0.84+vec3f(0.02,0.12,0.13)*daylight());
+        r=refract(-v,-n,1.333);
+        if dot(r,r)<0.001{return output_rgb(vec3f(0.024,0.24,0.31)*daylight());}
     }
-    let r=reflect(-v,n);
+    var reflected_light:vec3f;
+    if submerged || frame.viewport.z==0.0 {reflected_light=sky_color(r);}
+    else {reflected_light=mirror_color(input.clip_position.xy,ripple);}
+    if submerged {return output_rgb(reflected_light*0.84+vec3f(0.02,0.12,0.13)*daylight());}
     let l=normalize(frame.light_direction_intensity.xyz);
     let fresnel=0.072+0.89*pow(1.0-clamp(dot(v,n),0.0,1.0),3.6);
     let shade=visibility(p,max(0.0,dot(n,l)));
@@ -216,7 +220,6 @@ fn shade_pool(input:VertexOutput)->vec4f{
         let dir=refract(-v,n,0.751);
         pool=underwater(p,dir,input.color.rgb,shade);
     }
-    let reflected_light=reflection_color(input.clip_position.xy,ripple,r);
     var specular=vec3f(pow(max(0.0,dot(r,l)),320.0)*shade*frame.light_direction_intensity.w);
     if frame.solar.w>0.0 {
         specular=celestial_trail(p,n,v,shade)*(1.-frozen)+specular*frozen;

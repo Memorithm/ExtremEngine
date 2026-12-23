@@ -4,7 +4,19 @@ fn main() {
     let start = std::time::Instant::now();
     let step = |s: &str| println!("[{:7.2}s] {s}", start.elapsed().as_secs_f32());
     let arg = std::env::args().nth(1).unwrap_or_default();
-    let mut r = MeshRenderer::headless(64, 64).expect("renderer");
+    let ssr = arg == "ssr";
+    let mut r = if ssr {
+        MeshRenderer::headless_developed(64, 64, PostProcess::default()).expect("renderer")
+    } else {
+        MeshRenderer::headless(64, 64).expect("renderer")
+    };
+    step("renderer");
+    if ssr {
+        let cube = EnvironmentCube::new(4, vec![[0.5; 3]; 96]).expect("cube");
+        let source = EnvironmentSource::Cube(std::sync::Arc::new(cube));
+        r.set_environment_lighting(Some(EnvironmentLighting::new(source))).expect("ibl");
+        r.set_screen_reflections(Some(ScreenReflections::default())).expect("ssr");
+    }
     step(&r.adapter_description());
     let light = MeshLight::default();
     let id = [
@@ -23,11 +35,14 @@ fn main() {
         .expect("mesh");
     let draws = [MeshDraw { mesh, model: id, color: [1.; 4], shininess: 0. }];
     let material = Some(PbrMaterial { roughness: 1.0, metallic: 0.0, repeat: 1.0, pattern: SurfacePattern::Plain });
-    let materials = if arg == "pbr" { vec![material] } else { vec![] };
+    let materials = if arg != "" { vec![material] } else { vec![] };
     let mut cam = id;
     cam[14] = 0.;
     r.render_materials(Some(cam), [0.; 3], light, &draws, &materials).expect("draw");
     step("draw encoded");
     let px = r.read_rgba().expect("draw read");
+    if ssr {
+        println!("passes {:?}", r.last_frame_passes());
+    }
     step(&format!("draw read, centre {:?}", &px[(32 * 64 + 32) * 4..][..4]));
 }

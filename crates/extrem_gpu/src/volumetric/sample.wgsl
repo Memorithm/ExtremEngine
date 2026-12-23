@@ -147,18 +147,19 @@ const FOG_HORIZON:f32=60000.0;
 
 // The sky dome of the main camera at full detail; other cameras read the map.
 fn media_dome(p:vec3f,dir:vec3f)->vec3f{
-    if !physical_sky_enabled() {
-        // The authored sky keeps its own cloud deck and only receives the fog.
-        let c=sky_color(dir);
-        if media.sun_light.w<=0.0 {return c;}
-        return media_fog_layer(media_uv(p),dir,FOG_HORIZON,c);
-    }
-    if !media_main_camera() {return sky_color(dir);}
-    var c=physical_sky(dir,1./max(128.,frame.viewport.y));
+    let physical=physical_sky_enabled();
     let uv=media_uv(p);
-    if media.ambient.w>0.0 {
-        let cloud=media_cloud_view(uv,0u);
-        c=c*cloud.a+cloud.rgb;
+    var c:vec3f;
+    if physical && media_main_camera() {
+        c=physical_sky(dir,1./max(128.,frame.viewport.y));
+        if media.ambient.w>0.0 {
+            let cloud=media_cloud_view(uv,0u);
+            c=c*cloud.a+cloud.rgb;
+        }
+    } else {
+        // The authored sky keeps its own cloud deck and only receives the fog.
+        c=sky_color(dir);
+        if physical || media.sun_light.w<=0.0 {return c;}
     }
     return media_fog_layer(uv,dir,FOG_HORIZON,c);
 }

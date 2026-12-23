@@ -104,3 +104,4 @@ pub use heightmap::{
     HeightmapLayer, HeightmapPatch, HeightmapTile, MAX_HEIGHTMAP_PATCH_CELLS,
     MAX_HEIGHTMAP_PATCHES, MAX_HEIGHTMAP_TEXTURE_SIDE, MAX_HEIGHTMAP_TILES,
 };
+#[cfg(test)] mod dump_tmp;

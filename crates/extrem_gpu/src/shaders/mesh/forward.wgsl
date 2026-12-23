@@ -20,8 +20,12 @@ fn fs_reflective(input: VertexOutput) -> ReflectiveTargets {
     if max(weight.r, max(weight.g, weight.b)) > 0.0 {
         // Air between the surface and the eye dims the replaced light too.
         let p = input.world_position;
-        let lit = aerial_layer(p, through_gas(p, vec4f(1.0))).rgb;
-        let dark = aerial_layer(p, through_gas(p, vec4f(0.0, 0.0, 0.0, 1.0))).rgb;
+        var lit = vec3f(0.0);
+        var dark = vec3f(0.0);
+        for (var i = 0; i < 2; i++) {
+            lit = dark;
+            dark = aerial_layer(p, through_gas(p, vec4f(vec3f(f32(1 - i)), 1.0))).rgb;
+        }
         weight = vec4f(weight.rgb * clamp(lit - dark, vec3f(0.0), vec3f(1.0)), weight.a);
     }
     return ReflectiveTargets(color, mirror_surface, weight, mirror_environment);
@@ -36,15 +40,29 @@ fn shade_main(input: VertexOutput) -> vec4<f32> {
         let uv=water_uv(pool_uv(input.world_position.xz));
         let height=textureSampleLevel(water_map,albedo_sampler,uv,0.0).x;
         if input.world_position.y>frame.weather.w+(height*255.0-128.0)/1200.0 { discard; }
-        if input.surface.y>0.0 {return encode_target(shade_surface(input,span));}
     }
     if frame.options.w>0.0 && (input.surface.w==6.0 || input.world_position.y<=frame.weather.w+0.0001){discard;}
-    if input.surface.w==7.0 {
-        let ray=safe_unit(input.world_position-frame.camera_position_specular.xyz);
-        return encode_target(through_gas(input.world_position,output_rgb(media_dome(input.world_position,ray))));
+    let dome=input.surface.w==7.0;
+    if dome || input.surface.w==6.0 || input.surface.y>0.0 {
+        // Every call is expanded in place by the shader compiler: keep a single
+        // call to each of these large functions, or the pipeline outgrows what
+        // some drivers accept (`forward_calls_stay_few` in `mesh_shader`).
+        var layer:vec4f;
+        if dome {
+            let ray=safe_unit(input.world_position-frame.camera_position_specular.xyz);
+            layer=output_rgb(media_dome(input.world_position,ray));
+        } else if input.surface.w==6.0 {
+            layer=shade_pool(input);
+        } else {
+            layer=shade_surface(input,span);
+        }
+        // The pool bed is seen through the water alone.
+        if frame.options.w>=0.0 {
+            layer=through_gas(input.world_position,layer);
+            if !dome {layer=aerial_layer(input.world_position,layer);}
+        }
+        return encode_target(layer);
     }
-    if input.surface.w==6.0 {return encode_target(aerial_layer(input.world_position,through_gas(input.world_position,shade_pool(input))));}
-    if input.surface.y>0.0 {return encode_target(aerial_layer(input.world_position,through_gas(input.world_position,shade_surface(input,span))));}
     let normal = normalize(input.world_normal);
     let direction_to_light = normalize(frame.light_direction_intensity.xyz);
     let diffuse = max(dot(normal, direction_to_light), 0.0) * frame.light_direction_intensity.w;

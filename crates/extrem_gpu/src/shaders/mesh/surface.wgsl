@@ -325,13 +325,16 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     }
     var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
     if frame.options.z>0.0 {
+        let ray=reflect(-v,n);
+        // Reuse the pool reflection only on coplanar paving in the main view.
+        let mirrored=frame.options.w==0.0 && frame.viewport.z>0.0 && abs(input.world_position.y-frame.weather.w)<0.004;
+        let polished=!environment && (metal>0.54 || (rough<0.25 && input.surface.w==0.0));
+        // One lookup serves the wet, metal and glossy responses (see `forward`).
+        var mirrored_sky=vec3f(0);
+        if polished || (wet>0.001 && !mirrored) {mirrored_sky=sky_color(ray);}
         if wet>0.001 {
-            let ray=reflect(-v,n);
-            var sheen=sky_color(ray);
-            // Reuse the pool reflection only on coplanar paving in the main view.
-            if frame.options.w==0.0 && frame.viewport.z>0.0 && abs(input.world_position.y-frame.weather.w)<0.004 {
-                sheen=reflection_color(input.clip_position.xy,n.xz*0.73,ray);
-            }
+            var sheen=mirrored_sky;
+            if mirrored {sheen=mirror_color(input.clip_position.xy,n.xz*0.73);}
             let veil=film*(0.12+0.78*pow(1.0-nv,2.4));
             rgb=mix(rgb*(1.0-0.34*wet),sheen,veil);
             mirror_weight*=vec4f(vec3f((1.0-0.34*wet)*(1.0-veil)),1.0);
@@ -339,18 +342,15 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         if environment {
             // Specular reflections already come from the environment.
         } else if metal>0.54 {
-            let ray=reflect(-v,n);
-            let sheen=sky_color(ray);
             let horizon=smoothstep(-0.19,0.11,ray.y);
             let broad=mix(vec3f(0.084,0.053,0.039),vec3f(0.45,0.61,0.77),horizon)*daylight();
-            let shine=mix(sheen,broad,smoothstep(0.12,0.54,rough));
+            let shine=mix(mirrored_sky,broad,smoothstep(0.12,0.54,rough));
             let edge=pow(1.0-nv,3.8);
             let patina=smooth_noise(input.world_position.xy*vec2f(22.,31.)+input.world_position.zy*13.);
             let brushed=smooth_noise(input.world_position.xy*vec2f(12.,613.)+input.world_position.zy*14.);
             rgb=(rgb*.69+shine*mix(base,vec3f(1),edge)*(.98-.63*rough))*(.64+.39*patina+.27*brushed);
         } else if rough<0.25 && input.surface.w==0.0 {
-            let env=sky_color(reflect(-v,n));
-            rgb=mix(rgb,env,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
+            rgb=mix(rgb,mirrored_sky,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
         }
         rgb+=fire_light(input.world_position,n)*(0.105+base);
         let pit=input.world_position-frame.flame.xyz;
