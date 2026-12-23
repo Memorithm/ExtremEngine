@@ -210,6 +210,12 @@ formes.
   ne sont pas simulés et comptent dans `stats().rejected`. Remplacer l'acteur
   reconstruit le corps et perd ses contraintes. L'échelle ne change pas la forme.
 
+## Étape 8d : caisses dans le Studio (livrée)
+
+Le rôle `BodyRole::Crate` place dans le Studio des caisses simulées par ce
+moteur en mode Jouer, à côté des véhicules et des mannequins. Le mode d'emploi
+et les limites sont dans `STUDIO_SIMULATION.md`.
+
 ## Étapes suivantes
 
 
@@ -225,7 +231,7 @@ formes.
 7b. **Corps mous, suite :** collisions des triangles et auto-collisions,
    ressorts de cisaillement anisotropes, déchirure, attaches aux corps
    rigides, couplage à l'animation (vêtements).
-8. **Échelle et intégration, suite :** intégration au Studio, hiérarchie de boîtes dynamique pour la phase large
+8. **Échelle et intégration, suite :** hiérarchie de boîtes dynamique pour la phase large
    et les requêtes, formes mises à l'échelle, modification des contacts par
    rappel (matériaux par sous-forme, plateformes à sens unique).
 

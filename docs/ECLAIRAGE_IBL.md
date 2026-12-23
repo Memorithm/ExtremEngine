@@ -47,22 +47,36 @@ Quand le mode est actif :
   (compensation de la multi-diffusion, comme `brdf::evaluate_ambient` sans
   couches), multiplié par `intensity` ; les reflets artistiques du ciel sur les
   métaux et surfaces lisses sont retirés, l'environnement les fournit ;
-- chemin sans matériau : l'ambiant scalaire est remplacé par l'irradiance.
+- chemin sans matériau : l'ambiant scalaire est remplacé par l'irradiance ;
+- surfaces glTF importées (`set_imported_draws`, passes opaque et
+  transparente) : `pbr_ambient` reçoit l'irradiance des harmoniques, le
+  spéculaire préfiltré à la rugosité du matériau et celui du vernis à sa propre
+  rugosité, avec le même mélange de sondes que la passe principale ; sans
+  capture de la scène, la lumière vue à travers une surface transmissive vient
+  du cube le long de −vue. Le remplissage hémisphérique reste utilisé hors mode.
 
 `set_environment_lighting(None)` rend exactement l'image précédente.
 
 ## Liaisons et limites
 
 Groupe 1, bindings 20 (uniforme 9 120 octets), 21 (cube array) et 22
-(échantillonneur trilinéaire). Le shader maillé dépasse alors les 16 textures
-échantillonnées par étage de la limite portable : `GpuContext` demande la
-limite de l'adaptateur, bornée à 32. Un adaptateur limité à 16 échoue à la
-création du pipeline (erreur de validation explicite).
+(échantillonneur trilinéaire), aussi dans la disposition explicite du groupe 1
+des surfaces importées (à côté de la capture 30-32).
+
+La passe principale tient dans la limite portable de 16 textures échantillonnées
+par étage avec ombres en cascades, lumières locales et IBL réunies : le film de
+pluie (128² RGBA8, lu uniquement texel par texel) est un tampon de stockage
+(groupe 2, binding 3, un mot par texel, `unpack4x8unorm`), ce qui laisse
+16 textures et 5 tampons de stockage à `fs_main`. `GpuContext` demande les
+limites par défaut. Le test `every_entry_point_fits_the_portable_binding_limits`
+compte, avec naga, les textures et tampons réellement utilisés par chaque point
+d'entrée des shaders maillé, G-buffer et importé (le terrain passe par le pipeline maillé), et échoue au-delà de
+16 et 8. Bilan actuel : `fs_main` 16, `fs_imported` 13, `fs_imported_transparent` 14.
 
 Limites connues : l'occlusion ambiante et spéculaire et les réflexions écran sont
-des modes séparés ([OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md)) ; les finitions procédurales des métaux unis (brossage) restent actives ;
-les surfaces glTF importées ont leur propre pipeline et n'utilisent pas encore
-ce mode ; une recapture du ciel coûte une cuisson complète (à mesurer avant de
+des modes séparés ([OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md)) ;
+les finitions procédurales des métaux unis (brossage) restent actives ;
+une recapture du ciel coûte une cuisson complète (à mesurer avant de
 l'animer à chaque image).
 
 ## Preuves
@@ -81,7 +95,10 @@ l'animer à chaque image).
    référence avec parallaxe (≤ 6 %) et pas la lecture sans parallaxe ;
 5. mode coupé : radiance identique au bit ;
 6. ciel physique avec et sans le mode (`ibl-physical-sky.ppm`) : la sphère
-   miroir reflète le ciel bleu.
+   miroir reflète le ciel bleu ;
+7. sphères glTF importées (diélectrique rugueux, métal doré 0,3) éclairées par
+   l'environnement seul contre la même référence CPU : écart relatif 0,4 %
+   (limite 5 %) ; mode coupé identique au bit (`ibl-imported.ppm`).
 
 Tests unitaires (`cargo test -p extrem_gpu ibl`) : four blanc, harmoniques
 d'un ciel linéaire et d'une intégrale cosinus directe, conservation de
@@ -91,6 +108,10 @@ adressage matériel des faces, parité GPU.
 Images inchangées hors mode : `mesh_qualification`, `mesh_scene`, `relay`,
 `studio --headless`, `geometry_prepass`, `pbr_qualification` rendus avant et
 après sur llvmpipe, mêmes SHA-256 (hors `studio.versions.ppm`, horodaté).
+Le passage du film de pluie en tampon de stockage laisse 54 des 56 images
+identiques au bit ; `studio.play` et `studio.skeleton` diffèrent d'un niveau
+sur 255 sur un seul pixel (1 296 000 pixels), écart d'arrondi du compilateur
+de shaders quand le décodage unorm devient de l'arithmétique visible.
 
 ### Image de référence
 

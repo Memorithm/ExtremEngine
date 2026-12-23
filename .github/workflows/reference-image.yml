@@ -86,6 +86,13 @@ jobs:
             --size 320x180 --spp 512 --out evidence/probes --summary evidence/probes/summary.md \
             --max-noise 0.015 --min-ssim 0.94 --max-mean-delta-e 3 --environment --probes \
             | tee evidence/probes/scores.csv
+          # Everything together.
+          mkdir -p evidence/combined
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence/combined --summary evidence/combined/summary.md \
+            --max-noise 0.015 --min-ssim 0.95 --max-mean-delta-e 2.5 \
+            --environment --probes --occlusion --reflections \
+            | tee evidence/combined/scores.csv
       - name: Publish scores
         if: always()
         shell: bash
@@ -112,6 +119,12 @@ jobs:
                 echo "#### Avec l'éclairage basé image et les sondes d'irradiance"
                 echo
                 cat evidence/probes/summary.md
+              fi
+              if [[ -f evidence/combined/summary.md ]]; then
+                echo
+                echo "#### Avec environnement, sondes, occlusion et réflexions"
+                echo
+                cat evidence/combined/summary.md
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi

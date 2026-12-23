@@ -6,7 +6,8 @@
 //!    ambient light.
 //! 3. A mirror floor shows the pillar standing on it: each reflected point is
 //!    compared with the radiance of the pillar where the analytic ray lands.
-//!    Rays that meet nothing keep the environment, bit for bit.
+//!    Rays that meet nothing keep the environment, bit for bit. Checked for a
+//!    regular mesh and for an imported surface.
 //! 4. Turning both effects off restores the previous radiance bit for bit.
 //! 5. The temporal resolve averages the ray pattern of successive frames, and
 //!    both effects follow its internal resolution.
@@ -14,9 +15,10 @@
 //!
 //! Usage: `cargo run -p extrem_gpu --example screen_space -- [out-dir]`
 use extrem_gpu::{
-    AmbientOcclusion, EnvironmentCube, EnvironmentLighting, EnvironmentSource, FramePass, MeshData,
-    MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, PhysicalSky, PostProcess,
-    ScreenReflections, SurfacePattern, TemporalSettings,
+    AmbientOcclusion, EnvironmentCube, EnvironmentLighting, EnvironmentSource, FramePass,
+    GltfMaterial, ImportedDraw, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex,
+    PbrMaterial, PhysicalSky, PostProcess, ScreenReflections, SurfacePattern, TemporalSettings,
+    TexturedGeometry,
 };
 use extrem_reference::{Camera, Shape};
 use std::error::Error;
@@ -264,7 +266,36 @@ fn sky(d: Rgb) -> Rgb {
     [0.35 + 0.2 * up, 0.5 + 0.3 * up, 0.8 + 0.4 * up]
 }
 
-fn reflections(gpu: &mut MeshRenderer) -> Result<()> {
+/// The mirror floor as an imported surface.
+fn imported_floor() -> Result<ImportedDraw> {
+    let shape = floor();
+    let vertices = shape
+        .positions
+        .iter()
+        .map(|&position| MeshVertex {
+            position,
+            color: [1.0; 3],
+        })
+        .collect();
+    let uvs = shape.positions.iter().map(|p| [p[0], p[2]]).collect();
+    let mesh = MeshData::new_with_normals(vertices, shape.normals.clone(), shape.indices.clone())?;
+    let mut model = [0.0; 16];
+    for i in [0, 5, 10, 15] {
+        model[i] = 1.0;
+    }
+    model[13] = -0.5;
+    Ok(ImportedDraw {
+        geometry: TexturedGeometry::new(mesh, uvs)?,
+        material: Arc::new(GltfMaterial {
+            metallic_factor: 1.0,
+            roughness_factor: 0.08,
+            ..GltfMaterial::default()
+        }),
+        model,
+    })
+}
+
+fn reflections(gpu: &mut MeshRenderer, imported: bool) -> Result<()> {
     ensure(
         MeshRenderer::headless(8, 8)?
             .set_screen_reflections(Some(ScreenReflections::default()))
@@ -276,6 +307,11 @@ fn reflections(gpu: &mut MeshRenderer) -> Result<()> {
     // An image finish without a map is even; the plain metal one is brushed.
     if let Some(Some(finish)) = scene.materials.last_mut() {
         finish.pattern = SurfacePattern::Image;
+    }
+    if imported {
+        scene.draws.clear();
+        scene.materials.clear();
+        gpu.set_imported_draws(&[imported_floor()?])?;
     }
     let (half, top, front) = (0.8f32, 1.5f32, 0.4f32);
     scene.add(
@@ -361,9 +397,11 @@ fn reflections(gpu: &mut MeshRenderer) -> Result<()> {
         "reflections left traces after release",
     )?;
     println!(
-        "PASS mirror floor: {hits} reflected points within {:.1} % of the pillar's radiance, {misses} environment points unchanged, release restores the image",
+        "PASS {} mirror floor: {hits} reflected points within {:.1} % of the pillar's radiance, {misses} environment points unchanged, release restores the image",
+        if imported { "imported" } else { "regular" },
         100.0 * worst
     );
+    gpu.set_imported_draws(&[])?;
     Ok(())
 }
 
@@ -500,7 +538,8 @@ fn main() -> Result<()> {
     let mut gpu = renderer()?;
     visibility(&mut gpu)?;
     direct_light(&mut gpu)?;
-    reflections(&mut gpu)?;
+    reflections(&mut gpu, false)?;
+    reflections(&mut gpu, true)?;
     accumulation(&mut gpu)?;
     showcase(&mut gpu, out)
 }

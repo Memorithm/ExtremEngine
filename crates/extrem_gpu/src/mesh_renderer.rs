@@ -936,16 +936,9 @@ impl MeshRenderer {
         {
             return Err(MeshError::InvalidMatrix);
         }
-        self.context.queue().write_texture(
-            self.mirror.film.as_image_copy(),
-            field,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(extent.width * 4),
-                rows_per_image: Some(extent.height),
-            },
-            extent,
-        );
+        self.context
+            .queue()
+            .write_buffer(&self.mirror.film, 0, field);
         self.mirror.mapping = Some(mapping);
         Ok(())
     }
@@ -1187,6 +1180,7 @@ impl MeshRenderer {
                 &self.frame_uniforms,
                 self.screen.visibility().unwrap_or(&self.open_sky),
                 self.scene_format,
+                &self.ibl,
             )?);
         }
         if let Some(imported) = &mut self.imported {
@@ -1488,6 +1482,11 @@ impl MeshRenderer {
         )
             .hash(&mut hash);
         self.physical.is_some().hash(&mut hash);
+        self.heightmap
+            .as_ref()
+            .filter(|h| !h.is_empty())
+            .map(|h| h.signature())
+            .hash(&mut hash);
         hash.finish()
     }
 
@@ -1811,23 +1810,23 @@ impl MeshRenderer {
                 ..MeshFrameReport::default()
             });
         }
-        if self.screen.is_active()
-            && self.screen.prepare(
-                self.context.device(),
-                self.context.queue(),
-                &camera,
-                camera_position,
+        if self.screen.is_active() {
+            let spacing = self
+                .probes
+                .active
+                .as_ref()
+                .map(|grid| grid.settings.spacing);
+            let view = crate::screen_space::FrameView {
+                camera: &camera,
+                eye: camera_position,
                 extent,
-                self.temporal.as_ref().map_or(0, |t| t.frame()),
-                self.probes.active.as_ref().map_or(f32::INFINITY, |grid| {
-                    grid.settings
-                        .spacing
-                        .into_iter()
-                        .fold(f32::INFINITY, f32::min)
-                }),
-            )?
-        {
-            self.rebind_visibility()?;
+                frame: self.temporal.as_ref().map_or(0, |t| t.frame()),
+                reach: spacing.map_or(f32::INFINITY, |s| s[0].min(s[1]).min(s[2])),
+            };
+            let (device, queue) = (self.context.device(), self.context.queue());
+            if self.screen.prepare(device, queue, &view)? {
+                self.rebind_visibility()?;
+            }
         }
         let scope = GpuScopes::new(self.context.device());
         let acquired = self.surface.as_ref().map(|surface| {
@@ -2228,7 +2227,13 @@ impl MeshRenderer {
                 }
                 FramePass::LightTransport => self.maps.transport.gather(&mut encoder),
                 FramePass::IrradianceProbes => {
-                    self.encode_probes(&mut encoder, &probe_batch, &slots, &probe_bounds)?;
+                    self.encode_probes(
+                        &mut encoder,
+                        &probe_batch,
+                        &slots,
+                        &probe_bounds,
+                        terrain_instance,
+                    )?;
                 }
                 FramePass::PoolReflection => {
                     if let Some(t) = mirror {
@@ -2489,6 +2494,7 @@ impl MeshRenderer {
         batch: &crate::gi::Batch,
         slots: &[usize],
         bounds: &[crate::Aabb],
+        terrain: Option<u32>,
     ) -> Result<(), MeshError> {
         let Some(grid) = &self.probes.active else {
             return Ok(());
@@ -2522,12 +2528,16 @@ impl MeshRenderer {
                 };
                 // The probe may stand anywhere within `reach` of its lattice
                 // point: widen the bounds instead of moving the frustum.
-                let seen = |i: usize| {
+                let reached = |b: &crate::Aabb| {
                     frustum.intersects_aabb(crate::Aabb {
-                        min: std::array::from_fn(|c| bounds[i].min[c] - reach[c]),
-                        max: std::array::from_fn(|c| bounds[i].max[c] + reach[c]),
+                        min: std::array::from_fn(|c| b.min[c] - reach[c]),
+                        max: std::array::from_fn(|c| b.max[c] + reach[c]),
                     })
                 };
+                let seen = |i: usize| reached(&bounds[i]);
+                if let (Some(heightmap), Some(instance)) = (&self.heightmap, terrain) {
+                    heightmap.draw_seen(pass, instance, reached);
+                }
                 let mut start = 0;
                 while start < slots.len() {
                     if !seen(start) {

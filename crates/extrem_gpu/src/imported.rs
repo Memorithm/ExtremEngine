@@ -53,6 +53,8 @@ pub(crate) struct Imported {
     frame_group: wgpu::BindGroup,
     background_layout: wgpu::BindGroupLayout,
     background_sampler: wgpu::Sampler,
+    /// Image-based lighting shared with the main pass (group 1, bindings 20-22).
+    environment: Environment,
     /// Group 1 without a capture: a black texel and `captured = 0`.
     uncaptured: wgpu::BindGroup,
     view_uniform: wgpu::Buffer,
@@ -74,6 +76,13 @@ pub(crate) struct Imported {
     blended: Vec<usize>,
     models: Vec<[f32; 16]>,
     previous: Vec<[f32; 16]>,
+}
+
+/// Environment lighting resources of the main pass, sampled when it is enabled.
+struct Environment {
+    uniforms: wgpu::Buffer,
+    cube: wgpu::TextureView,
+    sampler: wgpu::Sampler,
 }
 
 /// Copy of the opaque frame sampled by transmissive surfaces.
@@ -131,7 +140,13 @@ impl Imported {
         frame: &wgpu::Buffer,
         visibility: &wgpu::Buffer,
         scene_format: wgpu::TextureFormat,
+        ibl: &crate::ibl::gpu::IblResources,
     ) -> Result<Self, MeshError> {
+        let environment = Environment {
+            uniforms: ibl.uniforms.clone(),
+            cube: ibl.cube.clone(),
+            sampler: ibl.sampler.clone(),
+        };
         let scope = GpuScopes::new(device);
         let source = shader_source();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -202,6 +217,23 @@ impl Imported {
                     count: None,
                 },
                 uniform(32, wgpu::ShaderStages::FRAGMENT),
+                uniform(20, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 21,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::CubeArray,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 22,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let material_layout = material_bind_group_layout(device);
@@ -396,6 +428,7 @@ impl Imported {
             &blank_view,
             &background_sampler,
             &blank_uniform,
+            &environment,
         );
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Imported previous and unjittered view projections"),
@@ -428,6 +461,7 @@ impl Imported {
             frame_group,
             background_layout,
             background_sampler,
+            environment,
             uncaptured,
             view_uniform,
             _blank_uniform: blank_uniform,
@@ -698,6 +732,7 @@ impl Imported {
                 &view,
                 &self.background_sampler,
                 &self.view_uniform,
+                &self.environment,
             );
             self.capture = Some(Capture {
                 _texture: texture,
@@ -840,6 +875,7 @@ fn background_group(
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     uniform: &wgpu::Buffer,
+    environment: &Environment,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Imported background"),
@@ -856,6 +892,18 @@ fn background_group(
             wgpu::BindGroupEntry {
                 binding: 32,
                 resource: uniform.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 20,
+                resource: environment.uniforms.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 21,
+                resource: wgpu::BindingResource::TextureView(&environment.cube),
+            },
+            wgpu::BindGroupEntry {
+                binding: 22,
+                resource: wgpu::BindingResource::Sampler(&environment.sampler),
             },
         ],
     })

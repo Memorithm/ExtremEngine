@@ -49,9 +49,9 @@ l'éclairage basé image est actif ([ECLAIRAGE_IBL.md](ECLAIRAGE_IBL.md)).
 | `rays` | rayons par pixel, 1 à 8 | 2 |
 | `max_roughness` | rugosité à partir de laquelle l'environnement reste seul | 0,7 |
 
-La passe opaque écrit deux plans de plus : normale d'ombrage et rugosité, puis
-le poids spéculaire exact qu'elle a donné à l'environnement (motifs, pluie,
-usure, atténuation de l'air et occlusion compris). Les rayons sont tirés parmi
+La passe opaque écrit trois plans de plus : normale d'ombrage et rugosité, poids
+spéculaire exact donné à l'environnement (motifs, pluie, usure et atténuation de
+l'air compris), et radiance d'environnement à laquelle ce poids s'applique. Les rayons sont tirés parmi
 les normales visibles GGX et marchent dans la profondeur de la prépasse. Pour
 chaque rayon qui touche la scène, la radiance de l'environnement dans cette
 direction est **remplacée** par celle de la scène ; rien n'est compté deux fois.
@@ -60,6 +60,17 @@ Un rayon garde l'environnement (ciel ou sondes) quand il sort de l'écran, passe
 derrière un objet au-delà de l'épaisseur, touche une face arrière ou ne
 rencontre rien. La confiance décroît au bord de l'écran, en fin de portée et
 près de la rugosité limite, donc le repli est progressif.
+
+## Avec les sondes d'irradiance
+
+Dans la grille de sondes ([ECLAIRAGE_GLOBAL.md](ECLAIRAGE_GLOBAL.md)) :
+
+- l'occlusion module aussi la lumière des sondes. Son rayon est borné au pas de
+  la grille, car les sondes contiennent déjà ce qui est occulté plus loin : sans
+  cette borne, les creux seraient assombris deux fois ;
+- la radiance spéculaire que la surface a vraiment reçue (environnement mis à
+  l'échelle par la grille, puis occulté) est écrite par la passe opaque, et c'est
+  elle qu'une réflexion trouvée à l'écran remplace.
 
 ## Passes et liaisons
 
@@ -71,9 +82,9 @@ réflexions quand celles-ci sont actives.
 - La visibilité est un tampon de stockage (groupe 0, binding 20) : aucune
   texture échantillonnée de plus dans la passe opaque. Les autres caméras lient
   un tampon neutre.
-- Les réflexions ont leurs propres passes, avec 6 textures au plus.
+- Les réflexions ont leurs propres passes, avec 7 textures au plus.
 - Le pipeline opaque a maintenant une disposition de liaisons explicite
-  (`mesh_shader::forward_layout`), partagée avec sa variante à trois cibles :
+  (`mesh_shader::forward_layout`), partagée avec sa variante à quatre cibles :
   toute nouvelle liaison du shader maillé doit y être ajoutée. La variante n'est
   créée qu'à la première activation des réflexions.
 
@@ -92,8 +103,8 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 ## Limites
 
 - Ce qui n'est pas à l'écran n'occulte pas et ne se reflète pas.
-- Les surfaces importées sont reflétées mais ne reflètent pas : elles n'utilisent
-  pas encore l'éclairage basé image.
+- Le vernis des surfaces importées garde l'environnement : un seul lobe par pixel
+  est remplacé. Leurs parties transparentes ne reflètent pas la scène.
 - L'accumulation temporelle reprojette selon le mouvement de la surface, pas
   selon celui de l'image reflétée.
 - Aucune mesure de performance matérielle n'a été faite.
@@ -107,7 +118,8 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
    écart ≤ 0,021 (seuil 0,05) ; sol dégagé et sphère seule : 1,000 ;
 2. soleil seul : image identique au bit avec l'occlusion ; l'ambiante ne fait que
    s'assombrir (×0,76 au pied d'une boîte, ×1,00 à découvert) ;
-3. sol miroir : 99 points reflétés à 3,3 % près de la radiance du pilier où
+3. sol miroir, en maillage ordinaire puis en surface importée : 99 points
+   reflétés à 3,5 % près de la radiance du pilier où
    arrive le rayon analytique (seuil 6 %) ; 491 points sans rencontre identiques
    au bit à l'environnement ;
 4. modes coupés après usage : radiance identique au bit ;

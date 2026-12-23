@@ -159,6 +159,19 @@ pub(crate) struct ScreenSpace {
     reflection_passes: Option<ReflectionPasses>,
 }
 
+/// The main view of one frame, as the screen-space passes see it.
+pub(crate) struct FrameView<'a> {
+    pub camera: &'a [f32; 16],
+    pub eye: [f32; 3],
+    pub extent: (u32, u32),
+    /// Frame count of a temporal accumulation, whose samples then differ from
+    /// one frame to the next; zero without accumulation.
+    pub frame: u64,
+    /// Upper bound of the occlusion radius: a probe grid already holds what is
+    /// occluded beyond its spacing.
+    pub reach: f32,
+}
+
 /// Inputs of one frame's reflection pass.
 pub(crate) struct ReflectionInputs<'a> {
     pub planes: &'a geometry::Planes,
@@ -219,23 +232,16 @@ impl ScreenSpace {
         Some(&targets.filtered)
     }
 
-    /// Uploads the frame's camera and allocates planes for `extent`. Returns
-    /// true when the visibility buffer was replaced. `frame` counts the frames
-    /// of a temporal accumulation, whose samples then differ from one frame
-    /// to the next; it stays zero without accumulation. `reach` caps the
-    /// occlusion radius: a probe grid already holds what is occluded beyond
-    /// its spacing.
+    /// Uploads the frame's view and allocates planes for its extent. Returns
+    /// true when the visibility buffer was replaced.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        camera: &[f32; 16],
-        eye: [f32; 3],
-        extent: (u32, u32),
-        frame: u64,
-        reach: f32,
+        view: &FrameView<'_>,
     ) -> Result<bool, MeshError> {
-        let bytes = self.view_bytes(camera, eye, extent, frame, reach)?;
+        let extent = view.extent;
+        let bytes = self.view_bytes(view)?;
         let scope = GpuScopes::new(device);
         let view = self.view.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -301,14 +307,14 @@ impl ScreenSpace {
         Ok(replaced)
     }
 
-    fn view_bytes(
-        &self,
-        camera: &[f32; 16],
-        eye: [f32; 3],
-        (width, height): (u32, u32),
-        frame: u64,
-        reach: f32,
-    ) -> Result<Vec<u8>, MeshError> {
+    fn view_bytes(&self, view: &FrameView<'_>) -> Result<Vec<u8>, MeshError> {
+        let &FrameView {
+            camera,
+            eye,
+            extent: (width, height),
+            frame,
+            reach,
+        } = view;
         let project = eye_relative(camera, eye);
         let inverse = crate::cascades::inverse(&project).ok_or(MeshError::InvalidMatrix)?;
         let (w, h) = (width as f32, height as f32);
