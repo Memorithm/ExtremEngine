@@ -106,20 +106,19 @@ struct EnvironmentLight {
 }
 fn ibl_lookup(p:vec3f,n:vec3f,r:vec3f,roughness:f32)->EnvironmentLight{
     var out:EnvironmentLight;
-    if ibl_enabled() {
-        let w=ibl_weights(p);
-        let lod=clamp(roughness,IBL_MIN_ROUGHNESS,1.0)*ibl.params.w;
-        for (var k=0u;k<=u32(ibl.params.z);k++) {
-            let ray=select(r,ibl_parallax(max(k,1u)-1u,p,r),k>0u);
-            let sh=ibl_sh_pair(k,n,r);
-            out.toward+=sh[0]*w[k];
-            out.reflected+=sh[1]*w[k];
-            out.specular+=textureSampleLevel(ibl_cube,ibl_linear,ray,i32(k),lod).rgb*w[k];
-        }
-        out.toward*=ibl.params.y;
-        out.reflected*=ibl.params.y;
-        out.specular*=ibl.params.y;
+    let w=ibl_weights(p);
+    let lod=clamp(roughness,IBL_MIN_ROUGHNESS,1.0)*ibl.params.w;
+    let count=select(0u,u32(ibl.params.z)+1u,ibl_enabled());
+    for (var k=0u;k<count;k++) {
+        let ray=select(r,ibl_parallax(max(k,1u)-1u,p,r),k>0u);
+        let sh=ibl_sh_pair(k,n,r);
+        out.toward+=sh[0]*w[k];
+        out.reflected+=sh[1]*w[k];
+        out.specular+=textureSampleLevel(ibl_cube,ibl_linear,ray,i32(k),lod).rgb*w[k];
     }
+    out.toward*=ibl.params.y;
+    out.reflected*=ibl.params.y;
+    out.specular*=ibl.params.y;
     return out;
 }
 

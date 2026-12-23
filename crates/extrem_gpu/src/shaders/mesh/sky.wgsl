@@ -150,7 +150,7 @@ fn landscape_color(dir:vec3f,discs:bool)->vec3f{
             let span=vec2f(px*1.07);
             let fold=relief_flat(relief_uv,span,vec2f(21.3));
             let gully=relief_flat(relief_uv+0.019*fold.x,span,vec2f(71.));
-            let crag=relief_flat(relief_uv+0.005*gully.x,span,vec2f(241.));
+            let crag=relief(relief_uv+0.005*gully.x,span,vec2f(241.));
             let cliff=relief(relief_uv,span,vec2f(432.));
             let slope=fold.yz*1.4+gully.yz*0.81+crag.yz*0.49+cliff.yz*0.58;
             let n=safe_unit(vec3f(-axis.x-slope.x,0.8+0.8*dot(axis,slope),-axis.y-slope.y));

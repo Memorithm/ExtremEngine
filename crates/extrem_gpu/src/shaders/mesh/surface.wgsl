@@ -334,40 +334,36 @@ fn surface_color(input:VertexOutput,s:SurfacePoint,v:vec3f,light:SceneLight,sky_
     var ambient = (base*(1.0-metal)*diffuse_open+f0*(1.05-0.45*rough)*specular_open)*sky*frame.light_color_ambient.w;
     let environment=ibl_enabled();
     let roughness=clamp(rough,IBL_MIN_ROUGHNESS,1.0);
-    if environment {
-        // Image-based split-sum response replaces the authored sky tint.
-        let lit=ibl_response(n,v,base,metal,roughness,light.environment.toward*diffuse_open,
-            light.environment.specular*specular_open);
-        ambient=lit.radiance;
-        mirror_surface=vec4f(n,rough);
-        mirror_weight=vec4f(lit.specular_weight,1.0);
-        mirror_environment=vec4f(lit.specular,1.0);
-    }
-    var indirect=diffuse*light.bounced;
-    if gi_enabled() {
-        // The probe grid already holds the light bounced by the sun map.
-        let reflected=gi_mirrored(light.grid.reflected,light.environment.reflected,
-            light.environment.specular,roughness);
-        let lit=ibl_response(n,v,base,metal,roughness,light.grid.toward*diffuse_open,reflected*specular_open);
-        ambient=mix(ambient,lit.radiance,light.grid.weight);
-        // Both responses share their specular weight.
-        mirror_environment=mix(mirror_environment,vec4f(lit.specular,1.0),light.grid.weight);
-        indirect*=1.0-light.grid.weight;
-    }
+    // Image-based split-sum response replaces the authored sky tint.
+    let imaged=ibl_response(n,v,base,metal,roughness,light.environment.toward*diffuse_open,
+        light.environment.specular*specular_open);
+    ambient=select(ambient,imaged.radiance,environment);
+    // The probe grid already holds the light bounced by the sun map.
+    let reflected=gi_mirrored(light.grid.reflected,light.environment.reflected,
+        light.environment.specular,roughness);
+    let probed=ibl_response(n,v,base,metal,roughness,light.grid.toward*diffuse_open,reflected*specular_open);
+    let gridded=gi_enabled();
+    ambient=select(ambient,mix(ambient,probed.radiance,light.grid.weight),gridded);
+    let bounced=diffuse*light.bounced;
+    let indirect=select(bounced,bounced*(1.0-light.grid.weight),gridded);
+    // Both responses share their specular weight.
+    let mirrored_light=select(vec4f(0.0),vec4f(imaged.specular,1.0),environment);
+    mirror_surface=select(vec4f(0.0),vec4f(n,rough),environment);
+    mirror_weight=select(vec4f(0.0),vec4f(imaged.specular_weight,1.0),environment);
+    mirror_environment=select(mirrored_light,mix(mirrored_light,vec4f(probed.specular,1.0),light.grid.weight),gridded);
     var rgb=direct+ambient+indirect+light.local;
     if frame.options.z>0.0 {
         let ray=reflect(-v,n);
         let mirrored=surface_mirrors_pool(input);
-        if wet>0.001 {
-            var sheen=sky_seen;
-            if mirrored {sheen=mirror_color(input.clip_position.xy,n.xz*0.73);}
-            let veil=film*(0.12+0.78*pow(1.0-nv,2.4));
-            rgb=mix(rgb*(1.0-0.34*wet),sheen,veil);
-            mirror_weight*=vec4f(vec3f((1.0-0.34*wet)*(1.0-veil)),1.0);
-        }
-        if environment {
-            // Specular reflections already come from the environment.
-        } else if metal>0.54 {
+        let damp=wet>0.001;
+        let sheen=select(sky_seen,mirror_color(input.clip_position.xy,n.xz*0.73),mirrored);
+        let veil=film*(0.12+0.78*pow(1.0-nv,2.4));
+        rgb=select(rgb,mix(rgb*(1.0-0.34*wet),sheen,veil),damp);
+        mirror_weight*=vec4f(vec3f(select(1.0,(1.0-0.34*wet)*(1.0-veil),damp)),1.0);
+        // Otherwise specular reflections already come from the environment.
+        let polished=mix(rgb,sky_seen,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
+        rgb=select(rgb,polished,!environment & (metal<=0.54) & (rough<0.25) & (input.surface.w==0.0));
+        if !environment & (metal>0.54) {
             let horizon=smoothstep(-0.19,0.11,ray.y);
             let broad=mix(vec3f(0.084,0.053,0.039),vec3f(0.45,0.61,0.77),horizon)*daylight();
             let shine=mix(sky_seen,broad,smoothstep(0.12,0.54,rough));
@@ -375,8 +371,6 @@ fn surface_color(input:VertexOutput,s:SurfacePoint,v:vec3f,light:SceneLight,sky_
             let patina=smooth_noise(input.world_position.xy*vec2f(22.,31.)+input.world_position.zy*13.);
             let brushed=smooth_noise(input.world_position.xy*vec2f(12.,613.)+input.world_position.zy*14.);
             rgb=(rgb*.69+shine*mix(base,vec3f(1),edge)*(.98-.63*rough))*(.64+.39*patina+.27*brushed);
-        } else if rough<0.25 && input.surface.w==0.0 {
-            rgb=mix(rgb,sky_seen,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
         }
         rgb+=light.flame*(0.105+base);
         let pit=input.world_position-frame.flame.xyz;

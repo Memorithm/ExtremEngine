@@ -75,7 +75,7 @@ fn gi_gather(p:vec3f,n:vec3f,sh:ptr<function,array<vec3f,9>>)->f32{
     let f=at-vec3f(cell);
     var total=0.0;
     var known=0.0;
-    for(var i=0u;i<select(8u,0u,fade<=0.0);i++){
+    for(var i=0u;i<select(0u,8u,gi_enabled() & (fade>0.0));i++){
         let corner=vec3u(i&1u,(i>>1u)&1u,i>>2u);
         let w3=mix(1.0-f,f,vec3f(corner));
         let near=w3.x*w3.y*w3.z;
@@ -138,15 +138,10 @@ struct GiLight {
     weight:f32,      // share of the ambient light it replaces
 }
 fn gi_light(p:vec3f,side:vec3f,n:vec3f,r:vec3f)->GiLight{
-    var out:GiLight;
-    if gi_enabled() {
-        var sh:array<vec3f,9>;
-        out.weight=gi_gather(p,side,&sh);
-        let seen=gi_eval_pair(&sh,n,r);
-        out.toward=seen[0]*gi.spacing.w;
-        out.reflected=seen[1]*gi.spacing.w;
-    }
-    return out;
+    var sh:array<vec3f,9>;
+    let weight=gi_gather(p,side,&sh);
+    let seen=gi_eval_pair(&sh,n,r);
+    return GiLight(seen[0]*gi.spacing.w,seen[1]*gi.spacing.w,select(0.0,weight,gi_enabled()));
 }
 
 // Light arriving around the mirror direction r. The distant environment, when

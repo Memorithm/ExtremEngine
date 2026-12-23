@@ -60,7 +60,7 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         // than along it. A slower patchy oxide layer scatters the highlights.
         let polish=oblique(uv,footprint,vec2f(9,8));
         let patina=relief_flat(uv,footprint,vec2f(22,15));
-        let brush=relief_flat(uv,footprint,vec2f(76,3));
+        let brush=relief(uv,footprint,vec2f(76,3));
         let fine=relief_flat(uv,footprint,vec2f(291,12));
         let oxide=smoothstep(0.045,0.56,polish.x+patina.x*0.67+brush.x*0.21);
         let line=brush.x*0.24+fine.x*0.23;
