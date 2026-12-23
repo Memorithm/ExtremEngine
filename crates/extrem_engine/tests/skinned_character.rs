@@ -148,6 +148,12 @@ mod in_engine {
         CharacterModel::from_glb(&character.to_glb("hero").unwrap()).unwrap()
     }
 
+    // Temporary: stage markers that survive a process abort.
+    fn probe(stage: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "[character probe] {stage}");
+    }
+
     fn differing(a: &[u8], b: &[u8]) -> usize {
         a.chunks_exact(4)
             .zip(b.chunks_exact(4))
@@ -184,6 +190,7 @@ mod in_engine {
             eprintln!("no GPU adapter: skipping the in-engine character check");
             return;
         };
+        probe(&format!("adapter {:?}", gpu.context().adapter().get_info()));
         let config = EngineConfig {
             viewport_aspect: W as f32 / H as f32,
             ..EngineConfig::default()
@@ -196,10 +203,13 @@ mod in_engine {
             .world_mut()
             .insert(camera, Camera::default())
             .unwrap();
+        probe("empty-tick");
         engine.tick(1. / 60.).unwrap();
         let empty = engine.renderer().gpu().read_rgba().unwrap();
+        probe("after-empty-read");
 
         let model = model();
+        probe("before-spawn");
         let hero = spawn_character(engine.world_mut(), &model, Transform::IDENTITY).unwrap();
         engine.tick(1. / 60.).unwrap();
         let renderer = engine.renderer();
@@ -207,6 +217,7 @@ mod in_engine {
         assert_eq!(renderer.last_character_error(), None);
         assert!(matches!(renderer.last_mesh_result(), Some(Ok(_))));
         let rest = renderer.gpu().read_rgba().unwrap();
+        probe("after-rest-read");
         assert!(differing(&empty, &rest) > 200, "character not drawn");
 
         // Raise the left arm and open the jaw through the instance.
@@ -224,6 +235,7 @@ mod in_engine {
         engine.tick(1. / 60.).unwrap();
         assert_eq!(engine.renderer().last_character_error(), None);
         let raised = engine.renderer().gpu().read_rgba().unwrap();
+        probe("after-raised-read");
         assert!(differing(&rest, &raised) > 20, "pose not shown");
 
         // An animator naming a missing clip keeps the pose and reports it.
@@ -244,9 +256,11 @@ mod in_engine {
 
         // Removing the character releases its skin.
         engine.world_mut().despawn(hero).unwrap();
+        probe("after-despawn");
         engine.tick(1. / 60.).unwrap();
         assert_eq!(engine.renderer().character_count(), 0);
         let gone = engine.renderer().gpu().read_rgba().unwrap();
+        probe("after-gone-read");
         assert!(differing(&empty, &gone) < 20);
     }
 }
