@@ -8,38 +8,20 @@ concurrency:
   group: diag-first-draw
   cancel-in-progress: true
 jobs:
-  build:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
-        with: { toolchain: stable }
-      - run: cargo build --locked -p extrem_gpu --example first_draw
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: probe
-          path: |
-            target/debug/examples/first_draw.exe
-            target/debug/examples/first_draw.pdb
   run:
-    needs: build
+    permissions: { contents: read, actions: read }
     runs-on: windows-latest
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: plain }
-          - { name: pbr, arg: pbr }
-          - { name: debugger, cdb: 1 }
-          - { name: pageheap, cdb: 1, heap: 1 }
-          - { name: fs-stub, edit: "return shade_main(input);=>return vec4f(1.0);" }
-          - { name: new-warp, warp: 1 }
-          - { name: dxc, dxc: 1 }
+          - { name: disasm, cdb: 1, cmd: 'bu d3d10warp!ShaderJIT::ParseAllocaDecl; g; uf d3d10warp!ShaderJIT::ParseAllocaDecl; uf d3d10warp!ShaderJIT::ParseDclsDXIL; q' }
+          - { name: new-warp-debug, cdb: 1, warp: 1, heap: 1, cmd: '.ecxr; kn 40; r; q' }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with: { name: probe, path: p }
+        with: { name: probe, path: p, run-id: 51270141009, github-token: '${{ github.token }}' }
       - shell: pwsh
         env:
           EE_EDIT: ${{ matrix.edit }}
@@ -69,7 +51,7 @@ jobs:
           if ('${{ matrix.cdb }}') {
             $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
             if (-not (Test-Path $cdb)) { Write-Host 'cdb missing'; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' ; exit 3 }
-            & $cdb -g -G -c '.lines; .ecxr; kn 60; r; u @rip-20 L12; !heap -p -a @rcx; ~*kn 25; lm m d3d*; q' .\first_draw.exe $env:ARG 2>&1 | Select-Object -Last 400
+            & $cdb -g -G -c '${{ matrix.cmd }}' .\first_draw.exe $env:ARG 2>&1 | Where-Object { $_ -notmatch 'WARNING: ID3D12' }
           } else {
             & .\first_draw.exe $env:ARG
             '{0:X8}' -f $LASTEXITCODE
