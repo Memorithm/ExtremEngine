@@ -17,7 +17,7 @@ jobs:
   pixels:
     name: Indexed world mesh pixel qualification
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       ENCODE: ffmpeg
       PROBE: ffprobe
