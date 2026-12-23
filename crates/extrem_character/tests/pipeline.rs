@@ -915,6 +915,10 @@ fn exported_glb_imports_back_for_animation() {
     assert_eq!(asset.uvs.len(), c.mesh.vertex_count());
     assert_eq!(asset.indices, c.mesh.indices);
     assert_eq!(asset.morphs.len(), c.face.morphs.len());
+    let material = asset.material.as_ref().expect("material");
+    let image = material.base_color_image.as_ref().expect("texture");
+    assert_eq!(image.mime_type, "image/png");
+    assert_eq!(RgbaImage::decode_png(&image.bytes).unwrap(), c.texture);
     let original = skin_vertices(&c);
     for (a, b) in asset.vertices.iter().zip(&original) {
         assert!((a.position - b.position).length() < 1e-6);

@@ -84,6 +84,24 @@ impl std::fmt::Display for GltfError {
 
 impl std::error::Error for GltfError {}
 
+/// Image bytes embedded in the binary chunk, left encoded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmbeddedImage {
+    /// Declared media type, such as `image/png`.
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Base colour of the skinned mesh's first primitive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinMaterial {
+    /// Linear RGBA factor (white when the file gives none).
+    pub base_color: [f32; 4],
+    /// Base colour texture, sampled with [`SkinnedAsset::uvs`]. Images kept
+    /// in external files are not read and leave this empty.
+    pub base_color_image: Option<EmbeddedImage>,
+}
+
 /// A skinned character read from a GLB.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkinnedAsset {
@@ -107,6 +125,8 @@ pub struct SkinnedAsset {
     pub clips: Vec<AnimationClip>,
     /// Morph weight animations, named like the animation they come from.
     pub morph_clips: Vec<MorphClip>,
+    /// Base colour of the mesh, when its first primitive has a material.
+    pub material: Option<SkinMaterial>,
     /// The articulated rig embedded by this engine's exporter, when present.
     /// Its joints match [`Self::skeleton`] by name and order.
     pub rig: Option<RigDefinition>,
@@ -646,6 +666,7 @@ impl<'a> Document<'a> {
         }
 
         let rig = self.rig(&skeleton)?;
+        let material = self.material(mesh)?;
         let name = get(&self.nodes[mesh_node], "name")
             .or_else(|| get(mesh, "name"))
             .and_then(Value::as_str)
@@ -661,6 +682,7 @@ impl<'a> Document<'a> {
             morph_weights,
             clips,
             morph_clips,
+            material,
             rig,
         })
     }
@@ -979,6 +1001,50 @@ impl<'a> Document<'a> {
             Some(MorphClip::new(name, duration, morph_tracks)?)
         };
         Ok((clip, morph_clip))
+    }
+
+    fn material(&self, mesh: &Value) -> Result<Option<SkinMaterial>, GltfError> {
+        let Some(primitive) = array(mesh, "primitives")?.first() else {
+            return Ok(None);
+        };
+        let Some(i) = index(primitive, "material")? else {
+            return Ok(None);
+        };
+        let material = self.item("materials", i)?;
+        let pbr = get(material, "pbrMetallicRoughness");
+        let base_color = match pbr {
+            Some(p) => floats::<4>(p, "baseColorFactor")?.unwrap_or([1.; 4]),
+            None => [1.; 4],
+        };
+        if base_color.iter().any(|c| !(0.0..=1.0).contains(c)) {
+            return Err(GltfError::Invalid("base colour factor"));
+        }
+        let texture = match pbr.and_then(|p| get(p, "baseColorTexture")) {
+            Some(t) => index(t, "index")?,
+            None => None,
+        };
+        let mut base_color_image = None;
+        if let Some(t) = texture {
+            let source = index(self.item("textures", t)?, "source")?;
+            if let Some(source) = source {
+                let image = self.item("images", source)?;
+                if let Some(view) = index(image, "bufferView")? {
+                    let (bytes, _) = self.view(view)?;
+                    let mime_type = get(image, "mimeType")
+                        .and_then(Value::as_str)
+                        .ok_or(GltfError::Missing("image mimeType"))?
+                        .to_owned();
+                    base_color_image = Some(EmbeddedImage {
+                        mime_type,
+                        bytes: bytes.to_vec(),
+                    });
+                }
+            }
+        }
+        Ok(Some(SkinMaterial {
+            base_color,
+            base_color_image,
+        }))
     }
 
     fn rig(&self, skeleton: &Skeleton) -> Result<Option<RigDefinition>, GltfError> {
