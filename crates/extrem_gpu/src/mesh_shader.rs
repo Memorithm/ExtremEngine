@@ -274,4 +274,54 @@ mod tests {
             }
         }
     }
+
+    /// Branches and loops of `function` once every call is expanded in place,
+    /// as shader compilers for some targets do.
+    fn expanded_branches(module: &wgpu::naga::Module, function: &wgpu::naga::Function) -> usize {
+        use wgpu::naga::{Block, Module, Statement};
+        fn count(module: &Module, block: &Block) -> usize {
+            block
+                .iter()
+                .map(|statement| match statement {
+                    Statement::Call { function, .. } => {
+                        count(module, &module.functions[*function].body)
+                    }
+                    Statement::Block(block) => count(module, block),
+                    Statement::If { accept, reject, .. } => {
+                        1 + count(module, accept) + count(module, reject)
+                    }
+                    Statement::Switch { cases, .. } => {
+                        cases.iter().map(|case| 1 + count(module, &case.body)).sum()
+                    }
+                    Statement::Loop {
+                        body, continuing, ..
+                    } => 1 + count(module, body) + count(module, continuing),
+                    _ => 0,
+                })
+                .sum()
+        }
+        count(module, &function.body)
+    }
+
+    /// The software adapter of Windows keeps the values that live across the
+    /// blocks of a shader in a table of 8192 entries. It draws wrong colours
+    /// from about half that size and corrupts its memory beyond it
+    /// (docs/ADAPTATEUR_LOGICIEL_WINDOWS.md). The number of branches predicts
+    /// how many values there are; each call to a function counts in full, so
+    /// call the large ones once.
+    #[test]
+    fn every_entry_point_stays_within_the_expansion_budget() {
+        const BUDGET: usize = 280;
+        for source in [
+            super::GEOMETRY.to_string(),
+            super::probe_source(),
+            crate::imported::shader_source(),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(&source).expect("parse");
+            for entry in &module.entry_points {
+                let size = expanded_branches(&module, &entry.function);
+                assert!(size <= BUDGET, "{} expands to {size} branches", entry.name);
+            }
+        }
+    }
 }

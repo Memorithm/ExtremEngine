@@ -26,6 +26,9 @@ mod objective;
 mod pool;
 #[path = "reflection.rs"]
 mod reflection;
+/// Bound on a frame's completion. The first draw of a pipeline can include
+/// minutes of shader compilation on software adapters.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(300);
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -3402,11 +3405,11 @@ impl MeshRenderer {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
-                timeout: Some(Duration::from_secs(10)),
+                timeout: Some(READBACK_TIMEOUT),
             })
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
         receiver
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(READBACK_TIMEOUT)
             .map_err(|error| MeshError::Gpu(error.to_string()))?
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
         let mapped = buffer

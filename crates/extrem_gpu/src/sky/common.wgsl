@@ -93,12 +93,9 @@ fn horizon_elevation(s:SkyUniforms,r:f32)->f32{
 }
 fn view_uv(s:SkyUniforms,r:f32,elevation:f32,azimuth:f32,size:vec2f)->vec2f{
     let h0=horizon_elevation(s,r);
-    var v=0.5;
-    if elevation>=h0 {
-        v=0.5+0.5*sqrt(clamp((elevation-h0)/(0.5*SKY_PI-h0),0.0,1.0));
-    } else {
-        v=0.5-0.5*sqrt(clamp((h0-elevation)/(h0+0.5*SKY_PI),0.0,1.0));
-    }
+    let above=0.5+0.5*sqrt(clamp((elevation-h0)/(0.5*SKY_PI-h0),0.0,1.0));
+    let below=0.5-0.5*sqrt(clamp((h0-elevation)/(h0+0.5*SKY_PI),0.0,1.0));
+    let v=select(below,above,elevation>=h0);
     let x=vec2f(clamp(azimuth/SKY_PI,0.0,1.0),v);
     return (x*(size-1.0)+0.5)/size;
 }
@@ -123,9 +120,8 @@ fn sky_frame_dir(s:SkyUniforms,dir:vec3f)->vec2f{
     let flat_dir=dir.xz;
     let ls=length(flat_sun);
     let ld=length(flat_dir);
-    var azimuth=0.0;
-    if ls>1e-5 && ld>1e-5 {azimuth=acos(clamp(dot(flat_sun,flat_dir)/(ls*ld),-1.0,1.0));}
-    return vec2f(elevation,azimuth);
+    let azimuth=acos(clamp(dot(flat_sun,flat_dir)/(ls*ld),-1.0,1.0));
+    return vec2f(elevation,select(0.0,azimuth,(ls>1e-5) & (ld>1e-5)));
 }
 
 fn aerial_slice_distance(s:SkyUniforms,slice:f32)->f32{

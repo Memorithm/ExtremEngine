@@ -46,11 +46,10 @@ fn gi_oct_dir(uv:vec2f)->vec3f{
 
 fn gi_seen_texel(index:u32,at:vec2i)->vec2f{
     // Leaving an edge of the folded square re-enters the same edge mirrored.
-    var t=at;
-    if t.x<0 {t=vec2i(-1-t.x,GI_VIS-1-t.y);}
-    else if t.x>=GI_VIS {t=vec2i(2*GI_VIS-1-t.x,GI_VIS-1-t.y);}
-    if t.y<0 {t=vec2i(GI_VIS-1-t.x,-1-t.y);}
-    else if t.y>=GI_VIS {t=vec2i(GI_VIS-1-t.x,2*GI_VIS-1-t.y);}
+    let turned=vec2i(select(2*GI_VIS,0,at.x<0)-1-at.x,GI_VIS-1-at.y);
+    var t=select(at,turned,(at.x<0) | (at.x>=GI_VIS));
+    let raised=vec2i(GI_VIS-1-t.x,select(2*GI_VIS,0,t.y<0)-1-t.y);
+    t=select(t,raised,(t.y<0) | (t.y>=GI_VIS));
     return unpack2x16unorm(gi.probes[index].seen[u32(t.y*GI_VIS+t.x)]);
 }
 fn gi_seen(index:u32,d:vec3f)->vec2f{
@@ -64,85 +63,97 @@ fn gi_seen(index:u32,d:vec3f)->vec2f{
 
 // Eight surrounding probes, weighted by distance, by the side of the surface
 // they lie on and by the statistical visibility of the surface from each.
-fn gi_sample(p:vec3f,n:vec3f)->GiSample{
-    var out:GiSample;
+// Adds their mean harmonics to `sh`; returns the share of light they replace.
+fn gi_gather(p:vec3f,n:vec3f,sh:ptr<function,array<vec3f,9>>)->f32{
     let last=vec3f(gi.counts.xyz-1u);
     let lattice=(p-gi.origin.xyz)/gi.spacing.xyz;
     let outside=max(max(-lattice,lattice-last),vec3f(0));
     let fade=1.0-max(outside.x,max(outside.y,outside.z))/gi.params.z;
-    if fade<=0.0 {return out;}
     let start=p+n*gi.params.x;
     let at=clamp((start-gi.origin.xyz)/gi.spacing.xyz,vec3f(0),last);
     let cell=min(vec3u(at),max(gi.counts.xyz,vec3u(2))-2u);
     let f=at-vec3f(cell);
     var total=0.0;
     var known=0.0;
-    for(var i=0u;i<8u;i++){
+    for(var i=0u;i<select(0u,8u,gi_enabled() & (fade>0.0));i++){
         let corner=vec3u(i&1u,(i>>1u)&1u,i>>2u);
         let w3=mix(1.0-f,f,vec3f(corner));
         let near=w3.x*w3.y*w3.z;
-        if near<=0.0 {continue;}
         let c=min(cell+corner,gi.counts.xyz-1u);
         let index=(c.z*gi.counts.y+c.y)*gi.counts.x+c.x;
         let state=gi.probes[index].sh[0].w;
-        if state==0.0 {continue;}
-        known+=near;
-        if state<0.0 {continue;}
-        let probe=gi_position(index);
-        let side=dot(safe_unit(probe-p),n)*0.5+0.5;
-        var w=side*side+0.05;
-        let ray=start-probe;
-        let d=length(ray)/gi.params.y;
-        let seen=gi_seen(index,safe_unit(ray));
-        if d>seen.x {
+        known+=select(0.0,near,(near>0.0) & (state!=0.0));
+        if (near>0.0) & (state>0.0) {
+            let probe=gi_position(index);
+            let side=dot(safe_unit(probe-p),n)*0.5+0.5;
+            let ray=start-probe;
+            let d=length(ray)/gi.params.y;
+            let seen=gi_seen(index,safe_unit(ray));
             let variance=max(seen.y-seen.x*seen.x,1e-5);
             let past=d-seen.x;
             let chance=variance/(variance+past*past);
-            w*=chance*chance*chance;
+            let w1=side*side+0.05;
+            // Hidden probes only count where every probe is hidden.
+            let w=max(select(w1,w1*(chance*chance*chance),d>seen.x),1e-5)*near;
+            total+=w;
+            for(var k=0u;k<9u;k++){(*sh)[k]+=gi.probes[index].sh[k].rgb*w;}
         }
-        // Hidden probes only count where every probe is hidden.
-        w=max(w,1e-5)*near;
-        total+=w;
-        for(var k=0u;k<9u;k++){out.sh[k]+=gi.probes[index].sh[k].rgb*w;}
     }
-    if total>0.0 {
-        for(var k=0u;k<9u;k++){out.sh[k]/=total;}
-    }
-    out.weight=known*min(fade,1.0);
+    let mean=select(1.0,total,total>0.0);
+    for(var k=0u;k<9u;k++){(*sh)[k]/=mean;}
+    return known*clamp(fade,0.0,1.0);
+}
+fn gi_sample(p:vec3f,n:vec3f)->GiSample{
+    var out:GiSample;
+    var sh:array<vec3f,9>;
+    out.weight=gi_gather(p,n,&sh);
+    out.sh=sh;
     return out;
 }
 
-fn gi_eval(s:GiSample,n:vec3f)->vec3f{
-    let b=array<f32,9>(
-        0.282095,0.488603*n.y,0.488603*n.z,0.488603*n.x,
-        1.092548*n.x*n.y,1.092548*n.y*n.z,0.315392*(3.0*n.z*n.z-1.0),
-        1.092548*n.x*n.z,0.546274*(n.x*n.x-n.y*n.y));
-    var c=vec3f(0);
-    for(var i=0u;i<9u;i++){c+=s.sh[i]*b[i];}
-    return max(c,vec3f(0));
+// Harmonics evaluated in a direction, never negative.
+fn gi_eval(sh:ptr<function,array<vec3f,9>>,n:vec3f)->vec3f{return gi_eval_pair(sh,n,n)[0];}
+// In two directions at once.
+fn gi_eval_pair(sh:ptr<function,array<vec3f,9>>,n:vec3f,r:vec3f)->mat2x3f{
+    let a=sh_basis(n);
+    let b=sh_basis(r);
+    var c=mat2x3f();
+    for(var i=0u;i<9u;i++){
+        c[0]+=(*sh)[i]*a[i];
+        c[1]+=(*sh)[i]*b[i];
+    }
+    return mat2x3f(max(c[0],vec3f(0)),max(c[1],vec3f(0)));
 }
 
 // Radiance a white Lambert surface reflects from the grid.
-fn gi_irradiance(s:GiSample,n:vec3f)->vec3f{return gi_eval(s,n)*gi.spacing.w;}
+fn gi_irradiance(s:GiSample,n:vec3f)->vec3f{
+    var sh=s.sh;
+    return gi_eval(&sh,n)*gi.spacing.w;
+}
+
+// The grid around a surface point, without carrying the harmonics around.
+struct GiLight {
+    toward:vec3f,    // irradiance about the normal
+    reflected:vec3f, // irradiance about the mirror direction
+    weight:f32,      // share of the ambient light it replaces
+}
+fn gi_light(p:vec3f,side:vec3f,n:vec3f,r:vec3f)->GiLight{
+    var sh:array<vec3f,9>;
+    let weight=gi_gather(p,side,&sh);
+    let seen=gi_eval_pair(&sh,n,r);
+    return GiLight(seen[0]*gi.spacing.w,seen[1]*gi.spacing.w,select(0.0,weight,gi_enabled()));
+}
 
 // Light arriving around the mirror direction r. The distant environment, when
 // there is one, keeps its detail but is scaled to the light that arrives there;
 // otherwise the grid itself is the reflected radiance.
 fn gi_reflected(s:GiSample,p:vec3f,r:vec3f,roughness:f32)->vec3f{
-    let around=gi_irradiance(s,r);
-    if ibl_enabled() {
-        let open=ibl_irradiance(p,r);
-        let local=ibl_specular(p,r,roughness)*min(around/max(open,vec3f(1e-4)),vec3f(4));
-        return mix(local,around,smoothstep(0.35,0.85,roughness));
-    }
-    return around;
+    let distant=ibl_lookup(p,r,r,roughness);
+    return gi_mirrored(gi_irradiance(s,r),distant.reflected,distant.specular,roughness);
 }
-
-// Ambient response of a surface, dimmed by the ambient occlusion factors.
-fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
-              diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
-    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
-    let specular=gi_reflected(s,p,reflect(-v,n),roughness);
-    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n)*diffuse_open,
-        specular*specular_open);
+// The same from values already looked up: grid light around r, then the
+// irradiance and the specular radiance of the distant environment there.
+fn gi_mirrored(around:vec3f,open:vec3f,specular:vec3f,roughness:f32)->vec3f{
+    let local=specular*min(around/max(open,vec3f(1e-4)),vec3f(4));
+    return select(around,mix(local,around,smoothstep(0.35,0.85,roughness)),ibl_enabled());
 }

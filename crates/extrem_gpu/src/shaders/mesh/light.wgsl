@@ -81,14 +81,31 @@ fn bounce_light(point:vec3f,n:vec3f)->vec3f{
         if all(mid>=vec2i(0)) && all(mid<size) && textureLoad(shadow_map,mid,0)+.07*lens.z<(d+pos.z)*.5 {continue;}
         sum+=path.rgb*match_depth*attenuation*(1.0-smoothstep(1.0,3.24,r2));
     }
-    return min(sum*.12,vec3f(.68))*media_sun(point);
+    return min(sum*.12,vec3f(.68));
 }
 
 fn visibility(point: vec3f, nl: f32) -> f32 {
-    let above = media_sun(point);
-    if frame.options.x == 0.0 || nl <= 0.0 { return above; }
-    if cascades.eye.w > 0.0 { return cascade_visibility(point, nl) * above; }
-    return fitted_visibility(point, nl) * above;
+    return shadow_visibility(point, nl) * media_sun(point);
+}
+
+// Sunlight left by the shadow maps alone, 1 on surfaces facing away.
+fn shadow_visibility(point: vec3f, nl: f32) -> f32 {
+    var lit = 1.0;
+    if (frame.options.x != 0.0) & (nl > 0.0) {
+        // Share of the scene-fitted map, alone or past the cascades.
+        var fitted = 1.0;
+        var contact = 1.0;
+        lit = 0.0;
+        if cascades.eye.w > 0.0 {
+            contact = contact_visibility(point);
+            let near = cascade_visibility(point, nl);
+            lit = near.x;
+            fitted = near.y;
+        }
+        if fitted > 0.0 { lit = mix(lit, fitted_visibility(point, nl), fitted); }
+        lit *= contact;
+    }
+    return lit;
 }
 
 // Scene-fitted sun map, also used beyond the last cascade.
@@ -225,26 +242,29 @@ fn contact_visibility(point:vec3f)->f32{
     return 1.0;
 }
 
-fn cascade_visibility(point:vec3f,nl:f32)->f32{
+// Light through the cascades (x) and the share of the scene-fitted map still
+// to blend over it (y): the end of the last cascade fades into that map.
+fn cascade_visibility(point:vec3f,nl:f32)->vec2f{
     let depth=dot(point-cascades.eye.xyz,cascades.forward.xyz);
     let count=i32(cascades.eye.w);
-    let contact=contact_visibility(point);
-    if depth>=cascades.splits[count-1] {return fitted_visibility(point,nl)*contact;}
-    var i=0;
-    for(;i<count-1;i++){
-        if depth<cascades.splits[i] {break;}
+    var lit=0.0;
+    var fade=1.0;
+    if depth<cascades.splits[count-1] {
+        var i=0;
+        for(;i<count-1;i++){
+            if depth<cascades.splits[i] {break;}
+        }
+        let spin=shadow_rotation(point);
+        let start=select(0.0,cascades.splits[max(i,1)-1],i>0);
+        let band=cascades.forward.w*(cascades.splits[i]-start);
+        fade=select(0.0,smoothstep(cascades.splits[i]-band,cascades.splits[i],depth),band>0.0);
+        lit=cascade_sample(i,point,nl,spin);
+        if (fade>0.0) & (i+1<count) {
+            lit=mix(lit,cascade_sample(min(i+1,3),point,nl,spin),fade);
+            fade=0.0;
+        }
     }
-    let spin=shadow_rotation(point);
-    var lit=cascade_sample(i,point,nl,spin);
-    var start=0.0;
-    if i>0 {start=cascades.splits[i-1];}
-    let band=cascades.forward.w*(cascades.splits[i]-start);
-    let fade=select(0.0,smoothstep(cascades.splits[i]-band,cascades.splits[i],depth),band>0.0);
-    if fade>0.0 {
-        let next=select(fitted_visibility(point,nl),cascade_sample(min(i+1,3),point,nl,spin),i+1<count);
-        lit=mix(lit,next,fade);
-    }
-    return lit*contact;
+    return vec2f(lit,fade);
 }
 
 struct SurfaceAtlas {
@@ -256,12 +276,8 @@ struct SurfaceAtlas {
 // Material tiles have a wrapped one-pixel border. Keep the hardware's
 // original linear filtering without crossing neighboring atlas tiles.
 fn atlas_uv(uv: vec2f, mode: f32, legacy: vec2u, dims: vec2u) -> vec2f {
-    if surface_atlas.options.x==0u {
-        return uv;
-    }
-    if mode>=9.0 && mode<=16.0 {
-        let origin=vec2f((mode-9.0)*130.0, f32(legacy.y)+2.0);
-        return (origin+vec2f(1.0)+fract(uv)*128.0)/vec2f(dims);
-    }
-    return (vec2f(1.0)+fract(uv)*vec2f(legacy))/vec2f(dims);
+    let origin=vec2f((mode-9.0)*130.0, f32(legacy.y)+2.0);
+    let tile=(origin+vec2f(1.0)+fract(uv)*128.0)/vec2f(dims);
+    let whole=(vec2f(1.0)+fract(uv)*vec2f(legacy))/vec2f(dims);
+    return select(select(whole,tile,(mode>=9.0) & (mode<=16.0)),uv,surface_atlas.options.x==0u);
 }

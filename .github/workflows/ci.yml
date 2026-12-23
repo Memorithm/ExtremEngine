@@ -98,6 +98,8 @@ jobs:
         run: cargo test -p extrem_editor --locked
       - name: Frame and Graph Recovery Tests
         run: cargo test -p extrem_engine -p extrem_render --all-targets --locked
+      - name: First Mesh Draw
+        run: cargo test -p extrem_gpu --test first_draw --locked
       - name: Build native Relay demo
         if: runner.os == 'Windows'
         run: cargo build -p extrem_engine --example relay --locked
@@ -113,6 +115,9 @@ jobs:
         run: |
           cargo build --locked --release -p extrem_engine --bin studio
           Copy-Item crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt target/release/
+      - name: First Mesh Draw with optimized shaders
+        if: runner.os == 'Windows'
+        run: cargo test -p extrem_gpu --test first_draw --release --locked
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: runner.os == 'Windows'
         with:

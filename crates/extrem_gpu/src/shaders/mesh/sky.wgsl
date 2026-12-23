@@ -9,10 +9,10 @@ fn daylight()->f32{
     return select(1.0,0.065+0.935*smoothstep(-0.19,0.26,frame.solar.y)+0.52*frame.air.w,frame.solar.w>0.0);
 }
 fn vegetation()->vec3f{
-    var hue=vec3f(1);
-    if frame.season.x==0.0 {hue=vec3f(0.91,1.17,0.87);}
-    if frame.season.x==2.0 {hue=vec3f(2.9,0.58,0.28);}
-    if frame.season.x==3.0 {hue=vec3f(0.74,0.59,0.95);}
+    let season=frame.season.x;
+    var hue=select(vec3f(1),vec3f(0.91,1.17,0.87),season==0.0);
+    hue=select(hue,vec3f(2.9,0.58,0.28),season==2.0);
+    hue=select(hue,vec3f(0.74,0.59,0.95),season==3.0);
     return mix(vec3f(2.3,0.79,0.34),hue,smoothstep(0.0,0.4,frame.season.y));
 }
 // Direction-space star field. Project on the upper hemisphere, independent
@@ -71,7 +71,7 @@ fn atmosphere(dir:vec3f,discs:bool,sun:vec3f,px:f32)->vec3f{
     let night=vec3f(0.002,0.005,0.021)+vec3f(0.018,0.054,0.11)*horizon;
     var sky=mix(night,mix(blue,haze,horizon),day);
     sky+=vec3f(1.,0.38,0.056)*warm*exp(-h*2.7)+vec3f(0.14,0.06,0.035)*horizon*dusk;
-    if frame.optics.y>0.0 && day<1.0{
+    if (frame.optics.y>0.0) & (day<1.0) {
         sky+=starlight(dir)*(1.-frame.weather.y)*(1.0-day)*smoothstep(0.07,0.29,h);
     }
     let gold=mix(vec3f(1.,0.96,0.88),vec3f(1.,0.48,0.09),low);
@@ -103,12 +103,11 @@ fn atmosphere(dir:vec3f,discs:bool,sun:vec3f,px:f32)->vec3f{
         gain*=0.623;
         span*=2.19;
     }
-    if frame.vortex.z>0.0 {
-        let d=frame.camera_position_specular.xz+5.0*uv-frame.vortex.xy;
-        let r=length(d);
-        let band=cos(4.0*atan2(d.y,d.x+0.00001)-r*0.87-t*2.7+thickness*3.0);
-        thickness=smoothstep(1.2,4.0,r)*(0.48+0.27*band+thickness*0.35);
-    }
+    let d=frame.camera_position_specular.xz+5.0*uv-frame.vortex.xy;
+    let r=length(d);
+    let band=cos(4.0*atan2(d.y,d.x+0.00001)-r*0.87-t*2.7+thickness*3.0);
+    let spiral=smoothstep(1.2,4.0,r)*(0.48+0.27*band+thickness*0.35);
+    thickness=select(thickness,spiral,frame.vortex.z>0.0);
     let cover=smoothstep(0.49-0.4*wet,0.645,thickness)*(1.0-0.83*frame.season.w);
     let rim=(1.-smoothstep(0.44,0.78,thickness-0.85*glare))*(1.-wet);
     let shade=mix(vec3f(0.42,0.55,0.7),vec3f(0.27,0.215,0.25),low);
@@ -138,20 +137,19 @@ fn landscape_color(dir:vec3f,discs:bool)->vec3f{
     let east=vec2f(-axis.y,axis.x);
     var sky=vec3f(0.);
     var remaining=1.;
-    if dir.y<0.32 {
-        // Front to back. Each range has a seamless profile in azimuth;
-        // sample only exposed faces and stop at the first opaque layer.
-        for(var i=0;i<3;i++){
-            let layer=f32(i);
-            let depth=ridge_height(dir,layer)-dir.y;
-            let alpha=smoothstep(-px*1.2,px*1.2,depth);
-            if alpha==0. {continue;}
+    // Front to back. Each range has a seamless profile in azimuth;
+    // sample only exposed faces and stop at the first opaque layer.
+    for(var i=0;i<select(0,3,dir.y<0.32);i++){
+        let layer=f32(i);
+        let depth=ridge_height(dir,layer)-dir.y;
+        let alpha=smoothstep(-px*1.2,px*1.2,depth);
+        if (alpha>0.) & (remaining>0.) {
             let u=ridge_uv(axis,layer);
             // Slant gullies in opposite directions on adjacent faces.
             let relief_uv=axis*(1.+0.68*dir.y)+east*((smooth_noise(u*1.4)-0.5)*(0.018+dir.y*1.1))+layer*17.;
             let span=vec2f(px*1.07);
-            let fold=relief(relief_uv,span,vec2f(21.3));
-            let gully=relief(relief_uv+0.019*fold.x,span,vec2f(71.));
+            let fold=relief_flat(relief_uv,span,vec2f(21.3));
+            let gully=relief_flat(relief_uv+0.019*fold.x,span,vec2f(71.));
             let crag=relief(relief_uv+0.005*gully.x,span,vec2f(241.));
             let cliff=relief(relief_uv,span,vec2f(432.));
             let slope=fold.yz*1.4+gully.yz*0.81+crag.yz*0.49+cliff.yz*0.58;
@@ -172,27 +170,32 @@ fn landscape_color(dir:vec3f,discs:bool)->vec3f{
             let opacity=clamp(0.015+layer*0.154+valley*1.6+0.26*frame.weather.y,0.,0.88);
             sky+=remaining*alpha*mix(wall,fog,opacity)*daylight();
             remaining*=1.0-alpha;
-            if remaining<=0. {break;}
         }
     }
     if remaining>0. {sky+=remaining*atmosphere(dir,discs,sun,px);}
-    if dir.y<0.0{
-        let at=frame.camera_position_specular.xyz;
-        let ground=at.xz-dir.xz*(at.y/min(-0.001,dir.y));
-        var meadow=mix(vec3f(0.079,0.138,0.087),vec3f(0.29,0.36,0.18),smooth_noise(ground*0.53));
-        if frame.solar.w>0.0 {meadow=mix(meadow*vegetation(),vec3f(0.86,0.9,1),frame.season.z)*daylight();}
-        sky=mix(sky,meadow*(0.7+0.3*smooth_noise(ground*15.0)),smoothstep(0.0,0.14,-dir.y));
+    let at=frame.camera_position_specular.xyz;
+    let ground=at.xz-dir.xz*(at.y/min(-0.001,dir.y));
+    var meadow=mix(vec3f(0.079,0.138,0.087),vec3f(0.29,0.36,0.18),smooth_noise(ground*0.53));
+    meadow=select(meadow,mix(meadow*vegetation(),vec3f(0.86,0.9,1),frame.season.z)*daylight(),frame.solar.w>0.0);
+    let grounded=mix(sky,meadow*(0.7+0.3*smooth_noise(ground*15.0)),smoothstep(0.0,0.14,-dir.y));
+    return select(sky,grounded,dir.y<0.0);
+}
+
+// Sky seen along a direction. The dome of the main camera shows the physical
+// sky and its clouds at full detail; every other ray reads the environment map.
+fn sky_color(dir:vec3f,uv:vec2f,detailed:bool)->vec3f{
+    var c:vec3f;
+    if physical_sky_enabled() {
+        c=physical_sky(dir,1./max(128.,frame.viewport.y));
+        if !detailed {c=media_environment(dir,c);}
+        else if media.ambient.w>0.0 {
+            let cloud=media_cloud_view(uv,0u);
+            c=c*cloud.a+cloud.rgb;
+        }
+    } else {
+        c=landscape_color(dir,(frame.options.w==0.0) | (frame.optics.x>0.0));
     }
-    return sky;
-}
-
-fn sky_color(dir:vec3f)->vec3f{
-    if physical_sky_enabled() {return media_environment(dir,physical_sky(dir,1./max(128.,frame.viewport.y)));}
-    return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);
-}
-
-fn aerial_layer(p:vec3f,layer:vec4f)->vec4f{
-    return vec4f(media_surface(p,physical_aerial(p,layer.rgb)),layer.a);
+    return c;
 }
 
 fn output_rgb(rgb:vec3f)->vec4f {
@@ -209,16 +212,14 @@ fn encode_target(layer:vec4f)->vec4f {
     if frame.options.y==2.0 {
         return vec4f(min(select(vec3f(0),max(c,vec3f(0)),c==c),vec3f(65504)),1);
     }
-    if frame.options.z>0.0 && frame.options.w==0.0 {
-        c=min(c,vec3f(256));
-        let y=dot(c,vec3f(0.2126,0.7152,0.0722));
-        let toe=mix(0.20,0.043,min(daylight(),1.0));
-        let input_gain=(3.25*y+toe)/(y*(3.25*y+0.71)+0.24);
-        let channel_gain=(3.25*c+toe)/(c*(3.25*c+0.71)+0.24);
-        let peak=max(c.r,max(c.g,c.b));
-        c*=mix(vec3f(input_gain),channel_gain,smoothstep(0.07,0.57,peak));
-    }
+    let bright=min(c,vec3f(256));
+    let y=dot(bright,vec3f(0.2126,0.7152,0.0722));
+    let toe=mix(0.20,0.043,min(daylight(),1.0));
+    let input_gain=(3.25*y+toe)/(y*(3.25*y+0.71)+0.24);
+    let channel_gain=(3.25*bright+toe)/(bright*(3.25*bright+0.71)+0.24);
+    let peak=max(bright.r,max(bright.g,bright.b));
+    let curved=bright*mix(vec3f(input_gain),channel_gain,smoothstep(0.07,0.57,peak));
+    c=select(c,curved,(frame.options.z>0.0) & (frame.options.w==0.0));
     c=min(c,vec3f(1));
-    if frame.options.y==0.0 {c=pow(c,vec3f(1.0/2.2));}
-    return vec4f(c,1);
+    return vec4f(select(c,pow(c,vec3f(1.0/2.2)),frame.options.y==0.0),1);
 }

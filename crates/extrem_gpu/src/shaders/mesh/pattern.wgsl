@@ -14,10 +14,20 @@ struct FinishSample {
 // Centred value noise with analytical slopes in lattice coordinates.
 // Attenuate each octave separately once its cells are smaller than a pixel.
 fn relief(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
-    let span=footprint*rate;
-    let weight=1.0-smoothstep(0.33,1.0,max(span.x,span.y));
+    let weight=relief_weight(footprint,rate);
     if weight==0.0 {return vec3f(0);}
-    let p=uv*rate;
+    return relief_octave(uv*rate)*weight;
+}
+// The same without a branch. A material sums many octaves, and each branch
+// makes some drivers keep every other octave alive across it.
+fn relief_flat(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
+    return relief_octave(uv*rate)*relief_weight(footprint,rate);
+}
+fn relief_weight(footprint:vec2f,rate:vec2f)->f32{
+    let span=footprint*rate;
+    return 1.0-smoothstep(0.33,1.0,max(span.x,span.y));
+}
+fn relief_octave(p:vec2f)->vec3f{
     let a=floor(p);
     let f=fract(p);
     let t=f*f*(3.0-2.0*f);
@@ -29,7 +39,7 @@ fn relief(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
     let lo=mix(h00,h10,t.x);
     let hi=mix(h01,h11,t.x);
     let grad=vec2f(mix(h10-h00,h11-h01,t.y),hi-lo)*dt;
-    return vec3f(mix(lo,hi,t.y)-0.5,grad)*weight;
+    return vec3f(mix(lo,hi,t.y)-0.5,grad);
 }
 
 // A second sampling basis breaks up the square lattice. Project both the
@@ -37,27 +47,27 @@ fn relief(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
 fn oblique(uv:vec2f,footprint:vec2f,rate:vec2f)->vec3f{
     let turn=mat2x2f(vec2f(0.8,0.6),vec2f(-0.6,0.8));
     let span=footprint*0.8+footprint.yx*0.6;
-    let r=relief(turn*uv,span,rate);
+    let r=relief_flat(turn*uv,span,rate);
     return vec3f(r.x,transpose(turn)*r.yz);
 }
 
 // Coordinates and knot seeds are object-local. The same fibres and pores
 // influence colour, micro-normal and roughness, including in the mirror.
 fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSample{
-    if mode==0.0 {
-        if metal<0.55 {return FinishSample(vec3f(1),vec2f(0),0.0);}
+    var out=FinishSample(vec3f(1),vec2f(0),0.0);
+    if (mode==0.0) & (metal>=0.55) {
         // Brushing changes slope much more across the machining direction
         // than along it. A slower patchy oxide layer scatters the highlights.
         let polish=oblique(uv,footprint,vec2f(9,8));
-        let patina=relief(uv,footprint,vec2f(22,15));
+        let patina=relief_flat(uv,footprint,vec2f(22,15));
         let brush=relief(uv,footprint,vec2f(76,3));
-        let fine=relief(uv,footprint,vec2f(291,12));
+        let fine=relief_flat(uv,footprint,vec2f(291,12));
         let oxide=smoothstep(0.045,0.56,polish.x+patina.x*0.67+brush.x*0.21);
         let line=brush.x*0.24+fine.x*0.23;
         let scratch=smoothstep(0.22,0.42,brush.x+fine.x*0.43);
         let sheen=1.0+line+polish.x*0.14-0.21*scratch;
         let slope=vec2f(0.048*brush.y+0.026*fine.y,0.005*brush.z)-patina.yz*0.009;
-        return FinishSample(vec3f(sheen)-vec3f(0.07,0.16,0.23)*oxide,slope,
+        out=FinishSample(vec3f(sheen)-vec3f(0.07,0.16,0.23)*oxide,slope,
                             0.086*oxide+0.09*scratch-0.4*line-0.034);
     }
     if mode==1.0 {
@@ -77,7 +87,7 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let radius=length(delta);
         let live=smoothstep(0.52,0.94,noise2(knot_id+0.9));
         let knot=(1.0-smoothstep(0.02,0.18,radius))*live;
-        let bend=relief(local,footprint,vec2f(4.4,1.3));
+        let bend=relief_flat(local,footprint,vec2f(4.4,1.3));
         let curl=delta.x*live*(1.0-smoothstep(0.05,0.29,radius));
         let warp=0.050*bend.x+0.007*sin(3.1*uv.y+seed*6.0)+0.183*curl;
         let fibre_uv=local+vec2f(warp,0);
@@ -85,14 +95,14 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let cut=fract(q)*0.25-0.13+warp+0.19*(course-0.5);
         let cross_section=length(vec2f(cut,0.031+0.052*seed));
         let split=relief(fibre_uv,fibre_span,vec2f(42,3.8));
-        let fibres=relief(fibre_uv,fibre_span,vec2f(105,16));
-        let pores=relief(fibre_uv,fibre_span,vec2f(236,44));
+        let fibres=relief_flat(fibre_uv,fibre_span,vec2f(105,16));
+        let pores=relief_flat(fibre_uv,fibre_span,vec2f(236,44));
         let phase=cross_section*256.0+1.35*split.x+seed*22.0;
         let weight=1.0-smoothstep(0.004,0.015,fibre_span.x);
         let late=smoothstep(-0.46,0.94,sin(phase));
         let rings=(late-0.44)*weight;
-        let wear=relief(local,footprint,vec2f(26,9.3));
-        let pits=relief(local,footprint,vec2f(72,116));
+        let wear=relief_flat(local,footprint,vec2f(26,9.3));
+        let pits=relief_flat(local,footprint,vec2f(72,116));
         let flake=smoothstep(0.13,0.49,split.x+0.42*fibres.x+0.3*wear.x);
         let furrow=smoothstep(0.16,0.47,fibres.x+0.31*split.x+0.28*pores.x);
         // Filleted board edges, staggered ends and paired countersunk screws.
@@ -126,19 +136,19 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let norm=textureSampleLevel(measured,albedo_sampler,tex,3,lod);
         let wood=clamp(scan.rgb*scan.rgb/vec3f(.45,.192,.075),vec3f(.15),vec3f(2.4));
         let grain_color=mix(vec3f(1.),wood,.79)*(.87+.26*norm.a);
-        return FinishSample(tint*grain_color,slope*.76+(norm.xy*2.-1.)*vec2f(.86,-.86),
+        out=FinishSample(tint*grain_color,slope*.76+(norm.xy*2.-1.)*vec2f(.86,-.86),
             rough*.65+.61*(scan.a-.57));
     }
     if mode==2.0 {
         // Each sawn slab exposes a different part of a layered mineral bed.
         let slab=noise2(floor(uv));
         let local=uv+vec2f(slab*28.7,slab*59.1);
-        let clouds=relief(local,footprint,vec2f(2.4,6.1));
+        let clouds=relief_flat(local,footprint,vec2f(2.4,6.1));
         let stratum=oblique(local+0.042*clouds.yz,footprint,vec2f(6,21));
         let warp=local+0.008*stratum.yz;
-        let sand=relief(warp,footprint,vec2f(24,56));
+        let sand=relief_flat(warp,footprint,vec2f(24,56));
         let grit=oblique(warp+0.004*sand.yz,footprint,vec2f(82,104));
-        let dust=relief(local,footprint,vec2f(183));
+        let dust=relief_flat(local,footprint,vec2f(183));
         let cavities=grit.x+0.44*sand.x+0.35*dust.x;
         let pores=smoothstep(0.21,0.47,cavities);
         let band=clouds.x+0.34*stratum.x+0.22*sand.x+0.09*grit.x;
@@ -156,20 +166,20 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let value=0.72+0.29*slab+0.17*clouds.x+0.22*stratum.x+0.21*sand.x
                   +0.29*grit.x+0.41*dust.x-0.41*pores-0.095*vein;
         let hue=mix(vec3f(0.95,0.99,1.09),vec3f(1.05,0.98,0.86),layer);
-        return FinishSample(mix(hue*max(0.07,value),vec3f(0.22+0.16*sand.x),joint),slope,
+        out=FinishSample(mix(hue*max(0.07,value),vec3f(0.22+0.16*sand.x),joint),slope,
                             0.13*clouds.x+0.12*grit.x+0.12*pores+0.13*joint-0.1*vein);
     }
     if mode==3.0 {
-        let bed=relief(uv,footprint,vec2f(1.6));
+        let bed=relief_flat(uv,footprint,vec2f(1.6));
         let grains=oblique(uv,footprint,vec2f(17,21));
-        let rubble=relief(uv,footprint,vec2f(49,31));
+        let rubble=relief_flat(uv,footprint,vec2f(49,31));
         let grit=oblique(uv+grains.yz*0.004,footprint,vec2f(64,78));
-        let quartz=relief(uv+vec2f(grains.x,rubble.x)*0.004,footprint,vec2f(164,147));
+        let quartz=relief_flat(uv+vec2f(grains.x,rubble.x)*0.004,footprint,vec2f(164,147));
         // Grass and earth share the legacy Stone slot. Keep green tints
         // free of the wind-shaped sand profile.
         let mineral=1.0-smoothstep(0.01,0.10,color.g-color.r);
         let dry=select(0.42,1.0-frame.season.y,frame.solar.w>0.0)*mineral;
-        let bend=relief(uv,footprint,vec2f(0.75,1.3));
+        let bend=relief_flat(uv,footprint,vec2f(0.75,1.3));
         let phase=dot(uv,vec2f(8.0,31.0))+4.0*bed.x+0.52*grains.x+6.1*bend.x;
         let ripple=dry*(1.0-smoothstep(0.026,0.10,footprint.y))*(0.67+0.59*bend.x);
         let ridge=(sin(phase)+0.28*sin(2.0*phase))*ripple;
@@ -188,14 +198,18 @@ fn pattern(uv:vec2f,footprint:vec2f,mode:f32,metal:f32,color:vec3f)->FinishSampl
         let tint=mix(vec3f(1),vec3f(1.34,1.08,0.77),dry);
         let slope=-0.081*grains.yz-0.093*grit.yz-0.110*quartz.yz+stone*chip*2.7
                   -vec2f(0.055,0.203)*(cos(phase)+0.5*cos(2.0*phase))*ripple;
-        return FinishSample(tint*max(0.072,value),slope,0.094*grains.x+0.052*dry-0.16*chip);
+        out=FinishSample(tint*max(0.072,value),slope,0.094*grains.x+0.052*dry-0.16*chip);
     }
     if mode==4.0 {
         let wave=sin(uv.x*10.0+sin(uv.y*8.0))+cos(uv.y*12.0+cos(uv.x*6.0));
-        return FinishSample(vec3f(0.78+0.14*wave+0.3*smoothstep(1.6,2.0,wave)),vec2f(0),0.0);
+        out=FinishSample(vec3f(0.78+0.14*wave+0.3*smoothstep(1.6,2.0,wave)),vec2f(0),0.0);
     }
+    // Modes 0 to 4 are procedural, every other one reads the atlas.
     let art=atlas_uv(uv,mode,surface_atlas.legacy.xy,textureDimensions(albedo_map));
-    return FinishSample(textureSampleLevel(albedo_map,albedo_sampler,art,0.0).rgb,vec2f(0),0.0);
+    let texel=textureSampleLevel(albedo_map,albedo_sampler,art,0.0).rgb;
+    let drawn=(mode==0.0) | (mode==1.0) | (mode==2.0) | (mode==3.0) | (mode==4.0);
+    out.tint=select(texel,out.tint,drawn);
+    return out;
 }
 
 fn safe_unit(v:vec3f)->vec3f{
