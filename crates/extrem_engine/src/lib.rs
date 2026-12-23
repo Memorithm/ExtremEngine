@@ -13,6 +13,7 @@ pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms,
 mod game;
 pub mod navigation;
 pub mod npc;
+pub mod npc_physics;
 pub mod ragdoll_rig;
 pub mod skinned_character;
 pub mod voxel_material;

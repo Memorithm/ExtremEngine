@@ -1301,25 +1301,56 @@ impl<'a> Crowd<'a> {
                 self.agents[id] = Some(agent);
                 continue;
             }
-            let filter = &self.filters[agent.params.filter];
-            if let Some((reached, visited)) = self.query.move_along_surface(
-                agent.polygon(),
-                agent.position,
-                agent.new_position,
-                filter,
-            ) {
-                agent.corridor.path = merge_start_moved(&agent.corridor.path, &visited);
-                let poly = agent.corridor.path[0];
-                let mut position = reached;
-                if let Some(y) = self.query.polygon_height(poly, position[0], position[2]) {
-                    position[1] = y;
-                }
-                agent.position = position;
-                agent.corridor.position = position;
-            }
+            let to = agent.new_position;
+            self.slide_agent(&mut agent, to);
             self.agents[id] = Some(agent);
         }
         Ok(())
+    }
+
+    /// Slides the agent along the surface towards `to`, keeping its corridor.
+    fn slide_agent(&self, agent: &mut Agent, to: [f32; 3]) {
+        let filter = &self.filters[agent.params.filter];
+        let Some((reached, visited)) =
+            self.query
+                .move_along_surface(agent.polygon(), agent.position, to, filter)
+        else {
+            return;
+        };
+        agent.corridor.path = merge_start_moved(&agent.corridor.path, &visited);
+        let poly = agent.corridor.path[0];
+        let mut position = reached;
+        if let Some(y) = self.query.polygon_height(poly, position[0], position[2]) {
+            position[1] = y;
+        }
+        agent.position = position;
+        agent.corridor.position = position;
+    }
+
+    /// Displaces an agent to where something outside the crowd, such as a
+    /// physics engine, left it. The agent slides along the mesh towards
+    /// `position`, keeps its target and stops at walls; the point reached is
+    /// returned. An agent crossing a link is not displaced. Use this for
+    /// small corrections: a distant position may be out of reach.
+    pub fn displace_agent(
+        &mut self,
+        id: AgentId,
+        position: [f32; 3],
+    ) -> Result<[f32; 3], CrowdError> {
+        if position.iter().any(|v| !v.is_finite()) {
+            return Err(CrowdError::OffMesh);
+        }
+        let mut agent = self
+            .agents
+            .get_mut(id)
+            .and_then(Option::take)
+            .ok_or(CrowdError::UnknownAgent)?;
+        if agent.traversal.is_none() {
+            self.slide_agent(&mut agent, position);
+        }
+        let reached = agent.position;
+        self.agents[id] = Some(agent);
+        Ok(reached)
     }
 
     /// Starts crossing the link whose entry the agent has reached.
