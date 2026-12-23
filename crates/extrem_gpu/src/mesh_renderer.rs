@@ -332,7 +332,7 @@ impl MeshRenderer {
         let scope = GpuScopes::new(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ExtremEngine lit indexed mesh shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::mesh_shader::FORWARD)),
+            source: wgpu::ShaderSource::Wgsl(Cow::Owned(crate::mesh_shader::diag_forward())),
         });
         let buffers = mesh_buffers();
         let targets = [Some(wgpu::ColorTargetState {

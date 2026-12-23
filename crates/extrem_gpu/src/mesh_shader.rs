@@ -67,6 +67,18 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("shaders/mesh/gbuffer.wgsl"),
 );
 
+/// DIAGNOSTIC: `EE_EDIT` holds `from=>to` edits separated by `@@`.
+pub(crate) fn diag_forward() -> String {
+    let mut source = FORWARD.to_string();
+    for edit in std::env::var("EE_EDIT").unwrap_or_default().split("@@") {
+        if let Some((from, to)) = edit.split_once("=>") {
+            assert!(source.contains(from), "edit not found: {from}");
+            source = source.replacen(from, to, 1);
+        }
+    }
+    source
+}
+
 /// Bindings of the forward pipelines, one entry per declaration in the
 /// modules above. Explicit so the plain and the reflective main pipelines
 /// accept the same bind groups: a new forward binding must be added here.
