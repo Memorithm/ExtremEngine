@@ -60,6 +60,8 @@ pub(crate) struct Imported {
     frame_layout: wgpu::BindGroupLayout,
     /// Groups 0 and 1 of the current frame, the latter without a capture.
     groups: Option<[wgpu::BindGroup; 2]>,
+    /// Transparent surfaces writing their coverage into the reactivity mask.
+    reactive: wgpu::RenderPipeline,
     background_layout: wgpu::BindGroupLayout,
     background_sampler: wgpu::Sampler,
     /// Image-based lighting shared with the main pass (group 1, bindings 20-22).
@@ -340,7 +342,7 @@ impl Imported {
             "fs_imported_transparent",
             // Less-or-equal lets a blended layer drawn over identical opaque geometry
             // (a material fade) pass the depth test.
-            depth.map(|d| wgpu::DepthStencilState {
+            depth.clone().map(|d| wgpu::DepthStencilState {
                 depth_write_enabled: Some(false),
                 depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 ..d
@@ -350,6 +352,16 @@ impl Imported {
                 blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
+        );
+        let reactive = pipeline(
+            "ExtremEngine imported transparent reactivity",
+            "fs_imported_reactive",
+            depth.map(|d| wgpu::DepthStencilState {
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                ..d
+            }),
+            &[Some(crate::temporal::reactive_target())],
         );
         let blit_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ExtremEngine opaque capture"),
@@ -453,6 +465,7 @@ impl Imported {
             transparent,
             frame_layout,
             groups: None,
+            reactive,
             background_layout,
             background_sampler,
             blank_view,
@@ -643,6 +656,43 @@ impl Imported {
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.previous_camera, 0, &camera);
+    }
+
+    /// Draws the transparent surfaces' coverage into the temporal reactivity
+    /// mask `mask`, tested against the opaque `depth`.
+    pub(crate) fn encode_reactive(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mask: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) {
+        if self.blended.is_empty() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ExtremEngine imported transparent reactivity"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: mask,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        self.draw(&mut pass, &self.reactive, None, &self.blended);
     }
 
     fn draw(

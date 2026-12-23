@@ -240,3 +240,15 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
     let alpha = coverage * (1.0 - through);
     return vec4f(encoded * coverage, alpha);
 }
+
+// Reactivity mask of temporal anti-aliasing: the surface's coverage alone,
+// whether or not a capture lets its transmission refract the scene.
+@fragment
+fn fs_imported_reactive(input: ImportedVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    if !front && pbr_material.extra.w == 0.0 {
+        discard;
+    }
+    let s = imported_shading(input, front).sample.surface;
+    let blended = pbr_material.extra.y == 2.0;
+    return vec4f(0.0, 0.0, 0.0, select(1.0, clamp(s.alpha, 0.0, 1.0), blended));
+}

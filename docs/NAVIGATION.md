@@ -143,6 +143,10 @@ polygones. `Crowd::update(dt)` avance ensuite tous les agents d'un pas :
 7. le déplacement glisse sur le maillage, le couloir suit la position et la
    hauteur se cale sur le maillage de détail.
 
+`Crowd::displace_agent` replace un agent là où un élément extérieur, comme la
+physique, l'a laissé : il glisse sur le maillage, garde son but et s'arrête aux
+murs. `npc_physics` (extrem_engine) s'en sert, voir `CORPS_RIGIDES.md`.
+
 Un but hors d'atteinte donne l'état `Partial` : l'agent va au bout du couloir
 partiel. Avec `set_path_budget(Some(n))`, `request_move_target` met la demande
 en file et répond `Waiting`. Chaque `update` consacre alors au plus `n` pas de

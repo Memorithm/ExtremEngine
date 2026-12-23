@@ -305,6 +305,13 @@ pub(crate) fn projection(
     Ok(m)
 }
 
+/// Extent of the water displacement map.
+pub(crate) const WATER_EXTENT: wgpu::Extent3d = wgpu::Extent3d {
+    width: 128,
+    height: 64,
+    depth_or_array_layers: 1,
+};
+
 /// Light-space basis (X, Y, towards the light) and the extent of every
 /// shadow-casting draw, and of `extra` bounds (heightmap terrain), along each axis.
 pub(crate) struct LightFrame {
@@ -530,16 +537,15 @@ impl Maps {
         });
         let water = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Water displacement and slope"),
-            size: wgpu::Extent3d {
-                width: 128,
-                height: 64,
-                depth_or_array_layers: 1,
-            },
+            size: WATER_EXTENT,
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            // Copied out as the previous heights of the geometry prepass.
+            usage: wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let water_view = water.create_view(&Default::default());

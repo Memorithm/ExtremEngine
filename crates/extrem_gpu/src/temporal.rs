@@ -16,6 +16,25 @@ pub const MIN_RENDER_SCALE: f32 = 0.5;
 /// Longest accepted jitter sequence.
 pub const MAX_JITTER_PHASES: u32 = 64;
 const PARAM_BYTES: u64 = 48;
+/// Format of the reactivity mask; only its alpha channel is written.
+pub(crate) const REACTIVE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// Colour target of the mask pipelines of particles, discharge arcs and
+/// transparent surfaces: each pixel keeps the largest coverage drawn there.
+pub(crate) fn reactive_target() -> wgpu::ColorTargetState {
+    wgpu::ColorTargetState {
+        format: REACTIVE_FORMAT,
+        blend: Some(wgpu::BlendState {
+            color: wgpu::BlendComponent::REPLACE,
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Max,
+            },
+        }),
+        write_mask: wgpu::ColorWrites::ALPHA,
+    }
+}
 
 /// Settings of the temporal resolve. See [`crate::MeshRenderer::set_temporal`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -117,6 +136,7 @@ struct Targets {
     render: (u32, u32),
     input_view: wgpu::TextureView,
     depth_view: wgpu::TextureView,
+    reactive_view: wgpu::TextureView,
     history: [wgpu::TextureView; 2],
 }
 
@@ -274,6 +294,8 @@ impl Temporal {
         };
         let input_view = texture(render, SCENE_FORMAT, "Jittered scene radiance")
             .create_view(&Default::default());
+        let reactive_view = texture(render, REACTIVE_FORMAT, "Temporal reactivity")
+            .create_view(&Default::default());
         let depth_view = texture(
             render,
             crate::mesh_renderer::DEPTH_FORMAT,
@@ -286,6 +308,7 @@ impl Temporal {
             render,
             input_view,
             depth_view,
+            reactive_view,
             history,
         });
         Ok(())
@@ -294,6 +317,13 @@ impl Temporal {
     /// Jittered scene colour target at the render resolution.
     pub(crate) fn input(&self) -> Option<&wgpu::TextureView> {
         self.targets.as_ref().map(|t| &t.input_view)
+    }
+
+    /// Reactivity mask at the render resolution: alpha is the coverage of
+    /// particles, arcs and transparent surfaces, which carry no motion of
+    /// their own and lean on the current frame where they are drawn.
+    pub(crate) fn reactive(&self) -> Option<&wgpu::TextureView> {
+        self.targets.as_ref().map(|t| &t.reactive_view)
     }
 
     /// Depth attachment for the jittered main view at the render resolution.
@@ -351,6 +381,7 @@ impl Temporal {
                 texture(1, &targets.history[previous]),
                 texture(2, &motion),
                 texture(3, &depth),
+                texture(6, &targets.reactive_view),
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: wgpu::BindingResource::Sampler(&self.sampler),

@@ -115,6 +115,13 @@ développement. Résultats sur le rastériseur logiciel Vulkan (llvmpipe),
 | Huit changements d'échelle successifs (pire trame) | 0,078 |
 | Les mêmes pendant un panoramique (pire trame) | 0,168 |
 
+Particule de neige en mouvement (56 pixels) : 86 % de l'intensité de l'image
+sans mode temporel conservée avec le masque de réactivité (72 % sans), aucune
+traînée. La qualification de la prépasse (`geometry_prepass`) compare le
+mouvement mesuré à l'évaluation CPU : vent du feuillage 0,00110 (CPU 0,00111),
+montée de l'eau −0,00960 (−0,00955), maillage déformé 0,01154 (0,01155) et 0
+sans le maillage précédent.
+
 Elle vérifie aussi : image identique au bit près avec le mode éteint, avant
 et après usage ; plan `GeometryPrepass → Opaque → TemporalResolve → Lens` ;
 aucune traînée (couverture < 0,1 à plus de deux pixels hors de l'objet) et
@@ -125,10 +132,32 @@ réglages invalides.
 Ces mesures portent sur la justesse dans cet environnement. Ce ne sont ni des
 temps de trame ni des débits.
 
+## Déformations et réactivité
+
+La prépasse mesure aussi le mouvement des sommets déformés :
+
+- feuillage : le vent est réévalué à l'instant et à la force de vent de la
+  trame précédente (`wind_sample`, partagé avec la passe ombrée) ;
+- bassin : une copie des hauteurs d'eau de la trame précédente est gardée et
+  relue pour la position d'avant ;
+- maillages déformés sur le processeur (personnages skinnés reconstruits à
+  chaque trame, tissus) : `MeshRenderer::render_with_history` reçoit, dans
+  `MotionHistory::meshes`, le maillage de la trame précédente de chaque
+  tirage. Il doit avoir le même nombre de sommets, dans le même ordre, sinon
+  la trame est refusée (`InvalidVertex`). Ce maillage ne sert qu'au plan
+  `Motion` et reste résident pendant la trame (il compte dans le budget de
+  géométrie). Sans lui, le maillage reconstruit paraît immobile.
+
+Ce qui n'a pas de profondeur fiable ni de mouvement propre (particules, arcs
+électriques, surfaces transparentes importées) écrit sa couverture dans un
+masque de réactivité (`Rgba8Unorm`, canal alpha, mélange par maximum) à la
+définition interne. La résolution prend le maximum du masque sur 3 × 3 et
+rapproche d'autant le poids de la trame courante de 1 : l'historique ne
+laisse plus de traînée derrière une particule.
+
 ## Hors périmètre
 
-Mouvement des déformations (vagues, vent, peau) : la prépasse ne mesure
-encore que le mouvement rigide et la caméra ; un sommet déformé n'a pas de
-vecteur propre. Masques de réactivité pour les particules et les surfaces
-transparentes, flou de mouvement et profondeur de champ temporelle restent à
-faire.
+Le skinning sur carte graphique (`GpuSkin`) n'est pas encore dessiné par
+`MeshRenderer` ; quand il le sera, sa prépasse lira les positions skinnées de
+la trame précédente. Flou de mouvement et profondeur de champ temporelle
+restent à faire.
