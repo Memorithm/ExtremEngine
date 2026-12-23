@@ -229,6 +229,51 @@ mod in_engine {
                 .multiply(extrem_math::Mat4::translation(Vec3::new(0., -0.9, -3.2))))
             .data;
             let gpu = engine.renderer_mut().gpu_mut();
+            let triangle = extrem_gpu::MeshData::new(
+                vec![
+                    extrem_gpu::MeshVertex {
+                        position: [-0.5, 0.5, 0.],
+                        color: [1., 0., 0.],
+                    },
+                    extrem_gpu::MeshVertex {
+                        position: [0.5, 0.5, 0.],
+                        color: [0., 1., 0.],
+                    },
+                    extrem_gpu::MeshVertex {
+                        position: [0., 1.5, 0.],
+                        color: [0., 0., 1.],
+                    },
+                ],
+                vec![0, 1, 2],
+            )
+            .unwrap();
+            let tri = MeshDraw {
+                mesh: triangle,
+                model: identity,
+                color: [1.; 4],
+                shininess: 0.,
+            };
+            gpu.render_materials(
+                Some(camera),
+                [0., 0.9, 3.2],
+                MeshLight::default(),
+                std::slice::from_ref(&tri),
+                &[],
+            )
+            .unwrap();
+            probe("triangle-drawn");
+            let plain =
+                extrem_gpu::MeshData::new(mesh.vertices().to_vec(), mesh.indices().to_vec())
+                    .unwrap();
+            gpu.render_materials(
+                Some(camera),
+                [0., 0.9, 3.2],
+                MeshLight::default(),
+                &[MeshDraw { mesh: plain, ..tri }],
+                &[],
+            )
+            .unwrap();
+            probe("plain-character-drawn");
             gpu.render_materials(
                 Some(camera),
                 [0., 0.9, 3.2],
