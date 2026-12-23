@@ -54,14 +54,24 @@ fn ibl_parallax(k:u32,p:vec3f,d:vec3f)->vec3f{
     return select(d,normalize(v),dot(v,v)>=1e-12);
 }
 
-fn ibl_sh(k:u32,n:vec3f)->vec3f{
-    let b=array<f32,9>(
+fn ibl_sh(k:u32,n:vec3f)->vec3f{return ibl_sh_pair(k,n,n)[0];}
+// About two directions at once.
+fn ibl_sh_pair(k:u32,n:vec3f,r:vec3f)->mat2x3f{
+    let a=sh_basis(n);
+    let b=sh_basis(r);
+    var c=mat2x3f();
+    for (var i=0u;i<9u;i++) {
+        let sh=ibl.sh[k*9u+i].rgb;
+        c[0]+=sh*a[i];
+        c[1]+=sh*b[i];
+    }
+    return mat2x3f(max(c[0],vec3f(0.0)),max(c[1],vec3f(0.0)));
+}
+fn sh_basis(n:vec3f)->array<f32,9>{
+    return array<f32,9>(
         0.282095,0.488603*n.y,0.488603*n.z,0.488603*n.x,
         1.092548*n.x*n.y,1.092548*n.y*n.z,0.315392*(3.0*n.z*n.z-1.0),
         1.092548*n.x*n.z,0.546274*(n.x*n.x-n.y*n.y));
-    var c=vec3f(0.0);
-    for (var i=0u;i<9u;i++) {c+=ibl.sh[k*9u+i].rgb*b[i];}
-    return max(c,vec3f(0.0));
 }
 
 // Radiance a white Lambert surface reflects at p with unit normal n.
@@ -100,12 +110,11 @@ fn ibl_lookup(p:vec3f,n:vec3f,r:vec3f,roughness:f32)->EnvironmentLight{
         let w=ibl_weights(p);
         let lod=clamp(roughness,IBL_MIN_ROUGHNESS,1.0)*ibl.params.w;
         for (var k=0u;k<=u32(ibl.params.z);k++) {
-            if k==0u || w[k]>0.0 {
-                let ray=select(r,ibl_parallax(max(k,1u)-1u,p,r),k>0u);
-                out.toward+=ibl_sh(k,n)*w[k];
-                out.reflected+=ibl_sh(k,r)*w[k];
-                out.specular+=textureSampleLevel(ibl_cube,ibl_linear,ray,i32(k),lod).rgb*w[k];
-            }
+            let ray=select(r,ibl_parallax(max(k,1u)-1u,p,r),k>0u);
+            let sh=ibl_sh_pair(k,n,r);
+            out.toward+=sh[0]*w[k];
+            out.reflected+=sh[1]*w[k];
+            out.specular+=textureSampleLevel(ibl_cube,ibl_linear,ray,i32(k),lod).rgb*w[k];
         }
         out.toward*=ibl.params.y;
         out.reflected*=ibl.params.y;

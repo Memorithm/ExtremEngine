@@ -112,14 +112,17 @@ fn gi_sample(p:vec3f,n:vec3f)->GiSample{
 }
 
 // Harmonics evaluated in a direction, never negative.
-fn gi_eval(sh:ptr<function,array<vec3f,9>>,n:vec3f)->vec3f{
-    let b=array<f32,9>(
-        0.282095,0.488603*n.y,0.488603*n.z,0.488603*n.x,
-        1.092548*n.x*n.y,1.092548*n.y*n.z,0.315392*(3.0*n.z*n.z-1.0),
-        1.092548*n.x*n.z,0.546274*(n.x*n.x-n.y*n.y));
-    var c=vec3f(0);
-    for(var i=0u;i<9u;i++){c+=(*sh)[i]*b[i];}
-    return max(c,vec3f(0));
+fn gi_eval(sh:ptr<function,array<vec3f,9>>,n:vec3f)->vec3f{return gi_eval_pair(sh,n,n)[0];}
+// In two directions at once.
+fn gi_eval_pair(sh:ptr<function,array<vec3f,9>>,n:vec3f,r:vec3f)->mat2x3f{
+    let a=sh_basis(n);
+    let b=sh_basis(r);
+    var c=mat2x3f();
+    for(var i=0u;i<9u;i++){
+        c[0]+=(*sh)[i]*a[i];
+        c[1]+=(*sh)[i]*b[i];
+    }
+    return mat2x3f(max(c[0],vec3f(0)),max(c[1],vec3f(0)));
 }
 
 // Radiance a white Lambert surface reflects from the grid.
@@ -139,8 +142,9 @@ fn gi_light(p:vec3f,side:vec3f,n:vec3f,r:vec3f)->GiLight{
     if gi_enabled() {
         var sh:array<vec3f,9>;
         out.weight=gi_gather(p,side,&sh);
-        out.toward=gi_eval(&sh,n)*gi.spacing.w;
-        out.reflected=gi_eval(&sh,r)*gi.spacing.w;
+        let seen=gi_eval_pair(&sh,n,r);
+        out.toward=seen[0]*gi.spacing.w;
+        out.reflected=seen[1]*gi.spacing.w;
     }
     return out;
 }
