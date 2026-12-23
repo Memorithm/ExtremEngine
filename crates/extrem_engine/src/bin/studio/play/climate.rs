@@ -403,7 +403,7 @@ impl Climate {
     // Static rain cover, including roofs. Downwind precipitation uses the
     // column at the new position. No per-triangle precipitation tests.
     pub(super) fn step(&mut self, tick: u64, g: f32, cover: &[Bounds], player: Vec3) {
-        self.sky.step();
+        self.sky.step(self.rain);
         let front = self.front();
         self.age = (self.age + STEP).min(100.);
         if front.flash > 0.5 && self.last_flash <= 0.5 {

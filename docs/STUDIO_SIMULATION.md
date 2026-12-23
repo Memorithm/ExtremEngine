@@ -321,8 +321,10 @@ eux aussi un corps. Ils poussent les caisses légères et contournent ce qui ne
 bouge pas. Un choc violent, par une caisse ou un véhicule, les fait tomber en
 poupée articulée ; un personnage exporté garde son propre maillage. Ils se
 relèvent après quelques secondes, dès qu’il y a de la place, et reprennent leur
-trajet. Le relevage est immédiat, sans animation. Un PNJ encerclé d’objets
-lourds reste bloqué : son chemin n’est calculé que sur le décor fixe.
+trajet. Le relevage dure un peu plus de deux secondes et dépend de
+la chute : à quatre pattes puis sur un genou depuis le ventre, assis puis
+accroupi depuis le dos. Un PNJ encerclé d’objets lourds reste bloqué : son
+chemin n’est calculé que sur le décor fixe.
 
 ## Capture de l’éditeur
 

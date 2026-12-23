@@ -3,12 +3,13 @@
 //! [`NpcBodies`] sits between [`NpcMovers`], which decides where characters go, and a
 //! [`RigidWorld`]. The navigation mesh already accounts for fixed geometry, so only
 //! moving bodies are considered here: they stop a character, who pushes the light ones
-//! and walks around the others. A hard hit turns the character into a ragdoll, and they
-//! return to the crowd once they have come to rest.
+//! and walks around the others. A hard hit turns the character into a ragdoll. Once
+//! it has come to rest they get up, following [`GetUp`], and return to the crowd.
 //!
 //! Each fixed step, call [`NpcMovers::update`], [`NpcBodies::update`], then
 //! [`RigidWorld::step`].
 
+use crate::get_up::{GetUp, Rise};
 use crate::navigation::{NpcMoveError, NpcMovers};
 use extrem_math::{Quat, Vec3};
 use extrem_nav::{AgentParams, MoveState};
@@ -52,6 +53,8 @@ pub struct NpcPhysicsSettings {
     pub knock_mass: f32,
     /// Shortest time spent on the ground, in seconds.
     pub down_time: f32,
+    /// Time taken to get up, in seconds.
+    pub rise_time: f32,
 }
 
 impl Default for NpcPhysicsSettings {
@@ -64,6 +67,7 @@ impl Default for NpcPhysicsSettings {
             knock_speed: 2.5,
             knock_mass: 5.,
             down_time: 3.,
+            rise_time: 2.6,
         }
     }
 }
@@ -73,9 +77,14 @@ impl NpcPhysicsSettings {
         let positive = [self.mass, self.knock_speed]
             .iter()
             .all(|v| v.is_finite() && *v > 0.);
-        let non_negative = [self.push_force, self.knock_mass, self.down_time]
-            .iter()
-            .all(|v| v.is_finite() && *v >= 0.);
+        let non_negative = [
+            self.push_force,
+            self.knock_mass,
+            self.down_time,
+            self.rise_time,
+        ]
+        .iter()
+        .all(|v| v.is_finite() && *v >= 0.);
         positive && non_negative
     }
 }
@@ -122,6 +131,7 @@ impl From<NpcMoveError> for NpcPhysicsError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NpcPosture {
     Fell,
+    /// Standing again, and back in the crowd.
     Rose,
 }
 
@@ -136,6 +146,10 @@ enum State {
     },
     Down {
         ragdoll: Ragdoll,
+        time: f32,
+    },
+    Rising {
+        rise: Rise,
         time: f32,
     },
 }
@@ -156,6 +170,7 @@ struct NpcBody {
     lift: f32,
     proxy: BodyId,
     fall: Arc<RagdollSettings>,
+    get_up: Arc<GetUp>,
     params: AgentParams,
     feet: Vec3,
     yaw: f32,
@@ -197,7 +212,7 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
 
     /// Gives a body to an actor of `movers`. `height` is the size of the character and
     /// `fall` the ragdoll, standing on its origin and facing +Z, that replaces them when
-    /// they are knocked down.
+    /// they are knocked down, and `get_up` the way back on their feet.
     pub fn add(
         &mut self,
         world: &mut RigidWorld,
@@ -205,6 +220,7 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
         actor: Actor,
         height: f32,
         fall: Arc<RagdollSettings>,
+        get_up: Arc<GetUp>,
     ) -> Result<(), NpcPhysicsError> {
         if self.bodies.contains_key(&actor) {
             return Err(NpcPhysicsError::DuplicateActor);
@@ -235,6 +251,7 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
             lift,
             proxy,
             fall,
+            get_up,
             params: agent.params().clone(),
             feet,
             yaw: 0.,
@@ -252,7 +269,7 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
             .remove(&actor)
             .ok_or(NpcPhysicsError::UnknownActor)?;
         match body.state {
-            State::Standing { .. } => {
+            State::Standing { .. } | State::Rising { .. } => {
                 world.remove_body(body.proxy);
             }
             State::Down { ragdoll, .. } => ragdoll.remove(world),
@@ -260,17 +277,48 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
         Ok(())
     }
 
-    /// Point under the character: their feet, or their pelvis's when they are down.
+    /// Point under the character: their feet, or their pelvis when they are down.
     pub fn position(&self, actor: Actor) -> Option<Vec3> {
         self.bodies.get(&actor).map(|b| b.feet)
     }
 
-    /// Ragdoll of a character who is down. They are not in the crowd meanwhile.
+    /// Heading of a character, around +Y from +Z.
+    pub fn yaw(&self, actor: Actor) -> Option<f32> {
+        self.bodies.get(&actor).map(|b| b.yaw)
+    }
+
+    /// Ragdoll of a character who is down. They are not in the crowd until they stand.
     pub fn ragdoll(&self, actor: Actor) -> Option<&Ragdoll> {
         match &self.bodies.get(&actor)?.state {
             State::Down { ragdoll, .. } => Some(ragdoll),
-            State::Standing { .. } => None,
+            State::Standing { .. } | State::Rising { .. } => None,
         }
+    }
+
+    pub fn is_rising(&self, actor: Actor) -> bool {
+        self.bodies
+            .get(&actor)
+            .is_some_and(|b| matches!(b.state, State::Rising { .. }))
+    }
+
+    /// World poses of the parts of a character who is down or getting up, in the order of
+    /// their ragdoll. `None` when they stand.
+    pub fn pose(
+        &self,
+        world: &RigidWorld,
+        actor: Actor,
+    ) -> Result<Option<Vec<(Vec3, Quat)>>, NpcPhysicsError> {
+        let body = self
+            .bodies
+            .get(&actor)
+            .ok_or(NpcPhysicsError::UnknownActor)?;
+        Ok(match &body.state {
+            State::Standing { .. } => None,
+            State::Down { ragdoll, .. } => Some(ragdoll.pose(world)?),
+            State::Rising { rise, time } => {
+                Some(body.get_up.pose(rise, time / self.settings.rise_time))
+            }
+        })
     }
 
     /// Who fell or rose during the last update, in actor order.
@@ -302,12 +350,26 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
             body.feet + Vec3::Y * SKIN,
             Quat::from_axis_angle(Vec3::Y, body.yaw),
         )?;
+        let rising = match &body.state {
+            State::Rising { rise, time } => {
+                Some(body.get_up.pose(rise, time / self.settings.rise_time))
+            }
+            _ => None,
+        };
+        if let Some(pose) = &rising {
+            // Fall back from the pose they had reached.
+            for (&id, &(position, rotation)) in ragdoll.bodies().iter().zip(pose) {
+                world.set_transform(id, position, rotation)?;
+            }
+        }
         for &id in ragdoll.bodies() {
             world.set_linear_velocity(id, velocity)?;
         }
         world.remove_body(body.proxy);
         body.state = State::Down { ragdoll, time: 0. };
-        movers.remove(actor)?;
+        if rising.is_none() {
+            movers.remove(actor)?;
+        }
         self.changes.push((actor, NpcPosture::Fell));
         Ok(())
     }
@@ -327,13 +389,17 @@ impl<Actor: Copy + Ord> NpcBodies<Actor> {
         let mut hits = Vec::new();
         for (&actor, body) in &mut self.bodies {
             if matches!(body.state, State::Down { .. }) {
-                if body.recover(world, movers, actor, &self.settings, dt)? {
-                    self.changes.push((actor, NpcPosture::Rose));
-                }
+                body.recover(world, movers, actor, &self.settings, dt)?;
                 continue;
             }
             if let Some(velocity) = body.struck(world, &self.settings)? {
                 hits.push((actor, velocity));
+                continue;
+            }
+            if matches!(body.state, State::Rising { .. }) {
+                if body.rise(movers, actor, &self.settings, dt)? {
+                    self.changes.push((actor, NpcPosture::Rose));
+                }
                 continue;
             }
             body.walk(world, movers, actor, &self.settings, dt)?;
@@ -540,7 +606,7 @@ impl NpcBody {
         Ok(())
     }
 
-    /// Nearest place found around the character, within reach on the mesh, where they do
+    /// First free place among `wanted` and those around the character, within reach on the mesh, where they do
     /// not stand inside another body. Leaves their agent there.
     fn standing_place<Actor: Copy + Ord>(
         &self,
@@ -549,6 +615,7 @@ impl NpcBody {
         actor: Actor,
         settings: &NpcPhysicsSettings,
         own: &[BodyId],
+        wanted: Vec3,
     ) -> Result<Option<Vec3>, NpcPhysicsError> {
         let here = vec(movers
             .position(actor)
@@ -559,7 +626,7 @@ impl NpcBody {
                 Vec3::new(turn.sin(), 0., turn.cos()) * distance
             })
         });
-        for offset in std::iter::once(Vec3::ZERO).chain(around) {
+        for offset in [flat(wanted - here), Vec3::ZERO].into_iter().chain(around) {
             movers.displace(actor, xyz(here))?;
             let place = vec(movers.displace(actor, xyz(here + offset))?);
             let centre = place + Vec3::Y * self.lift;
@@ -575,7 +642,7 @@ impl NpcBody {
         Ok(None)
     }
 
-    /// Follows the ragdoll and stands up when it is at rest and there is room.
+    /// Follows the ragdoll and starts getting up when it is at rest and there is room.
     fn recover<Actor: Copy + Ord>(
         &mut self,
         world: &mut RigidWorld,
@@ -583,40 +650,75 @@ impl NpcBody {
         actor: Actor,
         settings: &NpcPhysicsSettings,
         dt: f32,
-    ) -> Result<bool, NpcPhysicsError> {
+    ) -> Result<(), NpcPhysicsError> {
         let State::Down { ragdoll, time } = &mut self.state else {
-            return Ok(false);
+            return Ok(());
         };
         *time += dt;
         let root = *ragdoll.bodies().first().ok_or(NpcPhysicsError::Invalid)?;
         let body = world.body(root).ok_or(RigidError::UnknownBody)?;
         self.feet = body.position();
         if *time < settings.down_time || body.linear_velocity().length() > REST_SPEED {
-            return Ok(false);
+            return Ok(());
         }
         // Off the mesh or hemmed in, wait a little: something may give them room.
         *time -= RETRY;
         let own = ragdoll.bodies().to_vec();
+        let mut rise = self
+            .get_up
+            .begin(&ragdoll.pose(world)?)
+            .ok_or(NpcPhysicsError::Invalid)?;
         if movers
             .add(actor, xyz(self.feet), self.params.clone())
             .is_err()
         {
-            return Ok(false);
+            return Ok(());
         }
-        let Some(place) = self.standing_place(world, movers, actor, settings, &own)? else {
-            movers.remove(actor)?;
-            return Ok(false);
+        let place = self.standing_place(world, movers, actor, settings, &own, rise.place())?;
+        // They only join the crowd again once they can walk.
+        movers.remove(actor)?;
+        let Some(place) = place else {
+            return Ok(());
         };
         self.proxy = world.add_body(
             BodySettings::kinematic(self.shape.clone())
                 .with_position(place + Vec3::Y * self.lift)
                 .with_layer(settings.layer),
         )?;
-        if let State::Down { ragdoll, .. } = std::mem::replace(&mut self.state, STANDING) {
-            ragdoll.remove(world);
-        }
+        rise.set_place(place);
+        self.yaw = rise.yaw();
         self.feet = place;
         self.velocity = Vec3::ZERO;
+        let rising = State::Rising { rise, time: 0. };
+        if let State::Down { ragdoll, .. } = std::mem::replace(&mut self.state, rising) {
+            ragdoll.remove(world);
+        }
+        Ok(())
+    }
+
+    /// Goes on getting up; true once standing in the crowd.
+    fn rise<Actor: Copy + Ord>(
+        &mut self,
+        movers: &mut NpcMovers<'_, Actor>,
+        actor: Actor,
+        settings: &NpcPhysicsSettings,
+        dt: f32,
+    ) -> Result<bool, NpcPhysicsError> {
+        let State::Rising { time, .. } = &mut self.state else {
+            return Ok(false);
+        };
+        *time += dt;
+        if *time < settings.rise_time {
+            return Ok(false);
+        }
+        // The mesh may have changed meanwhile: wait for it to be back.
+        if movers
+            .add(actor, xyz(self.feet), self.params.clone())
+            .is_err()
+        {
+            return Ok(false);
+        }
+        self.state = STANDING;
         Ok(true)
     }
 }
