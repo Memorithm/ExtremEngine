@@ -5,81 +5,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-e
-  cancel-in-progress: true
+  group: diag-count
 jobs:
-  build:
+  count:
     runs-on: windows-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
-        with: { toolchain: stable }
-      - run: cargo build --locked -p extrem_gpu --example first_draw
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: probe
-          path: |
-            target/debug/examples/first_draw.exe
-            target/debug/examples/first_draw.pdb
-  run:
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: plain }
-          - { name: pbr, arg: pbr }
-          - { name: ssr, arg: ssr }
-          - { name: warp-pbr, arg: pbr, warp: 1 }
-          - { name: k3-base, cdb: 1 }
-          - { name: k3-ssr, cdb: 1, arg: ssr }
-          - { name: k3-dxc, cdb: 1, dxc: 1 }
-    name: ${{ matrix.name }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with: { name: probe, path: p }
-      - shell: pwsh
-        env:
-          CDB_CMDS: |
-            bu d3d10warp!ShaderJIT::ParseDclsDXIL ".printf \"COUNT %d\\n\", @$t0; r $t0=0; gc"
-            bu d3d10warp!ShaderJIT::ParseAllocaDecl+0xc2 "r $t0=@edx; .if (@edx > 0x1fff) {r rip=@rip+4}; gc"
-            g
-            .printf "COUNT %d\n", @$t0
-            kn 12
-            q
-          EE_EDIT: ${{ matrix.edit }}
-          ARG: ${{ matrix.arg }}
-          _NT_SYMBOL_PATH: srv*C:\sym*https://msdl.microsoft.com/download/symbols
-          RUST_BACKTRACE: 1
-        run: |
-          $dir = (Get-ChildItem -Recurse p -Filter first_draw.exe).DirectoryName
-          Set-Location $dir
-          function Pkg($id, $files) {
-            $v = (Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$id/index.json").versions | Where-Object { $_ -notmatch '-' } | Select-Object -Last 1
-            Write-Host "$id $v"
-            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$id/$v/$id.$v.nupkg" -OutFile "$id.zip"
-            Expand-Archive "$id.zip" $id
-            Get-ChildItem $id -Recurse -Include $files | Where-Object { $_.FullName -match 'x64' } | ForEach-Object { Write-Host $_.FullName; Copy-Item $_.FullName . }
-          }
-          if ('${{ matrix.warp }}') { Pkg 'microsoft.direct3d.warp' @('d3d10warp.dll') }
-          if ('${{ matrix.dxc }}') { Pkg 'microsoft.direct3d.dxc' @('dxcompiler.dll','dxil.dll'); $env:WGPU_DX12_COMPILER = 'dxc' }
-          (Get-Item C:\Windows\System32\d3d10warp.dll).VersionInfo.FileVersion
-          (Get-Item C:\Windows\System32\d3dcompiler_47.dll).VersionInfo.FileVersion
-          if ('${{ matrix.heap }}') {
-            $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\first_draw.exe'
-            New-Item $k -Force | Out-Null
-            Set-ItemProperty $k GlobalFlag 0x02000000 -Type DWord
-            Set-ItemProperty $k PageHeapFlags 3 -Type DWord
-          }
-          if ('${{ matrix.cdb }}') {
-            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-            if (-not (Test-Path $cdb)) { Write-Host 'cdb missing'; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' ; exit 3 }
-            Set-Content cmds.txt $env:CDB_CMDS
-            & $cdb -cf cmds.txt .\first_draw.exe $env:ARG 2>&1 | Where-Object { $_ -notmatch 'WARNING: ID3D12' } | Select-Object -Last 120
-          } else {
-            & .\first_draw.exe $env:ARG
-            '{0:X8}' -f $LASTEXITCODE
-            exit $LASTEXITCODE
-          }
+      - shell: bash
+        run: bash diag/run.sh
