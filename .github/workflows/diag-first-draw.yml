@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-c
+  group: diag-first-draw-d
   cancel-in-progress: true
 jobs:
   build:
@@ -29,18 +29,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: c-base, cdb: 1, edit: "" }
-          - { name: c-nopool, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);" }
-          - { name: c-nosurface, cdb: 1, edit: "layer=shade_surface(input,span);=>layer=vec4f(input.basis_x+input.basis_y+input.local+input.local_normal+input.basis_z,1.0);" }
-          - { name: c-nodome, cdb: 1, edit: "layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
-          - { name: c-nogas, cdb: 1, edit: "layer=through_gas(input.world_position,layer);=>" }
-          - { name: c-nosky, cdb: 1, edit: "return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);=>return dir;" }
-          - { name: c-noaerial, cdb: 1, edit: "layer=aerial_layer(input.world_position,layer);=>" }
-          - { name: c-nopooldome, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);@@layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
-          - { name: c-dxc, cdb: 1, dxc: 1 }
-          - { name: dxc-ssr, dxc: 1, arg: ssr }
-          - { name: dxc-pbr, dxc: 1, arg: pbr }
-          - { name: dxc-warp-ssr, dxc: 1, warp: 1, arg: ssr }
+          - { name: k-base, cdb: 1, edit: "" }
+          - { name: k-nopool, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);" }
+          - { name: k-nodome, cdb: 1, edit: "layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
+          - { name: k-nosurface, cdb: 1, edit: "layer=shade_surface(input,span);=>layer=vec4f(input.basis_x+input.basis_y+input.local+input.local_normal+input.basis_z,1.0);" }
+          - { name: k-surface, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);@@layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
+          - { name: k-pool, cdb: 1, edit: "layer=shade_surface(input,span);=>layer=vec4f(input.basis_x+input.basis_y+input.local+input.local_normal+input.basis_z,1.0);@@layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
+          - { name: k-dome, cdb: 1, edit: "layer=shade_surface(input,span);=>layer=vec4f(input.basis_x+input.basis_y+input.local+input.local_normal+input.basis_z,1.0);@@layer=shade_pool(input);=>layer=vec4f(1.0);" }
+          - { name: k-nogas, cdb: 1, edit: "layer=through_gas(input.world_position,layer);=>" }
+          - { name: k-nosky, cdb: 1, edit: "return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);=>return dir;" }
+          - { name: k-surface-plain, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);@@layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);@@// Tree colours identify thin=>if mode==8.0 {return vec4f(1.0);} //" }
+          - { name: k-surface-nolocal, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);@@layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);@@fn local_radiance(=>fn local_radiance(p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal:f32,specular:bool)->vec3f{return vec3f(0.0);} fn unused_radiance(" }
+          - { name: k-dxc, cdb: 1, dxc: 1 }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -49,7 +49,7 @@ jobs:
         env:
           CDB_CMDS: |
             bu d3d10warp!ShaderJIT::ParseDclsDXIL ".printf \"COUNT %d\\n\", @$t0; r $t0=0; gc"
-            bu d3d10warp!ShaderJIT::ParseAllocaDecl "r $t0=@$t0+1; r rip=poi(@rsp); r rsp=@rsp+8; r eax=0; gc"
+            bu d3d10warp!ShaderJIT::ParseAllocaDecl+0xc2 "r $t0=@edx; .if (@edx > 0x1fff) {r rip=@rip+4}; gc"
             g
             .printf "COUNT %d\n", @$t0
             kn 12
