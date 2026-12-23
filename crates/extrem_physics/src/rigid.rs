@@ -9,6 +9,7 @@
 //! Work may be spread over several threads, but results are always combined in a fixed
 //! order, so a replay is bit-identical whatever the number of threads. The moving state can
 //! be saved to bytes and restored.
+//! [`RigidScenePlugin`] binds a world to the entities of an application.
 //! The staged plan for the remaining capabilities is in `docs/CORPS_RIGIDES.md`.
 
 mod body;
@@ -20,6 +21,7 @@ mod joint;
 mod math;
 mod mesh;
 mod ragdoll;
+mod scene;
 mod shape;
 mod soft;
 mod vehicle;
@@ -35,6 +37,9 @@ pub use joint::{
 pub use math::{Aabb, Mat3};
 pub use mesh::TriangleMesh;
 pub use ragdoll::{Ragdoll, RagdollJoint, RagdollPart, RagdollSettings};
+pub use scene::{
+    EntityContact, RigidActor, RigidScene, RigidScenePlugin, RigidSceneStats, step_rigid_scene,
+};
 pub use shape::{
     Compound, CompoundChild, ConvexHull, DEFAULT_BOX_CONVEX_RADIUS, HullFace,
     MAX_COMPOUND_CHILDREN, MAX_HULL_POINTS, MassProperties, Shape,
@@ -99,6 +104,8 @@ mod tests_character;
 mod tests_joints;
 #[cfg(test)]
 mod tests_queries;
+#[cfg(test)]
+mod tests_scene;
 #[cfg(test)]
 mod tests_soft;
 #[cfg(test)]

@@ -214,6 +214,24 @@ impl MediaResources {
         ]
     }
 
+    /// What dims the sunlight, for the irradiance probe captures.
+    pub fn sunlight_entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
+        [
+            buffer(FIRST, &self.uniforms),
+            view(FIRST + 4, &self.shadow),
+            sampler(FIRST + 5, &self.sampler),
+        ]
+    }
+
+    /// The clouds and fog over the sky in every direction.
+    pub fn sky_entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
+        [
+            buffer(FIRST, &self.uniforms),
+            view(FIRST + 3, &self.environment),
+            sampler(FIRST + 5, &self.sampler),
+        ]
+    }
+
     /// The same entries for pipelines with an explicit layout.
     pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         let entry = |offset, ty| wgpu::BindGroupLayoutEntry {
@@ -492,11 +510,7 @@ impl MediaResources {
         let [x, y, z] = fog.grid;
         let mut frame = vec![buffer(0, scene.frame)];
         frame.extend(scene.lights.iter().cloned());
-        frame.extend([
-            buffer(FIRST, &self.uniforms),
-            view(FIRST + 4, &self.shadow),
-            sampler(FIRST + 5, &self.sampler),
-        ]);
+        frame.extend(self.sunlight_entries());
         let maps = [
             view(0, scene.sun_depth),
             buffer(12, &scene.cascades.uniforms),

@@ -5,16 +5,18 @@
 //! 2. Sun shafts and a spotlight cone appear in the fog and follow shadows.
 //! 3. A closed cloud deck darkens the ground, and partial coverage shades
 //!    the matching fraction of it.
-//! 4. Clouds reach the sky, the environment lighting and the exposure.
+//! 4. Clouds reach the sky, the environment lighting, the irradiance
+//!    probes and the exposure.
 //! 5. Removing the media restores the frame byte for byte.
 //!
 //! An optional directory argument receives the showcase frames as PPM; a
 //! second one restricts them to a comma-separated list of names.
 use extrem_gpu::{
     CloudLayer, EnvironmentLighting, EnvironmentSource, Exposure, GltfMaterial, HeightFog,
-    ImportedDraw, LightColor, LightPower, LocalLight, LocalLightKind, LocalLights, MeshData,
-    MeshDraw, MeshLight, MeshRenderer, MeshVertex, Metering, PbrMaterial, PhysicalSky, PostProcess,
-    ShadowCascades, SurfacePattern, TexturedGeometry, Transmission, Volumetrics,
+    ImportedDraw, IrradianceProbes, LightColor, LightPower, LocalLight, LocalLightKind,
+    LocalLights, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, Metering, PbrMaterial,
+    PhysicalSky, PostProcess, ShadowCascades, SurfacePattern, TexturedGeometry, Transmission,
+    Volumetrics,
 };
 use std::f32::consts::PI;
 use std::process::ExitCode;
@@ -811,6 +813,61 @@ fn clouds(r: &mut MeshRenderer) -> Outcome {
     r.set_physical_sky(None).map_err(err)
 }
 
+/// Check 4, for the irradiance probes: light bounced by the ground and light
+/// received from the sky, without clouds and below a closed deck.
+fn probes(r: &mut MeshRenderer) -> Outcome {
+    let mut scene = Scene::default();
+    scene.push(
+        ground(100.0, [0.5; 3])?,
+        material(SurfacePattern::Plain, 1.0),
+    );
+    r.set_physical_sky(Some(PhysicalSky {
+        exposure: Exposure::Manual { ev100: 14.0 },
+        ..PhysicalSky::earth(sun(60.0, 0.0))
+    }))
+    .map_err(err)?;
+    let grid = IrradianceProbes::covering([-1.0, 2.0, -1.0], [1.0, 4.0, 1.0], 2.0).map_err(err)?;
+    r.set_irradiance_probes(Some(grid)).map_err(err)?;
+    let mut seen = Vec::new();
+    for clouds in [None, Some(1.0)] {
+        r.set_volumetrics(clouds.map(|coverage| Volumetrics {
+            clouds: Some(CloudLayer {
+                coverage,
+                ..CloudLayer::default()
+            }),
+            ..Volumetrics::default()
+        }))
+        .map_err(err)?;
+        let mut frames = 0;
+        while frames == 0 || !r.irradiance_probes_settled() {
+            ensure(frames < 500, || "the probe grid never settles".into())?;
+            scene.render(r, [0.0, 3.0, 8.0], [0.0, -0.2, -1.0], 1.0, 1.0, no_light())?;
+            frames += 1;
+        }
+        let probe = r.read_irradiance_probes().map_err(err)?[0];
+        let along = |y: f32, c: usize| {
+            0.282_095 * probe.harmonics[0][c] + 0.488_603 * y * probe.harmonics[1][c]
+        };
+        seen.push((along(-1.0, 1), along(1.0, 2) / along(1.0, 0)));
+    }
+    r.set_irradiance_probes(None).map_err(err)?;
+    r.set_volumetrics(None).map_err(err)?;
+    r.set_physical_sky(None).map_err(err)?;
+    let [(clear, blue), (closed, grey)] = seen[..] else {
+        return Err("missing probe states".into());
+    };
+    ensure(closed < 0.4 * clear && closed > 0.0, || {
+        format!("light bounced under the deck: {closed} against {clear}")
+    })?;
+    ensure(grey < 0.8 * blue, || {
+        format!("sky seen by the probes: blue/red {grey} against {blue}")
+    })?;
+    println!(
+        "PASS clouds reach the irradiance probes (bounce {clear:.3} -> {closed:.3}, blue/red {blue:.2} -> {grey:.2})"
+    );
+    Ok(())
+}
+
 /// Check 5.
 fn restoration(r: &mut MeshRenderer) -> Outcome {
     let mut scene = wall(40.0, [0.4, 0.5, 0.6])?;
@@ -851,6 +908,7 @@ fn run() -> Outcome {
     light_shapes(&mut r)?;
     restoration(&mut r)?;
     clouds(&mut r)?;
+    probes(&mut r)?;
     let mut args = std::env::args().skip(1);
     let Some(dir) = args.next() else {
         return Ok(());

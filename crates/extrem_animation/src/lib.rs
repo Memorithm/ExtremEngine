@@ -9,6 +9,7 @@ pub mod biped;
 pub mod blend;
 pub mod dual_quat;
 pub mod face;
+pub mod gltf;
 pub mod ik;
 pub mod layers;
 pub mod morph;

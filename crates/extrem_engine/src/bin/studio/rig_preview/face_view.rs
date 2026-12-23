@@ -61,7 +61,7 @@ impl Face {
         let morphs = MorphSet::new(vertices.len(), targets).map_err(|_| INVALID)?;
         let mut names = vec!["neutre".to_owned()];
         let mut weights = vec![morphs.neutral_weights()];
-        for e in data.expressions.iter().filter(|e| !e.weights.is_empty()) {
+        for e in data.expressions.iter().filter(|e| !e.morphs.is_empty()) {
             names.push(e.name.clone());
             weights.push(morphs.expression_weights(e).map_err(|_| INVALID)?);
         }

@@ -14,6 +14,7 @@ mod game;
 pub mod navigation;
 pub mod npc;
 pub mod ragdoll_rig;
+pub mod skinned_character;
 pub mod voxel_material;
 pub mod voxel_physics;
 pub mod voxel_render;

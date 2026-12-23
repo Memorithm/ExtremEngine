@@ -157,6 +157,11 @@ pub struct MeshRenderer {
     ibl: crate::ibl::gpu::IblResources,
     environment: Option<crate::EnvironmentLighting>,
     environment_stale: bool,
+    /// Counts bakes, so that the probe grid notices a new environment.
+    environment_version: u64,
+    /// Counts changes of the participating media, for the same purpose.
+    media_version: u64,
+    probes: crate::gi::gpu::ProbeGrid,
     clusters: crate::light_clusters::Clusters,
     media: crate::volumetric::gpu::MediaResources,
     volumetrics: Option<crate::Volumetrics>,
@@ -420,11 +425,12 @@ impl MeshRenderer {
         let sky = crate::sky::gpu::SkyTables::new(device);
         let ibl = crate::ibl::gpu::IblResources::new(device, context.queue());
         let cascades = crate::cascades::CascadeMaps::disabled(device);
+        let probes = crate::gi::gpu::ProbeGrid::disabled(device);
         let maps = crate::surface_light::Maps::create(
             device,
             context.queue(),
             &pipeline,
-            (&frame_uniforms, &scans, &sky, &ibl),
+            (&frame_uniforms, &scans, &sky, &ibl, &probes.storage),
             None,
             None,
             false,
@@ -496,6 +502,9 @@ impl MeshRenderer {
             ibl,
             environment: None,
             environment_stale: false,
+            environment_version: 0,
+            media_version: 0,
+            probes,
             clusters,
             media,
             volumetrics: None,
@@ -685,6 +694,11 @@ impl MeshRenderer {
             self.media.disable(self.context.queue());
             self.environment_stale = true;
         }
+        // The clock alone changes nothing until the maps are refreshed.
+        let still = |v: crate::Volumetrics| crate::Volumetrics { time_s: 0.0, ..v };
+        if active.map(still) != self.volumetrics.map(still) {
+            self.media_version += 1;
+        }
         self.volumetrics = active;
         Ok(())
     }
@@ -761,6 +775,7 @@ impl MeshRenderer {
             }
         }
         if refreshed {
+            self.media_version += 1;
             self.environment_stale = true;
         }
         Ok(light)
@@ -927,7 +942,13 @@ impl MeshRenderer {
             device,
             self.context.queue(),
             &self.pipeline,
-            (&self.frame_uniforms, &self.scans, &self.sky, &self.ibl),
+            (
+                &self.frame_uniforms,
+                &self.scans,
+                &self.sky,
+                &self.ibl,
+                &self.probes.storage,
+            ),
             source,
             detail,
             shadows,
@@ -936,6 +957,7 @@ impl MeshRenderer {
         );
         scope.check()?;
         self.maps = maps;
+        self.refresh_irradiance_probes();
         Ok(())
     }
 
@@ -959,6 +981,7 @@ impl MeshRenderer {
         if !same {
             self.maps
                 .set_procedural(&self.context, maps, &self.pipeline, &self.cascades)?;
+            self.refresh_irradiance_probes();
         }
         Ok(())
     }
@@ -1405,7 +1428,108 @@ impl MeshRenderer {
         self.ibl.configure(queue, lighting.intensity, &probes);
         scope.check()?;
         self.environment_stale = false;
+        self.environment_version += 1;
         Ok(())
+    }
+
+    /// Opt-in global illumination by a grid of irradiance probes. Inside the
+    /// grid, the ambient term of every mesh surface becomes the light that
+    /// arrives there: sky seen through openings and light of the sun and of
+    /// the local lights bounced by the surrounding surfaces. The grid follows
+    /// scene changes over the next frames, `probes_per_frame` at a time, and
+    /// costs no pass once settled. `None` restores the previous shading
+    /// exactly. Changing the lattice discards the captured light.
+    pub fn set_irradiance_probes(
+        &mut self,
+        settings: Option<crate::IrradianceProbes>,
+    ) -> Result<(), MeshError> {
+        if let Some(settings) = &settings {
+            settings.validate()?;
+        }
+        let device = self.context.device();
+        if crate::gi::gpu::configure_checked(
+            &mut self.probes,
+            device,
+            self.context.queue(),
+            settings,
+        )? {
+            let scope = GpuScopes::new(device);
+            self.maps.set_probe_grid(&self.probes.storage);
+            self.maps.rebind(device, &self.pipeline, &self.cascades);
+            scope.check()?;
+        }
+        Ok(())
+    }
+
+    /// Settings of the probe grid, if one is active.
+    pub fn irradiance_probes(&self) -> Option<crate::IrradianceProbes> {
+        self.probes.active.as_ref().map(|grid| grid.settings)
+    }
+
+    /// Whether the probe grid has converged for the last submitted scene.
+    /// True without a grid.
+    pub fn irradiance_probes_settled(&self) -> bool {
+        self.probes
+            .active
+            .as_ref()
+            .is_none_or(|grid| grid.schedule.settled())
+    }
+
+    /// Refreshes the whole grid again. Needed only after changes the
+    /// renderer does not track: animated water, wind, fire and wear.
+    pub fn refresh_irradiance_probes(&mut self) {
+        if let Some(grid) = &mut self.probes.active {
+            grid.schedule.restart();
+        }
+    }
+
+    /// Reads every probe back, X fastest. Empty without a grid.
+    pub fn read_irradiance_probes(&self) -> Result<Vec<crate::IrradianceProbe>, MeshError> {
+        self.probes
+            .read(self.context.device(), self.context.queue())
+    }
+
+    /// Fingerprint of everything that lights or shapes the probe captures.
+    fn probe_signature(
+        &self,
+        light: &MeshLight,
+        draws: &[MeshDraw],
+        materials: &[Option<crate::PbrMaterial>],
+        shadows: bool,
+        exposure: f32,
+    ) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        let mut floats = |values: &[f32]| {
+            for v in values {
+                v.to_bits().hash(&mut hash);
+            }
+        };
+        floats(&light.direction_to_light);
+        floats(&light.color);
+        floats(&[light.intensity, light.ambient, exposure]);
+        for (index, draw) in draws.iter().enumerate() {
+            floats(&draw.model);
+            floats(&draw.color);
+            if let Some(material) = materials.get(index).copied().flatten() {
+                floats(&material.packed());
+            }
+        }
+        for light in self.local.iter().flat_map(|l| &l.lights) {
+            floats(&light.packed_with_shadow(light.shadow.map(u32::from)));
+        }
+        for draw in draws {
+            Arc::as_ptr(&draw.mesh).hash(&mut hash);
+        }
+        (
+            shadows,
+            self.environment.is_some(),
+            self.environment_version,
+            self.media_version,
+        )
+            .hash(&mut hash);
+        self.physical.is_some().hash(&mut hash);
+        hash.finish()
     }
 
     /// Renders the six faces of a cube from `position` with the current
@@ -1630,15 +1754,22 @@ impl MeshRenderer {
         let terrain_caster = terrain
             .filter(|h| h.material().is_some())
             .and_then(|h| h.bounds());
+        // Probes capture surfaces the camera does not see.
+        let grid = self.probes.active.is_some();
+        let casts = |i: &usize| {
+            materials
+                .get(*i)
+                .copied()
+                .flatten()
+                .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
+        };
         let shadows = self.maps.shadows
             && (terrain_caster.is_some()
-                || kept_indices.iter().any(|&i| {
-                    materials
-                        .get(i)
-                        .copied()
-                        .flatten()
-                        .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
-                }));
+                || if grid {
+                    (0..draws.len()).any(|i| casts(&i))
+                } else {
+                    kept_indices.iter().any(casts)
+                });
         let pool_index = kept_indices.iter().copied().find(|&i| {
             materials
                 .get(i)
@@ -1673,7 +1804,7 @@ impl MeshRenderer {
             .filter(|h| self.weather.is_some() && self.mirror.enabled && camera_position[1] > *h)
             .map(|h| reflection::reflect(camera, h));
         let local_plan = self.plan_local_shadows(camera_position)?;
-        if shadows || local_plan.is_some() || reflected.is_some() || bed.is_some() {
+        if grid || shadows || local_plan.is_some() || reflected.is_some() || bed.is_some() {
             let mut visible = vec![false; draws.len()];
             for &i in &kept_indices {
                 visible[i] = true;
@@ -1686,9 +1817,10 @@ impl MeshRenderer {
                     }
                 }
             }
-            if shadows || local_plan.is_some() {
-                kept_indices
-                    .extend((0..draws.len()).filter(|&i| !visible[i] && materials[i].is_some()));
+            if grid || shadows || local_plan.is_some() {
+                kept_indices.extend((0..draws.len()).filter(|&i| {
+                    !visible[i] && (grid || materials.get(i).is_some_and(Option::is_some))
+                }));
             }
         }
         let sun_matrix = if shadows {
@@ -1938,6 +2070,25 @@ impl MeshRenderer {
             local_exposure,
             local_plan.as_ref().map_or(&[][..], |p| &p.first[..]),
         );
+        let mut probe_batch = crate::gi::Batch::default();
+        let mut probe_bounds = Vec::new();
+        if grid {
+            let signature = self.probe_signature(&light, draws, materials, shadows, local_exposure);
+            if let Some(active) = &mut self.probes.active {
+                // A new mesh may reuse the address of a released one.
+                if uploaded > 0 {
+                    active.schedule.restart();
+                }
+                probe_batch = active.schedule.next(&active.settings, signature);
+                active.prepare(self.context.queue(), &probe_batch);
+            }
+            if !probe_batch.probes.is_empty() {
+                for &i in &kept_indices {
+                    let material = materials.get(i).copied().flatten();
+                    probe_bounds.push(crate::frustum::animated_bounds(&draws[i], material)?);
+                }
+            }
+        }
         if let Some(vp) = reflected {
             self.mirror.prepare(
                 self.context.device(),
@@ -2049,6 +2200,7 @@ impl MeshRenderer {
             sun_shadow: shadows,
             local_shadows: local_plan.is_some(),
             light_transport: self.bounce,
+            irradiance_probes: !probe_batch.probes.is_empty(),
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
             cloud_view: self.clouds().is_some(),
@@ -2110,6 +2262,9 @@ impl MeshRenderer {
                     }
                 }
                 FramePass::LightTransport => self.maps.transport.gather(&mut encoder),
+                FramePass::IrradianceProbes => {
+                    self.encode_probes(&mut encoder, &probe_batch, &slots, &probe_bounds)?;
+                }
                 FramePass::PoolReflection => {
                     if let Some(t) = mirror {
                         let view = SceneView {
@@ -2309,11 +2464,17 @@ impl MeshRenderer {
             self.captured_color = Some(capture);
         }
         self.plan = Some(plan);
-        self.context.queue().submit(Some(encoder.finish()));
+        let submission = self.context.queue().submit(Some(encoder.finish()));
         if let Err(error) = scope.check() {
             self.cached.clear();
             self.has_frame = false;
             return Err(error);
+        }
+        // Offscreen frames wait, so that they settle after the same number of
+        // refreshes everywhere; presented frames never block on the grid.
+        let offscreen = surface_texture.is_none();
+        if let Some(active) = &mut self.probes.active {
+            active.collect(self.context.device(), submission, &probe_batch, offscreen)?;
         }
         if let Some(texture) = surface_texture {
             self.context.queue().present(texture);
@@ -2342,6 +2503,82 @@ impl MeshRenderer {
             uploaded_meshes: uploaded,
             resident_geometry_bytes: bytes,
         })
+    }
+
+    /// Captures and integrates a batch of irradiance probes. `bounds` holds
+    /// the world bounds of every instance in `slots`.
+    fn encode_probes(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        batch: &crate::gi::Batch,
+        slots: &[usize],
+        bounds: &[crate::Aabb],
+    ) -> Result<(), MeshError> {
+        let Some(grid) = &self.probes.active else {
+            return Ok(());
+        };
+        let camera = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: self.frame_uniforms.as_entire_binding(),
+        };
+        let mut frame = vec![camera.clone()];
+        frame.extend(self.clusters.frame_entries());
+        frame.extend(self.media.sunlight_entries());
+        let mut integration = vec![camera];
+        integration.extend(self.media.sky_entries());
+        let inputs = crate::gi::gpu::CaptureInputs {
+            frame: &frame,
+            integration: &integration,
+            maps: &self.maps.capture_entries(&self.cascades),
+            sky: &self.maps.sky_entries(),
+            instances: &self.instances,
+        };
+        let mut failure = None;
+        grid.encode(
+            self.context.device(),
+            encoder,
+            &self.probes.storage,
+            &inputs,
+            batch,
+            |pass, view, reach| {
+                let frustum = match crate::Frustum::from_view_projection(view) {
+                    Ok(frustum) => frustum,
+                    Err(error) => {
+                        failure = Some(error);
+                        return;
+                    }
+                };
+                // The probe may stand anywhere within `reach` of its lattice
+                // point: widen the bounds instead of moving the frustum.
+                let seen = |i: usize| {
+                    frustum.intersects_aabb(crate::Aabb {
+                        min: std::array::from_fn(|c| bounds[i].min[c] - reach[c]),
+                        max: std::array::from_fn(|c| bounds[i].max[c] + reach[c]),
+                    })
+                };
+                let mut start = 0;
+                while start < slots.len() {
+                    if !seen(start) {
+                        start += 1;
+                        continue;
+                    }
+                    let mut end = start + 1;
+                    while end < slots.len() && slots[end] == slots[start] && seen(end) {
+                        end += 1;
+                    }
+                    let mesh = &self.cached[slots[start]];
+                    pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                    pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(
+                        0..mesh.source.indices().len() as u32,
+                        0,
+                        start as u32..end as u32,
+                    );
+                    start = end;
+                }
+            },
+        );
+        failure.map_or(Ok(()), Err)
     }
 
     /// Draws heightmap terrain, if any, with the pipeline bound in `pass`.

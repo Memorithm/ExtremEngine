@@ -492,7 +492,7 @@ impl IblResources {
     }
 }
 
-fn read_buffer(
+pub(crate) fn read_buffer(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     size: u64,

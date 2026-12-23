@@ -17,6 +17,9 @@ pub enum FramePass {
     SunShadow,
     /// One diffuse bounce gathered from the sun flux.
     LightTransport,
+    /// Radiance and distance captured around some probes of the global
+    /// illumination grid, then integrated into it.
+    IrradianceProbes,
     /// Scene seen from the camera mirrored about a horizontal pool.
     PoolReflection,
     /// Surfaces below a horizontal pool seen from above its bed.
@@ -40,11 +43,12 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 13] = [
+    pub const ALL: [FramePass; 14] = [
         FramePass::LightClusters,
         FramePass::LocalShadows,
         FramePass::SunShadow,
         FramePass::LightTransport,
+        FramePass::IrradianceProbes,
         FramePass::PoolReflection,
         FramePass::SubmergedSurfaces,
         FramePass::GeometryPrepass,
@@ -63,6 +67,7 @@ impl FramePass {
             FramePass::SunShadow => "sun shadow",
             FramePass::LocalShadows => "local shadows",
             FramePass::LightTransport => "light transport",
+            FramePass::IrradianceProbes => "irradiance probes",
             FramePass::PoolReflection => "pool reflection",
             FramePass::SubmergedSurfaces => "submerged surfaces",
             FramePass::GeometryPrepass => "geometry prepass",
@@ -86,12 +91,14 @@ impl FramePass {
             | FramePass::GeometryPrepass => &[],
             FramePass::FogVolume => &[R::LightClusters, R::LocalShadowAtlas, R::SunDepth],
             FramePass::LightTransport => &[R::SunDepth, R::SunFlux],
+            FramePass::IrradianceProbes => &[R::LightClusters, R::LocalShadowAtlas, R::SunDepth],
             FramePass::PoolReflection | FramePass::SubmergedSurfaces => &[
                 R::LightClusters,
                 R::LocalShadowAtlas,
                 R::SunDepth,
                 R::SunFlux,
                 R::Bounce,
+                R::ProbeGrid,
             ],
             FramePass::Opaque => &[
                 R::LightClusters,
@@ -99,6 +106,7 @@ impl FramePass {
                 R::SunDepth,
                 R::SunFlux,
                 R::Bounce,
+                R::ProbeGrid,
                 R::Reflection,
                 R::Submerged,
                 R::CloudView,
@@ -118,6 +126,7 @@ impl FramePass {
             FramePass::LocalShadows => &[R::LocalShadowAtlas],
             FramePass::SunShadow => &[R::SunDepth, R::SunFlux],
             FramePass::LightTransport => &[R::Bounce],
+            FramePass::IrradianceProbes => &[R::ProbeGrid],
             FramePass::PoolReflection => &[R::Reflection],
             FramePass::SubmergedSurfaces => &[R::Submerged],
             FramePass::GeometryPrepass => &[R::GeometryBuffer],
@@ -140,6 +149,8 @@ pub enum FrameResource {
     SunDepth,
     SunFlux,
     Bounce,
+    /// Persistent global illumination probes, refreshed in part each frame.
+    ProbeGrid,
     Reflection,
     Submerged,
     /// Prepass depth, normal, base colour and motion planes.
@@ -165,6 +176,8 @@ pub struct FramePassRequest {
     pub local_shadows: bool,
     /// Ignored without `sun_shadow`, which produces its input.
     pub light_transport: bool,
+    /// Refreshes a batch of global illumination probes.
+    pub irradiance_probes: bool,
     pub pool_reflection: bool,
     pub submerged_surfaces: bool,
     /// Keeps the geometry buffer as an observable frame product.
@@ -217,6 +230,7 @@ impl FramePassPlan {
             FramePass::SunShadow => request.sun_shadow,
             FramePass::LocalShadows => request.local_shadows,
             FramePass::LightTransport => request.sun_shadow && request.light_transport,
+            FramePass::IrradianceProbes => request.irradiance_probes,
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
             FramePass::CloudView => request.cloud_view,
@@ -307,6 +321,7 @@ mod tests {
             sun_shadow: true,
             local_shadows: true,
             light_transport: true,
+            irradiance_probes: true,
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,
@@ -349,6 +364,7 @@ mod tests {
             sun_shadow: true,
             local_shadows: true,
             light_transport: true,
+            irradiance_probes: true,
             pool_reflection: true,
             submerged_surfaces: true,
             geometry_prepass: true,

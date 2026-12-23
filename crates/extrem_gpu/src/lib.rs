@@ -8,6 +8,8 @@ pub mod ibl;
 pub use ibl::{
     EnvironmentBaker, EnvironmentCube, EnvironmentLighting, EnvironmentSource, ReflectionProbe,
 };
+pub mod gi;
+pub use gi::{IrradianceProbe, IrradianceProbes, ProbeState};
 mod develop;
 pub use develop::{
     MAX_GLOW_LEVELS, METERING_RANGE, Metering, PostProcess, SCENE_FORMAT, glow_levels,

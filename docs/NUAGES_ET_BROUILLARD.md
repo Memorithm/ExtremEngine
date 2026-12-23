@@ -46,6 +46,9 @@ est étalonné pour cela. `cumuliform` va des nappes plates aux cumulus.
   refaite quand la lumière change et toutes les `environment_period_s`.
 - **Ombre** : `cast_shadow` écrit la transmittance vers le soleil sur
   `shadow_extent_m` autour de la caméra ; au-delà, l'ombre moyenne s'applique.
+- **Éclairage global** : les sondes ([ECLAIRAGE_GLOBAL.md](ECLAIRAGE_GLOBAL.md))
+  captent le soleil ombré par les nuages et le ciel nuageux, et se remettent à
+  jour à chaque renouvellement de la carte d'environnement.
 - **Exposition** : `SkyState::under_clouds` recalcule l'éclairement diffus et
   l'exposition automatique sous la couche.
 

@@ -32,6 +32,10 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     if ibl_enabled() {
         ambient = ibl_irradiance(input.world_position, normal);
     }
+    if gi_enabled() {
+        let grid = gi_sample(input.world_position, normal);
+        ambient = mix(ambient, gi_irradiance(grid, normal), grid.weight);
+    }
     // Clouds and fog above the surface dim the sun, not the sky.
     let sunlight = media_sun(input.world_position);
     let illumination = ambient
