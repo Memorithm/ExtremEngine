@@ -1923,11 +1923,14 @@ impl MeshRenderer {
                 {
                     Some(slot) => slot,
                     None => {
+                        // Uploaded as a history first, it may still be drawn
+                        // later with its skin: keep the registration.
+                        let skinned = self.skins.iter().any(|(m, _)| Arc::ptr_eq(m, mesh));
                         let entry = upload(
                             self.context.device(),
                             self.context.queue(),
                             Arc::clone(mesh),
-                            false,
+                            skinned,
                         );
                         self.cached.push(entry);
                         uploaded += 1;
