@@ -1,9 +1,11 @@
 //! Imported glTF surfaces in the frame: resident textured meshes and materials, drawn in the
 //! main opaque pass with the layered material model and written to the geometry prepass.
 //!
-//! Lighting uses the frame's sun and a hemispherical fill matching the legacy ambient. These
-//! surfaces neither cast nor receive sun shadows yet and are not culled; that is the next step
-//! once the shadow and environment passes take external geometry.
+//! Lighting is the main pass's: sun with its shadow maps, clustered local lights with theirs,
+//! image-based lighting and the irradiance probe grid, or a hemispherical fill matching the
+//! legacy ambient without them. In the shadow and probe passes every opaque surface is drawn
+//! as a plain stand-in with the mean colour and finish of its material; masked, blended and
+//! transmissive ones cast nothing. Imported draws are not culled.
 //!
 //! Blended (`AlphaMode::Blend`) and transmissive materials skip the opaque and geometry passes.
 //! They are sorted back to front by the distance from the eye to their world bounds centre and
@@ -43,19 +45,26 @@ struct ResidentMesh {
     count: u32,
 }
 
+struct ResidentMaterial {
+    source: Arc<GltfMaterial>,
+    gpu: GpuMaterial,
+    stand_in: Option<([f32; 4], crate::PbrMaterial)>,
+}
+
 pub(crate) struct Imported {
     forward: wgpu::RenderPipeline,
     geometry: wgpu::RenderPipeline,
     transparent: wgpu::RenderPipeline,
-    frame_group: wgpu::BindGroup,
+    frame_layout: wgpu::BindGroupLayout,
+    /// Groups 0 and 1 of the current frame, the latter without a capture.
+    groups: Option<[wgpu::BindGroup; 2]>,
     background_layout: wgpu::BindGroupLayout,
     background_sampler: wgpu::Sampler,
     /// Image-based lighting shared with the main pass (group 1, bindings 20-22).
-    environment: Environment,
-    /// Group 1 without a capture: a black texel and `captured = 0`.
-    uncaptured: wgpu::BindGroup,
+    /// A black texel bound without a capture, with `captured = 0`.
+    blank_view: wgpu::TextureView,
     view_uniform: wgpu::Buffer,
-    _blank_uniform: wgpu::Buffer,
+    blank_uniform: wgpu::Buffer,
     capture: Option<Capture>,
     blit: wgpu::RenderPipeline,
     blit_layout: wgpu::BindGroupLayout,
@@ -63,9 +72,11 @@ pub(crate) struct Imported {
     material_layout: wgpu::BindGroupLayout,
     previous_camera: wgpu::Buffer,
     instances: wgpu::Buffer,
-    _lut: PbrLutTexture,
+    lut: PbrLutTexture,
     meshes: Vec<ResidentMesh>,
-    materials: Vec<(Arc<GltfMaterial>, GpuMaterial)>,
+    materials: Vec<ResidentMaterial>,
+    /// Draws standing for the opaque surfaces in the shadow and probe passes.
+    stand_ins: Vec<(crate::MeshDraw, crate::PbrMaterial)>,
     batches: Vec<(usize, usize)>,
     /// Draw indices of opaque and masked materials, in list order.
     opaque: Vec<usize>,
@@ -75,18 +86,10 @@ pub(crate) struct Imported {
     previous: Vec<[f32; 16]>,
 }
 
-/// Environment lighting resources of the main pass, sampled when it is enabled.
-struct Environment {
-    uniforms: wgpu::Buffer,
-    cube: wgpu::TextureView,
-    sampler: wgpu::Sampler,
-}
-
 /// Copy of the opaque frame sampled by transmissive surfaces.
 struct Capture {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
-    group: wgpu::BindGroup,
     size: (u32, u32),
 }
 
@@ -134,15 +137,8 @@ impl Imported {
     pub(crate) fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        frame: &wgpu::Buffer,
         scene_format: wgpu::TextureFormat,
-        ibl: &crate::ibl::gpu::IblResources,
     ) -> Result<Self, MeshError> {
-        let environment = Environment {
-            uniforms: ibl.uniforms.clone(),
-            cube: ibl.cube.clone(),
-            sampler: ibl.sampler.clone(),
-        };
         let scope = GpuScopes::new(device);
         let source = shader_source();
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -159,12 +155,36 @@ impl Imported {
             },
             count: None,
         };
+        let storage = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let depth_map = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Depth,
+                view_dimension,
+                multisampled: false,
+            },
+            count: None,
+        };
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Imported frame"),
             entries: &[
                 uniform(0, both),
                 uniform(1, wgpu::ShaderStages::VERTEX),
+                uniform(2, wgpu::ShaderStages::FRAGMENT),
+                storage(3),
+                storage(4),
+                storage(5),
                 wgpu::BindGroupLayoutEntry {
                     binding: 8,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -203,6 +223,18 @@ impl Imported {
                     count: None,
                 },
                 uniform(32, wgpu::ShaderStages::FRAGMENT),
+                depth_map(0, wgpu::TextureViewDimension::D2),
+                uniform(12, wgpu::ShaderStages::FRAGMENT),
+                depth_map(13, wgpu::TextureViewDimension::D2Array),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                storage(15),
+                uniform(16, wgpu::ShaderStages::FRAGMENT),
+                storage(23),
                 uniform(20, wgpu::ShaderStages::FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 21,
@@ -399,14 +431,6 @@ impl Imported {
             &[0, 0, 0, 255],
         );
         let blank_view = blank_texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let uncaptured = background_group(
-            device,
-            &background_layout,
-            &blank_view,
-            &background_sampler,
-            &blank_uniform,
-            &environment,
-        );
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Imported previous and unjittered view projections"),
             size: 128,
@@ -414,28 +438,6 @@ impl Imported {
             mapped_at_creation: false,
         });
         let lut = PbrLutTexture::create(device, queue);
-        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Imported frame"),
-            layout: &frame_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: frame.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: previous_camera.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: wgpu::BindingResource::TextureView(&lut.view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: wgpu::BindingResource::Sampler(&lut.sampler),
-                },
-            ],
-        });
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Imported instances"),
             size: MAX_IMPORTED_DRAWS as u64 * INSTANCE_STRIDE,
@@ -447,13 +449,13 @@ impl Imported {
             forward,
             geometry,
             transparent,
-            frame_group,
+            frame_layout,
+            groups: None,
             background_layout,
             background_sampler,
-            environment,
-            uncaptured,
+            blank_view,
             view_uniform,
-            _blank_uniform: blank_uniform,
+            blank_uniform,
             capture: None,
             blit,
             blit_layout,
@@ -461,9 +463,10 @@ impl Imported {
             material_layout,
             previous_camera,
             instances,
-            _lut: lut,
+            lut,
             meshes: Vec::new(),
             materials: Vec::new(),
+            stand_ins: Vec::new(),
             batches: Vec::new(),
             opaque: Vec::new(),
             blended: Vec::new(),
@@ -493,7 +496,7 @@ impl Imported {
         self.meshes
             .retain(|m| draws.iter().any(|d| Arc::ptr_eq(&d.geometry, &m.source)));
         self.materials
-            .retain(|(m, _)| draws.iter().any(|d| Arc::ptr_eq(&d.material, m)));
+            .retain(|m| draws.iter().any(|d| Arc::ptr_eq(&d.material, &m.source)));
         let mut batches = Vec::with_capacity(draws.len());
         for draw in draws {
             let mesh = match self
@@ -510,13 +513,17 @@ impl Imported {
             let material = match self
                 .materials
                 .iter()
-                .position(|(m, _)| Arc::ptr_eq(m, &draw.material))
+                .position(|m| Arc::ptr_eq(&m.source, &draw.material))
             {
                 Some(i) => i,
                 None => {
                     let gpu =
                         GpuMaterial::upload(device, queue, &self.material_layout, &draw.material)?;
-                    self.materials.push((Arc::clone(&draw.material), gpu));
+                    self.materials.push(ResidentMaterial {
+                        source: Arc::clone(&draw.material),
+                        gpu,
+                        stand_in: stand_in_material(&draw.material),
+                    });
                     self.materials.len() - 1
                 }
             };
@@ -532,12 +539,32 @@ impl Imported {
         self.models = models;
         (self.opaque, self.blended) =
             (0..draws.len()).partition(|&i| !is_transparent(&draws[i].material));
+        self.stand_ins = draws
+            .iter()
+            .zip(&batches)
+            .filter_map(|(draw, &(_, material))| {
+                let (color, material) = self.materials[material].stand_in?;
+                let draw = crate::MeshDraw {
+                    mesh: Arc::clone(draw.geometry.mesh()),
+                    model: draw.model,
+                    color,
+                    shininess: 0.0,
+                };
+                Some((draw, material))
+            })
+            .collect();
         self.batches = batches;
         Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.batches.is_empty()
+    }
+
+    /// The opaque surfaces as plain draws, in list order: same geometry, mean colour and
+    /// finish of the material.
+    pub(crate) fn stand_ins(&self) -> Vec<(crate::MeshDraw, crate::PbrMaterial)> {
+        self.stand_ins.clone()
     }
 
     /// Whether any draw goes through the transparent pass.
@@ -547,16 +574,49 @@ impl Imported {
 
     /// Writes instance transforms and the previous camera for this frame, and orders the
     /// transparent draws back to front from `eye`.
+    /// `frame` and `light` are the entries of groups 0 and 1 shared with the main pass.
     pub(crate) fn prepare(
         &mut self,
-        queue: &wgpu::Queue,
+        context: &crate::GpuContext,
         previous_camera: &[f32; 16],
         current_camera: &[f32; 16],
         eye: [f32; 3],
+        frame: &[wgpu::BindGroupEntry<'_>],
+        light: &[wgpu::BindGroupEntry<'_>],
     ) {
         if self.batches.is_empty() {
             return;
         }
+        let (device, queue) = (context.device(), context.queue());
+        let mut entries = frame.to_vec();
+        entries.extend([
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: self.previous_camera.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(&self.lut.view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::Sampler(&self.lut.sampler),
+            },
+        ]);
+        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Imported frame"),
+            layout: &self.frame_layout,
+            entries: &entries,
+        });
+        let uncaptured = background_group(
+            device,
+            &self.background_layout,
+            &self.blank_view,
+            &self.background_sampler,
+            &self.blank_uniform,
+            light,
+        );
+        self.groups = Some([frame_group, uncaptured]);
         let centers: Vec<(usize, [f32; 3])> = self
             .blended
             .iter()
@@ -587,20 +647,23 @@ impl Imported {
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &wgpu::RenderPipeline,
-        background: &wgpu::BindGroup,
+        captured: Option<&wgpu::BindGroup>,
         order: &[usize],
     ) -> usize {
+        let Some([frame, uncaptured]) = &self.groups else {
+            return 0;
+        };
         if order.is_empty() {
             return 0;
         }
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.frame_group, &[]);
-        pass.set_bind_group(1, background, &[]);
+        pass.set_bind_group(0, frame, &[]);
+        pass.set_bind_group(1, captured.unwrap_or(uncaptured), &[]);
         pass.set_vertex_buffer(1, self.instances.slice(..));
         for &i in order {
             let (mesh, material) = self.batches[i];
             let mesh = &self.meshes[mesh];
-            pass.set_bind_group(2, &self.materials[material].1.bind_group, &[]);
+            pass.set_bind_group(2, &self.materials[material].gpu.bind_group, &[]);
             pass.set_vertex_buffer(0, mesh.vertex.slice(..));
             pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.count, 0, i as u32..i as u32 + 1);
@@ -610,13 +673,13 @@ impl Imported {
 
     /// Draws opaque and masked materials into the main opaque pass; returns the draw calls.
     pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.forward, &self.uncaptured, &self.opaque)
+        self.draw(pass, &self.forward, None, &self.opaque)
     }
 
     /// Draws opaque and masked materials into the geometry prepass (normal, base colour and
     /// motion planes). Transparent surfaces leave the planes to what is behind them.
     pub(crate) fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.geometry, &self.uncaptured, &self.opaque)
+        self.draw(pass, &self.geometry, None, &self.opaque)
     }
 
     /// Encodes the transparent pass over the finished opaque `color` and `depth`. `opaque` is
@@ -626,18 +689,27 @@ impl Imported {
         &mut self,
         context: &crate::GpuContext,
         encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
+        [color, depth]: [&wgpu::TextureView; 2],
         opaque: Option<&wgpu::TextureView>,
         size: (u32, u32),
+        light: &[wgpu::BindGroupEntry<'_>],
     ) -> usize {
         if self.blended.is_empty() {
             return 0;
         }
-        let captured = opaque.is_some();
         if let Some(source) = opaque {
             self.capture_opaque(context.device(), context.queue(), encoder, source, size);
         }
+        let group = self.capture.as_ref().filter(|_| opaque.is_some()).map(|c| {
+            background_group(
+                context.device(),
+                &self.background_layout,
+                &c.view,
+                &self.background_sampler,
+                &self.view_uniform,
+                light,
+            )
+        });
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ExtremEngine imported transparent surfaces"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -661,11 +733,7 @@ impl Imported {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let group = match (&self.capture, captured) {
-            (Some(capture), true) => &capture.group,
-            _ => &self.uncaptured,
-        };
-        self.draw(&mut pass, &self.transparent, group, &self.blended)
+        self.draw(&mut pass, &self.transparent, group.as_ref(), &self.blended)
     }
 
     fn capture_opaque(
@@ -693,18 +761,9 @@ impl Imported {
                 view_formats: &[],
             });
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let group = background_group(
-                device,
-                &self.background_layout,
-                &view,
-                &self.background_sampler,
-                &self.view_uniform,
-                &self.environment,
-            );
             self.capture = Some(Capture {
                 _texture: texture,
                 view,
-                group,
                 size,
             });
         }
@@ -820,38 +879,79 @@ fn background_group(
     view: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
     uniform: &wgpu::Buffer,
-    environment: &Environment,
+    light: &[wgpu::BindGroupEntry<'_>],
 ) -> wgpu::BindGroup {
+    let mut entries = light.to_vec();
+    entries.extend([
+        wgpu::BindGroupEntry {
+            binding: 30,
+            resource: wgpu::BindingResource::TextureView(view),
+        },
+        wgpu::BindGroupEntry {
+            binding: 31,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 32,
+            resource: uniform.as_entire_binding(),
+        },
+    ]);
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Imported background"),
         layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 30,
-                resource: wgpu::BindingResource::TextureView(view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 31,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 32,
-                resource: uniform.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 20,
-                resource: environment.uniforms.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 21,
-                resource: wgpu::BindingResource::TextureView(&environment.cube),
-            },
-            wgpu::BindGroupEntry {
-                binding: 22,
-                resource: wgpu::BindingResource::Sampler(&environment.sampler),
-            },
-        ],
+        entries: &entries,
     })
+}
+
+/// Mean linear value of each channel of a texture, 1 without one.
+fn mean_texel(texture: Option<&crate::MaterialTexture>) -> [f32; 3] {
+    let Some(texture) = texture.map(|t| &t.texture) else {
+        return [1.0; 3];
+    };
+    let mut counts = [[0u32; 256]; 3];
+    for texel in texture.rgba8().chunks_exact(4) {
+        for (channel, value) in counts.iter_mut().zip(texel) {
+            channel[usize::from(*value)] += 1;
+        }
+    }
+    let texels = (texture.rgba8().len() / 4).max(1) as f64;
+    let srgb = texture.color_space() == crate::TextureColorSpace::Srgb;
+    counts.map(|channel| {
+        let sum: f64 = channel
+            .iter()
+            .enumerate()
+            .map(|(value, count)| {
+                let value = value as f32 / 255.0;
+                let linear = if srgb {
+                    crate::pbr_material::srgb_to_linear(value)
+                } else {
+                    value
+                };
+                f64::from(linear) * f64::from(*count)
+            })
+            .sum();
+        (sum / texels) as f32
+    })
+}
+
+/// Colour and uniform finish standing for a textured material in the light passes, or `None`
+/// for materials that let light through: their coverage is not evaluated there.
+fn stand_in_material(material: &GltfMaterial) -> Option<([f32; 4], crate::PbrMaterial)> {
+    if material.alpha_mode != crate::AlphaMode::Opaque || is_transparent(material) {
+        return None;
+    }
+    let base = mean_texel(material.base_color_texture.as_ref());
+    let [_, rough, metal] = mean_texel(material.metallic_roughness_texture.as_ref());
+    let color = |i: usize| (material.base_color_factor[i] * base[i]).clamp(0.0, 1.0);
+    Some((
+        [color(0), color(1), color(2), 1.0],
+        crate::PbrMaterial {
+            roughness: (material.roughness_factor * rough).clamp(0.08, 1.0),
+            metallic: (material.metallic_factor * metal).clamp(0.0, 1.0),
+            repeat: 1.0,
+            pattern: crate::SurfacePattern::Plain,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -870,6 +970,30 @@ mod tests {
             ],
         );
         assert_eq!(order, vec![3, 7, 0]);
+    }
+
+    #[test]
+    fn stand_ins_average_textures_in_linear_light() {
+        let texture = crate::TextureData::new_rgba8(
+            2,
+            1,
+            vec![255, 0, 0, 255, 0, 0, 255, 255],
+            crate::TextureColorSpace::Srgb,
+        )
+        .unwrap();
+        let mut m = GltfMaterial {
+            base_color_factor: [0.5, 1.0, 1.0, 1.0],
+            base_color_texture: Some(crate::MaterialTexture::new(texture)),
+            metallic_factor: 0.25,
+            roughness_factor: 0.0,
+            ..GltfMaterial::default()
+        };
+        let (color, material) = stand_in_material(&m).unwrap();
+        assert_eq!(color, [0.25, 0.0, 0.5, 1.0]);
+        assert_eq!((material.metallic, material.roughness), (0.25, 0.08));
+        assert_eq!(material.validate(), Ok(()));
+        m.alpha_mode = crate::AlphaMode::Mask { cutoff: 0.5 };
+        assert!(stand_in_material(&m).is_none());
     }
 
     #[test]

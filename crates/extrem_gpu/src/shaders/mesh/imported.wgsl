@@ -70,6 +70,7 @@ struct ImportedShading {
     sample: PbrMaterialSample,
     normal: vec3f,
     clearcoat_normal: vec3f,
+    side: vec3f, // interpolated normal, towards the viewer when double-sided
 }
 
 fn imported_shading(input: ImportedVertex, front: bool) -> ImportedShading {
@@ -90,7 +91,7 @@ fn imported_shading(input: ImportedVertex, front: bool) -> ImportedShading {
     if dot(t.xyz, t.xyz) < 1e-12 {
         t = vec4f(select(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), abs(n.x) > 0.9), 1.0);
     }
-    return ImportedShading(m, pbr_perturb(n, t, m.normal), pbr_perturb(n, t, m.clearcoat_normal));
+    return ImportedShading(m, pbr_perturb(n, t, m.normal), pbr_perturb(n, t, m.clearcoat_normal), n);
 }
 
 // Hemispherical fill matching the legacy forward ambient, used without
@@ -103,18 +104,37 @@ fn imported_fill(dir: vec3f) -> vec3f {
 // from the convolved harmonics and both specular lobes from the prefiltered
 // cube at their own roughness, blended across reflection probes like the main
 // pass; `behind` is the light seen through the surface along -view.
-fn imported_environment(p: vec3f, s: PbrSurface, f: PbrFrame, behind: vec3f) -> PbrAmbient {
+fn imported_environment(p: vec3f, side: vec3f, s: PbrSurface, f: PbrFrame, behind: vec3f) -> PbrAmbient {
     let reflected = reflect(-f.view, f.normal);
     let coat = reflect(-f.view, f.clearcoat_normal);
+    var env = PbrAmbient(imported_fill(f.normal), imported_fill(reflected), imported_fill(coat), behind);
     if ibl_enabled() {
-        return PbrAmbient(
-            ibl_irradiance(p, f.normal),
-            ibl_specular(p, reflected, s.roughness),
-            ibl_specular(p, coat, s.clearcoat_roughness),
-            behind,
+        env.irradiance = ibl_irradiance(p, f.normal);
+        env.specular = ibl_specular(p, reflected, s.roughness);
+        env.clearcoat_specular = ibl_specular(p, coat, s.clearcoat_roughness);
+    }
+    if gi_enabled() {
+        let grid = gi_sample(p, side);
+        env.irradiance = mix(env.irradiance, gi_irradiance(grid, f.normal), grid.weight);
+        env.specular = mix(env.specular, gi_reflected(grid, p, reflected, s.roughness), grid.weight);
+        env.clearcoat_specular = mix(
+            env.clearcoat_specular,
+            gi_reflected(grid, p, coat, s.clearcoat_roughness),
+            grid.weight,
         );
     }
-    return PbrAmbient(imported_fill(f.normal), imported_fill(reflected), imported_fill(coat), behind);
+    return env;
+}
+
+// Sun with its shadows, then local lights with theirs. Local lights see the
+// base layer only: neither the clearcoat nor the sheen lobe.
+fn imported_direct(p: vec3f, s: PbrSurface, f: PbrFrame) -> vec3f {
+    let sun = safe_unit(frame.light_direction_intensity.xyz);
+    let lit = visibility(p, dot(f.normal, sun));
+    let radiance = frame.light_color_ambient.rgb * (frame.light_direction_intensity.w * lit);
+    let opaque_base = s.base_color * (1.0 - s.transmission * (1.0 - s.metallic));
+    return pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance)
+        + local_radiance(p, f.normal, f.view, opaque_base, max(s.roughness, 0.045), s.metallic, true);
 }
 
 // Light behind an opaque surface without a capture of the scene.
@@ -132,11 +152,9 @@ fn fs_imported(input: ImportedVertex, @builtin(front_facing) front: bool) -> @lo
     let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
     let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
     let behind = imported_behind(input.world_position, view, s.roughness) * s.base_color;
-    let env = imported_environment(input.world_position, s, f, behind);
-    let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    let env = imported_environment(input.world_position, shading.side, s, f, behind);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
-    rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
+    rgb += imported_direct(input.world_position, s, f);
     return encode_target(vec4f(rgb, 1.0));
 }
 
@@ -208,11 +226,9 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
         let bent = input.world_position + (refracted + view) * 0.35;
         transmitted = imported_background_at(imported_screen_uv(bent), s.roughness);
     }
-    let env = imported_environment(input.world_position, s, f, transmitted);
-    let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    let env = imported_environment(input.world_position, shading.side, s, f, transmitted);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
-    rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
+    rgb += imported_direct(input.world_position, s, f);
     let blended = pbr_material.extra.y == 2.0;
     let coverage = select(1.0, clamp(s.alpha, 0.0, 1.0), blended);
     var through = 0.0;

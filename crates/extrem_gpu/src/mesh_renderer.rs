@@ -436,7 +436,7 @@ impl MeshRenderer {
         let mirror = reflection::Mirror::new(device, &pipeline, scene_format, &clusters);
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
-            size: ((MAX_FRAME_DRAWS + 1) * INSTANCE_STRIDE) as u64,
+            size: ((MAX_FRAME_DRAWS + 1 + crate::MAX_IMPORTED_DRAWS) * INSTANCE_STRIDE) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1099,9 +1099,7 @@ impl MeshRenderer {
             self.imported = Some(crate::imported::Imported::new(
                 self.context.device(),
                 self.context.queue(),
-                &self.frame_uniforms,
                 self.scene_format,
-                &self.ibl,
             )?);
         }
         if let Some(imported) = &mut self.imported {
@@ -1370,6 +1368,7 @@ impl MeshRenderer {
         light: &MeshLight,
         draws: &[MeshDraw],
         materials: &[Option<crate::PbrMaterial>],
+        stand_ins: &[(MeshDraw, crate::PbrMaterial)],
         shadows: bool,
         exposure: f32,
     ) -> u64 {
@@ -1408,6 +1407,13 @@ impl MeshRenderer {
             .filter(|h| !h.is_empty())
             .map(|h| h.signature())
             .hash(&mut hash);
+        for (draw, material) in stand_ins {
+            Arc::as_ptr(&draw.mesh).hash(&mut hash);
+            let values = draw.model.iter().chain(&draw.color);
+            for value in values.chain(&material.packed()) {
+                value.to_bits().hash(&mut hash);
+            }
+        }
         hash.finish()
     }
 
@@ -1617,11 +1623,29 @@ impl MeshRenderer {
         let terrain = self.heightmap.as_ref().filter(|h| !h.is_empty());
         let terrain_values = terrain.map(|h| *h.instance());
         // Heightmap terrain with a material casts and receives shadows like a draw.
-        let terrain_caster = terrain
+        let mut extra_casters = terrain
             .filter(|h| h.material().is_some())
             .and_then(|h| h.bounds());
         // Probes capture surfaces the camera does not see.
         let grid = self.probes.active.is_some();
+        // Imported surfaces take part in every light pass as plain stand-ins.
+        let local_shadows = self
+            .local
+            .as_ref()
+            .is_some_and(|l| l.lights.iter().any(|light| light.shadow.is_some()));
+        let stand_ins = match &self.imported {
+            Some(imported) if grid || self.maps.shadows || local_shadows => imported.stand_ins(),
+            _ => Vec::new(),
+        };
+        let mut stand_in_bounds = Vec::with_capacity(stand_ins.len());
+        for (draw, material) in &stand_ins {
+            let bounds = crate::frustum::animated_bounds(draw, Some(*material))?;
+            extra_casters = Some(extra_casters.map_or(bounds, |b| crate::Aabb {
+                min: std::array::from_fn(|c| b.min[c].min(bounds.min[c])),
+                max: std::array::from_fn(|c| b.max[c].max(bounds.max[c])),
+            }));
+            stand_in_bounds.push(bounds);
+        }
         let casts = |i: &usize| {
             materials
                 .get(*i)
@@ -1630,7 +1654,7 @@ impl MeshRenderer {
                 .is_some_and(|m| m.pattern != crate::SurfacePattern::Sky)
         };
         let shadows = self.maps.shadows
-            && (terrain_caster.is_some()
+            && (extra_casters.is_some()
                 || if grid {
                     (0..draws.len()).any(|i| casts(&i))
                 } else {
@@ -1693,7 +1717,7 @@ impl MeshRenderer {
             crate::surface_light::projection(
                 draws,
                 materials,
-                terrain_caster,
+                extra_casters,
                 light.direction_to_light,
             )?
         } else {
@@ -1707,7 +1731,7 @@ impl MeshRenderer {
                 &crate::surface_light::light_frame(
                     draws,
                     materials,
-                    terrain_caster,
+                    extra_casters,
                     light.direction_to_light,
                 )?,
             ),
@@ -1725,6 +1749,8 @@ impl MeshRenderer {
                 }
             }
         }
+        // Imported surfaces have their own limit, `MAX_IMPORTED_DRAWS`.
+        seen.extend(stand_ins.iter().map(|(draw, _)| Arc::as_ptr(&draw.mesh)));
         if self.width == 0 || self.height == 0 {
             return Ok(MeshFrameReport {
                 surface_status: Some(SurfaceFrameStatus::Occluded),
@@ -1792,23 +1818,7 @@ impl MeshRenderer {
                 .copied()
                 .flatten()
                 .map_or([draw.shininess, 0.0, 0.0, 0.0], crate::PbrMaterial::packed);
-            let slot = match self
-                .cached
-                .iter()
-                .position(|entry| Arc::ptr_eq(&entry.source, &draw.mesh))
-            {
-                Some(slot) => slot,
-                None => {
-                    let entry = upload(
-                        self.context.device(),
-                        self.context.queue(),
-                        Arc::clone(&draw.mesh),
-                    );
-                    self.cached.push(entry);
-                    uploaded += 1;
-                    self.cached.len() - 1
-                }
-            };
+            let slot = resident_slot(&mut self.cached, &self.context, &draw.mesh, &mut uploaded);
             slots.push(slot);
             for value in draw.model.iter().chain(draw.color.iter()).chain(&packed) {
                 self.instance_bytes.extend_from_slice(&value.to_le_bytes());
@@ -1821,6 +1831,20 @@ impl MeshRenderer {
             }
             slots.len() as u32
         });
+        // Stand-ins of imported surfaces follow, for the light passes only.
+        let mut extras = ExtraCasters {
+            terrain: terrain_instance,
+            first: (self.instance_bytes.len() / INSTANCE_STRIDE) as u32,
+            slots: Vec::with_capacity(stand_ins.len()),
+        };
+        for (draw, material) in &stand_ins {
+            let slot = resident_slot(&mut self.cached, &self.context, &draw.mesh, &mut uploaded);
+            extras.slots.push(slot);
+            let packed = material.packed();
+            for value in draw.model.iter().chain(&draw.color).chain(&packed) {
+                self.instance_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
         let mut frame_bytes = [0_u8; FRAME_UNIFORM_BYTES];
         for (chunk, value) in frame_bytes[..64].chunks_exact_mut(4).zip(camera) {
             chunk.copy_from_slice(&value.to_le_bytes());
@@ -1939,7 +1963,14 @@ impl MeshRenderer {
         let mut probe_batch = crate::gi::Batch::default();
         let mut probe_bounds = Vec::new();
         if grid {
-            let signature = self.probe_signature(&light, draws, materials, shadows, local_exposure);
+            let signature = self.probe_signature(
+                &light,
+                draws,
+                materials,
+                &stand_ins,
+                shadows,
+                local_exposure,
+            );
             if let Some(active) = &mut self.probes.active {
                 // A new mesh may reuse the address of a released one.
                 if uploaded > 0 {
@@ -2049,7 +2080,14 @@ impl MeshRenderer {
             .and_then(|g| g.history)
             .unwrap_or(unjittered);
         if let Some(imported) = &mut self.imported {
-            imported.prepare(self.context.queue(), &history, &unjittered, camera_position);
+            imported.prepare(
+                &self.context,
+                &history,
+                &unjittered,
+                camera_position,
+                &crate::light_clusters::frame_group(&self.frame_uniforms, &self.clusters),
+                &self.maps.imported_entries(&self.cascades),
+            );
         }
         let mut encoder =
             self.context
@@ -2100,11 +2138,11 @@ impl MeshRenderer {
                                     instances,
                                 );
                             });
-                            self.draw_terrain(pass, terrain_instance);
+                            self.draw_extras(pass, &extras);
                         });
                 }
                 FramePass::SunShadow => {
-                    self.encode_sun(&mut encoder, &slots, terrain_instance);
+                    self.encode_sun(&mut encoder, &slots, &extras);
                     if let Some(frame) = &cascade_frame {
                         self.cascades
                             .encode(&mut encoder, frame.count, &self.instances, |pass| {
@@ -2121,7 +2159,7 @@ impl MeshRenderer {
                                         instances,
                                     );
                                 });
-                                self.draw_terrain(pass, terrain_instance);
+                                self.draw_extras(pass, &extras);
                             });
                     }
                 }
@@ -2132,7 +2170,7 @@ impl MeshRenderer {
                         &probe_batch,
                         &slots,
                         &probe_bounds,
-                        terrain_instance,
+                        (&extras, &stand_in_bounds),
                     )?;
                 }
                 FramePass::PoolReflection => {
@@ -2257,10 +2295,10 @@ impl MeshRenderer {
                         encoded_draw_calls += imported.encode_transparent(
                             &self.context,
                             &mut encoder,
-                            color,
-                            depth,
+                            [color, depth],
                             sampleable.then_some(color),
                             extent,
+                            &self.maps.imported_entries(&self.cascades),
                         );
                     }
                 }
@@ -2369,7 +2407,7 @@ impl MeshRenderer {
         batch: &crate::gi::Batch,
         slots: &[usize],
         bounds: &[crate::Aabb],
-        terrain: Option<u32>,
+        (extras, extra_bounds): (&ExtraCasters, &[crate::Aabb]),
     ) -> Result<(), MeshError> {
         let Some(grid) = &self.probes.active else {
             return Ok(());
@@ -2405,9 +2443,6 @@ impl MeshRenderer {
                     })
                 };
                 let seen = |i: usize| reached(&bounds[i]);
-                if let (Some(heightmap), Some(instance)) = (&self.heightmap, terrain) {
-                    heightmap.draw_seen(pass, instance, reached);
-                }
                 let mut start = 0;
                 while start < slots.len() {
                     if !seen(start) {
@@ -2428,6 +2463,14 @@ impl MeshRenderer {
                     );
                     start = end;
                 }
+                if let (Some(heightmap), Some(instance)) = (&self.heightmap, extras.terrain) {
+                    heightmap.draw_seen(pass, instance, reached);
+                }
+                for (i, bounds) in extra_bounds.iter().enumerate() {
+                    if reached(bounds) {
+                        self.draw_stand_in(pass, extras, i);
+                    }
+                }
             },
         );
         failure.map_or(Ok(()), Err)
@@ -2441,11 +2484,32 @@ impl MeshRenderer {
         }
     }
 
+    /// Draws the stand-in of one imported surface with the pipeline bound in `pass`.
+    fn draw_stand_in(&self, pass: &mut wgpu::RenderPass<'_>, extras: &ExtraCasters, i: usize) {
+        let mesh = &self.cached[extras.slots[i]];
+        let instance = extras.first + i as u32;
+        pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+        pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(
+            0..mesh.source.indices().len() as u32,
+            0,
+            instance..instance + 1,
+        );
+    }
+
+    /// Draws terrain and imported stand-ins into a light pass.
+    fn draw_extras(&self, pass: &mut wgpu::RenderPass<'_>, extras: &ExtraCasters) {
+        self.draw_terrain(pass, extras.terrain);
+        for i in 0..extras.slots.len() {
+            self.draw_stand_in(pass, extras, i);
+        }
+    }
+
     fn encode_sun(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         slots: &[usize],
-        terrain: Option<u32>,
+        extras: &ExtraCasters,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Directional shadow map"),
@@ -2479,7 +2543,7 @@ impl MeshRenderer {
             pass.set_index_buffer(mesh.index.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.source.indices().len() as u32, 0, instances);
         });
-        self.draw_terrain(&mut pass, terrain);
+        self.draw_extras(&mut pass, extras);
     }
 
     /// Encodes one forward-shaded camera view and returns its mesh draw calls.
@@ -2761,6 +2825,29 @@ enum SceneCamera {
 }
 
 /// Targets and bindings of one forward-shaded camera view.
+/// Casters drawn after the regular instances by the shadow and probe passes.
+struct ExtraCasters {
+    terrain: Option<u32>,
+    /// Instance of the first imported stand-in; the others follow.
+    first: u32,
+    slots: Vec<usize>,
+}
+
+/// Slot of a mesh in the resident list, uploading it on first use.
+fn resident_slot(
+    cached: &mut Vec<UploadedMesh>,
+    context: &GpuContext,
+    mesh: &Arc<MeshData>,
+    uploaded: &mut usize,
+) -> usize {
+    if let Some(slot) = cached.iter().position(|e| Arc::ptr_eq(&e.source, mesh)) {
+        return slot;
+    }
+    cached.push(upload(context.device(), context.queue(), Arc::clone(mesh)));
+    *uploaded += 1;
+    cached.len() - 1
+}
+
 struct SceneView<'a> {
     label: &'static str,
     color: &'a wgpu::TextureView,
