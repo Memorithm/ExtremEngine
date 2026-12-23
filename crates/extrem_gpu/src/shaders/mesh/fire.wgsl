@@ -68,7 +68,7 @@ fn potential_cell(v:vec2i)->f32{
 }
 fn wet_display(p:vec3f)->vec3f{
     let grid=(p.xz-frame.strike.xz)/.16+16.;
-    if abs(p.y-frame.event.x)>.025 || any(grid<vec2f(0.)) || any(grid>vec2f(31.)){return vec3f(0);}
+    let outside=(abs(p.y-frame.event.x)>.025) | any(grid<vec2f(0.)) | any(grid>vec2f(31.));
     let i=vec2i(floor(grid));
     let f=fract(grid);
     let a=mix(potential_cell(i),potential_cell(i+vec2i(1,0)),f.x);
@@ -77,40 +77,37 @@ fn wet_display(p:vec3f)->vec3f{
     let contour=1.-smoothstep(.015,.095,abs(fract(v*10.)-.5));
     let tint=mix(vec3f(.014,.24,1.4),vec3f(.02,1.2,.89),smoothstep(.035,.42,v));
     let core=mix(tint,vec3f(2.1,.64,.04),smoothstep(.41,.84,v));
-    return core*smoothstep(.005,.098,v)*(.15+.72*v+.53*contour);
+    return select(core*smoothstep(.005,.098,v)*(.15+.72*v+.53*contour),vec3f(0),outside);
 }
 // The actual channel is rendered in a separate depth-tested ribbon pass.
 // Keep the irradiance on surfaces and the channel geometry independent.
 fn discharge(p:vec3f,bg:vec4f)->vec4f{
     let power=frame.strike.w;
-    var c=bg.rgb;
-    if frame.event.y<8.{c+=wet_display(p);}
-    if power<=0.{return output_rgb(c);}
+    var c=select(bg.rgb,bg.rgb+wet_display(p),frame.event.y<8.);
+    let idle=output_rgb(c);
     let d=p-frame.strike.xyz;
     let r2=dot(d,d);
     let tint=vec3f(.55,.69,1.);
     let ray=safe_unit(p-frame.camera_position_specular.xyz);
     let axis=safe_unit(frame.strike.xyz+vec3f(0,3.,0)-frame.camera_position_specular.xyz);
     let halo=pow(max(0.,dot(ray,axis)),39.);
-    let leaf=burning_tree() && p.y>frame.event.x+.18;
+    let leaf=burning_tree() & (p.y>frame.event.x+.18);
     let proximity=select(.3,.034,leaf);
     let local=(1.38*bg.rgb+proximity)/(.52+r2);
-    if abs(p.y-frame.event.x)<.018 && !burning_tree() {
-        let v=safe_unit(frame.camera_position_specular.xyz-frame.strike.xyz);
-        let x=dot(d.xz,vec2f(-v.z,v.x));
-        let z=dot(d.xz,v.xz);
-        let film=smooth_noise(vec2f(18.*x,79.*z));
-        let width=.026+.062*max(0.,z);
-        let track=exp(-abs(x+.16*(film-.5))/width)*smoothstep(-.05,.17,z)*exp(-.49*max(z,0.));
-        c+=power*frame.weather.y*tint*track*smoothstep(.22,.91,film)*1.48;
-    }
+    let v=safe_unit(frame.camera_position_specular.xyz-frame.strike.xyz);
+    let x=dot(d.xz,vec2f(-v.z,v.x));
+    let z=dot(d.xz,v.xz);
+    let film=smooth_noise(vec2f(18.*x,79.*z));
+    let width=.026+.062*max(0.,z);
+    let track=exp(-abs(x+.16*(film-.5))/width)*smoothstep(-.05,.17,z)*exp(-.49*max(z,0.));
+    let traced=c+power*frame.weather.y*tint*track*smoothstep(.22,.91,film)*1.48;
+    c=select(c,traced,(abs(p.y-frame.event.x)<.018) & !burning_tree());
     c+=power*tint*(bg.rgb*.63+.002+.017*max(0.,ray.y)+local+.035*halo);
-    return output_rgb(c);
+    return select(output_rgb(c),idle,power<=0.);
 }
 
 fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let heat=frame.flame.w;
-    if heat<.018 || frame.options.z==0. {return background;}
     let eye=frame.camera_position_specular.xyz;
     let ray=point-eye;
     let axis=safe_unit(ray);
@@ -139,13 +136,13 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
     let hi=max(a,b);
     let near=max(0.,max(lo.x,max(lo.y,lo.z)));
     let far=min(length(ray),min(hi.x,min(hi.y,hi.z)));
-    if far<=near {return background;}
     let steps=clamp(ceil((far-near)*118./breadth),4.,144.);
     let ds=(far-near)/steps;
     let shift=.5;
+    let unlit=(heat<.018) | (frame.options.z==0.) | (far<=near);
     var trans=1.;
     var light=vec3f(0);
-    for(var i=0u;i<u32(steps);i++){
+    for(var i=0u;i<select(u32(steps),0u,unlit);i++){
         let at=start+dir*(near+(f32(i)+shift)*ds);
         let h=at.y;
         let band=flame_band(h);
@@ -201,27 +198,28 @@ fn flame_volume(point:vec3f,background:vec4f)->vec4f{
         light+=trans*absorb*source;
         trans*=1.-absorb;
     }
-    return output_rgb(background.rgb*trans+light);
+    return select(output_rgb(background.rgb*trans+light),background,unlit);
+}
+
+// Seen from under the surface, the water itself hides everything else.
+fn murky_water(point:vec3f,base:vec3f)->vec4f{
+    let d=distance(point,frame.camera_position_specular.xyz);
+    let murk=frame.volume.y;
+    let extinction=vec3f(0.73,0.22,0.135)+murk*vec3f(0.9,0.71,0.68);
+    let trans=exp(-d*extinction);
+    let t=frame.weather.x;
+    let q=(point.xz+point.y*vec2f(0.73,0.45))*10.0;
+    let filaments=sin(q.x+t)+cos(q.y-t*1.25)+0.4*sin(dot(q,vec2f(0.51,0.87))+t*1.1);
+    let bands=exp(-5.0*abs(filaments))*max(0.0,frame.light_direction_intensity.w*0.17);
+    let scatter=mix(vec3f(0.016,0.23,0.27),vec3f(0.08,0.19,0.12),murk);
+    return output_rgb(base*trans*(0.79+bands)+scatter*daylight()*(vec3f(1)-trans));
 }
 
 // Composite just the portion of the optical field in front of this fragment.
 // The two channels are reconstructed from the same moving gas parcels.
 fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
-    if frame.landscape.w==2.0 && frame.options.w==0.0{
-        let d=distance(point,frame.camera_position_specular.xyz);
-        let murk=frame.volume.y;
-        let extinction=vec3f(0.73,0.22,0.135)+murk*vec3f(0.9,0.71,0.68);
-        let trans=exp(-d*extinction);
-        let base=surface.rgb;
-        let t=frame.weather.x;
-        let q=(point.xz+point.y*vec2f(0.73,0.45))*10.0;
-        let filaments=sin(q.x+t)+cos(q.y-t*1.25)+0.4*sin(dot(q,vec2f(0.51,0.87))+t*1.1);
-        let bands=exp(-5.0*abs(filaments))*max(0.0,frame.light_direction_intensity.w*0.17);
-        let scatter=mix(vec3f(0.016,0.23,0.27),vec3f(0.08,0.19,0.12),murk);
-        return output_rgb(base*trans*(0.79+bands)+scatter*daylight()*(vec3f(1)-trans));
-    }
+    if (frame.landscape.w==2.0) & (frame.options.w==0.0) {return murky_water(point,surface.rgb);}
     let background=flame_volume(point,surface);
-    if frame.volume.x==0.0 {return background;}
     let extent=vec3f(6,select(5.,9.,burning_tree()),4);
     let eye=frame.camera_position_specular.xyz;
     let offset=eye-frame.flame.xyz+vec3f(3,0,2);
@@ -234,13 +232,13 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
     let hi=max(a,b);
     let start=max(0.0,max(lo.x,max(lo.y,lo.z)));
     let end=min(length(ray),min(hi.x,min(hi.y,hi.z)));
-    if end<=start{return background;}
+    let clear_air=(frame.volume.x==0.0) | (end<=start);
     let steps=clamp(ceil((end-start)*16.0),2.0,104.0);
     let ds=(end-start)/steps;
     var trans=1.0;
     var light=vec3f(0);
     let sun=normalize(frame.light_direction_intensity.xyz);
-    for(var i=0u;i<u32(steps);i++){
+    for(var i=0u;i<select(u32(steps),0u,clear_air);i++){
         let at=offset+dir*(start+(f32(i)+0.5)*ds);
         let sample_pos=at/extent;
         let f=textureSampleLevel(plume,edge_sampler,sample_pos,0.0).rg;
@@ -271,16 +269,14 @@ fn smoke_layer(point:vec3f,surface:vec4f)->vec4f{
         trans*=1.0-absorb;
         if trans<0.018{break;}
     }
-    if trans==1.0{return background;}
-    let base=background.rgb;
-    return output_rgb(base*trans+light);
+    return select(output_rgb(background.rgb*trans+light),background,trans==1.0);
 }
 
 // Single scattering. Evaluate shadow visibility along the ray in linear light.
 fn through_gas(point:vec3f,background:vec4f)->vec4f{
-    if frame.event.z>0. && frame.event.w>0. {return thermal_pass(point,background);}
+    if (frame.event.z>0.) & (frame.event.w>0.) {return thermal_pass(point,background);}
     let bg=discharge(point,smoke_layer(point,background));
-    if frame.solar.w==0.0 || frame.options.w!=0.0 || frame.landscape.w==2.0 || (frame.air.x==0.0 && frame.vortex.z==0.0) {return bg;}
+    let still=(frame.solar.w==0.0) | (frame.options.w!=0.0) | (frame.landscape.w==2.0) | ((frame.air.x==0.0) & (frame.vortex.z==0.0));
     let eye=frame.camera_position_specular.xyz;
     let ray=safe_unit(point-eye);
     let steps=select(12,24,frame.vortex.z>0.0);
@@ -291,7 +287,7 @@ fn through_gas(point:vec3f,background:vec4f)->vec4f{
     let drift=vec2f(frame.weather.z,frame.vortex.w)*frame.weather.x*0.036;
     var trans=1.0;
     var color=vec3f(0);
-    for(var i=0;i<steps;i++){
+    for(var i=0;i<select(steps,0,still);i++){
         let p=eye+ray*((f32(i)+0.5)*ds);
         let density=(0.45+smooth_noise(p.xz*0.23-drift))*exp(-0.38*max(0.0,p.y));
         var extinction=density*frame.air.x*frame.air.x*0.21;
@@ -321,6 +317,5 @@ fn through_gas(point:vec3f,background:vec4f)->vec4f{
         color+=trans*opacity*(fog+beam*visible+vec3f(1,0.31,0.047)*frame.flame.w/(0.6+dot(d,d)));
         trans*=1.0-opacity;
     }
-    let base=bg.rgb;
-    return output_rgb(color+trans*base);
+    return select(output_rgb(color+trans*bg.rgb),bg,still);
 }
