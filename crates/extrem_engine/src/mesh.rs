@@ -1,4 +1,5 @@
 //! Opt-in world-mesh backend using the existing GPU context and surface authority.
+use crate::skinned_character::{CharacterInstance, CharacterPlaybackError, SkinnedCharacter};
 use crate::{Engine, EngineConfig};
 use extrem_ecs::{Entity, World};
 use extrem_gpu::{MAX_FRAME_DRAWS, MeshDraw, MeshLight, MeshRenderer};
@@ -157,6 +158,15 @@ pub struct WgpuMeshRenderer {
     last_extraction: MeshExtractionStats,
     last_result: Option<Result<MeshFrameReport, MeshError>>,
     submitted_commands: usize,
+    characters: Vec<CharacterSkin>,
+    character_error: Option<CharacterPlaybackError>,
+}
+
+/// GPU skinning resources of one placed character.
+struct CharacterSkin {
+    entity: Entity,
+    mesh: Arc<MeshData>,
+    skin: SkinnedCharacter,
 }
 
 impl WgpuMeshRenderer {
@@ -171,7 +181,85 @@ impl WgpuMeshRenderer {
             last_extraction: MeshExtractionStats::default(),
             last_result: None,
             submitted_commands: 0,
+            characters: Vec::new(),
+            character_error: None,
         }
+    }
+
+    /// Number of characters skinned on the GPU in the last frame.
+    pub fn character_count(&self) -> usize {
+        self.characters.len()
+    }
+
+    /// First character that could not be updated in the last frame; it kept
+    /// its previous pose. Other characters and the frame are unaffected.
+    pub fn last_character_error(&self) -> Option<&CharacterPlaybackError> {
+        self.character_error.as_ref()
+    }
+
+    /// Skins every [`CharacterInstance`] on the GPU and binds its mesh to the
+    /// skinned vertices. Skins of removed characters are released.
+    fn update_characters(&mut self, world: &World) {
+        self.character_error = None;
+        let gpu = &mut self.gpu;
+        self.characters.retain(|c| {
+            let alive = world
+                .get::<CharacterInstance>(c.entity)
+                .is_some_and(|i| Arc::ptr_eq(i.model().mesh(), &c.mesh));
+            if !alive {
+                let _ = gpu.set_skinned_mesh(&c.mesh, None);
+            }
+            alive
+        });
+        let mut encoder = self
+            .gpu
+            .context()
+            .device()
+            .create_command_encoder(&Default::default());
+        let mut error = None;
+        for (entity, instance) in world.iter::<CharacterInstance>() {
+            let position = self.characters.iter().position(|c| c.entity == entity);
+            let index = match position {
+                Some(i) => i,
+                None => {
+                    let created = SkinnedCharacter::new(
+                        self.gpu.context(),
+                        Arc::clone(instance.model().asset()),
+                    )
+                    .and_then(|skin| {
+                        self.gpu
+                            .set_skinned_mesh(instance.model().mesh(), Some(skin.skin()))
+                            .map_err(CharacterPlaybackError::Mesh)?;
+                        Ok(skin)
+                    });
+                    match created {
+                        Ok(skin) => {
+                            self.characters.push(CharacterSkin {
+                                entity,
+                                mesh: Arc::clone(instance.model().mesh()),
+                                skin,
+                            });
+                            self.characters.len() - 1
+                        }
+                        Err(e) => {
+                            error.get_or_insert(e);
+                            continue;
+                        }
+                    }
+                }
+            };
+            let context = self.gpu.context();
+            let skin = &mut self.characters[index].skin;
+            let updated = skin
+                .set_morph_weights(context, &instance.morph_weights)
+                .and_then(|()| skin.set_pose(context, &instance.pose, instance.method));
+            if let Err(e) = updated {
+                error.get_or_insert(e);
+            }
+            skin.skin().encode(&mut encoder);
+        }
+        self.gpu.context().queue().submit([encoder.finish()]);
+        self.character_error = error;
     }
 
     pub fn gpu(&self) -> &MeshRenderer {
@@ -225,6 +313,7 @@ impl WgpuMeshRenderer {
         }
         renderer.last_extraction = stats;
         renderer.extraction_error = None;
+        renderer.update_characters(world);
     }
 }
 
