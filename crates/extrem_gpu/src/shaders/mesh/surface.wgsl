@@ -148,8 +148,8 @@ fn surface_point(input:VertexOutput,span:vec3f)->SurfacePoint{
             // Object-space fluting moves with the wood. Each of the two
             // projections fades independently as its ridges go sub-pixel.
             let warp=0.052*(smooth_noise(p.xy*3.1+p.zy*1.6)-0.5);
-            let xy=relief(p.xy+vec2f(warp,0),span.xy,vec2f(39,7));
-            let zy=relief(p.zy+vec2f(-warp,9.3),span.zy,vec2f(53,9));
+            let xy=relief_flat(p.xy+vec2f(warp,0),span.xy,vec2f(39,7));
+            let zy=relief_flat(p.zy+vec2f(-warp,9.3),span.zy,vec2f(53,9));
             let split=1.0-smoothstep(-0.49,-0.15,xy.x+zy.x);
             albedo*=1.0+bark*(0.6*(xy.x+zy.x)-0.37*split);
             let slope=input.basis_x*xy.y+input.basis_z*zy.y;

@@ -42,7 +42,7 @@ fn shade_main(input: VertexOutput, reflective: bool) -> vec4<f32> {
     if (frame.options.w>0.0) & (pool | (p.y<=frame.weather.w+0.0001)) {discard;}
 
     let eye=frame.camera_position_specular.xyz;
-    let v=select(safe_unit(eye-p),normalize(eye-p),plain);
+    let v=safe_unit(eye-p);
     let sun=safe_unit(frame.light_direction_intensity.xyz);
 
     // Material.
@@ -94,7 +94,7 @@ fn shade_main(input: VertexOutput, reflective: bool) -> vec4<f32> {
     // The authored sky keeps its own cloud deck and only receives the fog.
     if dome & (!physical_sky_enabled() | detailed) {rgb=media_fog_layer(screen,ray,FOG_HORIZON,sky);}
     if pool {rgb=pool_color(input,water,v,light.sun,sky);}
-    rgb=select(rgb,plain_color(input,s,v,light),plain);
+    rgb=select(rgb,plain_color(input,s,light),plain);
     rgb=select(rgb,leaf_color(s,v,light),foliage);
     if !(dome | pool | plain | foliage) {rgb=surface_color(input,s,v,light,sky);}
 
@@ -124,12 +124,13 @@ fn shade_main(input: VertexOutput, reflective: bool) -> vec4<f32> {
     return select(encode_target(vec4f(shown,1.0)),flat_color,plain & (frame.options.y!=2.0));
 }
 
-fn plain_color(input: VertexOutput, s: SurfacePoint, v: vec3f, light: SceneLight) -> vec3f {
+fn plain_color(input: VertexOutput, s: SurfacePoint, light: SceneLight) -> vec3f {
     let normal = s.n;
     let direction_to_light = normalize(frame.light_direction_intensity.xyz);
     let diffuse = max(dot(normal, direction_to_light), 0.0) * frame.light_direction_intensity.w;
     let specular_intensity = frame.camera_position_specular.w;
-    let half_vector = normalize(direction_to_light + v);
+    let view_direction = normalize(frame.camera_position_specular.xyz - input.world_position);
+    let half_vector = normalize(direction_to_light + view_direction);
     let highlight = pow(max(dot(normal, half_vector), 0.0), input.surface.x) * specular_intensity;
     let specular = select(0.0, highlight,
         (specular_intensity > 0.0) & (input.surface.x > 0.0) & (diffuse > 0.0));
