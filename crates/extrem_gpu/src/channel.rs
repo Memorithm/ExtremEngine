@@ -74,6 +74,9 @@ fn bolt([x, y, z, p]: [f32; 4], branched: bool, seed: u32) -> Vec<[f32; 8]> {
 pub(crate) struct Layer {
     pipeline: wgpu::RenderPipeline,
     group: [wgpu::BindGroup; 2],
+    /// Main-camera arcs writing their coverage into the reactivity mask.
+    mask: wgpu::RenderPipeline,
+    mask_group: wgpu::BindGroup,
     buffer: wgpu::Buffer,
     bytes: Vec<u8>,
 }
@@ -88,41 +91,51 @@ impl Layer {
             label: Some("3D discharge"),
             source: wgpu::ShaderSource::Wgsl(include_str!("channel.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("World lightning"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: STRIDE,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4],
-                })],
+        let pipeline_for = |label, target: wgpu::ColorTargetState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: STRIDE,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![0=>Float32x4,1=>Float32x4],
+                    })],
+                },
+                primitive: Default::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(target)],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = pipeline_for(
+            "World lightning",
+            wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
             },
-            primitive: Default::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(wgpu::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
+        let mask = pipeline_for(
+            "World lightning reactivity",
+            crate::temporal::reactive_target(),
+        );
         scope.check()?;
         let scope = GpuScopes::new(device);
         let group = cameras.map(|uniforms| {
@@ -142,9 +155,19 @@ impl Layer {
             mapped_at_creation: false,
         });
         scope.check()?;
+        let mask_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Discharge reactivity camera"),
+            layout: &mask.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: cameras[0].as_entire_binding(),
+            }],
+        });
         Ok(Self {
             pipeline,
             group,
+            mask,
+            mask_group,
             buffer,
             bytes: Vec::new(),
         })
@@ -167,6 +190,16 @@ impl Layer {
         }
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group[usize::from(mirror)], &[]);
+        pass.set_vertex_buffer(0, self.buffer.slice(..));
+        pass.draw(0..6, 0..(self.bytes.len() / STRIDE as usize) as u32);
+    }
+    /// Draws the main-camera arcs' coverage into the reactivity mask.
+    pub fn draw_reactive(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if self.bytes.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.mask);
+        pass.set_bind_group(0, &self.mask_group, &[]);
         pass.set_vertex_buffer(0, self.buffer.slice(..));
         pass.draw(0..6, 0..(self.bytes.len() / STRIDE as usize) as u32);
     }

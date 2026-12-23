@@ -13,7 +13,7 @@
 //! fail-closed errors. A missing adapter is an error.
 use extrem_gpu::{
     FramePass, MeshData, MeshDraw, MeshError, MeshLight, MeshRenderer, MeshVertex, Metering,
-    PostProcess, TemporalSettings,
+    Particle, ParticleKind, PostProcess, TemporalSettings, Weather,
 };
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -539,6 +539,71 @@ fn run() -> Result<(), String> {
             "sharpening: horizontal variation {} > {}, flat areas unchanged",
             slope(&crisp),
             slope(&resolved)
+        ),
+    )?;
+
+    // A fast snowflake has no motion vectors: the reactivity mask keeps it at
+    // full strength where it is and leaves no trail where it was.
+    let ember = |i: usize| Particle {
+        position: [-0.9 + 0.05 * i as f32, 0.78, 0.4],
+        radius: 0.08,
+        kind: ParticleKind::Snow,
+        age: 0.3,
+        phase: 0.5,
+        opacity: 1.0,
+    };
+    let calm = Weather {
+        seconds: 1.0,
+        rain: 0.0,
+        wind: 0.0,
+        flame: [0.0; 3],
+        intensity: 0.0,
+    };
+    let mut sparks = Fixture::new()?;
+    sparks.temporal(settings())?;
+    let mut reference = Fixture::new()?;
+    let (mut lit, mut plain_lit) = (Vec::new(), Vec::new());
+    for i in 0..FRAMES / 2 {
+        for f in [&mut sparks, &mut reference] {
+            f.renderer
+                .set_weather(Some(calm), &[], &[ember(i)])
+                .map_err(|e| e.to_string())?;
+        }
+        lit = sparks.frame([0.0; 2], [0.0; 2], Some([0.0; 2]))?;
+        plain_lit = reference.frame([0.0; 2], [0.0; 2], Some([0.0; 2]))?;
+    }
+    let green = |image: &[u8], i: usize| u32::from(image[i * 4 + 1]);
+    let region: Vec<usize> = (0..(W * H) as usize)
+        .filter(|&i| truth[i] == 0.0 && green(&plain_lit, i) > 24)
+        .collect();
+    let kept: u32 = region.iter().map(|&i| green(&lit, i)).sum();
+    let wanted: u32 = region.iter().map(|&i| green(&plain_lit, i)).sum();
+    let fidelity = kept as f32 / wanted.max(1) as f32;
+    // Far from the square and from the ember's current footprint.
+    let trail = (0..H as i32)
+        .flat_map(|y| (0..W as i32).map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            !near(&truth, x, y, |c| c > 0.0)
+                && !(-3..=3).any(|dy| {
+                    (-3..=3).any(|dx| {
+                        let (px, py) = (x + dx, y + dy);
+                        px >= 0
+                            && py >= 0
+                            && px < W as i32
+                            && py < H as i32
+                            && green(&plain_lit, (py * W as i32 + px) as usize) > 0
+                    })
+                })
+        })
+        .map(|(x, y)| green(&lit, (y * W as i32 + x) as usize))
+        .max()
+        .unwrap_or(0);
+    check(
+        !region.is_empty() && fidelity > 0.8 && trail <= 2,
+        format!(
+            "moving particle: {} px kept at {:.0} % of the plain image, trail code {trail}",
+            region.len(),
+            100.0 * fidelity
         ),
     )?;
 

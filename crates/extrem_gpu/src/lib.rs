@@ -56,7 +56,7 @@ mod mesh_renderer;
 mod mesh_shader;
 pub use extrem_render::{FramePass, FramePassPlan, FramePassRequest};
 pub use geometry::GeometryPlane;
-pub use mesh_renderer::{MeshFrameReport, MeshRenderer};
+pub use mesh_renderer::{MeshFrameReport, MeshRenderer, MotionHistory};
 mod mesh_safety;
 mod mesh_uv;
 pub use mesh_uv::TexturedGeometry;

@@ -9,20 +9,26 @@ fn water_uv(uv:vec2f)->vec2f{
 // same displaced edge. The root is fixed. CPU bounds reserve 16 cm per axis.
 
 // Same bounded tangential and inward field as Front::wind_at.
-fn flow(p:vec3f)->vec2f{
-    if frame.vortex.z==0.0 {return vec2f(frame.weather.z,frame.vortex.w);}
+fn flow(p:vec3f)->vec2f{return flow_with(p,frame.weather.z);}
+fn flow_with(p:vec3f,strength:f32)->vec2f{
+    if frame.vortex.z==0.0 {return vec2f(strength,frame.vortex.w);}
     let d=p.xz-frame.vortex.xy;
     return vec2f(-d.y-0.14*d.x,d.x-0.14*d.y)*(64.0/max(16.0,dot(d,d)));
 }
 
 fn wind_at(p:vec3f,local_y:f32,height:f32)->vec3f{
-    let t=frame.weather.x;
-    let wind=clamp(frame.weather.z/4.0,-1.0,1.0)*frame.landscape.y;
+    return wind_sample(p,local_y,height,frame.weather.x,frame.weather.z);
+}
+
+// Wind displacement at time `t` (seconds) for a wind speed `strength`; the
+// geometry prepass also evaluates it for the previous frame.
+fn wind_sample(p:vec3f,local_y:f32,height:f32,t:f32,strength:f32)->vec3f{
+    let wind=clamp(strength/4.0,-1.0,1.0)*frame.landscape.y;
     let tip=smoothstep(0.06,1.0,local_y+0.5);
     let wave=sin(t*1.9+p.z*1.2+p.x*0.68);
     let flutter=sin(dot(p,vec3f(9.2,3.8,11.3))+t*6.8);
     if frame.solar.w>0.0 {
-        let v=flow(p);
+        let v=flow_with(p,strength);
         let b=v/max(4.0,length(v))*frame.landscape.y*tip*min(1.0,height*0.3);
         return vec3f(b.x,0,b.y)*0.15*(0.62+0.26*wave+0.12*flutter);
     }

@@ -684,6 +684,12 @@ impl Heightmap {
 
     /// Draws the expanded terrain with whatever mesh pipeline the pass has bound, as
     /// instance `instance` of the pass's instance buffer. Returns the draw calls encoded.
+    /// Expanded vertices, bound again as the prepass's previous positions:
+    /// the terrain does not deform between frames.
+    pub(crate) fn vertices(&self) -> Option<&wgpu::Buffer> {
+        self.expanded.as_ref().map(|expanded| &expanded.vertices)
+    }
+
     pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass<'_>, instance: u32) -> usize {
         let Some(expanded) = self.expanded.as_ref().filter(|_| self.index_count > 0) else {
             return 0;
