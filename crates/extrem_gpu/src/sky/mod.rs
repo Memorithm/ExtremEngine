@@ -133,7 +133,12 @@ pub struct PhysicalSky {
     pub metres_per_unit: f32,
     /// Farthest aerial-perspective distance, in kilometres.
     pub aerial_range_km: f32,
+    /// Luminance of the brightest stars, in cd/m². Zero draws none.
+    pub star_luminance: f32,
 }
+
+/// Illuminance of the full moon outside the atmosphere, in lux.
+pub const FULL_MOON_LUX: f32 = 0.32;
 
 impl PhysicalSky {
     pub fn earth(sun_direction: [f32; 3]) -> Self {
@@ -146,6 +151,21 @@ impl PhysicalSky {
             origin_altitude_m: 2.0,
             metres_per_unit: 1.0,
             aerial_range_km: 32.0,
+            star_luminance: 0.0,
+        }
+    }
+
+    /// Night sky lit by the moon in place of the sun, with stars. The disc
+    /// is drawn full; `illuminated` only scales its light. The exposure is
+    /// that of a night photograph, so the scene stays darker than by day.
+    pub fn moonlit(moon_direction: [f32; 3], illuminated: f32) -> Self {
+        Self {
+            // Even without a moon, airglow and starlight leave a trace.
+            sun_illuminance_lux: FULL_MOON_LUX * illuminated.clamp(0.0, 1.0).max(0.02),
+            sun_angular_radius: 0.004_52,
+            exposure: Exposure::Manual { ev100: -2.5 },
+            star_luminance: 0.12,
+            ..Self::earth(moon_direction)
         }
     }
 
@@ -162,6 +182,7 @@ impl PhysicalSky {
             || !(0.0..=50_000.0).contains(&self.origin_altitude_m)
             || !(1e-3..=1e3).contains(&self.metres_per_unit)
             || !(0.1..=200.0).contains(&self.aerial_range_km)
+            || !(0.0..=1.0e4).contains(&self.star_luminance)
             || !ev_ok
         {
             return Err(MeshError::InvalidColor);
@@ -319,7 +340,7 @@ impl SkyState {
             sky.aerial_range_km,
             sky.metres_per_unit * 1e-3,
             0.0,
-            0.0,
+            sky.star_luminance * self.exposure,
             0.0,
         ]
     }

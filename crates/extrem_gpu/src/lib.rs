@@ -2,6 +2,8 @@
 mod atmosphere;
 pub mod sky;
 pub use sky::{AtmosphereModel, Exposure, PhysicalSky, SkyState};
+pub mod volumetric;
+pub use volumetric::{CloudLayer, HeightFog, Volumetrics};
 pub mod ibl;
 pub use ibl::{
     EnvironmentBaker, EnvironmentCube, EnvironmentLighting, EnvironmentSource, ReflectionProbe,

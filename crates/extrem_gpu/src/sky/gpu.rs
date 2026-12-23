@@ -21,6 +21,7 @@ pub(crate) struct SkyTables {
     pub uniforms: wgpu::Buffer,
     pub transmittance: wgpu::Texture,
     pub scatter: wgpu::Texture,
+    pub transmittance_view: wgpu::TextureView,
     pub view: wgpu::TextureView,
     pub aerial: wgpu::TextureView,
     pub sampler: wgpu::Sampler,
@@ -140,11 +141,12 @@ impl SkyTables {
                 }
             })
             .collect();
-        let [_, _, view, aerial] = views;
+        let [transmittance_view, _, view, aerial] = views;
         Self {
             uniforms,
             transmittance,
             scatter,
+            transmittance_view,
             view,
             aerial,
             sampler,

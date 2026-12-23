@@ -16,6 +16,7 @@
 //! | `forward` | Forward fragment entry point `fs_main` |
 //! | `sky/common`, `sky/sample` | Physical sky and aerial perspective lookups |
 //! | `ibl/sample` | Image-based lighting: harmonics, prefiltered cubes, probes |
+//! | `volumetric/common`, `volumetric/sample` | Fog, clouds and their shadow |
 //! | `gi/sample` | Global illumination probe grid lookups |
 //! | `gi/capture` | Probe capture and integration, appended only to its own module |
 //! | `gbuffer` | Geometry prepass entry points, appended only to its own module |
@@ -36,6 +37,8 @@ pub(crate) const FORWARD: &str = concat!(
     include_str!("sky/common.wgsl"),
     include_str!("sky/sample.wgsl"),
     include_str!("ibl/sample.wgsl"),
+    include_str!("volumetric/common.wgsl"),
+    include_str!("volumetric/sample.wgsl"),
     include_str!("gi/sample.wgsl"),
 );
 
@@ -55,6 +58,8 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("sky/common.wgsl"),
     include_str!("sky/sample.wgsl"),
     include_str!("ibl/sample.wgsl"),
+    include_str!("volumetric/common.wgsl"),
+    include_str!("volumetric/sample.wgsl"),
     include_str!("gi/sample.wgsl"),
     include_str!("shaders/mesh/gbuffer.wgsl"),
 );
