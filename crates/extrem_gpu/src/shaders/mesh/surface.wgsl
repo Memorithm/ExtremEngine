@@ -116,10 +116,21 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         footprint=span.zy;
         tangent=input.basis_z;
     }
-    if mode==8.0 {
+    let foliage=mode==8.0;
+    var base:vec3f;
+    var rough=0.8;
+    var metal=0.0;
+    var green=0.0;
+    var marbling=0.0;
+    var ember=vec3f(0);
+    var pores=0.0;
+    var relief_color=vec3f(1.0);
+    var wet=0.0;
+    var film=0.0;
+    if foliage {
         // Tree colours identify thin, two-sided blades. Restrict the bark
         // response to brown wood, leaving dry litter and grass stems alone.
-        let green=smoothstep(0.0,0.042,input.color.g-input.color.r);
+        green=smoothstep(0.0,0.042,input.color.g-input.color.r);
         let bark=smoothstep(0.76,0.81,input.color.g/max(0.0001,input.color.r))*(1.0-green);
         var albedo=input.color.rgb;
         if bark>0.0 {
@@ -149,8 +160,6 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             }
         }
         // Two object-space projections keep the photographed furrows aligned with the trunk.
-        var relief_color=vec3f(1.);
-        var pores=0.;
         if bark>0. {
             let lod=clamp(log2(max(1.,1280.*max(span.y,max(span.x,span.z)))),0.,10.);
             let weight=w.x/max(.0001,w.x+w.z);
@@ -166,29 +175,14 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             albedo=mix(albedo,.27*albedo+.171*relief_color,bark);
             albedo*=1.+(.5-col.a)*.22;
         }
-        let ndl=dot(l,n);
-        let light=visibility(input.world_position,abs(ndl));
-        let transmission=pow(max(0.0,dot(-l,v)),3.0)*green;
-        let diffuse=mix(max(0.0,ndl),abs(ndl)*0.63+0.14,green);
         if frame.solar.w>0.0 {
             // Silvery olive leaves retain some of their green in dry soil.
             let season=mix(vegetation(),vec3f(1),0.38*(1.0-frame.season.w));
             albedo=mix(albedo*mix(vec3f(1),season,green),vec3f(0.85,0.9,1),frame.season.z*max(0.0,n.y));
         }
-        let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light;
-        var fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
-        var bounce=.84*bounce_light(input.world_position,n);
-        if gi_enabled() {
-            let grid=gi_sample(input.world_position,n);
-            fill=mix(fill,gi_irradiance(grid,n),grid.weight);
-            bounce*=1.0-grid.weight;
-        }
-        fill*=ambient_visibility(input.clip_position);
-        let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
-        let marbling=smooth_noise(p.xz*15.+p.y*7.);
+        marbling=smooth_noise(p.xz*15.+p.y*7.);
         let silver=mix(vec3f(.62,.78,.59),vec3f(1.07,1.11,1.01),marbling);
         albedo*=mix(vec3f(1.),silver,green);
-        let light_leaf=bounce+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
         var damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
         let at=input.world_position-frame.strike.xyz;
         let split=abs(at.x-.095-.062*sin(at.y*4.)-.092*(smooth_noise(at.xy*11.)-.5));
@@ -217,69 +211,99 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             albedo=mix(albedo,wood,peeled*(1.-damage));
             albedo*=1.-.85*groove;
         }
-        let ember=vec3f(1.49,.082,.003)*residual*damage*(1.36-.9*pores)*(1.-smoothstep(.21,.32,fissure))*
+        ember=vec3f(1.49,.082,.003)*residual*damage*(1.36-.9*pores)*(1.-smoothstep(.21,.32,fissure))*
             smoothstep(.5,.8,flake+.21*residual)*(.68+.32*sin(frame.weather.x*5.6+fissure*29.));
-        return output_rgb(albedo*(light_leaf+fire_light(input.world_position,n))+sun*sheen*.096+ember
-            +local_radiance(input.world_position,n,v,albedo,0.8,0.0,false));
-    }
-    let finish=pattern(uv,footprint,mode,input.surface.z,input.color.rgb);
-    var micro=clamp(input.surface.y+finish.rough_delta,0.08,1.0);
-    var slope=finish.slope;
-    var metal = input.surface.z;
-    if mode>=9.0 && mode<=16.0 {
-        let art=atlas_uv(uv,mode,surface_atlas.legacy.zw,textureDimensions(detail_map));
-        let detail=textureSampleLevel(detail_map,albedo_sampler,art,0.0);
-        slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
-        micro=clamp(input.surface.y*detail.b,0.08,1.0);
-        metal*=detail.a;
-    } else if mode==5.0 && frame.landscape.z>0.0{
-        let art=atlas_uv(uv,mode,surface_atlas.legacy.zw,textureDimensions(detail_map));
-        let detail=textureSampleLevel(detail_map,albedo_sampler,art,0.0).rgb;
-        slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
-        micro=clamp(micro*detail.b,0.08,1.0);
-    }
-    if dot(slope,slope)>0.0 {
-        let u=safe_unit(tangent-n*dot(n,tangent));
-        let b=safe_unit(bitangent-n*dot(n,bitangent)-u*dot(u,bitangent));
-        n=safe_unit(n*sqrt(max(0.001,1.0-dot(slope,slope)))+u*slope.x+b*slope.y);
-    }
-    var rain=vec3f(0);
-    if (frame.solar.w==0.0 || frame.viewport.w>0.0) && frame.options.z>0.0 && frame.options.w>=0.0 && n.y>0.1 {
-        rain=rain_at(input.world_position);
-    }
-    let wet=rain.x*smoothstep(0.1,0.96,n.y)*(1.0-frame.season.z);
-    var film=0.0;
-    if wet>0.0 {
-        let at=input.world_position.xz;
-        let streak=0.62*smooth_noise(at*vec2f(2.2,0.87))+0.25*smooth_noise(at*5.2)+0.13*smooth_noise(at*17.0);
-        film=wet*smoothstep(0.38,0.69,streak+wet*0.13);
-    }
-    n=safe_unit(n+vec3f(rain.y,0,rain.z)*film);
-    var base = input.color.rgb*finish.tint;
-    if mode==1.0 || mode==3.0 {
-        base*=mix(vec3f(1),vec3f(0.73,0.66,0.58),wet);
-    }
-    if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
-        let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
-        if all(cell>=vec2i(0)) && all(cell<RAIN_FILM_SIZE) {
-            let height=dot(rain_texel(cell).rg,vec2f(256,1))*(255.0/128.0);
-            if input.world_position.y>=height-0.012 {
-                base=mix(base,vec3f(0.86,0.92,1),frame.season.z*smoothstep(0.23,0.89,n.y));
+        base=albedo;
+    } else {
+        let finish=pattern(uv,footprint,mode,input.surface.z,input.color.rgb);
+        var micro=clamp(input.surface.y+finish.rough_delta,0.08,1.0);
+        var slope=finish.slope;
+        metal=input.surface.z;
+        if mode>=9.0 && mode<=16.0 {
+            let art=atlas_uv(uv,mode,surface_atlas.legacy.zw,textureDimensions(detail_map));
+            let detail=textureSampleLevel(detail_map,albedo_sampler,art,0.0);
+            slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
+            micro=clamp(input.surface.y*detail.b,0.08,1.0);
+            metal*=detail.a;
+        } else if mode==5.0 && frame.landscape.z>0.0{
+            let art=atlas_uv(uv,mode,surface_atlas.legacy.zw,textureDimensions(detail_map));
+            let detail=textureSampleLevel(detail_map,albedo_sampler,art,0.0).rgb;
+            slope=clamp((detail.rg*255.0-128.0)/127.0,vec2f(-1),vec2f(1));
+            micro=clamp(micro*detail.b,0.08,1.0);
+        }
+        if dot(slope,slope)>0.0 {
+            let u=safe_unit(tangent-n*dot(n,tangent));
+            let b=safe_unit(bitangent-n*dot(n,bitangent)-u*dot(u,bitangent));
+            n=safe_unit(n*sqrt(max(0.001,1.0-dot(slope,slope)))+u*slope.x+b*slope.y);
+        }
+        var rain=vec3f(0);
+        if (frame.solar.w==0.0 || frame.viewport.w>0.0) && frame.options.z>0.0 && frame.options.w>=0.0 && n.y>0.1 {
+            rain=rain_at(input.world_position);
+        }
+        wet=rain.x*smoothstep(0.1,0.96,n.y)*(1.0-frame.season.z);
+        if wet>0.0 {
+            let at=input.world_position.xz;
+            let streak=0.62*smooth_noise(at*vec2f(2.2,0.87))+0.25*smooth_noise(at*5.2)+0.13*smooth_noise(at*17.0);
+            film=wet*smoothstep(0.38,0.69,streak+wet*0.13);
+        }
+        n=safe_unit(n+vec3f(rain.y,0,rain.z)*film);
+        base=input.color.rgb*finish.tint;
+        if mode==1.0 || mode==3.0 {
+            base*=mix(vec3f(1),vec3f(0.73,0.66,0.58),wet);
+        }
+        if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
+            let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
+            if all(cell>=vec2i(0)) && all(cell<RAIN_FILM_SIZE) {
+                let height=dot(rain_texel(cell).rg,vec2f(256,1))*(255.0/128.0);
+                if input.world_position.y>=height-0.012 {
+                    base=mix(base,vec3f(0.86,0.92,1),frame.season.z*smoothstep(0.23,0.89,n.y));
+                }
             }
         }
+        if frame.history.x+frame.history.y>0u {
+            let worn=weathering(input.world_position,n,micro,base,mode);
+            base=worn.tint;
+            micro=worn.rough;
+            n=safe_unit(n+vec3f(worn.slope.x,0,worn.slope.y));
+        }
+        rough=mix(micro,max(0.085,micro*0.24),wet);
     }
-    if frame.history.x+frame.history.y>0u {
-        let worn=weathering(input.world_position,n,micro,base,mode);
-        base=worn.tint;
-        micro=worn.rough;
-        n=safe_unit(n+vec3f(worn.slope.x,0,worn.slope.y));
+    // Both kinds of surface share one call to each lighting term: compilers
+    // expand every call in place (see `every_entry_point_stays_within_the_expansion_budget`).
+    let ndl=dot(n,l);
+    let nl=clamp(ndl,0.0,1.0);
+    var facing=nl;
+    if foliage {facing=abs(ndl);}
+    let light=visibility(input.world_position,facing);
+    let bounced=bounce_light(input.world_position,n);
+    let open=ambient_visibility(input.clip_position);
+    let local=local_radiance(input.world_position,n,v,base,rough,metal,!foliage);
+    let flame=fire_light(input.world_position,n);
+    var grid:GiSample;
+    if gi_enabled() {
+        var side=n;
+        if !foliage {side=safe_unit(input.world_normal);}
+        grid=gi_sample(input.world_position,side);
+    }
+    if foliage {
+        let transmission=pow(max(0.0,dot(-l,v)),3.0)*green;
+        let diffuse=mix(max(0.0,ndl),abs(ndl)*0.63+0.14,green);
+        let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light;
+        var fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
+        var bounce=.84*bounced;
+        if gi_enabled() {
+            fill=mix(fill,gi_irradiance(grid,n),grid.weight);
+            bounce*=1.0-grid.weight;
+        }
+        fill*=open;
+        let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
+        let light_leaf=bounce+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
+        return output_rgb(base*(light_leaf+flame)+sun*sheen*.096+ember+local);
     }
     let h = safe_unit(l+v);
     let nv = clamp(dot(n,v),0.0001,1.0);
-    let nl = clamp(dot(n,l),0.0,1.0);
     let nh = clamp(dot(n,h),0.0,1.0);
     let vh = clamp(dot(v,h),0.0,1.0);
-    let rough = mix(micro,max(0.085,micro*0.24),wet);
     let f0 = mix(vec3f(0.04),base,metal);
     let fresnel = f0 + (vec3f(1.0)-f0)*pow(1.0-vh,5.0);
     let a2 = rough*rough*rough*rough;
@@ -289,7 +313,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     let smith = 0.25/((nv*(1.0-k)+k)*(nl*(1.0-k)+k));
     let diffuse = (vec3f(1.0)-fresnel)*(1.0-metal)*base/3.14159265;
     let direct = (diffuse + distribution*smith*fresnel)*frame.light_color_ambient.rgb
-        * (nl * frame.light_direction_intensity.w * visibility(input.world_position,nl));
+        * (nl * frame.light_direction_intensity.w * light);
     var sky = mix(vec3f(0.52,0.48,0.45),vec3f(0.88,0.95,1.0),0.5+0.5*n.y);
     if frame.options.z>0.0 {
         // Cool skylight on tilted planes, earth bounce on their undersides.
@@ -299,7 +323,6 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         let overcast=clamp(frame.weather.y,0.0,1.0);
         sky=mix(ambient_tint,sky,0.58*overcast+0.25*frame.season.z);
     }
-    let open=ambient_visibility(input.clip_position);
     let diffuse_open=diffuse_occlusion(open,base);
     let specular_open=specular_occlusion(open,nv,rough);
     var ambient = (base*(1.0-metal)*diffuse_open+f0*(1.05-0.45*rough)*specular_open)*sky*frame.light_color_ambient.w;
@@ -312,18 +335,16 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         mirror_weight=vec4f(lit.specular_weight,1.0);
         mirror_environment=vec4f(lit.specular,1.0);
     }
-    var indirect=diffuse*bounce_light(input.world_position,n);
+    var indirect=diffuse*bounced;
     if gi_enabled() {
         // The probe grid already holds the light bounced by the sun map.
-        let side=safe_unit(input.world_normal);
-        let grid=gi_sample(input.world_position,side);
         let lit=gi_ambient(grid,input.world_position,n,v,base,metal,rough,diffuse_open,specular_open);
         ambient=mix(ambient,lit.radiance,grid.weight);
         // Both responses share their specular weight.
         mirror_environment=mix(mirror_environment,vec4f(lit.specular,1.0),grid.weight);
         indirect*=1.0-grid.weight;
     }
-    var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
+    var rgb=direct+ambient+indirect+local;
     if frame.options.z>0.0 {
         let ray=reflect(-v,n);
         // Reuse the pool reflection only on coplanar paving in the main view.
@@ -352,7 +373,7 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         } else if rough<0.25 && input.surface.w==0.0 {
             rgb=mix(rgb,mirrored_sky,(0.32+0.38*pow(1.0-nv,3.0))*(1.0-rough));
         }
-        rgb+=fire_light(input.world_position,n)*(0.105+base);
+        rgb+=flame*(0.105+base);
         let pit=input.world_position-frame.flame.xyz;
         if !burning_tree() && frame.optics.w>0. && abs(pit.x)<.51 && abs(pit.z)<.50 && abs(pit.y)<.36 && mode!=1. {
             let iron=input.world_position;

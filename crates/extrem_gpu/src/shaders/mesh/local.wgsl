@@ -196,15 +196,14 @@ fn local_radiance(p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal:f32,glossy:
     var sum=vec3f(0);
     let cluster=local_cluster(p);
     let cap=local_frame.flags.y;
-    if cluster!=NO_CLUSTER && cluster_counts[cluster]<=cap {
-        let listed=cluster_counts[cluster];
-        for(var i=0u;i<listed;i++){
-            sum+=local_one(local_lights[cluster_lights[cluster*cap+i]],p,n,v,base,rough,metal,glossy);
-        }
-    } else {
-        for(var i=0u;i<count;i++){
-            sum+=local_one(local_lights[i],p,n,v,base,rough,metal,glossy);
-        }
+    // Overfull clusters fall back to the whole list.
+    let listed=cluster!=NO_CLUSTER && cluster_counts[cluster]<=cap;
+    var reached=count;
+    if listed {reached=cluster_counts[cluster];}
+    for(var i=0u;i<reached;i++){
+        var index=i;
+        if listed {index=cluster_lights[cluster*cap+i];}
+        sum+=local_one(local_lights[index],p,n,v,base,rough,metal,glossy);
     }
     return sum*local_frame.params.z;
 }

@@ -68,9 +68,9 @@ fn ibl_sh(k:u32,n:vec3f)->vec3f{
 // Radiance a white Lambert surface reflects at p with unit normal n.
 fn ibl_irradiance(p:vec3f,n:vec3f)->vec3f{
     let w=ibl_weights(p);
-    var c=ibl_sh(0u,n)*w[0];
-    for (var k=0u;k<u32(ibl.params.z);k++) {
-        if w[k+1u]>0.0 {c+=ibl_sh(k+1u,n)*w[k+1u];}
+    var c=vec3f(0.0);
+    for (var k=0u;k<=u32(ibl.params.z);k++) {
+        if k==0u || w[k]>0.0 {c+=ibl_sh(k,n)*w[k];}
     }
     return c*ibl.params.y;
 }
@@ -79,11 +79,12 @@ fn ibl_irradiance(p:vec3f,n:vec3f)->vec3f{
 fn ibl_specular(p:vec3f,d:vec3f,roughness:f32)->vec3f{
     let w=ibl_weights(p);
     let lod=clamp(roughness,IBL_MIN_ROUGHNESS,1.0)*ibl.params.w;
-    var c=textureSampleLevel(ibl_cube,ibl_linear,d,0,lod).rgb*w[0];
-    for (var k=0u;k<u32(ibl.params.z);k++) {
-        if w[k+1u]>0.0 {
-            c+=textureSampleLevel(ibl_cube,ibl_linear,ibl_parallax(k,p,d),i32(k+1u),lod).rgb*w[k+1u];
-        }
+    var c=vec3f(0.0);
+    for (var k=0u;k<=u32(ibl.params.z);k++) {
+        if k>0u && w[k]<=0.0 {continue;}
+        var ray=d;
+        if k>0u {ray=ibl_parallax(k-1u,p,d);}
+        c+=textureSampleLevel(ibl_cube,ibl_linear,ray,i32(k),lod).rgb*w[k];
     }
     return c*ibl.params.y;
 }
