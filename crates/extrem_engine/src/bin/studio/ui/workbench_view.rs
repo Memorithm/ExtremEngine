@@ -384,6 +384,7 @@ impl Ui {
                     true,
                 ),
                 ("Voxel : creuser un cube", C::Invoke(Item::CarveVoxel), true),
+                ("Ajouter une caisse physique", C::Invoke(Item::Crate), true),
             ],
             Menu::Characters => &[
                 (

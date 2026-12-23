@@ -390,7 +390,7 @@ impl Session {
                     mat.pattern = SurfacePattern::Pool;
                 }
             }
-            if matches!(role, BodyRole::Heavy | BodyRole::Floating)
+            if matches!(role, BodyRole::Heavy | BodyRole::Floating | BodyRole::Crate)
                 && Arc::ptr_eq(&mesh.geometry, &studio.cube)
             {
                 mesh.geometry = bevel.clone();
@@ -439,7 +439,16 @@ impl Session {
                 assets::copy_materials(original, source, w, id)?;
             }
             w.insert(id, mat)?;
-            if matches!(role, BodyRole::Vehicle | BodyRole::Ragdoll) {
+            if role == BodyRole::Crate {
+                let name = original
+                    .get::<Name>(source)
+                    .map_or("", |name| name.0.as_str());
+                w.insert(id, impacts::material(mat, name))?;
+            }
+            if matches!(
+                role,
+                BodyRole::Vehicle | BodyRole::Ragdoll | BodyRole::Crate
+            ) {
                 physical_markers.push((id, role, t));
                 continue;
             }
@@ -710,6 +719,9 @@ impl Session {
                 w.get_mut::<Transform>(prop.id).unwrap().rotation = prop.rest;
             }
         }
+        if let Some(physical) = &mut self.physical {
+            physical.drop_again(w);
+        }
     }
 
     pub fn moonlit(&mut self) {
@@ -795,9 +807,6 @@ impl Session {
         }
         let g = GRAVITIES[self.gravity];
         w.insert_resource(Gravity(Vec3::Y * (-g)));
-        if let Some(physical) = &mut self.physical {
-            physical.step(w, input, g);
-        }
         let neutral = Input::default();
         let driving = self.physical.as_ref().is_some_and(|p| p.driver.is_some());
         let keys = if driving { &neutral.keys } else { &input.keys };
@@ -809,7 +818,11 @@ impl Session {
             axis(S, ArrowDown) - axis(W, ArrowUp),
         )
         .normalized();
+        let heading = Quat::from_axis_angle(Vec3::Y, self.yaw).rotate_vec3(wish);
         let pos = w.get::<Transform>(self.player).unwrap().translation;
+        if let Some(physical) = &mut self.physical {
+            physical.step(w, input, g, pos, heading);
+        }
         let level = self.climate.pool.as_ref().and_then(|pool| {
             let (x, z) = pool.coords(pos)?;
             Some(pool.center.y + pool.field.height(x, z)?)
@@ -822,7 +835,7 @@ impl Session {
         } else {
             3.1
         };
-        let target = Quat::from_axis_angle(Vec3::Y, self.yaw).rotate_vec3(wish) * speed;
+        let target = heading * speed;
         let v = &mut w.get_mut::<Velocity>(self.player).unwrap().0;
         v.x = target.x;
         v.z = target.z;

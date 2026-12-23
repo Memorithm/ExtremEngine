@@ -22,6 +22,8 @@ pub enum BodyRole {
     Vehicle,
     Ragdoll,
     NpcPatrol,
+    /// Loose crate, free to tumble in the rigid simulation.
+    Crate,
 }
 
 /// References an exact native Studio character export slot in the same project.

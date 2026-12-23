@@ -30,7 +30,7 @@ pub(super) struct Mirror {
     pub current: Option<Target>,
     pub reactor: wgpu::Texture,
     pub volume: wgpu::Texture,
-    pub film: wgpu::Texture,
+    pub film: wgpu::Buffer,
     pub mapping: Option<[f32; 3]>,
     pub active: bool,
     pub wet: f32,
@@ -43,7 +43,7 @@ impl Target {
         format: wgpu::TextureFormat,
         size: (u32, u32),
         volume: &wgpu::Texture,
-        film: &wgpu::Texture,
+        film: &wgpu::Buffer,
         reactor: &wgpu::Texture,
     ) -> Self {
         let view = device
@@ -72,7 +72,6 @@ impl Target {
         });
         let field = volume.create_view(&Default::default());
         let reaction = reactor.create_view(&Default::default());
-        let rain = film.create_view(&Default::default());
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Environment textures"),
             layout: &pipeline.get_bind_group_layout(2),
@@ -91,7 +90,7 @@ impl Target {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&rain),
+                    resource: film.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,
@@ -145,15 +144,12 @@ impl Mirror {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        let film = device.create_texture(&wgpu::TextureDescriptor {
+        // RGBA8 texels packed in words: read with exact loads, never filtered.
+        let film = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Rain height, film depth and ripple age"),
-            size: FILM,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            size: u64::from(FILM.width * FILM.height * 4),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let reactor = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Gas heat, reaction, solid heat, vapour"),

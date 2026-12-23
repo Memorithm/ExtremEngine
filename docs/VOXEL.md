@@ -47,7 +47,7 @@ Les étapes 2 et 3 sont plafonnées par `max_loads_per_update` et `max_meshes_pe
 
 - `VoxelTool` : `sphere`, `aabb` et `set_voxel`, en mode `Add(type)`, `Remove` ou `Paint(type)`. Les voxels de blocs non chargés sont ignorés et comptés.
 - `VoxelTool::recording` note chaque changement dans un `EditRecord` : valeur avant la première modification et après la dernière, voxel par voxel. `revert` et `reapply` réécrivent ces valeurs à l'identique (comparaison bit à bit), ce qui sert d'annulation.
-- `extrem_editor::VoxelEditor` regroupe les touches de pinceau d'un trait (`begin_stroke`, `dab` ou `dab_ray`, `end_stroke`) en une seule entrée d'historique, bornée en nombre de traits et en mémoire. `dab_ray` ajoute devant la surface touchée et creuse ou peint le voxel touché. L'annulation ne réécrit que les blocs chargés et compte les autres.
+- `extrem_editor::VoxelEditor` regroupe les touches de pinceau d'un trait (`begin_stroke`, `dab` ou `dab_ray`, `end_stroke`) en une seule entrée d'historique, bornée en nombre de traits et en mémoire. `dab_ray` ajoute devant la surface touchée et creuse ou peint derrière : sur les cubes, le voxel vide traversé ou le voxel touché ; sur le lisse, l'échantillon arrondi à trois quarts de voxel du point de surface le long de la normale, vide ou plein selon le sens. L'annulation ne réécrit que les blocs chargés et compte les autres.
 - `VoxelTerrain::raycast` : parcours voxel par voxel pour les cubes, marche sur le champ de distance puis dichotomie pour le lisse.
 - `VoxelTerrain::is_solid` et `VoxelTerrain::collect_triangles` exposent la solidité et des triangles en unités du monde sans notion de voxel, pour la construction du maillage de navigation ou des collisions.
 
@@ -80,7 +80,7 @@ Le mode cubes accepte plusieurs niveaux, sans traitement particulier des raccord
 
 Fondu : quand les sommets d'un triangle portent des types dont les matériaux diffèrent (terrain lisse), le triangle garde son matériau et chaque autre matériau est posé par-dessus en copie mélangée (`AlphaMode::Blend`), avec une couleur de sommet dont l'alpha vaut 1 aux sommets de ce matériau et 0 ailleurs. Le shader interpole ce poids, si bien que les matériaux se fondent l'un dans l'autre au lieu de se toucher par une arête franche. `FadeLayers` garde une seule copie mélangée par matériau pour tous les blocs (`VoxelMaterialSync` s'en charge). `blend: false` rend la frontière franche. Les couleurs de sommet transmettent aussi l'occlusion ambiante calculée par le mailleur blocky.
 
-Limites : les couches de fondu passent dans la passe transparente, donc ni dans le G-buffer ni dans les ombres ; le fondu s'étend sur un triangle, soit environ un voxel ; le rendu importé accepte au plus `MAX_IMPORTED_DRAWS` tracés.
+Limites : les couches de fondu passent dans la passe transparente, donc ni dans le G-buffer ni dans les ombres ; le fondu s'étend sur un triangle, soit environ un voxel ; une couche issue d'un matériau opaque ignore l'alpha de son facteur mais pas celui de sa texture de couleur, qui doit donc être opaque ; là où trois matériaux se rencontrent dans un même triangle, les deux couches se superposent dans l'ordre de tri des tracés et le mélange n'est pas exactement pondéré, ce qui peut laisser une légère marque à ces jonctions ; le rendu importé accepte au plus `MAX_IMPORTED_DRAWS` tracés.
 
 ## Persistance
 

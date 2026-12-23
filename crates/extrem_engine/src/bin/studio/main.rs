@@ -401,7 +401,7 @@ impl Studio {
                 self.pending = Some(pointer::Mode::Light(spot));
                 self.status = "Cliquez une surface pour placer la lumière / Échap annule".into();
             }
-            PlacePhysical(role @ (BodyRole::Vehicle | BodyRole::Ragdoll)) => {
+            PlacePhysical(role @ (BodyRole::Vehicle | BodyRole::Ragdoll | BodyRole::Crate)) => {
                 self.pending = Some(pointer::Mode::Physical(role));
                 self.status = "Cliquez sur le sol pour placer l’objet / Échap annule".into();
             }
@@ -429,9 +429,8 @@ impl Studio {
                     (_, BodyRole::Decoration) => BodyRole::Npc,
                     (_, BodyRole::Npc) => BodyRole::NpcGoal,
                     (_, BodyRole::NpcGoal) => BodyRole::NpcPatrol,
-                    (_, BodyRole::NpcPatrol | BodyRole::Vehicle | BodyRole::Ragdoll) => {
-                        BodyRole::Fixed
-                    }
+                    (_, BodyRole::NpcPatrol) => BodyRole::Crate,
+                    (_, BodyRole::Crate | BodyRole::Vehicle | BodyRole::Ragdoll) => BodyRole::Fixed,
                 };
                 self.apply_edit(w, EditorCommand::SetBodyRole { entity, value })?;
                 self.status = "Physique   /   Cliquez sur Jouer pour tester".into();

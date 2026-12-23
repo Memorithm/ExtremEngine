@@ -9,14 +9,16 @@
 //!    and differs from the uncorrected lookup.
 //! 5. Disabling the mode restores the previous radiance bit for bit.
 //! 6. Spheres under the physical sky with and without the mode, written as PPM.
+//! 7. Imported glTF spheres (dielectric and metal) lit only by the environment
+//!    against the same CPU reference, and their frame restored without it.
 //!
 //! Usage: `cargo run -p extrem_gpu --example ibl_qualification -- [out-dir]`
 use extrem_gpu::brdf::{ShadingFrame, evaluate_ambient};
 use extrem_gpu::ibl::{BakedEnvironment, EnvironmentReference, ReflectionProbe};
 use extrem_gpu::{
-    EnvironmentBaker, EnvironmentCube, EnvironmentLighting, EnvironmentSource, GpuContext,
-    MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, PhysicalSky, PostProcess,
-    SurfacePattern, SurfaceSample,
+    EnvironmentBaker, EnvironmentCube, EnvironmentLighting, EnvironmentSource, GltfMaterial,
+    GpuContext, ImportedDraw, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial,
+    PhysicalSky, PostProcess, SurfacePattern, SurfaceSample, TexturedGeometry,
 };
 use extrem_reference::Shape;
 use std::error::Error;
@@ -639,6 +641,104 @@ fn sky_scene(out: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Imported glTF spheres take their ambient terms from the environment too.
+/// Unlike regular draws they carry no procedural finish, so a metal is compared.
+fn imported_scene(out: &Path) -> Result<()> {
+    let shape = Shape::sphere(1.0, 256, 128);
+    let uvs = shape
+        .normals
+        .iter()
+        .map(|n| {
+            [
+                0.5 + n[2].atan2(n[0]) / std::f32::consts::TAU,
+                0.5 - n[1] * 0.5,
+            ]
+        })
+        .collect();
+    let vertices = shape
+        .positions
+        .iter()
+        .map(|&position| MeshVertex {
+            position,
+            color: [1.0; 3],
+        })
+        .collect();
+    let surface =
+        MeshData::new_with_normals(vertices, shape.normals.clone(), shape.indices.clone())?;
+    let geometry = TexturedGeometry::new(surface, uvs)?;
+    let balls = [
+        Ball {
+            centre: [-1.15, 0.0, 0.0],
+            radius: 1.0,
+            base: [0.8, 0.8, 0.8],
+            metallic: 0.0,
+            roughness: 0.6,
+        },
+        Ball {
+            centre: [1.15, 0.0, 0.0],
+            radius: 1.0,
+            base: [1.0, 0.77, 0.34],
+            metallic: 1.0,
+            roughness: 0.3,
+        },
+    ];
+    let draws: Vec<ImportedDraw> = balls
+        .iter()
+        .map(|b| ImportedDraw {
+            geometry: geometry.clone(),
+            material: Arc::new(GltfMaterial {
+                base_color_factor: [b.base[0], b.base[1], b.base[2], 1.0],
+                metallic_factor: b.metallic,
+                roughness_factor: b.roughness,
+                ..GltfMaterial::default()
+            }),
+            model: translation(b.centre),
+        })
+        .collect();
+    let camera = Camera::look([0.0, 0.8, 5.5], [0.0, 0.0, 0.0], 0.75);
+    let mut gpu = MeshRenderer::headless_developed(SIZE, SIZE, manual())?;
+    gpu.set_imported_draws(&draws)?;
+    let draw = |gpu: &mut MeshRenderer| -> Result<Vec<[f32; 4]>> {
+        gpu.render_materials(Some(camera.matrix()), camera.position, dark(), &[], &[])?;
+        Ok(gpu.read_radiance()?)
+    };
+    let before = draw(&mut gpu)?;
+    let cube = Arc::new(EnvironmentCube::from_fn(64, gradient)?);
+    gpu.set_environment_lighting(Some(EnvironmentLighting::new(EnvironmentSource::Cube(
+        cube.clone(),
+    ))))?;
+    let lit = draw(&mut gpu)?;
+    let reference = EnvironmentReference {
+        distant: BakedEnvironment::bake(&cube)?,
+        probes: Vec::new(),
+        intensity: 1.0,
+    };
+    shading_parity(
+        "imported glTF spheres",
+        &lit,
+        &camera,
+        &balls,
+        &reference,
+        if std::env::var_os("IBL_TRACE").is_some() {
+            9.0
+        } else {
+            0.05
+        },
+    )?;
+    write_ppm(&out.join("ibl-imported.ppm"), SIZE, SIZE, &gpu.read_rgba()?)?;
+    gpu.set_environment_lighting(None)?;
+    let after = draw(&mut gpu)?;
+    let same = before
+        .iter()
+        .zip(&after)
+        .all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits));
+    println!("imported off mode: radiance bit-identical before and after the mode = {same}");
+    if !same || before.iter().zip(&lit).all(|(a, b)| a == b) {
+        return Err("disabling the mode must restore the imported frame exactly".into());
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let out = std::env::args()
         .nth(1)
@@ -648,6 +748,7 @@ fn main() -> Result<()> {
     environment_scene(&out)?;
     probe_scene(&out)?;
     sky_scene(&out)?;
+    imported_scene(&out)?;
     println!("image-based lighting qualification passed");
     Ok(())
 }

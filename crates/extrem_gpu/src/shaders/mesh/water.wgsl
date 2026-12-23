@@ -253,10 +253,10 @@ fn shade_pool(input:VertexOutput)->vec4f{
 fn rain_at(world:vec3f)->vec3f {
     if frame.film_grid.w==0.0 {return vec3f(frame.viewport.w,0,0);}
     let grid=(world.xz-frame.film_grid.xy)*frame.film_grid.z;
-    let size=vec2i(textureDimensions(rain_film));
+    let size=RAIN_FILM_SIZE;
     let cell=vec2i(floor(grid));
     if any(cell<vec2i(0)) || any(cell>=size) {return vec3f(frame.viewport.w,0,0);}
-    let here=textureLoad(rain_film,cell,0);
+    let here=rain_texel(cell);
     let height=dot(here.rg,vec2f(256,1))*(255.0/128.0);
     if world.y<height-0.012 {return vec3f(0);}
     if world.y>height+0.012 {return vec3f(frame.viewport.w,0,0);}
@@ -266,7 +266,7 @@ fn rain_at(world:vec3f)->vec3f {
             for(var i=-1;i<=1;i++){
                 let q=cell+vec2i(i,j);
                 if any(q<vec2i(0)) || any(q>=size) {continue;}
-                let neighbour=textureLoad(rain_film,q,0);
+                let neighbour=rain_texel(q);
                 if neighbour.a==0.0 || any(here.rg!=neighbour.rg) {continue;}
                 let delta=grid-(vec2f(q)+0.5);
                 let r=max(0.001,length(delta));
