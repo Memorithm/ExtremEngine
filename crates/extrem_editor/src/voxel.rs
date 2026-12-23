@@ -11,7 +11,9 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use extrem_math::Vec3;
-use extrem_voxel::{EditMode, EditRecord, EditReport, VoxelGenerator, VoxelTerrain, VoxelTool};
+use extrem_voxel::{
+    EditMode, EditRecord, EditReport, MesherKind, VoxelGenerator, VoxelTerrain, VoxelTool,
+};
 
 /// Bounds on retained voxel history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,8 +155,8 @@ impl VoxelEditor {
     }
 
     /// Applies the brush where a world-space picking ray meets the terrain. Adding is
-    /// centred on the empty voxel in front of the surface, removing and painting on the
-    /// voxel that was hit. Returns the hit point in world units, or `None` on a miss.
+    /// centred on an empty voxel in front of the surface, removing and painting on a solid
+    /// voxel behind it. Returns the hit point in world units, or `None` on a miss.
     pub fn dab_ray<G: VoxelGenerator>(
         &mut self,
         terrain: &mut VoxelTerrain<G>,
@@ -168,9 +170,19 @@ impl VoxelEditor {
         let Some(hit) = terrain.raycast(origin, direction, max_distance) else {
             return Ok(None);
         };
-        let target = match self.brush.mode {
-            EditMode::Add(_) => hit.previous,
-            EditMode::Remove | EditMode::Paint(_) => hit.voxel,
+        let adding = matches!(self.brush.mode, EditMode::Add(_));
+        let target = match terrain.settings().mesher {
+            MesherKind::Blocky if adding => hit.previous,
+            MesherKind::Blocky => hit.voxel,
+            // The smooth hit is a point on the zero crossing; step three quarters of a voxel
+            // along the normal so that rounding lands on an empty sample (adding) or a solid
+            // one (removing, painting) whatever the fractional position of the surface.
+            MesherKind::Smooth => {
+                let p = terrain.world_to_voxel(hit.point);
+                let step = if adding { 0.75 } else { -0.75 };
+                let q = p + hit.normal.normalized() * step;
+                [q.x.round() as i32, q.y.round() as i32, q.z.round() as i32]
+            }
         };
         let center = Vec3::new(target[0] as f32, target[1] as f32, target[2] as f32);
         self.dab(terrain, center)?;
@@ -433,5 +445,51 @@ mod tests {
         tiny.dab(&mut terrain, Vec3::new(0.0, 4.0, 0.0)).unwrap();
         tiny.end_stroke().unwrap();
         assert_eq!(tiny.undo_len(), 0);
+    }
+
+    #[test]
+    fn painting_one_smooth_voxel_targets_matter_not_the_empty_side() {
+        let mut terrain = terrain();
+        let mut editor = VoxelEditor {
+            brush: VoxelBrush {
+                shape: VoxelShape::Cube(0),
+                mode: EditMode::Paint(7),
+            },
+            ..VoxelEditor::default()
+        };
+        for x in [0.0f32, 2.3, -2.45] {
+            editor.begin_stroke().unwrap();
+            editor
+                .dab_ray(
+                    &mut terrain,
+                    Vec3::new(x, 10.0, 0.25),
+                    Vec3::new(0.0, -1.0, 0.0),
+                    20.0,
+                )
+                .unwrap()
+                .unwrap();
+            assert!(
+                editor.end_stroke().unwrap(),
+                "paint at x = {x} changed nothing"
+            );
+        }
+        for x in [0, 2, -2] {
+            assert_eq!(terrain.map().voxel_type([x, 3, 0]), Some(7));
+        }
+
+        editor.brush.mode = EditMode::Add(5);
+        editor.begin_stroke().unwrap();
+        editor
+            .dab_ray(
+                &mut terrain,
+                Vec3::new(5.0, 10.0, 5.0),
+                Vec3::new(0.0, -1.0, 0.0),
+                20.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(editor.end_stroke().unwrap());
+        assert_eq!(terrain.map().voxel_type([5, 3, 5]), Some(1));
+        assert!((4..6).any(|y| terrain.map().voxel_type([5, y, 5]) == Some(5)));
     }
 }

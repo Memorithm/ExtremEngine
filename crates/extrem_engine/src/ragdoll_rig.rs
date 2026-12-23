@@ -369,21 +369,27 @@ fn physical_joint(rig: &Rig, joint: JointId, model: Transform, pivot: Vec3) -> R
                 max,
             }
         }
-        JointLimit::BallSocket {
+        limit @ (JointLimit::BallSocket {
             twist_axis,
             swing_axis,
-            swing_limit_1,
-            swing_limit_2,
             twist_min,
             twist_max,
-        } => {
+            ..
+        }
+        | JointLimit::AsymmetricSocket {
+            twist_axis,
+            swing_axis,
+            twist_min,
+            twist_max,
+            ..
+        }) => {
             let axis = to_model(twist_axis);
             let normal = to_model(swing_axis);
             RagdollJoint::SwingTwist {
                 pivot,
                 twist_axis: axis,
                 normal: (normal - axis * axis.dot(normal)).normalized(),
-                swing_half_angle: swing_limit_1.max(swing_limit_2).min(std::f32::consts::PI),
+                swing_half_angle: limit.max_swing().unwrap_or(0.).min(std::f32::consts::PI),
                 twist_min,
                 twist_max,
             }

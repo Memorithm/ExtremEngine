@@ -807,6 +807,15 @@ fn facial_expressions_are_morph_targets_driven_by_the_face_joints() {
 
     // Every preset resolves, and deforming keeps the vertex count.
     assert!(c.face.expressions.len() >= 16);
+    // One expression per viseme, named like the joint-driven ones.
+    for v in [
+        extrem_animation::face::Viseme::OpenA,
+        extrem_animation::face::Viseme::Bilabial,
+        extrem_animation::face::Viseme::RoundU,
+    ] {
+        let name = format!("viseme:{}", extrem_animation::face::viseme_name(v));
+        assert!(c.face.expressions.iter().any(|e| e.name == name), "{name}");
+    }
     let base: Vec<Vec3> = c
         .mesh
         .positions
@@ -879,4 +888,45 @@ fn facial_expressions_are_morph_targets_driven_by_the_face_joints() {
     let json_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
     let doc: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_len]).unwrap();
     assert!(doc["meshes"][0]["primitives"][0].get("targets").is_none());
+}
+
+#[test]
+fn exported_glb_imports_back_for_animation() {
+    let c = character_from_image(&figure(true), &CharacterOptions::default()).unwrap();
+    let asset = extrem_animation::gltf::import_skinned_glb(&c.to_glb("hero").unwrap()).unwrap();
+    assert_eq!(asset.name, "hero");
+    let names: Vec<&str> = asset
+        .skeleton
+        .joints()
+        .iter()
+        .map(|j| j.name.as_str())
+        .collect();
+    let expected: Vec<&str> = c
+        .rig
+        .skeleton()
+        .joints()
+        .iter()
+        .map(|j| j.name.as_str())
+        .collect();
+    assert_eq!(names, expected);
+    let rig = Rig::from_definition(asset.rig.clone().expect("embedded rig")).unwrap();
+    assert_eq!(rig.len(), asset.skeleton.len());
+    assert_eq!(asset.vertices.len(), c.mesh.vertex_count());
+    assert_eq!(asset.uvs.len(), c.mesh.vertex_count());
+    assert_eq!(asset.indices, c.mesh.indices);
+    assert_eq!(asset.morphs.len(), c.face.morphs.len());
+    let original = skin_vertices(&c);
+    for (a, b) in asset.vertices.iter().zip(&original) {
+        assert!((a.position - b.position).length() < 1e-6);
+        assert!((a.normal - b.normal).length() < 1e-4);
+    }
+    // Bending the elbow through the imported data matches the original.
+    let elbow = c.rig.joint("forearm.L").unwrap();
+    let q = Quat::from_axis_angle(Vec3::Z, 0.6);
+    let posed = palette(&c, &[(elbow, q)]);
+    let mine = deform(&asset.vertices, &posed).unwrap();
+    let theirs = deform(&original, &posed).unwrap();
+    for (a, b) in mine.iter().zip(&theirs) {
+        assert!((a.position - b.position).length() < 1e-4);
+    }
 }

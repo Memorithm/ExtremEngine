@@ -176,12 +176,18 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
             albedo=mix(albedo*mix(vec3f(1),season,green),vec3f(0.85,0.9,1),frame.season.z*max(0.0,n.y));
         }
         let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light;
-        let fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
+        var fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
+        var bounce=.84*bounce_light(input.world_position,n);
+        if gi_enabled() {
+            let grid=gi_sample(input.world_position,n);
+            fill=mix(fill,gi_irradiance(grid,n),grid.weight);
+            bounce*=1.0-grid.weight;
+        }
         let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
         let marbling=smooth_noise(p.xz*15.+p.y*7.);
         let silver=mix(vec3f(.62,.78,.59),vec3f(1.07,1.11,1.01),marbling);
         albedo*=mix(vec3f(1.),silver,green);
-        let light_leaf=.84*bounce_light(input.world_position,n)+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
+        let light_leaf=bounce+fill*(.81+.45*marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
         var damage=select(input.color.a,input.color.a-2.,input.color.a>=2.);
         let at=input.world_position-frame.strike.xyz;
         let split=abs(at.x-.095-.062*sin(at.y*4.)-.092*(smooth_noise(at.xy*11.)-.5));
@@ -254,8 +260,8 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
     }
     if frame.season.z>0.0 && n.y>0.23 && frame.film_grid.w>0.0 {
         let cell=vec2i(floor((input.world_position.xz-frame.film_grid.xy)*frame.film_grid.z));
-        if all(cell>=vec2i(0)) && all(cell<vec2i(textureDimensions(rain_film))) {
-            let height=dot(textureLoad(rain_film,cell,0).rg,vec2f(256,1))*(255.0/128.0);
+        if all(cell>=vec2i(0)) && all(cell<RAIN_FILM_SIZE) {
+            let height=dot(rain_texel(cell).rg,vec2f(256,1))*(255.0/128.0);
             if input.world_position.y>=height-0.012 {
                 base=mix(base,vec3f(0.86,0.92,1),frame.season.z*smoothstep(0.23,0.89,n.y));
             }
@@ -298,7 +304,14 @@ fn shade_surface(input:VertexOutput,span:vec3f) -> vec4f {
         // Image-based split-sum response replaces the authored sky tint.
         ambient=ibl_ambient(input.world_position,n,v,base,metal,rough);
     }
-    let indirect=diffuse*bounce_light(input.world_position,n);
+    var indirect=diffuse*bounce_light(input.world_position,n);
+    if gi_enabled() {
+        // The probe grid already holds the light bounced by the sun map.
+        let side=safe_unit(input.world_normal);
+        let grid=gi_sample(input.world_position,side);
+        ambient=mix(ambient,gi_ambient(grid,input.world_position,n,v,base,metal,rough),grid.weight);
+        indirect*=1.0-grid.weight;
+    }
     var rgb=direct+ambient+indirect+local_radiance(input.world_position,n,v,base,rough,metal,true);
     if frame.options.z>0.0 {
         if wet>0.001 {

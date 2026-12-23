@@ -184,6 +184,7 @@ pub(super) enum Item {
     CaptureClip,
     Vehicle,
     Ragdoll,
+    Crate,
     RaiseTerrain,
     LowerTerrain,
     SeedVoxel,
@@ -242,6 +243,7 @@ impl Item {
             Self::ExportHeightmap => Action::ExportHeightmap,
             Self::ImportHeightmap => Action::ImportHeightmap,
             Self::Ragdoll => Action::PlacePhysical(BodyRole::Ragdoll),
+            Self::Crate => Action::PlacePhysical(BodyRole::Crate),
         }
     }
 }

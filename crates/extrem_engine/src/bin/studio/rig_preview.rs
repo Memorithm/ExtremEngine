@@ -517,7 +517,7 @@ mod tests {
         let (x, y) = ((size.x - 798.) * 0.5 + 548., (size.y - 570.) * 0.5);
         let mouse = Vec3::new(
             x + 17. + (joy % 2) as f32 * 110. + 50.,
-            y + 290. + (joy / 2) as f32 * 25. + 11.,
+            y + 290. + (joy / 2) as f32 * 23. + 10.,
             0.,
         );
         let mut ui = crate::ui::Ui::new();

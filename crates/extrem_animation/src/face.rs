@@ -53,18 +53,20 @@ pub struct JointOffset {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Expression {
     pub name: String,
-    #[serde(default)]
+    /// `(target name, weight)` pairs; files written before the single
+    /// expression type call this field `weights`.
+    #[serde(default, alias = "weights")]
     pub morphs: Vec<(String, f32)>,
     #[serde(default)]
     pub joints: Vec<JointOffset>,
 }
 
-impl From<crate::morph::Expression> for Expression {
-    /// A morph-only expression: same weights, no joint offsets.
-    fn from(e: crate::morph::Expression) -> Self {
+impl Expression {
+    /// An expression made of target weights only, without joint offsets.
+    pub fn morphs_only(name: impl Into<String>, morphs: &[(&str, f32)]) -> Self {
         Self {
-            name: e.name,
-            morphs: e.weights,
+            name: name.into(),
+            morphs: morphs.iter().map(|(n, w)| ((*n).to_owned(), *w)).collect(),
             joints: Vec::new(),
         }
     }

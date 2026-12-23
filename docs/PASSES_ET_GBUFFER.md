@@ -11,6 +11,7 @@ Une trame maillée éclairée n'est plus encodée comme une suite fixe d'appels 
 | `LightClusters` | — | listes de lumières locales par grappe (voir RENDU_LUMIERES.md) |
 | `SunShadow` | — | profondeur et flux solaires |
 | `LightTransport` | profondeur et flux solaires | rebond diffus |
+| `IrradianceProbes` | lumières par grappes, atlas d’ombres locales, profondeur solaire | grille de sondes ([ECLAIRAGE_GLOBAL.md](ECLAIRAGE_GLOBAL.md)) |
 | `PoolReflection` | grappes, soleil, rebond | reflet du bassin |
 | `SubmergedSurfaces` | grappes, soleil, rebond | fond du bassin |
 | `GeometryPrepass` | — | G-buffer |

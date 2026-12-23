@@ -11,14 +11,15 @@
 use crate::mesh::{FaceLayout, SkinnedMesh};
 use crate::rig::{CharacterRig, Side};
 use crate::silhouette::BodyMeasurements;
-use extrem_animation::morph::{Expression, MorphDriver, MorphSet, MorphTarget};
+use extrem_animation::face::{Expression, Viseme, viseme_name};
+use extrem_animation::morph::{MorphDriver, MorphSet, MorphTarget};
 use extrem_math::Vec3;
 
 /// Morph targets with their presets and joint drivers.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FaceShapes {
     pub morphs: MorphSet,
-    /// Emotions, a blink and visemes for lip sync.
+    /// Emotions, a blink and one expression per viseme (`viseme:<name>`).
     pub expressions: Vec<Expression>,
     /// Face joints that play the shapes when animated.
     pub drivers: Vec<MorphDriver>,
@@ -328,12 +329,14 @@ pub fn build_face_shapes(
     }
 }
 
-/// Emotions, a blink and visemes.
+/// Emotions, a blink and one expression per viseme, named like
+/// [`extrem_animation::face::standard_expressions`] (`viseme:<name>`).
 pub fn expressions() -> Vec<Expression> {
     let both = |base: &str, w: f32| [(format!("{base}.L"), w), (format!("{base}.R"), w)];
     let make = |name: &str, parts: Vec<(String, f32)>| Expression {
         name: name.to_owned(),
-        weights: parts,
+        morphs: parts,
+        joints: Vec::new(),
     };
     let one = |n: &str, w: f32| (n.to_owned(), w);
     let mut list = vec![make("neutral", Vec::new())];
@@ -395,32 +398,54 @@ pub fn expressions() -> Vec<Expression> {
         .concat(),
     ));
     list.push(make("blink", both("eye_close", 1.0).to_vec()));
-    for (name, parts) in [
-        ("viseme_rest", vec![]),
-        ("viseme_a", vec![one("mouth_open", 1.0)]),
+    for (viseme, parts) in [
+        (Viseme::Silence, vec![]),
+        (Viseme::Bilabial, vec![one("lips_press", 1.0)]),
         (
-            "viseme_e",
+            Viseme::Labiodental,
+            vec![one("mouth_open", 0.15), one("lips_press", 0.4)],
+        ),
+        (
+            Viseme::Dental,
+            vec![one("mouth_open", 0.25), one("mouth_wide", 0.3)],
+        ),
+        (
+            Viseme::Alveolar,
+            vec![one("mouth_open", 0.3), one("mouth_wide", 0.2)],
+        ),
+        (Viseme::Velar, vec![one("mouth_open", 0.4)]),
+        (
+            Viseme::Postalveolar,
+            vec![one("mouth_open", 0.3), one("mouth_pucker", 0.5)],
+        ),
+        (
+            Viseme::Sibilant,
+            vec![one("mouth_open", 0.1), one("mouth_wide", 0.6)],
+        ),
+        (Viseme::Nasal, vec![one("mouth_open", 0.2)]),
+        (
+            Viseme::Rhotic,
+            vec![one("mouth_open", 0.25), one("mouth_pucker", 0.3)],
+        ),
+        (Viseme::OpenA, vec![one("mouth_open", 1.0)]),
+        (
+            Viseme::MidE,
             vec![one("mouth_open", 0.4), one("mouth_wide", 0.7)],
         ),
         (
-            "viseme_i",
+            Viseme::CloseI,
             vec![one("mouth_open", 0.2), one("mouth_wide", 0.9)],
         ),
         (
-            "viseme_o",
+            Viseme::RoundO,
             vec![one("mouth_open", 0.6), one("mouth_pucker", 0.6)],
         ),
         (
-            "viseme_u",
+            Viseme::RoundU,
             vec![one("mouth_open", 0.2), one("mouth_pucker", 1.0)],
         ),
-        ("viseme_m", vec![one("lips_press", 1.0)]),
-        (
-            "viseme_f",
-            vec![one("mouth_open", 0.15), one("lips_press", 0.4)],
-        ),
     ] {
-        list.push(make(name, parts));
+        list.push(make(&format!("viseme:{}", viseme_name(viseme)), parts));
     }
     list
 }
