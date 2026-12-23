@@ -2,7 +2,7 @@
 //! disposable preview. The existing walking/water solver is not replaced; fixed
 //! scene collision boxes are mirrored into the native rigid world. The other way
 //! round, crates block the walker through upright boxes, and the walker is a
-//! moving capsule in the rigid world.
+//! moving capsule in the rigid world. PNJ join it too, see `citizens`.
 use super::*;
 use extrem_physics::rigid::{
     BodyId, BodySettings, CollisionLayer, Ragdoll, RagdollSettings, RigidWorld, Shape, Vehicle,
@@ -19,6 +19,9 @@ const PUSH: f32 = 500.;
 const PUSH_SPEED: f32 = 1.6;
 const VEHICLE_LAYER: CollisionLayer = CollisionLayer(1);
 const WALKER_LAYER: CollisionLayer = CollisionLayer(2);
+pub(super) const NPC_LAYER: CollisionLayer = CollisionLayer(3);
+/// Fallen characters. The bones of one body overlap, so they ignore each other.
+pub(super) const LIMP_LAYER: CollisionLayer = CollisionLayer(4);
 /// Where the walker's capsule waits while they drive.
 const PARKED: Vec3 = Vec3::new(0., -50., 0.);
 
@@ -80,6 +83,13 @@ impl Props {
         physics
             .layers_mut()
             .set_collides(VEHICLE_LAYER, WALKER_LAYER, false);
+        // A vehicle runs PNJ over instead of stopping dead against them.
+        physics
+            .layers_mut()
+            .set_collides(VEHICLE_LAYER, NPC_LAYER, false);
+        physics
+            .layers_mut()
+            .set_collides(LIMP_LAYER, LIMP_LAYER, false);
         let walker = physics.add_body(
             BodySettings::kinematic(Shape::capsule(HALF - 0.25, 0.25)?)
                 .with_position(PARKED)
@@ -101,7 +111,7 @@ impl Props {
                 )?;
                 let mut settings = VehicleSettings::four_wheels(0.8, 1.4, -0.1);
                 // Suspension rays do not follow the layer matrix.
-                settings.layer_mask &= !(1 << WALKER_LAYER.0);
+                settings.layer_mask &= !(WALKER_LAYER.bit() | NPC_LAYER.bit());
                 let native = Vehicle::new(&physics, chassis, settings)?;
                 *w.get_mut::<Transform>(id).ok_or("Châssis absent")? = Transform {
                     translation: position,
@@ -151,22 +161,7 @@ impl Props {
                 let settings = RagdollSettings::humanoid(1.8, 70.)?;
                 let tilt = t.rotation * Quat::from_axis_angle(Vec3::X, 0.18);
                 let body = Ragdoll::spawn(&mut physics, &settings, origin + Vec3::Y * 0.1, tilt)?;
-                for (part, &body) in settings.parts.iter().zip(body.bodies()) {
-                    let (shape, scale) = match &part.shape {
-                        Shape::Sphere { radius } => (rounded, Vec3::ONE * (*radius * 2.)),
-                        Shape::Capsule {
-                            half_height,
-                            radius,
-                        } => (
-                            rounded,
-                            Vec3::new(*radius, half_height + radius, *radius) * 2.,
-                        ),
-                        Shape::Box { half_extents, .. } => (cube, *half_extents * 2.),
-                        _ => return Err("Forme de mannequin inconnue".into()),
-                    };
-                    let entity = prop(w, shape, origin, scale, 0xe59a50)?;
-                    parts.push((entity, body));
-                }
+                parts.extend(limbs(w, cube, rounded, &settings, &body)?);
             }
         }
         let result = Self {
@@ -180,6 +175,11 @@ impl Props {
         };
         result.sync(w)?;
         Ok(Some(result))
+    }
+
+    /// The rigid world, unless its simulation has stopped.
+    pub(super) fn rigid(&mut self) -> Option<&mut RigidWorld> {
+        (!self.fault).then_some(&mut self.physics)
     }
 
     pub(super) fn vehicle_count(&self) -> usize {
@@ -413,7 +413,34 @@ impl Props {
     }
 }
 
-fn sync_pose(w: &mut World, id: Entity, p: Vec3, rotation: Quat) -> Result<()> {
+/// One visible object per part of a ragdoll.
+pub(super) fn limbs(
+    w: &mut World,
+    cube: &Arc<MeshData>,
+    rounded: &Arc<MeshData>,
+    settings: &RagdollSettings,
+    ragdoll: &Ragdoll,
+) -> Result<Vec<(Entity, BodyId)>> {
+    let mut parts = Vec::with_capacity(settings.parts.len());
+    for (part, &body) in settings.parts.iter().zip(ragdoll.bodies()) {
+        let (shape, scale) = match &part.shape {
+            Shape::Sphere { radius } => (rounded, Vec3::ONE * (*radius * 2.)),
+            Shape::Capsule {
+                half_height,
+                radius,
+            } => (
+                rounded,
+                Vec3::new(*radius, half_height + radius, *radius) * 2.,
+            ),
+            Shape::Box { half_extents, .. } => (cube, *half_extents * 2.),
+            _ => return Err("Forme de mannequin inconnue".into()),
+        };
+        parts.push((prop(w, shape, Vec3::ZERO, scale, 0xe59a50)?, body));
+    }
+    Ok(parts)
+}
+
+pub(super) fn sync_pose(w: &mut World, id: Entity, p: Vec3, rotation: Quat) -> Result<()> {
     let pose = w.get_mut::<Transform>(id).ok_or("Objet physique absent")?;
     pose.translation = p;
     pose.rotation = rotation;
@@ -682,6 +709,76 @@ mod tests {
             .collect();
         let mut w = World::new();
         assert!(Props::spawn(&mut w, &[], &markers, &studio.cube, &studio.cube).is_err());
+        Ok(())
+    }
+
+    /// A PNJ walking from x = -5 to x = 5 along z = 0, among the crates of the yard.
+    fn npc_yard(spots: &[Vec3]) -> Result<(Session, World, Entity)> {
+        let (mut studio, mut w, _) = crate_yard(spots)?;
+        for (name, x, height, role) in [
+            ("Bois PNJ", -5., 1.8, BodyRole::Npc),
+            ("Verre but", 5., 0.2, BodyRole::NpcGoal),
+        ] {
+            let id = studio.scene.spawn_entity(
+                &mut w,
+                name,
+                Transform {
+                    translation: Vec3::new(x, 0.5 * height, 0.),
+                    scale: Vec3::new(0.5, height, 0.5),
+                    ..Transform::IDENTITY
+                },
+            )?;
+            model::mesh(&mut w, id, &studio.cube, 0xd98036)?;
+            w.insert(id, role)?;
+        }
+        studio.sync_lighting(&mut w)?;
+        let (play, sim) = Session::start(&studio, &w)?;
+        let npc = sim
+            .iter::<Transform>()
+            .find(|(_, t)| t.scale == Vec3::new(0.5, 1.8, 0.5))
+            .ok_or("PNJ absent")?
+            .0;
+        Ok((play, sim, npc))
+    }
+
+    #[test]
+    fn a_pnj_pushes_a_crate_out_of_the_way() -> Result<()> {
+        let spot = Vec3::new(0., 0.4, 0.);
+        let (mut play, mut sim, npc) = npc_yard(&[spot])?;
+        for _ in 0..1200 {
+            play.update(&mut sim, &Input::default(), STEP, false);
+        }
+        assert!(!play.npc_fault);
+        let moved = crate_positions(&play, &sim)[0] - spot;
+        assert!(moved.length() > 0.3, "{moved:?}");
+        let at = sim.get::<Transform>(npc).unwrap().translation;
+        assert!((at.x - 5.).abs() < 0.8, "{at:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_pnj_hit_by_a_crate_falls_and_gets_up() -> Result<()> {
+        let (mut play, mut sim, npc) = npc_yard(&[Vec3::new(-3.6, 1.2, -1.5)])?;
+        let shown = |sim: &World| sim.iter::<MeshInstance>().count();
+        let before = shown(&sim);
+        let props = play.physical.as_mut().unwrap();
+        let body = props.crates[0].body;
+        props
+            .physics
+            .set_linear_velocity(body, Vec3::new(-2., 1.5, 7.))?;
+        let mut down = 0;
+        for _ in 0..2400 {
+            play.update(&mut sim, &Input::default(), STEP, false);
+            let limbs = shown(&sim) - before;
+            let hidden = sim.get::<Visibility>(npc) == Some(&Visibility(false));
+            assert_eq!(limbs, if hidden { 11 } else { 0 });
+            down += usize::from(hidden);
+        }
+        assert!(!play.npc_fault && !play.physical.as_ref().unwrap().fault);
+        // On the ground for a few seconds, then back to walking.
+        assert!((300..1500).contains(&down), "{down}");
+        let at = sim.get::<Transform>(npc).unwrap().translation;
+        assert!((at.x - 5.).abs() < 0.8, "{at:?}");
         Ok(())
     }
 }

@@ -468,3 +468,42 @@ fn a_waiting_agent_keeps_walking_and_then_turns() {
     }
     assert!(arrived);
 }
+
+#[test]
+fn a_displaced_agent_stays_on_the_mesh_and_keeps_its_target() {
+    let mut level = Level::default();
+    level.floor(0.0, 0.0, 12.0, 12.0);
+    level.cuboid([5.0, 0.0, 0.0], [6.0, 2.0, 8.0]);
+    let mesh = build(&level);
+    let mut crowd = Crowd::new(NavMeshQuery::new(&mesh, 4096), 2);
+    let id = crowd.add_agent([2.0, 0.0, 2.0], params()).unwrap();
+    crowd.request_move_target(id, [10.0, 0.0, 2.0]).unwrap();
+    for _ in 0..30 {
+        crowd.update(DT).unwrap();
+    }
+    let goal = [2.5, 0.0, 6.0];
+    let reached = crowd.displace_agent(id, goal).unwrap();
+    assert!(dist2d(reached, goal) < 0.01, "{reached:?}");
+    assert_eq!(crowd.agent(id).unwrap().position(), reached);
+    // The wall stops repeated pushes against it.
+    let mut reached = reached;
+    for _ in 0..60 {
+        reached = crowd
+            .displace_agent(id, [reached[0] + 0.1, 0.0, 6.0])
+            .unwrap();
+    }
+    assert!(reached[0] > 4.3, "{reached:?}");
+    assert!(reached[0] < 4.8, "{reached:?}");
+    assert!(on_mesh(crowd.query(), reached));
+    assert_eq!(crowd.agent(id).unwrap().state(), MoveState::Moving);
+    for _ in 0..600 {
+        crowd.update(DT).unwrap();
+    }
+    let end = crowd.agent(id).unwrap().position();
+    assert!(dist2d(end, [10.0, 0.0, 2.0]) < 0.2, "{end:?}");
+    assert_eq!(
+        crowd.displace_agent(id, [f32::NAN; 3]),
+        Err(CrowdError::OffMesh)
+    );
+    assert_eq!(crowd.displace_agent(7, goal), Err(CrowdError::UnknownAgent));
+}
