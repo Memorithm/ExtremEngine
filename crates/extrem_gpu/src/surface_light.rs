@@ -404,6 +404,28 @@ impl Maps {
         ]
     }
 
+    /// Group 1 entries of the imported surfaces: shadows, environment, probes.
+    pub fn imported_entries<'a>(
+        &'a self,
+        cascades: &'a crate::cascades::CascadeMaps,
+    ) -> [wgpu::BindGroupEntry<'a>; 10] {
+        use wgpu::BindingResource::{Sampler, TextureView};
+        let entry = |binding, resource| wgpu::BindGroupEntry { binding, resource };
+        let p = &self.parts;
+        [
+            entry(0, TextureView(&p.depth)),
+            entry(12, cascades.uniforms.as_entire_binding()),
+            entry(13, TextureView(&cascades.array)),
+            entry(14, Sampler(&cascades.compare)),
+            entry(15, cascades.contact.as_entire_binding()),
+            entry(16, cascades.local_uniform.as_entire_binding()),
+            entry(20, p.ibl_uniforms.as_entire_binding()),
+            entry(21, TextureView(&p.ibl_cube)),
+            entry(22, Sampler(&p.ibl_sampler)),
+            entry(23, p.probe_grid.as_entire_binding()),
+        ]
+    }
+
     /// Group 1 entries of the probe integration pass.
     pub fn sky_entries(&self) -> [wgpu::BindGroupEntry<'_>; 6] {
         use wgpu::BindingResource::{Sampler, TextureView};
