@@ -5,10 +5,16 @@
 //! particles, lens and annotations) the shaded image and the depth readback
 //! must be bit-identical with and without the geometry prepass. The prepass
 //! planes are then checked against analytic normals, base colours,
-//! roughness and object/camera motion. A missing adapter is an error.
+//! roughness and object/camera motion. Deformed surfaces (foliage wind,
+//! pool water heights) report the motion of their deformation, checked
+//! against a CPU evaluation of the same displacement. A mesh deformed on the
+//! CPU (a skinned character rebuilt every frame) reports the motion of its
+//! vertices when the previous mesh is supplied. A missing adapter is an
+//! error.
 use extrem_gpu::{
-    FramePass, GeometryPlane, MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, OverlayRect,
-    Particle, ParticleKind, PbrMaterial, PhysicalSky, SurfacePattern, Weather,
+    FramePass, GeometryPlane, MeshData, MeshDraw, MeshError, MeshLight, MeshRenderer, MeshVertex,
+    MotionHistory, OverlayRect, Particle, ParticleKind, PbrMaterial, PhysicalSky, SurfacePattern,
+    Weather,
 };
 use std::sync::Arc;
 
@@ -488,6 +494,229 @@ fn plane_check() {
     );
 }
 
+/// CPU copy of `wind_sample` (no physical sky, no vortex) for a vertex at
+/// rest world position `p`, local height `y`, model height `h`.
+fn wind(p: [f32; 3], y: f32, h: f32, t: f32, strength: f32) -> [f32; 3] {
+    let w = (strength / 4.0).clamp(-1.0, 1.0);
+    let s = ((y + 0.5 - 0.06) / (1.0 - 0.06)).clamp(0.0, 1.0);
+    let tip = s * s * (3.0 - 2.0 * s);
+    let wave = (t * 1.9 + p[2] * 1.2 + p[0] * 0.68).sin();
+    let flutter = (p[0] * 9.2 + p[1] * 3.8 + p[2] * 11.3 + t * 6.8).sin();
+    let bend = 0.15 * (h * 0.3).min(1.0) * w * tip;
+    [
+        (0.56 + 0.31 * wave + 0.12 * flutter) * bend,
+        0.0,
+        (0.16 * wave + 0.1 * flutter) * bend,
+    ]
+}
+
+fn project(m: &Mat, p: [f32; 3]) -> [f32; 2] {
+    let c: Vec<f32> = (0..4)
+        .map(|r| m[r] * p[0] + m[4 + r] * p[1] + m[8 + r] * p[2] + m[12 + r])
+        .collect();
+    // Screen UV, X right and Y down.
+    [0.5 * (c[0] / c[3] + 1.0), 0.5 * (1.0 - c[1] / c[3])]
+}
+
+fn deformation_check() {
+    let mut renderer = MeshRenderer::headless(W, H).expect("adapter");
+    renderer.set_geometry_buffers(true).expect("prepass");
+    renderer.set_landscape(false, true);
+    let eye = [0.0; 3];
+    let still = camera(eye, 0.0);
+    let (cx, cy) = (W / 2, H / 2);
+    let weather = |seconds: f32| Weather {
+        seconds,
+        rain: 0.0,
+        wind: 4.0,
+        flame: [0.; 3],
+        intensity: 0.0,
+    };
+
+    // Foliage: a 2 m wall 4 m away whose top sways with the wind.
+    let depth = 4.0;
+    let model = mul(&translation(0., 0., -depth), &scale(2., 2., 1.));
+    let leaves = [draw(&wall(), model, [0.4, 0.7, 0.3, 1.0], 0.)];
+    let foliage = [material(SurfacePattern::Foliage, 0.8, 0.0)];
+    let (t0, t1) = (2.0f32, 2.15f32);
+    let mut frame = |seconds: f32| {
+        renderer
+            .set_weather(Some(weather(seconds)), &[], &[])
+            .expect("weather");
+        renderer
+            .render_materials(Some(still), eye, sun(), &leaves, &foliage)
+            .expect("foliage frame");
+    };
+    frame(t0);
+    frame(t1);
+    let motion = renderer.read_geometry(GeometryPlane::Motion).expect("m");
+    // The centre lies on the diagonal from the lower-left (rooted) corner to
+    // the upper-right (swaying) corner, so it moves by half the tip offset.
+    let tip = [1.0, 1.0, -depth];
+    let offset = |t: f32| wind(tip, 0.5, 2.0, t, 4.0).map(|v| 0.5 * v);
+    let (now, before) = (offset(t1), offset(t0));
+    let centre = [0.0, 0.0, -depth];
+    let add = |a: [f32; 3], b: [f32; 3]| [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    let a = project(&still, add(centre, now));
+    let b = project(&still, add(centre, before));
+    let expected = [a[0] - b[0], a[1] - b[1]];
+    let m = at(&motion, 2, cx, cy);
+    let size = (expected[0].powi(2) + expected[1].powi(2)).sqrt();
+    assert!(size > 1e-3, "wind sample too small: {expected:?}");
+    near(m[0], expected[0], 0.15 * size + 2e-4, "wind motion x");
+    near(m[1], expected[1], 0.15 * size + 2e-4, "wind motion y");
+    let wind_motion = m[0];
+
+    // Pool: the water rises 5 cm between frames, seen 30 degrees down.
+    renderer.reset_motion_history();
+    let pitch = 30f32.to_radians();
+    let look = camera([0.0, 2.0, 0.0], pitch);
+    let level = 0.0;
+    let pool_model = mul(
+        &translation(0., level, -2.0 / pitch.tan()),
+        &scale(8., 1., 8.),
+    );
+    let water = [draw(&floor(), pool_model, [0.2, 0.4, 0.6, 1.0], 0.)];
+    let pool = [material(SurfacePattern::Pool, 0.1, 0.0)];
+    let heights =
+        |code: u8| -> Vec<u8> { (0..128 * 64).flat_map(|_| [code, 128, 128, 255]).collect() };
+    let rise = 60.0 / 1200.0;
+    for code in [128u8, 188] {
+        renderer
+            .set_weather(Some(weather(t0)), &heights(code), &[])
+            .expect("water");
+        renderer
+            .render_materials(Some(look), [0.0, 2.0, 0.0], sun(), &water, &pool)
+            .expect("pool frame");
+    }
+    let motion = renderer.read_geometry(GeometryPlane::Motion).expect("m");
+    // The centre ray meets the raised surface; before, that point was lower.
+    let y = level + rise;
+    let distance = (2.0 - y) / pitch.sin();
+    let hit = [0.0, y, -distance * pitch.cos()];
+    let a = project(&look, hit);
+    let b = project(&look, [hit[0], hit[1] - rise, hit[2]]);
+    let expected = [a[0] - b[0], a[1] - b[1]];
+    let m = at(&motion, 2, cx, cy);
+    let size = expected[1].abs();
+    near(m[0], 0.0, 0.15 * size + 2e-4, "water motion x");
+    near(m[1], expected[1], 0.15 * size + 2e-4, "water motion y");
+    println!(
+        "PASS deformation motion: foliage wind {wind_motion:.5} (CPU {:.5}), pool rise {:.5} (CPU {:.5})",
+        expected_wind_x(t0, t1, &still, depth),
+        m[1],
+        expected[1]
+    );
+}
+
+fn expected_wind_x(t0: f32, t1: f32, still: &Mat, depth: f32) -> f32 {
+    let off = |t: f32| wind([1.0, 1.0, -depth], 0.5, 2.0, t, 4.0)[0] * 0.5;
+    project(still, [off(t1), 0.0, -depth])[0] - project(still, [off(t0), 0.0, -depth])[0]
+}
+
+/// The wall with every vertex moved by `dx` metres in local X.
+fn shifted_wall(dx: f32) -> Arc<MeshData> {
+    let c = [0.9, 0.8, 0.7];
+    let corners = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+    let vertices = corners
+        .iter()
+        .map(|&[x, y]| vertex([x + dx, y, 0.], c))
+        .collect();
+    MeshData::new(vertices, vec![0, 1, 2, 0, 2, 3]).expect("shifted wall")
+}
+
+fn skinned_check() {
+    let mut renderer = MeshRenderer::headless(W, H).expect("adapter");
+    renderer.set_geometry_buffers(true).expect("prepass");
+    let eye = [0.0; 3];
+    let still = camera(eye, 0.0);
+    let (cx, cy) = (W / 2, H / 2);
+    let depth = 4.0;
+    let model = mul(&translation(0., 0., -depth), &scale(2., 2., 1.));
+    let colour = [0.8, 0.6, 0.5, 1.0];
+    let step = 0.04;
+    let before = shifted_wall(0.0);
+    let now = shifted_wall(step);
+    let frame =
+        |renderer: &mut MeshRenderer, mesh: &Arc<MeshData>, meshes: &[Option<Arc<MeshData>>]| {
+            let history = MotionHistory {
+                models: &[],
+                meshes,
+            };
+            renderer
+                .render_with_history(
+                    Some(still),
+                    eye,
+                    sun(),
+                    &[draw(mesh, model, colour, 0.)],
+                    &[],
+                    history,
+                )
+                .expect("skinned frame");
+            renderer
+                .read_geometry(GeometryPlane::Motion)
+                .expect("motion")
+        };
+    // Without the previous vertices the rebuilt mesh looks static.
+    frame(&mut renderer, &before, &[]);
+    let blind = frame(&mut renderer, &now, &[]);
+    let blind = at(&blind, 2, cx, cy)[0];
+    renderer.reset_motion_history();
+    frame(&mut renderer, &before, &[]);
+    let motion = frame(&mut renderer, &now, &[Some(Arc::clone(&before))]);
+    let a = project(&still, [2.0 * step, 0.0, -depth]);
+    let b = project(&still, [0.0, 0.0, -depth]);
+    let expected = a[0] - b[0];
+    let m = at(&motion, 2, cx, cy);
+    assert!(
+        blind.abs() < 1e-4,
+        "rebuilt mesh without history moved: {blind}"
+    );
+    near(
+        m[0],
+        expected,
+        0.05 * expected.abs() + 2e-4,
+        "skinned motion x",
+    );
+    near(m[1], 0.0, 2e-4, "skinned motion y");
+    // A previous mesh must match the vertex count of the draw's mesh.
+    let history = MotionHistory {
+        models: &[],
+        meshes: &[Some(floor_strip())],
+    };
+    let refused = renderer.render_with_history(
+        Some(still),
+        eye,
+        sun(),
+        &[draw(&now, model, colour, 0.)],
+        &[],
+        history,
+    );
+    assert_eq!(
+        refused.err(),
+        Some(MeshError::InvalidVertex),
+        "vertex count mismatch"
+    );
+    println!(
+        "PASS deformed vertices: motion {:.5} (CPU {expected:.5}), {blind:.5} without the previous mesh",
+        m[0]
+    );
+}
+
+/// Three vertices: never a valid history for the four-vertex wall.
+fn floor_strip() -> Arc<MeshData> {
+    let c = [1.0; 3];
+    MeshData::new(
+        vec![
+            vertex([0., 0., 0.], c),
+            vertex([1., 0., 0.], c),
+            vertex([0., 1., 0.], c),
+        ],
+        vec![0, 1, 2],
+    )
+    .expect("strip")
+}
+
 fn main() {
     let renderer = MeshRenderer::headless(W, H).expect("a WGPU adapter is required");
     println!("adapter={}", renderer.adapter_description());
@@ -501,4 +730,6 @@ fn main() {
         identity_check(&scene, evidence.as_deref());
     }
     plane_check();
+    deformation_check();
+    skinned_check();
 }

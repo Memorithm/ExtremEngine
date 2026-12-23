@@ -30,6 +30,17 @@ const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
 
+/// Previous-frame state for the geometry prepass motion plane, in draw
+/// order. An empty slice treats every draw as rigid or static; a `None`
+/// mesh entry reuses the draw's current vertices.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MotionHistory<'a> {
+    /// Each draw's model matrix of the previous frame.
+    pub models: &'a [[f32; 16]],
+    /// Each draw's mesh of the previous frame, for CPU-deformed geometry.
+    pub meshes: &'a [Option<Arc<MeshData>>],
+}
+
 /// Submission observations, not GPU elapsed time or completed-on-screen evidence.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MeshFrameReport {
@@ -1679,6 +1690,30 @@ impl MeshRenderer {
         materials: &[Option<crate::PbrMaterial>],
         previous_models: &[[f32; 16]],
     ) -> Result<MeshFrameReport, MeshError> {
+        let history = MotionHistory {
+            models: previous_models,
+            meshes: &[],
+        };
+        self.render_with_history(camera, camera_position, light, draws, materials, history)
+    }
+
+    /// Like [`Self::render_with_motion`], with the previous frame's vertices
+    /// of meshes deformed on the CPU (skinned characters, cloth). A previous
+    /// mesh must have as many vertices as the draw's mesh, in the same order;
+    /// it only feeds the motion plane and stays resident for this frame.
+    pub fn render_with_history(
+        &mut self,
+        camera: Option<[f32; 16]>,
+        camera_position: [f32; 3],
+        light: MeshLight,
+        draws: &[MeshDraw],
+        materials: &[Option<crate::PbrMaterial>],
+        history: MotionHistory<'_>,
+    ) -> Result<MeshFrameReport, MeshError> {
+        let MotionHistory {
+            models: previous_models,
+            meshes: previous_meshes,
+        } = history;
         if !materials.is_empty() && materials.len() != draws.len() {
             return Err(MeshError::InvalidColor);
         }
@@ -1687,6 +1722,16 @@ impl MeshRenderer {
         }
         for model in previous_models {
             crate::mesh_data::validate_matrix(model)?;
+        }
+        if !previous_meshes.is_empty() && previous_meshes.len() != draws.len() {
+            return Err(MeshError::InvalidVertex);
+        }
+        for (draw, before) in draws.iter().zip(previous_meshes) {
+            if let Some(before) = before {
+                if before.vertices().len() != draw.mesh.vertices().len() {
+                    return Err(MeshError::InvalidVertex);
+                }
+            }
         }
         for mat in materials.iter().flatten() {
             mat.validate()?;
@@ -1848,10 +1893,11 @@ impl MeshRenderer {
         };
         let mut seen = HashSet::new();
         let mut bytes = 0usize;
-        for draw in draws {
-            if seen.insert(Arc::as_ptr(&draw.mesh)) {
+        let previous = previous_meshes.iter().flatten();
+        for mesh in draws.iter().map(|draw| &draw.mesh).chain(previous) {
+            if seen.insert(Arc::as_ptr(mesh)) {
                 bytes = bytes
-                    .checked_add(draw.mesh.payload_bytes())
+                    .checked_add(mesh.payload_bytes())
                     .ok_or(MeshError::Capacity)?;
                 if seen.len() > MAX_RESIDENT_MESHES || bytes > MAX_GEOMETRY_BYTES {
                     return Err(MeshError::Capacity);
@@ -1917,6 +1963,7 @@ impl MeshRenderer {
             .retain(|entry| seen.contains(&Arc::as_ptr(&entry.source)));
         let mut uploaded = 0;
         let mut slots = Vec::with_capacity(kept_indices.len());
+        let mut previous_slots = Vec::with_capacity(kept_indices.len());
         self.instance_bytes.clear();
         for &index in &kept_indices {
             let draw = &draws[index];
@@ -1943,6 +1990,28 @@ impl MeshRenderer {
                 }
             };
             slots.push(slot);
+            let before = previous_meshes.get(index).and_then(Option::as_ref);
+            let before = match before {
+                None => slot,
+                Some(mesh) => match self
+                    .cached
+                    .iter()
+                    .position(|entry| Arc::ptr_eq(&entry.source, mesh))
+                {
+                    Some(slot) => slot,
+                    None => {
+                        let entry = upload(
+                            self.context.device(),
+                            self.context.queue(),
+                            Arc::clone(mesh),
+                        );
+                        self.cached.push(entry);
+                        uploaded += 1;
+                        self.cached.len() - 1
+                    }
+                },
+            };
+            previous_slots.push((slot, before));
             for value in draw.model.iter().chain(draw.color.iter()).chain(&packed) {
                 self.instance_bytes.extend_from_slice(&value.to_le_bytes());
             }
@@ -2174,7 +2243,8 @@ impl MeshRenderer {
             if let Some(index) = terrain_instance {
                 previous.resize(index as usize + 1, IDENTITY);
             }
-            geometry.upload(self.context.queue(), &unjittered, &previous);
+            let weather = self.weather.map_or([0.0; 2], |w| [w.seconds, w.wind]);
+            geometry.upload(self.context.queue(), &unjittered, &previous, weather);
         }
         let history = self
             .geometry
@@ -2308,9 +2378,12 @@ impl MeshRenderer {
                             &self.maps.water,
                             &self.instances,
                             |pass| {
-                                visit_consecutive_batches(&slots[..kept.len()], |slot, range| {
+                                let pairs = &previous_slots[..kept.len()];
+                                visit_consecutive_batches(pairs, |(slot, before), range| {
                                     let mesh = &self.cached[slot];
                                     pass.set_vertex_buffer(0, mesh.vertex.slice(..));
+                                    let before = &self.cached[before].vertex;
+                                    pass.set_vertex_buffer(3, before.slice(..));
                                     pass.set_index_buffer(
                                         mesh.index.slice(..),
                                         wgpu::IndexFormat::Uint32,
@@ -2323,6 +2396,11 @@ impl MeshRenderer {
                                 });
                                 // Terrain uses the regular pipeline state, which the
                                 // imported draws replace: draw it first.
+                                if let Some(vertices) =
+                                    self.heightmap.as_ref().and_then(|h| h.vertices())
+                                {
+                                    pass.set_vertex_buffer(3, vertices.slice(..));
+                                }
                                 self.draw_terrain(pass, terrain_instance);
                                 if let Some(imported) = &self.imported {
                                     imported.draw_geometry(pass);
@@ -2414,6 +2492,13 @@ impl MeshRenderer {
                     }
                 }
                 FramePass::TemporalResolve => {
+                    let depth = jittered
+                        .as_ref()
+                        .filter(|_| scaled)
+                        .map_or(&depth_view, |j| &j.1);
+                    if let Some(mask) = self.temporal.as_ref().and_then(|t| t.reactive()) {
+                        self.encode_reactive(&mut encoder, mask, depth, layers);
+                    }
                     let planes = self
                         .geometry
                         .as_ref()
@@ -2496,6 +2581,7 @@ impl MeshRenderer {
         }
         if let Some(geometry) = &mut self.geometry {
             geometry.history = Some(unjittered);
+            geometry.past = Some(self.weather.map_or([0.0; 2], |w| [w.seconds, w.wind]));
         }
         self.has_frame = true;
         Ok(MeshFrameReport {
@@ -2508,6 +2594,54 @@ impl MeshRenderer {
             uploaded_meshes: uploaded,
             resident_geometry_bytes: bytes,
         })
+    }
+
+    /// Clears the temporal reactivity mask and draws into it the coverage of
+    /// what the geometry prepass cannot describe: particles, discharge arcs
+    /// and transparent imported surfaces, tested against the main depth.
+    fn encode_reactive(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mask: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        layers: bool,
+    ) {
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Temporal reactivity"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: mask,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            if layers {
+                if let Some(arcs) = &self.arcs {
+                    arcs.draw_reactive(&mut pass);
+                }
+                if let Some(particles) = &self.particles {
+                    particles.draw_reactive(&mut pass);
+                }
+            }
+        }
+        if let Some(imported) = self.imported.as_ref().filter(|i| i.has_transparent()) {
+            imported.encode_reactive(encoder, mask, depth);
+        }
     }
 
     /// Captures and integrates a batch of irradiance probes. `bounds` holds
@@ -2954,7 +3088,10 @@ struct SceneView<'a> {
 ///
 /// This deliberately does not reorder slots: opaque equal-depth behavior remains identical to
 /// the caller's entity order, while adjacent instances of one geometry can share one GPU draw.
-fn visit_consecutive_batches(slots: &[usize], mut visit: impl FnMut(usize, Range<u32>)) -> usize {
+fn visit_consecutive_batches<T: Copy + PartialEq>(
+    slots: &[T],
+    mut visit: impl FnMut(T, Range<u32>),
+) -> usize {
     let mut start = 0usize;
     let mut batches = 0usize;
     while start < slots.len() {

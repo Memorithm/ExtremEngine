@@ -42,9 +42,13 @@ pub(crate) struct Geometry {
     previous_camera: wgpu::Buffer,
     pub(crate) previous_models: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
+    /// Water heights of the last submitted frame.
+    previous_water: wgpu::Texture,
     planes: Option<Planes>,
     /// View-projection of the last submitted main view, if any.
     pub(crate) history: Option<[f32; 16]>,
+    /// Weather seconds and wind speed of the last submitted frame.
+    pub(crate) past: Option<[f32; 2]>,
 }
 
 pub(crate) struct Planes {
@@ -81,6 +85,9 @@ impl Geometry {
         let previous = wgpu::vertex_attr_array![
             9 => Float32x4, 10 => Float32x4, 11 => Float32x4, 12 => Float32x4
         ];
+        // Positions of the previous frame: a deformed mesh's last vertices,
+        // otherwise the current vertex buffer bound a second time.
+        let before = wgpu::vertex_attr_array![13 => Float32x3];
         let buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: 36,
@@ -96,6 +103,11 @@ impl Geometry {
                 array_stride: MODEL_BYTES as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &previous,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: 36,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &before,
             }),
         ];
         let target = |format| {
@@ -139,7 +151,7 @@ impl Geometry {
         });
         let previous_camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine previous and unjittered view projections"),
-            size: 2 * MODEL_BYTES as u64,
+            size: 2 * MODEL_BYTES as u64 + 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -172,6 +184,16 @@ impl Geometry {
             mag_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let previous_water = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Previous water displacement"),
+            size: crate::surface_light::WATER_EXTENT,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
         scope.check()?;
         Ok(Self {
             pipeline,
@@ -179,8 +201,10 @@ impl Geometry {
             previous_camera,
             previous_models,
             frame_bind,
+            previous_water,
             planes: None,
             history: None,
+            past: None,
         })
     }
 
@@ -239,11 +263,25 @@ impl Geometry {
     /// current camera without sub-pixel jitter, and the previous model of
     /// every main-view instance. Motion is measured between unjittered views,
     /// so it describes the scene and not the sampling pattern.
-    pub(crate) fn upload(&self, queue: &wgpu::Queue, camera: &[f32; 16], previous: &[[f32; 16]]) {
+    ///
+    /// `weather` is this frame's seconds and wind speed; the previous frame's
+    /// values (or these, without history) drive the previous wind offset.
+    pub(crate) fn upload(
+        &self,
+        queue: &wgpu::Queue,
+        camera: &[f32; 16],
+        previous: &[[f32; 16]],
+        weather: [f32; 2],
+    ) {
         let history = self.history.as_ref().unwrap_or(camera);
+        let past = self
+            .past
+            .filter(|_| self.history.is_some())
+            .unwrap_or(weather);
         let bytes: Vec<u8> = history
             .iter()
             .chain(camera)
+            .chain(&[past[0], past[1], 0.0, 0.0])
             .flat_map(|v| v.to_le_bytes())
             .collect();
         queue.write_buffer(&self.previous_camera, 0, &bytes);
@@ -257,7 +295,8 @@ impl Geometry {
         }
     }
 
-    /// Encodes the prepass. `maps_water` is the current water height map.
+    /// Encodes the prepass. `maps_water` is the current water height map; it
+    /// becomes the previous one once the prepass has read it.
     pub(crate) fn encode(
         &self,
         device: &wgpu::Device,
@@ -269,7 +308,18 @@ impl Geometry {
         let Some(planes) = &self.planes else {
             return;
         };
+        let copy_water = |encoder: &mut wgpu::CommandEncoder| {
+            encoder.copy_texture_to_texture(
+                maps_water.as_image_copy(),
+                self.previous_water.as_image_copy(),
+                crate::surface_light::WATER_EXTENT,
+            );
+        };
+        if self.history.is_none() {
+            copy_water(encoder);
+        }
         let water = maps_water.create_view(&wgpu::TextureViewDescriptor::default());
+        let previous_water = self.previous_water.create_view(&Default::default());
         let maps_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ExtremEngine geometry maps binding"),
             layout: &self.pipeline.get_bind_group_layout(1),
@@ -281,6 +331,10 @@ impl Geometry {
                 wgpu::BindGroupEntry {
                     binding: 3,
                     resource: wgpu::BindingResource::TextureView(&water),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&previous_water),
                 },
             ],
         });
@@ -321,6 +375,8 @@ impl Geometry {
         pass.set_vertex_buffer(1, instances.slice(..));
         pass.set_vertex_buffer(2, self.previous_models.slice(..));
         draw(&mut pass);
+        drop(pass);
+        copy_water(encoder);
     }
 }
 

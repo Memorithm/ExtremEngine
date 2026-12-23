@@ -6,6 +6,8 @@ use extrem_engine::navigation::{
 };
 use extrem_engine::npc::routine::{Activity, Book, Character, Order, Routine};
 use extrem_engine::npc::{Condition, Facts};
+use extrem_engine::npc_physics::{NpcBodies, NpcPhysicsSettings, NpcPosture};
+use extrem_physics::rigid::{BodyId, RagdollSettings, RigidWorld};
 
 const ARRIVED: u64 = 1;
 const ACTIVITY: u16 = 1;
@@ -19,6 +21,22 @@ struct Actor {
     mode: Movement,
     completed: u32,
     visual: Option<Visual>,
+    fall: Option<Fall>,
+}
+
+/// What replaces an actor who was knocked down.
+#[derive(Clone)]
+struct Fall {
+    settings: Arc<RagdollSettings>,
+    limbs: Vec<(Entity, BodyId)>,
+}
+
+/// Bodies of the actors, when the scene has loose objects or vehicles.
+#[derive(Clone)]
+struct Physics {
+    bodies: NpcBodies<Entity>,
+    cube: Arc<MeshData>,
+    round: Arc<MeshData>,
 }
 
 #[derive(Clone)]
@@ -27,6 +45,47 @@ struct Visual {
     phase: f32,
     stationary_ticks: u8,
     previous: Option<Vec3>,
+    /// Steps until the limp mesh is built again.
+    wait: u8,
+}
+
+/// Steps between two meshes of a fallen character.
+const DRAPE_EVERY: u8 = 4;
+
+impl Visual {
+    /// 0 at rest, then the frames of the walk.
+    fn frame(&self) -> usize {
+        if self.stationary_ticks >= 2 {
+            0
+        } else {
+            1 + (self.phase * 8.) as usize % 8
+        }
+    }
+
+    /// Drapes the mesh over the bodies, with its origin moved to `at`.
+    fn drape(
+        &mut self,
+        world: &mut World,
+        object: Entity,
+        at: Vec3,
+        bodies: &[(Vec3, Quat)],
+    ) -> Result<()> {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return Ok(());
+        }
+        self.wait = DRAPE_EVERY - 1;
+        let place = world
+            .get_mut::<Transform>(object)
+            .ok_or("Objet du PNJ absent")?;
+        place.translation = at;
+        let geometry = self.skin.limp.drape(bodies, *place)?;
+        world
+            .get_mut::<MeshInstance>(object)
+            .ok_or("Maillage de PNJ absent")?
+            .geometry = geometry;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -40,6 +99,7 @@ pub(super) struct Preview {
     movers: NpcMovers<'static, Entity>,
     actors: Vec<Actor>,
     routes: Arc<[Vec<[f32; 3]>]>,
+    physics: Option<Physics>,
 }
 
 impl Preview {
@@ -181,13 +241,111 @@ impl Preview {
                 },
                 completed: 0,
                 visual: None,
+                fall: None,
             });
         }
         Ok(Some(Self {
             movers,
             actors,
             routes: routes.into(),
+            physics: None,
         }))
+    }
+
+    /// Lets loose objects and vehicles stop, move and knock down the actors.
+    pub(super) fn join_physics(
+        &mut self,
+        world: &mut RigidWorld,
+        cube: &Arc<MeshData>,
+        round: &Arc<MeshData>,
+    ) -> Result<()> {
+        let mut bodies = NpcBodies::new(NpcPhysicsSettings {
+            layer: physical_props::NPC_LAYER,
+            ..NpcPhysicsSettings::default()
+        })?;
+        for a in &mut self.actors {
+            let height = 2. * a.half_height;
+            let mass = 70. * (height / 1.8).powi(3);
+            let mass = mass.clamp(5., 200.);
+            let settings = Arc::new(match &a.visual {
+                Some(v) => v
+                    .skin
+                    .limp
+                    .settings(height, mass, physical_props::LIMP_LAYER)?,
+                None => RagdollSettings::humanoid(height, mass)?,
+            });
+            bodies.add(world, &self.movers, a.object, height, Arc::clone(&settings))?;
+            a.fall = Some(Fall {
+                settings,
+                limbs: Vec::new(),
+            });
+        }
+        self.physics = Some(Physics {
+            bodies,
+            cube: Arc::clone(cube),
+            round: Arc::clone(round),
+        });
+        Ok(())
+    }
+
+    /// Swaps the actors who fell or rose with their ragdolls.
+    fn change_postures(&mut self, world: &mut World, rigid: &mut RigidWorld) -> Result<()> {
+        let Some(physics) = &self.physics else {
+            return Ok(());
+        };
+        for &(object, posture) in physics.bodies.changes() {
+            let actor = self
+                .actors
+                .iter_mut()
+                .find(|a| a.object == object)
+                .ok_or("PNJ non suivi")?;
+            if let Some(v) = &mut actor.visual {
+                // The mesh itself goes limp: start from the pose on screen.
+                if let Some(ragdoll) = physics.bodies.ragdoll(object) {
+                    let at = *world
+                        .get::<Transform>(object)
+                        .ok_or("Objet du PNJ absent")?;
+                    let bodies = v.skin.limp.bodies(v.frame(), at)?;
+                    for (&id, (position, rotation)) in ragdoll.bodies().iter().zip(bodies) {
+                        rigid.set_transform(id, position, rotation)?;
+                    }
+                }
+                v.wait = 0;
+                v.previous = None;
+                v.stationary_ticks = 2;
+                continue;
+            }
+            let fall = actor.fall.as_mut().ok_or("PNJ non suivi")?;
+            for (limb, _) in fall.limbs.drain(..) {
+                world.despawn(limb)?;
+            }
+            if posture == NpcPosture::Fell {
+                let ragdoll = physics.bodies.ragdoll(object).ok_or("Chute absente")?;
+                fall.limbs = physical_props::limbs(
+                    world,
+                    &physics.cube,
+                    &physics.round,
+                    &fall.settings,
+                    ragdoll,
+                )?;
+                // The limbs look like the actor they stand for.
+                let color = world
+                    .get::<MeshInstance>(object)
+                    .ok_or("Maillage de PNJ absent")?
+                    .color;
+                let material = *world
+                    .get::<PbrMaterial>(object)
+                    .ok_or("Matériau de PNJ absent")?;
+                for &(limb, _) in &fall.limbs {
+                    world.insert(limb, material)?;
+                    if let Some(mesh) = world.get_mut::<MeshInstance>(limb) {
+                        mesh.color = color;
+                    }
+                }
+            }
+            world.insert(object, Visibility(posture == NpcPosture::Rose))?;
+        }
+        Ok(())
     }
 
     pub(super) fn attach_skin(
@@ -205,6 +363,7 @@ impl Preview {
             phase: 0.,
             stationary_ticks: 2,
             previous: None,
+            wait: 0,
         });
         Ok(())
     }
@@ -230,8 +389,17 @@ impl Preview {
         }
     }
 
-    pub(super) fn step(&mut self, world: &mut World) -> Result<()> {
+    /// `rigid` is the world given to [`Self::join_physics`], if any.
+    pub(super) fn step(
+        &mut self,
+        world: &mut World,
+        mut rigid: Option<&mut RigidWorld>,
+    ) -> Result<()> {
         for a in &mut self.actors {
+            // Someone on the ground gives up on their routine for a while.
+            if self.movers.agent(a.object).is_none() {
+                continue;
+            }
             let (order, completed) = match &mut a.mode {
                 Movement::Routine(routine) => {
                     let arrived = self.movers.arrived(a.object, ACTIVITY);
@@ -258,7 +426,36 @@ impl Preview {
             }
         }
         self.movers.update(STEP)?;
+        if let Some(physics) = &mut self.physics {
+            let rigid = rigid
+                .as_deref_mut()
+                .ok_or("Simulation des objets arrêtée")?;
+            physics.bodies.update(rigid, &mut self.movers, STEP)?;
+            self.change_postures(world, rigid)?;
+            let limbs = self.actors.iter().filter_map(|a| a.fall.as_ref());
+            for &(limb, body) in limbs.flat_map(|fall| &fall.limbs) {
+                let body = rigid.body(body).ok_or("Membre de PNJ absent")?;
+                physical_props::sync_pose(world, limb, body.position(), body.rotation())?;
+            }
+        }
         for a in &mut self.actors {
+            let down = self
+                .physics
+                .as_ref()
+                .and_then(|p| Some((p.bodies.ragdoll(a.object)?, p.bodies.position(a.object)?)));
+            if let Some((ragdoll, at)) = down {
+                let rigid = rigid.as_deref().ok_or("Simulation des objets arrêtée")?;
+                match &mut a.visual {
+                    Some(v) => v.drape(world, a.object, at, &ragdoll.pose(rigid)?)?,
+                    None => {
+                        world
+                            .get_mut::<Transform>(a.object)
+                            .ok_or("Objet du PNJ absent")?
+                            .translation = at;
+                    }
+                }
+                continue;
+            }
             let at = vec(self.movers.position(a.object).ok_or("PNJ non suivi")?);
             let transform = world
                 .get_mut::<Transform>(a.object)
@@ -277,10 +474,9 @@ impl Preview {
             } else {
                 v.stationary_ticks = v.stationary_ticks.saturating_add(1);
             }
-            let frame = if v.stationary_ticks >= 2 {
-                &v.skin.rest
-            } else {
-                &v.skin.walk[(v.phase * 8.) as usize % 8]
+            let frame = match v.frame() {
+                0 => &v.skin.rest,
+                k => &v.skin.walk[k - 1],
             };
             let mesh = world
                 .get_mut::<MeshInstance>(a.object)

@@ -187,7 +187,86 @@ fn studio_linked_skin_survives_save_reload_and_animates_the_runtime_npc() -> Res
         &original.get::<MeshInstance>(npc).unwrap().geometry,
         &proxy
     ));
+    limp_skin(&studio, &mut original)?;
     std::fs::remove_file(export.join("Personnage.glb"))?;
     assert!(Session::start(&studio, &original).is_err());
+    Ok(())
+}
+
+/// The same scene with a crate flying at the character: the exported mesh goes limp, lies
+/// down, then gets up and walks again.
+fn limp_skin(studio: &Studio, original: &mut World) -> Result<()> {
+    let mut run_with_crate = {
+        let (mut run, mut world) = Session::start(studio, original)?;
+        let round = avatar::rounded()?;
+        let pose = Transform {
+            translation: Vec3::new(-3.6, 0.8, -1.5),
+            scale: Vec3::ONE * 0.6,
+            ..Transform::IDENTITY
+        };
+        let id = world.try_spawn(pose)?;
+        world.insert(id, Material::Wood)?;
+        let floor = [bounds(Transform {
+            translation: Vec3::new(0., -0.25, 0.),
+            scale: Vec3::new(14., 0.5, 14.),
+            ..Transform::IDENTITY
+        })?];
+        let markers = [(id, BodyRole::Crate, pose)];
+        let mut props =
+            physical_props::Props::spawn(&mut world, &floor, &markers, &studio.cube, &round)?
+                .ok_or("caisse absente")?;
+        let physics = props.rigid().ok_or("physique")?;
+        let citizens = run.citizens.as_mut().ok_or("PNJ")?;
+        citizens.join_physics(physics, &studio.cube, &round)?;
+        let body = physics
+            .bodies()
+            .find(|b| (b.position() - pose.translation).length() < 1e-4)
+            .ok_or("corps")?
+            .id();
+        physics.set_linear_velocity(body, Vec3::new(-1., 2., 7.))?;
+        run.physical = Some(props);
+        (run, world)
+    };
+    let (run, world) = (&mut run_with_crate.0, &mut run_with_crate.1);
+    let actor = world
+        .iter::<Transform>()
+        .find(|(_, t)| t.scale == Vec3::ONE * 1.1)
+        .ok_or("PNJ absent")?
+        .0;
+    // Vertical extent of the mesh in the world, and longest edge.
+    let shape = |world: &World| {
+        let place = *world.get::<Transform>(actor).unwrap();
+        let mesh = &world.get::<MeshInstance>(actor).unwrap().geometry;
+        let points: Vec<Vec3> = mesh
+            .vertices()
+            .iter()
+            .map(|v| place.transform_point(vec(v.position)))
+            .collect();
+        let low = points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+        let high = points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+        let edge = mesh
+            .indices()
+            .chunks_exact(3)
+            .map(|t| (points[t[0] as usize] - points[t[1] as usize]).length())
+            .fold(0., f32::max);
+        (low, high, edge)
+    };
+    let (_, standing, edge) = shape(world);
+    assert!(standing > 1.);
+    let mut lowest = standing;
+    for _ in 0..1800 {
+        run.step(world, &Input::default());
+        let (low, high, stretched) = shape(world);
+        lowest = lowest.min(high);
+        assert!(low > -0.25, "{low}");
+        assert!(stretched < 4. * edge + 0.05, "{stretched} {edge}");
+        assert_eq!(world.get::<Visibility>(actor), None);
+    }
+    assert!(!run.npc_fault);
+    assert!(lowest < 0.7 * standing, "{lowest} {standing}");
+    let (_, high, _) = shape(world);
+    assert!((high - standing).abs() < 0.15, "{high} {standing}");
+    let x = world.get::<Transform>(actor).unwrap().translation.x;
+    assert!(x > -2., "{x}");
     Ok(())
 }

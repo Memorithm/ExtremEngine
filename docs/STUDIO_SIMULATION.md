@@ -8,7 +8,7 @@ Le personnage est un assemblage de maillages articulés. Sa boîte mesure 0,50 �
 
 ## Atelier des matériaux
 
-Ouvrez `--atelier` et appuyez sur **F5**. Le ciel démarre à 16 h 38, horloge arrêtée et vent de 5 m/s. La pergola intercepte les gouttes et projette des ombres. Les planches présentent des joints décalés et des fixations, les blocs mobiles ont des arêtes biseautées et les métaux reflètent le ciel selon leur rugosité. Trois corps tombent sur du sol meuble, du bois et des dalles. Deux autres entrent dans le bassin. **Relâcher** remet les objets mobiles de la scène à leur position et orientation initiales avec une vitesse nulle. L’eau, les traces et le climat continuent d’évoluer. Des rebonds peuvent donner plusieurs contacts pour un seul objet. **Sol** et **Eau** comptent les événements. **Grains** compte ensemble sable et poussière emportés par le vent à cet instant. **Poussière** masque ces particules et **Usure** masque les traces, sans vider leur historique. Utilisez **P** pour comparer en pause. L’arrêt du jeu efface les effets de la session.
+Ouvrez `--atelier` et appuyez sur **F5**. Le ciel démarre à 16 h 38, horloge arrêtée et vent de 5 m/s. La pergola intercepte les gouttes et projette des ombres. Les planches présentent des joints décalés et des fixations, les blocs mobiles ont des arêtes biseautées et les métaux reflètent le ciel selon leur rugosité. Trois corps tombent sur du sol meuble, du bois et des dalles. Deux autres entrent dans le bassin. **Replacer** remet les objets mobiles de la scène à leur position et orientation initiales avec une vitesse nulle. L’eau, les traces et le climat continuent d’évoluer. Des rebonds peuvent donner plusieurs contacts pour un seul objet. **Sol** et **Eau** comptent les événements. **Grains** compte ensemble sable et poussière emportés par le vent à cet instant. **Poussière** masque ces particules et **Usure** masque les traces, sans vider leur historique. Utilisez **P** pour comparer en pause. L’arrêt du jeu efface les effets de la session.
 
 ## Prise de vue
 
@@ -305,14 +305,24 @@ sans enregistrer le déplacement des corps.
 Les caisses basculent, s’empilent et cèdent aux véhicules. En marchant contre
 une caisse, vous la poussez si elle n’est pas trop lourde ; vous pouvez aussi
 monter dessus. Son poids vient de sa taille et de son matériau, comme une boîte
-creuse. **Relâcher** les objets remet les caisses à leur place.
+creuse. **Replacer** remet les caisses à leur place.
 
 Cette version accepte huit véhicules ou mannequins, 64 caisses, et copie
 jusqu’à 512 obstacles fixes dans la simulation rigide. Le marcheur bouscule
-aussi les mannequins, mais il traverse encore les véhicules. L’eau, les PNJ et
-les objets lourds ou flottants n’agissent pas sur ces corps. Face au marcheur,
+aussi les mannequins, mais il traverse encore les véhicules. L’eau et les objets
+lourds ou flottants n’agissent pas sur ces corps. Face au marcheur,
 une caisse inclinée compte comme la boîte droite qui l’entoure. Le mannequin ne remplace pas le squelette animé
 d’un PNJ.
+
+### PNJ parmi les objets
+
+Dès que la scène contient une caisse, un véhicule ou un mannequin, les PNJ ont
+eux aussi un corps. Ils poussent les caisses légères et contournent ce qui ne
+bouge pas. Un choc violent, par une caisse ou un véhicule, les fait tomber en
+poupée articulée ; un personnage exporté garde son propre maillage. Ils se
+relèvent après quelques secondes, dès qu’il y a de la place, et reprennent leur
+trajet. Le relevage est immédiat, sans animation. Un PNJ encerclé d’objets
+lourds reste bloqué : son chemin n’est calculé que sur le décor fixe.
 
 ## Capture de l’éditeur
 

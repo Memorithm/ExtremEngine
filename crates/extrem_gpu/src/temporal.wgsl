@@ -30,6 +30,9 @@ struct Resolve {
 @group(0) @binding(3) var depth: texture_depth_2d;
 @group(0) @binding(4) var linear_clamp: sampler;
 @group(0) @binding(5) var<uniform> params: Resolve;
+// Alpha: coverage of surfaces without motion of their own (particles, arcs,
+// transparent surfaces). Where it is high the current sample is trusted.
+@group(0) @binding(6) var reactive: texture_2d<f32>;
 
 struct Screen {
     @builtin(position) position: vec4f,
@@ -120,6 +123,7 @@ fn fs_resolve(input: Screen) -> @location(0) vec4f {
     var m2 = vec3f(0.0);
     var closest = 2.0;
     var closest_texel = clamp(nearest, vec2i(0), last);
+    var reactivity = 0.0;
     for (var dy = -1; dy <= 1; dy++) {
         for (var dx = -1; dx <= 1; dx++) {
             let texel = clamp(nearest + vec2i(dx, dy), vec2i(0), last);
@@ -134,6 +138,7 @@ fn fs_resolve(input: Screen) -> @location(0) vec4f {
             let y = to_ycocg(c);
             m1 += y;
             m2 += y * y;
+            reactivity = max(reactivity, textureLoad(reactive, texel, 0).a);
             let z = textureLoad(depth, texel, 0);
             if z < closest {
                 closest = z;
@@ -157,7 +162,8 @@ fn fs_resolve(input: Screen) -> @location(0) vec4f {
     // Each reprojection resamples the history and softens it a little; a
     // moving pixel therefore leans more on its fresh sample.
     let speed = min(length(velocity * params.output_size), 2.0);
-    let alpha = clamp(params.feedback * max(confidence, 0.25) * (1.0 + speed), 0.0, 1.0);
+    let steady = clamp(params.feedback * max(confidence, 0.25) * (1.0 + speed), 0.0, 1.0);
+    let alpha = mix(steady, 1.0, reactivity);
     let blended = mix(clamp(kept, vec3f(0.0), vec3f(0.99998)), now, alpha);
     return vec4f(expand(blended), 1.0);
 }

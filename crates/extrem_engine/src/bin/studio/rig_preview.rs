@@ -10,7 +10,9 @@ use super::{Result, projects::plain_project_entry};
 use extrem_animation::affine_skinning::AffinePalette;
 use extrem_animation::rig::{Rig, RigDefinition};
 use extrem_animation::{AnimationClip, LocalPose, ModelPose, sample_clip};
-use extrem_math::Vec3;
+use extrem_engine::ragdoll_rig::{RagdollOptions, RigRagdoll};
+use extrem_math::{Quat, Transform, Vec3};
+use extrem_physics::rigid::{CollisionLayer, RagdollSettings};
 use std::io::Read;
 use std::path::Path;
 
@@ -86,6 +88,68 @@ pub(super) fn latest_link(scene_dir: &Path) -> Result<extrem_scene::CharacterLin
 pub(super) struct PlaySkin {
     pub(super) rest: std::sync::Arc<extrem_engine::MeshData>,
     pub(super) walk: [std::sync::Arc<extrem_engine::MeshData>; 8],
+    pub(super) limp: LimpSkin,
+}
+
+/// What it takes to drape the character over a ragdoll.
+pub(super) struct LimpSkin {
+    rig: Rig,
+    source: native_mesh::Source,
+    /// Normalisation of the displayed meshes: centre and scale to a height of one.
+    center: Vec3,
+    scale: f32,
+    ragdoll: RigRagdoll,
+    /// Local poses matching `rest`, then each frame of `walk`.
+    poses: Vec<LocalPose>,
+}
+
+impl LimpSkin {
+    /// Ragdoll of the character at `height` metres, standing on its origin.
+    pub(super) fn settings(
+        &self,
+        height: f32,
+        mass: f32,
+        layer: CollisionLayer,
+    ) -> Result<RagdollSettings> {
+        let feet = self.center - Vec3::Y * (0.5 / self.scale);
+        let mut settings = self.ragdoll.scaled_settings(self.scale * height, feet)?;
+        settings.layer = layer;
+        for part in &mut settings.parts {
+            part.mass *= mass / RagdollOptions::default().mass;
+        }
+        Ok(settings)
+    }
+
+    /// Model space placed so that a displayed mesh at `at` lands on it.
+    fn model(&self, at: Transform) -> Transform {
+        let scale = self.scale * at.scale.y;
+        Transform {
+            translation: at.translation - at.rotation.rotate_vec3(self.center * scale),
+            rotation: at.rotation,
+            scale: Vec3::ONE * scale,
+        }
+    }
+
+    /// Bodies matching the displayed frame (0 at rest, then the walk) placed at `at`.
+    pub(super) fn bodies(&self, frame: usize, at: Transform) -> Result<Vec<(Vec3, Quat)>> {
+        let pose = self.poses.get(frame).ok_or("Image d’animation absente")?;
+        Ok(self.ragdoll.body_targets(&self.rig, pose, self.model(at))?)
+    }
+
+    /// Mesh to display at `at` for the given bodies.
+    pub(super) fn drape(
+        &self,
+        bodies: &[(Vec3, Quat)],
+        at: Transform,
+    ) -> Result<std::sync::Arc<extrem_engine::MeshData>> {
+        let base = self.poses.first().ok_or("Pose de repos absente")?;
+        let pose = self
+            .ragdoll
+            .pose_from_bodies(&self.rig, bodies, self.model(at), base)?;
+        let palette = AffinePalette::from_local_pose(self.rig.skeleton(), &pose)?;
+        self.source
+            .runtime_mesh(palette.skin_matrices(), self.center, self.scale)
+    }
 }
 
 fn play_source(
@@ -116,8 +180,10 @@ pub(super) fn play_skin(scene_dir: &Path, link: extrem_scene::CharacterLink) -> 
     let (rig, source) = play_source(scene_dir, link)?;
     let (center, scale) = source.normalizer()?;
     let clip = preview_clips::walk(&rig)?;
-    let build = |mut pose: LocalPose| -> Result<_> {
+    let mut poses = Vec::with_capacity(9);
+    let mut build = |mut pose: LocalPose| -> Result<_> {
         rig.constrain(&mut pose)?;
+        poses.push(pose.clone());
         let palette = AffinePalette::from_local_pose(rig.skeleton(), &pose)?;
         source.runtime_mesh(palette.skin_matrices(), center, scale)
     };
@@ -134,7 +200,19 @@ pub(super) fn play_skin(scene_dir: &Path, link: extrem_scene::CharacterLink) -> 
     let walk = frames
         .try_into()
         .map_err(|_| "Images d’animation incohérentes")?;
-    Ok(PlaySkin { rest, walk })
+    let ragdoll = RigRagdoll::build(&rig, RagdollOptions::default())?;
+    Ok(PlaySkin {
+        rest,
+        walk,
+        limp: LimpSkin {
+            rig,
+            source,
+            center,
+            scale,
+            ragdoll,
+            poses,
+        },
+    })
 }
 
 impl Preview {
