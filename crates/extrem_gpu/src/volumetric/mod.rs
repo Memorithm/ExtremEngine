@@ -328,9 +328,11 @@ pub(crate) struct FrameInputs {
     pub physical: bool,
 }
 
-pub(crate) const UNIFORM_FLOATS: usize = 32 + 15 * 4;
+pub(crate) const UNIFORM_FLOATS: usize = 32 + 17 * 4;
 /// First float after the two matrices.
 const BLOCK: usize = 32;
+/// First float of the block that locates the maps in their buffer.
+pub(crate) const STORE: usize = 60;
 const GROUND_ALBEDO: f32 = 0.2;
 pub(crate) const SHADOW_SIDE: u32 = 512;
 
@@ -373,7 +375,8 @@ impl Volumetrics {
         });
         let share = self.fog.map_or(0.0, |fog| 0.5 * fog.ambient);
         let mist: [f32; 3] = std::array::from_fn(|c| share * (f.under[c] + ground[c]));
-        let mut rows = [[0.0f32; 4]; 15];
+        // The last two rows locate the maps and are filled by their owner.
+        let mut rows = [[0.0f32; 4]; 17];
         rows[0] = [f.eye[0], f.eye[1], f.eye[2], f.metres_per_unit];
         rows[1] = [sun[0], sun[1], sun[2], f.origin_altitude_m];
         rows[2] = [e[0], e[1], e[2], on(self.fog.is_some())];

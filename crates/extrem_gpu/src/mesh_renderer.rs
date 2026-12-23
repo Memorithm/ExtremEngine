@@ -2529,9 +2529,9 @@ impl MeshRenderer {
         };
         let mut frame = vec![camera.clone()];
         frame.extend(self.clusters.frame_entries());
-        frame.extend(self.media.sunlight_entries());
+        frame.extend(self.media.frame_entries());
         let mut integration = vec![camera];
-        integration.extend(self.media.sky_entries());
+        integration.extend(self.media.frame_entries());
         let inputs = crate::gi::gpu::CaptureInputs {
             frame: &frame,
             integration: &integration,

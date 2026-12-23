@@ -19,6 +19,8 @@ struct VolumetricFrame {
     cloud_march:vec4f,  // wind offset XZ, view steps, light steps
     cloud_light:vec4f,  // anisotropy, mean shadow, farthest distance, planet radius
     cloud_shadow:vec4f, // map centre XZ on the base plane, half extent, enabled
+    store:vec4f,        // cloud view offset and row pitch, fog offset and row pitch, in texels
+    store_view:vec4f,   // cloud view columns and rows
 };
 
 const VOL_PI:f32=3.14159265358979;

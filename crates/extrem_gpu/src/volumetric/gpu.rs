@@ -35,7 +35,9 @@ struct Clouds {
 /// enabled the views are single texels and the uniform block is zero.
 pub(crate) struct MediaResources {
     pub uniforms: wgpu::Buffer,
-    sampler: wgpu::Sampler,
+    /// Copies of the maps below, read by the shaded passes.
+    store: wgpu::Buffer,
+    layout: Layout,
     fog_view: wgpu::TextureView,
     cloud_view: wgpu::TextureView,
     environment: wgpu::TextureView,
@@ -173,7 +175,72 @@ pub(crate) struct FogScene<'a> {
     pub cascades: &'a crate::cascades::CascadeMaps,
 }
 
+/// Rows of a map copied to a buffer start on 256-byte boundaries.
+const PITCH_TEXELS: u32 = 256 / TEXEL_BYTES;
+const TEXEL_BYTES: u32 = 8;
+/// Texels of the environment and shadow maps, at the start of the buffer.
+const FIXED_TEXELS: u32 = ENVIRONMENT_SIDE * ENVIRONMENT_SIDE + SHADOW_SIDE * SHADOW_SIDE;
+
+/// Place of the maps that depend on the settings, in texels.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Layout {
+    clouds: (u32, u32),
+    fog: [u32; 3],
+}
+
+impl Layout {
+    fn pitch(columns: u32) -> u32 {
+        columns.next_multiple_of(PITCH_TEXELS)
+    }
+    fn fog_start(&self) -> u32 {
+        FIXED_TEXELS + 2 * Self::pitch(self.clouds.0) * self.clouds.1
+    }
+    fn texels(&self) -> u32 {
+        self.fog_start() + Self::pitch(self.fog[0]) * self.fog[1] * self.fog[2]
+    }
+    /// Rows `store` and `store_view` of the uniform block.
+    fn rows(&self) -> [f32; 8] {
+        [
+            FIXED_TEXELS as f32,
+            Self::pitch(self.clouds.0) as f32,
+            self.fog_start() as f32,
+            Self::pitch(self.fog[0]) as f32,
+            self.clouds.0 as f32,
+            self.clouds.1 as f32,
+            0.0,
+            0.0,
+        ]
+    }
+}
+
+fn store_buffer(device: &wgpu::Device, texels: u32) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Participating media maps"),
+        size: u64::from(texels) * u64::from(TEXEL_BYTES),
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 impl MediaResources {
+    /// Copies a whole map to its place in the buffer.
+    fn publish(&self, encoder: &mut wgpu::CommandEncoder, map: &wgpu::TextureView, first: u32) {
+        let texture = map.texture();
+        let size = texture.size();
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.store,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: u64::from(first) * u64::from(TEXEL_BYTES),
+                    bytes_per_row: Some(Layout::pitch(size.width) * TEXEL_BYTES),
+                    rows_per_image: Some(size.height),
+                },
+            },
+            size,
+        );
+    }
+
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
@@ -182,12 +249,8 @@ impl MediaResources {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Participating media clamped linear"),
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
+            store: store_buffer(device, 1),
+            layout: Layout::default(),
             fog_view: volume_view(device, "Fog volume", [1; 3]),
             cloud_view: layers_view(device, (1, 1)),
             environment: map_view(device, "Media environment", 1),
@@ -203,67 +266,34 @@ impl MediaResources {
     }
 
     /// Entries of the frame group shared by all mesh pipelines.
-    pub fn frame_entries(&self) -> [wgpu::BindGroupEntry<'_>; 6] {
+    pub fn frame_entries(&self) -> [wgpu::BindGroupEntry<'_>; 2] {
         [
             buffer(FIRST, &self.uniforms),
-            view(FIRST + 1, &self.fog_view),
-            view(FIRST + 2, &self.cloud_view),
-            view(FIRST + 3, &self.environment),
-            view(FIRST + 4, &self.shadow),
-            sampler(FIRST + 5, &self.sampler),
-        ]
-    }
-
-    /// What dims the sunlight, for the irradiance probe captures.
-    pub fn sunlight_entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
-        [
-            buffer(FIRST, &self.uniforms),
-            view(FIRST + 4, &self.shadow),
-            sampler(FIRST + 5, &self.sampler),
-        ]
-    }
-
-    /// The clouds and fog over the sky in every direction.
-    pub fn sky_entries(&self) -> [wgpu::BindGroupEntry<'_>; 3] {
-        [
-            buffer(FIRST, &self.uniforms),
-            view(FIRST + 3, &self.environment),
-            sampler(FIRST + 5, &self.sampler),
+            buffer(FIRST + 1, &self.store),
         ]
     }
 
     /// The same entries for pipelines with an explicit layout.
-    pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
-        let entry = |offset, ty| wgpu::BindGroupLayoutEntry {
-            binding: FIRST + offset,
-            visibility: wgpu::ShaderStages::FRAGMENT,
-            ty,
-            count: None,
-        };
-        let sampled = |view_dimension| wgpu::BindingType::Texture {
-            sample_type: wgpu::TextureSampleType::Float { filterable: true },
-            view_dimension,
-            multisampled: false,
-        };
-        use wgpu::TextureViewDimension as D;
+    pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 2] {
         [
-            entry(
-                0,
-                wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-            ),
-            entry(1, sampled(D::D3)),
-            entry(2, sampled(D::D2Array)),
-            entry(3, sampled(D::D2)),
-            entry(4, sampled(D::D2)),
-            entry(
-                5,
-                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-            ),
+            wgpu::BufferBindingType::Uniform,
+            wgpu::BufferBindingType::Storage { read_only: true },
         ]
+        .into_iter()
+        .zip(FIRST..)
+        .map(|(ty, binding)| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("two entries"))
     }
 
     /// Environment map binding for image-based lighting captures.
@@ -295,7 +325,6 @@ impl MediaResources {
         settings: &Volumetrics,
         inputs: &FrameInputs,
     ) -> bool {
-        let mut replaced = false;
         if let Some(fog) = &settings.fog {
             if self.fog.as_ref().is_none_or(|f| f.grid != fog.grid) {
                 let (inject, integrate) = match self.fog.take() {
@@ -319,7 +348,6 @@ impl MediaResources {
                     grid: fog.grid,
                     media: volume_view(device, "Fog media", fog.grid),
                 });
-                replaced = true;
             }
         }
         let clouds = settings.active_clouds(inputs.physical);
@@ -329,17 +357,37 @@ impl MediaResources {
                 self.environment = map_view(device, "Media environment", ENVIRONMENT_SIDE);
                 self.shadow = map_view(device, "Cloud shadow", SHADOW_SIDE);
                 self.maps = true;
-                replaced = true;
             }
         }
         if let Some(clouds) = clouds {
-            let n = clouds.resolution_divisor;
-            let extent = (inputs.extent.0.div_ceil(n), inputs.extent.1.div_ceil(n));
+            // Very large targets take a coarser view that fits one binding.
+            let limit = device.limits().max_storage_buffer_binding_size / u64::from(TEXEL_BYTES);
+            let fits = |extent: (u32, u32)| {
+                let clouds = Layout {
+                    clouds: extent,
+                    fog: [256, 256, crate::volumetric::MAX_FROXELS.div_ceil(256 * 256)],
+                };
+                u64::from(clouds.texels()) <= limit
+            };
+            let mut n = clouds.resolution_divisor;
+            let mut extent = (inputs.extent.0.div_ceil(n), inputs.extent.1.div_ceil(n));
+            while !fits(extent) && extent.0.max(extent.1) > 1 {
+                n += 1;
+                extent = (inputs.extent.0.div_ceil(n), inputs.extent.1.div_ceil(n));
+            }
             if self.cloud_extent != extent {
                 self.cloud_view = layers_view(device, extent);
                 self.cloud_extent = extent;
-                replaced = true;
             }
+        }
+        let layout = Layout {
+            clouds: self.cloud_extent,
+            fog: self.fog.as_ref().map_or([0; 3], |f| f.grid),
+        };
+        let replaced = layout != self.layout;
+        if replaced {
+            self.layout = layout;
+            self.store = store_buffer(device, layout.texels());
         }
         replaced
     }
@@ -417,7 +465,8 @@ impl MediaResources {
     ) -> Result<(bool, bool), MeshError> {
         let scope = GpuScopes::new(device);
         let replaced = self.ensure(device, queue, settings, inputs);
-        let uniform = settings.uniform(inputs);
+        let mut uniform = settings.uniform(inputs);
+        uniform[super::BLOCK + super::STORE..].copy_from_slice(&self.layout.rows());
         let bytes: Vec<u8> = uniform.iter().flat_map(|v| v.to_le_bytes()).collect();
         queue.write_buffer(&self.uniforms, 0, &bytes);
         self.enabled = true;
@@ -435,7 +484,7 @@ impl MediaResources {
                 Some(_) => settings.time_s,
                 None => 0.0,
             };
-            let mut key = uniform[super::BLOCK..].to_vec();
+            let mut key = uniform[super::BLOCK..][..super::STORE].to_vec();
             key[0] = (inputs.eye[0] * inputs.metres_per_unit / 100.0).round();
             key[2] = (inputs.eye[2] * inputs.metres_per_unit / 100.0).round();
             key[32..40].fill(0.0); // fog banks and froxel grid
@@ -456,9 +505,13 @@ impl MediaResources {
                 self.environment_key = key;
                 refreshed = true;
             }
+            if replaced || refreshed {
+                self.publish(&mut encoder, &self.environment, 0);
+            }
+            let mut cast = false;
             if active.is_some() {
                 // Layer rows, and the light direction the map is cast along.
-                let rows = &uniform[super::BLOCK..];
+                let rows = &uniform[super::BLOCK..][..super::STORE];
                 let mut key = rows[40..].to_vec();
                 key.extend_from_slice(&rows[4..7]);
                 if key != self.shadow_key {
@@ -471,7 +524,12 @@ impl MediaResources {
                     let n = SHADOW_SIDE.div_ceil(8);
                     dispatch(device, &mut encoder, &clouds.shadow, &[&entries], [n, n, 1]);
                     self.shadow_key = key;
+                    cast = true;
                 }
+            }
+            if replaced || cast {
+                let first = ENVIRONMENT_SIDE * ENVIRONMENT_SIDE;
+                self.publish(&mut encoder, &self.shadow, first);
             }
             queue.submit([encoder.finish()]);
         }
@@ -497,6 +555,7 @@ impl MediaResources {
             &[&entries],
             [w.div_ceil(8), h.div_ceil(8), 1],
         );
+        self.publish(encoder, &self.cloud_view, FIXED_TEXELS);
     }
 
     /// Lights and integrates the froxels of the main camera.
@@ -510,7 +569,7 @@ impl MediaResources {
         let [x, y, z] = fog.grid;
         let mut frame = vec![buffer(0, scene.frame)];
         frame.extend(scene.lights.iter().cloned());
-        frame.extend(self.sunlight_entries());
+        frame.extend(self.frame_entries());
         let maps = [
             view(0, scene.sun_depth),
             buffer(12, &scene.cascades.uniforms),
@@ -536,5 +595,6 @@ impl MediaResources {
             ],
             [x.div_ceil(8), y.div_ceil(8), 1],
         );
+        self.publish(encoder, &self.fog_view, self.layout.fog_start());
     }
 }

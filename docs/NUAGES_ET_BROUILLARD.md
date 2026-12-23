@@ -52,6 +52,11 @@ est étalonné pour cela. `cumuliform` va des nappes plates aux cumulus.
 - **Exposition** : `SkyState::under_clouds` recalcule l'éclairement diffus et
   l'exposition automatique sous la couche.
 
+Les passes ombrées lisent ces cartes et la grille de brouillard dans un seul
+tampon de stockage (groupe 0, liaison 22), avec un filtrage écrit dans le
+shader : aucune texture n'est ajoutée à la limite portable de 16 par étage.
+Une cible trop grande pour ce tampon reçoit une vue des nuages plus grossière.
+
 Les passes `CloudView` et `FogVolume` du plan précèdent la passe opaque
 ([PASSES_ET_GBUFFER.md](PASSES_ET_GBUFFER.md)).
 
