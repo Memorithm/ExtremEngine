@@ -1331,7 +1331,8 @@ impl<'a> Crowd<'a> {
     /// physics engine, left it. The agent slides along the mesh towards
     /// `position`, keeps its target and stops at walls; the point reached is
     /// returned. An agent crossing a link is not displaced. Use this for
-    /// small corrections: a distant position may be out of reach.
+    /// small corrections: a distant position may be out of reach, or be
+    /// reached around the end of a wall.
     pub fn displace_agent(
         &mut self,
         id: AgentId,

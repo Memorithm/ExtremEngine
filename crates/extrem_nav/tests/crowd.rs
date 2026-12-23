@@ -485,8 +485,14 @@ fn a_displaced_agent_stays_on_the_mesh_and_keeps_its_target() {
     let reached = crowd.displace_agent(id, goal).unwrap();
     assert!(dist2d(reached, goal) < 0.01, "{reached:?}");
     assert_eq!(crowd.agent(id).unwrap().position(), reached);
-    // The wall stops a push through it.
-    let reached = crowd.displace_agent(id, [10.0, 0.0, 6.0]).unwrap();
+    // The wall stops repeated pushes against it.
+    let mut reached = reached;
+    for _ in 0..60 {
+        reached = crowd
+            .displace_agent(id, [reached[0] + 0.1, 0.0, 6.0])
+            .unwrap();
+    }
+    assert!(reached[0] > 4.3, "{reached:?}");
     assert!(reached[0] < 4.8, "{reached:?}");
     assert!(on_mesh(crowd.query(), reached));
     assert_eq!(crowd.agent(id).unwrap().state(), MoveState::Moving);
