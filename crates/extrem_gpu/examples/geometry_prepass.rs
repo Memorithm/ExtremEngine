@@ -9,8 +9,10 @@
 //! pool water heights) report the motion of their deformation, checked
 //! against a CPU evaluation of the same displacement. A mesh deformed on the
 //! CPU (a skinned character rebuilt every frame) reports the motion of its
-//! vertices when the previous mesh is supplied. A missing adapter is an
-//! error.
+//! vertices when the previous mesh is supplied. A mesh skinned on the GPU
+//! draws exactly like the same pose built on the CPU and reports the motion
+//! of its joints. A missing adapter is an error.
+use extrem_gpu::skinning::{GpuSkin, SkinPalette, SkinVertexData};
 use extrem_gpu::{
     FramePass, GeometryPlane, MeshData, MeshDraw, MeshError, MeshLight, MeshRenderer, MeshVertex,
     MotionHistory, OverlayRect, Particle, ParticleKind, PbrMaterial, PhysicalSky, SurfacePattern,
@@ -703,6 +705,135 @@ fn skinned_check() {
     );
 }
 
+fn gpu_skinned_check() {
+    let eye = [0.0; 3];
+    let still = camera(eye, 0.0);
+    let (cx, cy) = (W / 2, H / 2);
+    let depth = 4.0;
+    let model = mul(&translation(0., 0., -depth), &scale(2., 2., 1.));
+    let colour = [0.8, 0.6, 0.5, 1.0];
+    let step = 0.04;
+    let envelope = extrem_gpu::Aabb::from_min_max([-0.5, -0.5, 0.0], [0.5 + step, 0.5, 0.0])
+        .expect("envelope");
+    let rest = shifted_wall(0.0).with_envelope(envelope).expect("rest");
+    let posed = shifted_wall(step).with_envelope(envelope).expect("posed");
+
+    // Reference: the posed wall built on the CPU.
+    let mut reference = MeshRenderer::headless(W, H).expect("adapter");
+    let draw_of = |mesh: &Arc<MeshData>| [draw(mesh, model, colour, 0.)];
+    reference
+        .render_materials(Some(still), eye, sun(), &draw_of(&posed), &[])
+        .expect("reference frame");
+    let expected_rgba = reference.read_rgba().expect("colour");
+    let expected_depth = reference.read_depth().expect("depth");
+
+    // The rest wall skinned by one joint that moves `step` along local X.
+    let mut renderer = MeshRenderer::headless(W, H).expect("adapter");
+    renderer.set_geometry_buffers(true).expect("prepass");
+    let vertices: Vec<SkinVertexData> = rest
+        .vertices()
+        .iter()
+        .map(|v| SkinVertexData {
+            position: v.position,
+            normal: [0.0, 0.0, 1.0],
+            joints: [0; 4],
+            weights: [1.0, 0.0, 0.0, 0.0],
+        })
+        .collect();
+    let device = renderer.context().device().clone();
+    let queue = renderer.context().queue().clone();
+    let mut skin = GpuSkin::new(&device, &vertices, 1).expect("skin");
+    let refused = renderer.set_skinned_mesh(&rest, Some(&skin));
+    assert_eq!(
+        refused.err(),
+        Some(MeshError::InvalidVertex),
+        "skin without palette"
+    );
+    let pose = |renderer: &mut MeshRenderer, skin: &mut GpuSkin, dx: f32| {
+        let joint = translation(dx, 0., 0.);
+        skin.upload(&queue, SkinPalette::Matrices(&[joint]))
+            .expect("palette");
+        let mut encoder = device.create_command_encoder(&Default::default());
+        skin.encode(&mut encoder);
+        queue.submit([encoder.finish()]);
+        renderer
+            .render_with_history(
+                Some(still),
+                eye,
+                sun(),
+                &draw_of(&rest),
+                &[],
+                MotionHistory::default(),
+            )
+            .expect("skinned frame");
+    };
+    skin.upload(&queue, SkinPalette::Matrices(&[translation(0., 0., 0.)]))
+        .expect("palette");
+    renderer
+        .set_skinned_mesh(&rest, Some(&skin))
+        .expect("attach");
+    pose(&mut renderer, &mut skin, 0.0);
+    let still_motion = at(
+        &renderer.read_geometry(GeometryPlane::Motion).expect("m"),
+        2,
+        cx,
+        cy,
+    )[0];
+    pose(&mut renderer, &mut skin, step);
+    let rgba = renderer.read_rgba().expect("colour");
+    let depth_now = renderer.read_depth().expect("depth");
+    let motion = renderer
+        .read_geometry(GeometryPlane::Motion)
+        .expect("motion");
+    let differing = rgba
+        .chunks_exact(4)
+        .zip(expected_rgba.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(differing, 0, "GPU-skinned colour differs from the CPU pose");
+    let depth_delta = depth_now
+        .iter()
+        .zip(&expected_depth)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        depth_delta <= 1e-6,
+        "GPU-skinned depth differs by {depth_delta}"
+    );
+    let a = project(&still, [2.0 * step, 0.0, -depth]);
+    let b = project(&still, [0.0, 0.0, -depth]);
+    let expected = a[0] - b[0];
+    let m = at(&motion, 2, cx, cy);
+    assert!(
+        still_motion.abs() < 1e-4,
+        "first skinned frame moved: {still_motion}"
+    );
+    near(
+        m[0],
+        expected,
+        0.05 * expected.abs() + 2e-4,
+        "GPU skinned motion x",
+    );
+    near(m[1], 0.0, 2e-4, "GPU skinned motion y");
+    // Detached, the mesh draws its own rest vertices again.
+    renderer.set_skinned_mesh(&rest, None).expect("detach");
+    renderer
+        .render_materials(Some(still), eye, sun(), &draw_of(&rest), &[])
+        .expect("rest frame");
+    let mut cpu = MeshRenderer::headless(W, H).expect("adapter");
+    cpu.render_materials(Some(still), eye, sun(), &draw_of(&rest), &[])
+        .expect("cpu rest");
+    assert_eq!(
+        renderer.read_rgba().expect("c"),
+        cpu.read_rgba().expect("c"),
+        "detached"
+    );
+    println!(
+        "PASS GPU skinning: colour and depth identical to the CPU pose, motion {:.5} (CPU {expected:.5}), first frame {still_motion:.5}, detach restores the rest mesh",
+        m[0]
+    );
+}
+
 /// Three vertices: never a valid history for the four-vertex wall.
 fn floor_strip() -> Arc<MeshData> {
     let c = [1.0; 3];
@@ -732,4 +863,5 @@ fn main() {
     plane_check();
     deformation_check();
     skinned_check();
+    gpu_skinned_check();
 }

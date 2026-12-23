@@ -255,6 +255,27 @@ impl MeshData {
         self.local_aabb
     }
 
+    /// Copy whose bounds also enclose `envelope`, in object space: the reach
+    /// of a mesh deformed on the GPU (see `MeshRenderer::set_skinned_mesh`),
+    /// so culling and shadow fitting never cut off a posed limb.
+    pub fn with_envelope(&self, envelope: crate::frustum::Aabb) -> Result<Arc<Self>, MeshError> {
+        let min = std::array::from_fn(|i| self.local_aabb.min[i].min(envelope.min[i]));
+        let max = std::array::from_fn(|i| self.local_aabb.max[i].max(envelope.max[i]));
+        let local_aabb = crate::frustum::Aabb::from_min_max(min, max)?;
+        let mut position_bounds = self.position_bounds;
+        for (axis, bound) in position_bounds.iter_mut().take(3).enumerate() {
+            let reach = f64::from(min[axis].abs().max(max[axis].abs()));
+            *bound = bound.max(reach);
+        }
+        Ok(Arc::new(Self {
+            vertices: self.vertices.clone(),
+            normals: self.normals.clone(),
+            indices: self.indices.clone(),
+            position_bounds,
+            local_aabb,
+        }))
+    }
+
     /// Exact uploaded vertex/normal/index payload bytes; excludes allocator/driver overhead.
     pub fn payload_bytes(&self) -> usize {
         self.vertices.len() * 36 + self.indices.len() * 4

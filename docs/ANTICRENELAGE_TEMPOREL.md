@@ -155,9 +155,22 @@ définition interne. La résolution prend le maximum du masque sur 3 × 3 et
 rapproche d'autant le poids de la trame courante de 1 : l'historique ne
 laisse plus de traînée derrière une particule.
 
+Maillages skinnés sur la carte graphique : `MeshRenderer::set_skinned_mesh`
+rattache un `GpuSkin` à un maillage (même nombre de sommets, même ordre,
+palette déjà téléversée). Chaque trame, une passe de calcul recopie les
+positions et normales posées dans le tampon de sommets du maillage, en
+gardant ses couleurs, et la sortie précédente du skin dans le tampon de
+positions précédentes que lit la prépasse. Toutes les passes (couleur,
+ombres, reflets, sondes, prépasse) dessinent donc la pose sans variante de
+pipeline. L'élagage et le cadrage des ombres utilisent les bornes du
+maillage : `MeshData::with_envelope` y ajoute la portée de l'animation. La
+passe du skin est encodée et soumise par l'appelant avant le rendu, sur le
+périphérique de `MeshRenderer::context`. La qualification vérifie qu'un mur
+skinné par une articulation donne une image et une profondeur identiques
+au bit près à la même pose construite sur le processeur, un mouvement de
+0,01154 (calcul CPU 0,01155), aucun mouvement à la première trame, et le
+retour aux sommets de repos une fois détaché.
+
 ## Hors périmètre
 
-Le skinning sur carte graphique (`GpuSkin`) n'est pas encore dessiné par
-`MeshRenderer` ; quand il le sera, sa prépasse lira les positions skinnées de
-la trame précédente. Flou de mouvement et profondeur de champ temporelle
-restent à faire.
+Flou de mouvement et profondeur de champ temporelle restent à faire.
