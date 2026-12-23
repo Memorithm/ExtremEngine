@@ -123,7 +123,18 @@ impl LimpSkin {
 
     /// The way back on their feet from the ragdoll made by [`Self::settings`].
     pub(super) fn get_up(&self, settings: &RagdollSettings) -> GetUp {
-        GetUp::new(settings, &self.ragdoll.roles(&self.rig))
+        let get_up = GetUp::new(settings, &self.ragdoll.roles(&self.rig));
+        // End standing at rest, arms along the body, as the displayed rest mesh.
+        match self.poses.first().map(|rest| {
+            self.ragdoll
+                .body_targets(&self.rig, rest, Transform::IDENTITY)
+        }) {
+            Some(Ok(bodies)) => {
+                let rotations: Vec<Quat> = bodies.into_iter().map(|(_, q)| q).collect();
+                get_up.ending_in(&rotations)
+            }
+            _ => get_up,
+        }
     }
 
     /// Model space placed so that a displayed mesh at `at` lands on it.
@@ -193,7 +204,7 @@ pub(super) fn play_skin(scene_dir: &Path, link: extrem_scene::CharacterLink) -> 
         let palette = AffinePalette::from_local_pose(rig.skeleton(), &pose)?;
         source.runtime_mesh(palette.skin_matrices(), center, scale)
     };
-    let rest = build(LocalPose::from_bind_pose(rig.skeleton()))?;
+    let rest = build(preview_clips::rest(&rig))?;
     let mut frames = Vec::with_capacity(8);
     for step in 0..8 {
         frames.push(build(sample_clip(
@@ -658,6 +669,50 @@ mod tests {
         let mut corrupted = glb.clone();
         corrupted[28 + json_len + offset..][..4].fill(0xff);
         assert!(preview.ingest_mesh(&corrupted).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exported_characters_rest_with_arms_down_and_swing_them_while_walking() -> Result<()> {
+        let rig = Rig::from_definition(humanoid(Default::default()))?;
+        let skeleton = rig.skeleton();
+        let at = |pose: &LocalPose, name: &str| -> Result<Vec3> {
+            let model = ModelPose::from_local_pose(pose, skeleton)?;
+            Ok(model.transforms[rig.joint(name).ok_or("articulation")?.0].translation)
+        };
+        let mut rest = preview_clips::rest(&rig);
+        // The template holds its arms out; at rest they hang within the limits.
+        assert_eq!(rig.constrain(&mut rest)?, 0);
+        for side in ["L", "R"] {
+            let shoulder = at(&rest, &format!("upper_arm.{side}"))?;
+            let elbow = at(&rest, &format!("forearm.{side}"))?;
+            let d = (elbow - shoulder).normalized();
+            assert!(d.y < -0.95, "{side} {d:?}");
+            let outwards = if side == "L" { d.x } else { -d.x };
+            assert!(outwards > 0.0, "{side} {d:?}");
+        }
+        // While walking, each arm swings opposite to the leg on its side.
+        let walk = preview_clips::walk(&rig)?;
+        for time in [0.25, 0.75] {
+            let pose = sample_clip(&walk, skeleton, time, false)?;
+            let knee = at(&pose, "shin.L")?.z - at(&pose, "thigh.L")?.z;
+            let left = at(&pose, "forearm.L")?.z - at(&pose, "upper_arm.L")?.z;
+            let right = at(&pose, "forearm.R")?.z - at(&pose, "upper_arm.R")?.z;
+            assert!(
+                knee * left < 0. && left * right < 0.,
+                "{knee} {left} {right}"
+            );
+            assert!(left.abs() > 0.03, "{left}");
+        }
+        let start = sample_clip(&walk, skeleton, 0., false)?;
+        for (a, b) in start.transforms.iter().zip(&rest.transforms) {
+            assert!(a.rotation.dot(b.rotation).abs() > 1. - 1e-5);
+        }
+        // Waving keeps the other arm along the body.
+        let wave = preview_clips::wave(&rig)?.ok_or("salut")?;
+        let pose = sample_clip(&wave, skeleton, 1., false)?;
+        let d = (at(&pose, "forearm.L")? - at(&pose, "upper_arm.L")?).normalized();
+        assert!(d.y < -0.95, "{d:?}");
         Ok(())
     }
 }

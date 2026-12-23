@@ -139,3 +139,45 @@ fn other_creatures_straighten_and_foreign_poses_are_refused() {
     broken[0].0.x = f32::NAN;
     assert!(get_up.begin(&broken).is_none());
 }
+
+#[test]
+fn the_movement_can_end_in_another_standing_pose() {
+    let rig = Rig::from_definition(humanoid(HumanoidOptions::default())).unwrap();
+    let ragdoll = RigRagdoll::build(&rig, RagdollOptions::default()).unwrap();
+    let roles = ragdoll.roles(&rig);
+    let settings = &ragdoll.settings;
+    // Arms lowered from the template's T pose.
+    let rotations: Vec<Quat> = settings
+        .parts
+        .iter()
+        .zip(&roles)
+        .map(|(p, role)| match role {
+            Some(r) if r.part == BodyPart::UpperArm => {
+                let s = if r.side == Side::Right { 1. } else { -1. };
+                (Quat::from_axis_angle(Vec3::Z, s * 1.3) * p.rotation).normalized()
+            }
+            _ => p.rotation,
+        })
+        .collect();
+    let get_up = GetUp::new(settings, &roles).ending_in(&rotations);
+    let side = Quat::from_axis_angle(Vec3::Y, FRAC_PI_2);
+    for angle in [FRAC_PI_2, -FRAC_PI_2] {
+        let start = lying(settings, Vec3::new(1., 0.12, 0.), side * pitch(angle));
+        let rise = get_up.begin(&start).unwrap();
+        let heading = Quat::from_axis_angle(Vec3::Y, rise.yaw());
+        let end = get_up.pose(&rise, 1.);
+        for ((_, q), want) in end.iter().zip(&rotations) {
+            assert!(q.dot(heading * *want).abs() > 1. - 1e-4);
+        }
+        // Bones stay joined at the end too.
+        let assembled = get_up.assemble(&get_up.face_down.keys.last().unwrap().turns);
+        assert_eq!(assembled.len(), settings.parts.len());
+    }
+    // A wrong number of rotations changes nothing.
+    let same = GetUp::new(settings, &roles).ending_in(&rotations[1..]);
+    let plain = GetUp::new(settings, &roles);
+    assert_eq!(
+        same.face_up.keys.last().unwrap().turns,
+        plain.face_up.keys.last().unwrap().turns
+    );
+}
