@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-g
+  group: diag-first-draw-h
   cancel-in-progress: true
 jobs:
   build:
@@ -30,16 +30,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: plain-0, v: new, dbg: 0 }
-          - { name: pbr-0, v: new, dbg: 0, arg: pbr }
-          - { name: ssr-0, v: new, dbg: 0, arg: ssr }
-          - { name: k3-0, v: new, dbg: 0, cdb: 1 }
-          - { name: k3-ssr-0, v: new, dbg: 0, cdb: 1, arg: ssr }
-          - { name: plain-1, v: new, dbg: 1 }
-          - { name: pbr-1, v: new, dbg: 1, arg: pbr }
-          - { name: ssr-1, v: new, dbg: 1, arg: ssr }
-          - { name: k3-1, v: new, dbg: 1, cdb: 1 }
-          - { name: k3-ssr-1, v: new, dbg: 1, cdb: 1, arg: ssr }
+          - { name: e-same, v: new, dbg: 1, edit: '' }
+          - { name: e-const, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(vec3f(.25,.5,.75),' }
+          - { name: e-sbase, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(s.base,' }
+          - { name: e-rgb, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(rgb,' }
+          - { name: e-base, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(base,' }
+          - { name: e-local, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(light.local+.25,' }
+          - { name: e-env, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(light.environment.toward+.25,' }
+          - { name: e-sun, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(vec3f(light.sun*.5),' }
+          - { name: e-open, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(vec3f(light.open*.5),' }
+          - { name: e-n, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(s.n*.5+.5,' }
+          - { name: e-v, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(v*.5+.5,' }
+          - { name: e-facing, v: new, dbg: 1, edit: 'let flat_color=vec4f(clamp(shown,=>let flat_color=vec4f(clamp(vec3f(facing+.25),' }
+          - { name: w-plain, v: new, dbg: 1, warp: 1 }
+          - { name: w-pbr, v: new, dbg: 1, warp: 1, arg: pbr }
+          - { name: d-plain, v: new, dbg: 1, dxc: 1 }
+          - { name: d-pbr, v: new, dbg: 1, dxc: 1, arg: pbr }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093

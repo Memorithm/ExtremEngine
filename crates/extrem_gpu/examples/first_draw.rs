@@ -44,5 +44,12 @@ fn main() {
     if ssr {
         println!("passes {:?}", r.last_frame_passes());
     }
+    let mut hist = std::collections::HashMap::new();
+    for c in px.chunks(4) {
+        *hist.entry([c[0], c[1], c[2], c[3]]).or_insert(0) += 1;
+    }
+    let mut hist: Vec<_> = hist.into_iter().collect();
+    hist.sort_by_key(|h| -h.1);
+    println!("COLOURS {} {:?}", hist.len(), &hist[..hist.len().min(6)]);
     step(&format!("draw read, centre {:?}", &px[(32 * 64 + 32) * 4..][..4]));
 }
