@@ -73,6 +73,8 @@ struct UploadedMesh {
     source: Arc<MeshData>,
     vertex: wgpu::Buffer,
     index: wgpu::Buffer,
+    /// Skinned meshes only: previous-frame positions for the prepass.
+    previous: Option<wgpu::Buffer>,
 }
 
 /// Shadow views of the frame's local lights, in atlas order.
@@ -149,6 +151,9 @@ pub struct MeshRenderer {
     instances: wgpu::Buffer,
     instance_bytes: Vec<u8>,
     cached: Vec<UploadedMesh>,
+    /// Meshes whose vertices come from a GPU skin each frame.
+    skins: Vec<(Arc<MeshData>, crate::skinned_mesh::SkinSource)>,
+    repack: Option<crate::skinned_mesh::Repack>,
     has_frame: bool,
     clear: wgpu::Color,
     overlay: Option<crate::overlay::Overlay>,
@@ -491,6 +496,8 @@ impl MeshRenderer {
             instances,
             instance_bytes: Vec::new(),
             cached: Vec::new(),
+            skins: Vec::new(),
+            repack: None,
             has_frame: false,
             clear: wgpu::Color::WHITE,
             overlay: None,
@@ -1558,6 +1565,53 @@ impl MeshRenderer {
         self.render_with_motion(camera, camera_position, light, draws, materials, &[])
     }
 
+    /// The GPU context of this renderer. Resources the renderer reads, such
+    /// as a [`crate::skinning::GpuSkin`], must be created on its device.
+    pub fn context(&self) -> &GpuContext {
+        &self.context
+    }
+
+    /// Draws `mesh` with the vertices of `skin` from now on, or with its own
+    /// vertices again when `skin` is `None`. The skin must have been created
+    /// on [`Self::context`] and have one vertex per mesh vertex, in the same
+    /// order, and a palette already uploaded (else `InvalidVertex`); the mesh
+    /// keeps its colours, indices and bounds (give it the reach of the
+    /// animation with [`MeshData::with_envelope`]).
+    ///
+    /// Each frame, encode and submit the skin's pass before rendering: the
+    /// renderer copies the skinned positions and normals into the mesh, and
+    /// the skin's previous output feeds the geometry prepass motion.
+    pub fn set_skinned_mesh(
+        &mut self,
+        mesh: &Arc<MeshData>,
+        skin: Option<&crate::skinning::GpuSkin>,
+    ) -> Result<(), MeshError> {
+        if let Some(skin) = skin {
+            if skin.method().is_none() || skin.vertex_count() as usize != mesh.vertices().len() {
+                return Err(MeshError::InvalidVertex);
+            }
+            let known = self.skins.iter().any(|(m, _)| Arc::ptr_eq(m, mesh));
+            if !known && self.skins.len() >= MAX_RESIDENT_MESHES {
+                return Err(MeshError::Capacity);
+            }
+        }
+        self.skins.retain(|(m, _)| !Arc::ptr_eq(m, mesh));
+        // The cached upload changes buffer usage: upload again on next use.
+        self.cached
+            .retain(|entry| !Arc::ptr_eq(&entry.source, mesh));
+        if let Some(skin) = skin {
+            let source = crate::skinned_mesh::SkinSource {
+                output: skin.output().clone(),
+                previous: skin.previous_output().clone(),
+            };
+            self.skins.push((Arc::clone(mesh), source));
+            if self.repack.is_none() {
+                self.repack = Some(crate::skinned_mesh::Repack::new(self.context.device()));
+            }
+        }
+        Ok(())
+    }
+
     /// Like [`Self::render_materials`], with each draw's model matrix of the
     /// previous frame for the geometry prepass motion plane. An empty slice
     /// treats every draw as static. Shaded output does not depend on it.
@@ -1846,10 +1900,12 @@ impl MeshRenderer {
             {
                 Some(slot) => slot,
                 None => {
+                    let skinned = self.skins.iter().any(|(m, _)| Arc::ptr_eq(m, &draw.mesh));
                     let entry = upload(
                         self.context.device(),
                         self.context.queue(),
                         Arc::clone(&draw.mesh),
+                        skinned,
                     );
                     self.cached.push(entry);
                     uploaded += 1;
@@ -1871,6 +1927,7 @@ impl MeshRenderer {
                             self.context.device(),
                             self.context.queue(),
                             Arc::clone(mesh),
+                            false,
                         );
                         self.cached.push(entry);
                         uploaded += 1;
@@ -2127,6 +2184,31 @@ impl MeshRenderer {
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("ExtremEngine lit mesh frame"),
                 });
+        // Posed vertices of GPU-skinned meshes, before any pass draws them.
+        if let Some(repack) = &self.repack {
+            let mut done = Vec::new();
+            for &slot in &slots {
+                let mesh = &self.cached[slot];
+                if done.contains(&slot) {
+                    continue;
+                }
+                done.push(slot);
+                let skin = self
+                    .skins
+                    .iter()
+                    .find(|(source, _)| Arc::ptr_eq(source, &mesh.source));
+                if let (Some((_, skin)), Some(previous)) = (skin, &mesh.previous) {
+                    repack.encode(
+                        self.context.device(),
+                        &mut encoder,
+                        skin,
+                        &mesh.vertex,
+                        previous,
+                        mesh.source.vertices().len() as u32,
+                    );
+                }
+            }
+        }
         // The two auxiliary cameras use disjoint placeholder textures so no
         // attachment can ever be sampled in the pass producing it.
         let mirror = self.mirror.current.as_ref().filter(|_| reflected.is_some());
@@ -2247,7 +2329,10 @@ impl MeshRenderer {
                                 visit_consecutive_batches(pairs, |(slot, before), range| {
                                     let mesh = &self.cached[slot];
                                     pass.set_vertex_buffer(0, mesh.vertex.slice(..));
-                                    let before = &self.cached[before].vertex;
+                                    let before = match &mesh.previous {
+                                        Some(previous) if before == slot => previous,
+                                        _ => &self.cached[before].vertex,
+                                    };
                                     pass.set_vertex_buffer(3, before.slice(..));
                                     pass.set_index_buffer(
                                         mesh.index.slice(..),
@@ -3002,7 +3087,12 @@ fn target(
     })
 }
 
-fn upload(device: &wgpu::Device, queue: &wgpu::Queue, source: Arc<MeshData>) -> UploadedMesh {
+fn upload(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    source: Arc<MeshData>,
+    skinned: bool,
+) -> UploadedMesh {
     let mut vertices = Vec::with_capacity(source.vertices().len() * 36);
     for (vertex, normal) in source.vertices().iter().zip(source.normals()) {
         for value in vertex.position.iter().chain(&vertex.color).chain(normal) {
@@ -3013,11 +3103,28 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, source: Arc<MeshData>) -> 
     for index in source.indices() {
         indices.extend_from_slice(&index.to_le_bytes());
     }
+    // A skinned mesh's positions and normals are rewritten on the GPU.
+    let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+    let usage = if skinned {
+        usage | wgpu::BufferUsages::STORAGE
+    } else {
+        usage
+    };
     let vertex = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ExtremEngine lit mesh vertices"),
         size: vertices.len() as u64,
-        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        usage,
         mapped_at_creation: false,
+    });
+    let previous = skinned.then(|| {
+        let previous = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ExtremEngine skinned mesh previous vertices"),
+            size: vertices.len() as u64,
+            usage,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&previous, 0, &vertices);
+        previous
     });
     let index = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("ExtremEngine mesh indices"),
@@ -3031,6 +3138,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, source: Arc<MeshData>) -> 
         source,
         vertex,
         index,
+        previous,
     }
 }
 
