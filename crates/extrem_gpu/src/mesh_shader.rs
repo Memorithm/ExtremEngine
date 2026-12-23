@@ -303,7 +303,7 @@ mod tests {
         count(module, &function.body)
     }
 
-    /// The software Direct3D 12 adapter keeps the values that live across the
+    /// The software adapter of Windows keeps the values that live across the
     /// blocks of a shader in a table of 8192 entries. It draws wrong colours
     /// from about half that size and corrupts its memory beyond it
     /// (docs/ADAPTATEUR_LOGICIEL_WINDOWS.md). The number of branches predicts

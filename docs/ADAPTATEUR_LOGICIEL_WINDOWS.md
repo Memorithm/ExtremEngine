@@ -1,7 +1,7 @@
 # Adaptateur logiciel de Windows
 
 Une machine Windows sans GPU, dont celles de la CI, dessine avec l'adaptateur
-Direct3D 12 logiciel du système. Son compilateur de shaders a deux limites que
+graphique logiciel du système. Son compilateur de shaders a deux limites que
 le shader principal dépassait. Ce document explique comment rester en dessous.
 
 ## Les deux limites
@@ -25,7 +25,7 @@ désormais environ 3500, estimation tirée du même shader compilé hors ligne e
 Ces limites appartiennent au compilateur de l'adaptateur logiciel. Un GPU réel
 utilise celui de son propre pilote, et n'est donc pas concerné. C'est une
 déduction : le moteur n'a
-pas été essayé ici sur un GPU Direct3D 12 physique.
+pas été essayé ici sur un GPU physique sous Windows.
 
 ## Écrire un shader qui reste petit
 

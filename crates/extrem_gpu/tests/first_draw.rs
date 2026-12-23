@@ -2,7 +2,7 @@
 //!
 //! Drivers finish compiling a pipeline at its first draw, so this is where an
 //! adapter that cannot take the main shader fails. The colours are checked as
-//! well: a shader too large for the software Direct3D 12 adapter first comes
+//! well: a shader too large for the software adapter of Windows first comes
 //! out wrong before it stops drawing altogether.
 use extrem_gpu::*;
 
