@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-b
+  group: diag-first-draw-c
   cancel-in-progress: true
 jobs:
   build:
@@ -29,18 +29,31 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: plain }
-          - { name: pbr, arg: pbr }
-          - { name: ssr, arg: ssr }
-          - { name: heap-ssr, arg: ssr, cdb: 1, heap: 1 }
-          - { name: heap-pbr, arg: pbr, cdb: 1, heap: 1 }
-          - { name: new-warp, warp: 1, arg: ssr }
+          - { name: c-base, cdb: 1, edit: "" }
+          - { name: c-nopool, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);" }
+          - { name: c-nosurface, cdb: 1, edit: "layer=shade_surface(input,span);=>layer=vec4f(input.basis_x+input.basis_y+input.local+input.local_normal+input.basis_z,1.0);" }
+          - { name: c-nodome, cdb: 1, edit: "layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
+          - { name: c-nogas, cdb: 1, edit: "layer=through_gas(input.world_position,layer);=>" }
+          - { name: c-nosky, cdb: 1, edit: "return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);=>return dir;" }
+          - { name: c-noaerial, cdb: 1, edit: "layer=aerial_layer(input.world_position,layer);=>" }
+          - { name: c-nopooldome, cdb: 1, edit: "layer=shade_pool(input);=>layer=vec4f(1.0);@@layer=output_rgb(media_dome(input.world_position,ray));=>layer=vec4f(ray,1.0);" }
+          - { name: c-dxc, cdb: 1, dxc: 1 }
+          - { name: dxc-ssr, dxc: 1, arg: ssr }
+          - { name: dxc-pbr, dxc: 1, arg: pbr }
+          - { name: dxc-warp-ssr, dxc: 1, warp: 1, arg: ssr }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with: { name: probe, path: p }
       - shell: pwsh
         env:
+          CDB_CMDS: |
+            bu d3d10warp!ShaderJIT::ParseDclsDXIL ".printf \"COUNT %d\\n\", @$t0; r $t0=0; gc"
+            bu d3d10warp!ShaderJIT::ParseAllocaDecl "r $t0=@$t0+1; r rip=poi(@rsp); r rsp=@rsp+8; r eax=0; gc"
+            g
+            .printf "COUNT %d\n", @$t0
+            kn 12
+            q
           EE_EDIT: ${{ matrix.edit }}
           ARG: ${{ matrix.arg }}
           _NT_SYMBOL_PATH: srv*C:\sym*https://msdl.microsoft.com/download/symbols
@@ -68,7 +81,8 @@ jobs:
           if ('${{ matrix.cdb }}') {
             $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
             if (-not (Test-Path $cdb)) { Write-Host 'cdb missing'; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' ; exit 3 }
-            & $cdb -g -G -c '.lines; .ecxr; kn 60; r; u @rip-20 L12; !heap -p -a @rcx; ~*kn 25; lm m d3d*; q' .\first_draw.exe $env:ARG 2>&1 | Where-Object { $_ -notmatch 'WARNING: ID3D12' } | Select-Object -Last 200
+            Set-Content cmds.txt $env:CDB_CMDS
+            & $cdb -cf cmds.txt .\first_draw.exe $env:ARG 2>&1 | Where-Object { $_ -notmatch 'WARNING: ID3D12' } | Select-Object -Last 120
           } else {
             & .\first_draw.exe $env:ARG
             '{0:X8}' -f $LASTEXITCODE

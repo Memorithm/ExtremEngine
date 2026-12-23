@@ -286,4 +286,52 @@ mod tests {
             }
         }
     }
+
+    /// Expressions of `function` once every call is expanded in place, as
+    /// shader compilers for some targets do.
+    fn expanded(module: &wgpu::naga::Module, function: &wgpu::naga::Function) -> usize {
+        use wgpu::naga::{Block, Statement};
+        fn calls(module: &wgpu::naga::Module, block: &Block) -> usize {
+            block
+                .iter()
+                .map(|statement| match statement {
+                    Statement::Call { function, .. } => {
+                        expanded(module, &module.functions[*function])
+                    }
+                    Statement::Block(block) => calls(module, block),
+                    Statement::If { accept, reject, .. } => {
+                        calls(module, accept) + calls(module, reject)
+                    }
+                    Statement::Switch { cases, .. } => {
+                        cases.iter().map(|case| calls(module, &case.body)).sum()
+                    }
+                    Statement::Loop {
+                        body, continuing, ..
+                    } => calls(module, body) + calls(module, continuing),
+                    _ => 0,
+                })
+                .sum()
+        }
+        function.expressions.len() + calls(module, &function.body)
+    }
+
+    /// The software Direct3D 12 adapter keeps at most 8192 values alive across
+    /// the blocks of one shader and corrupts its memory beyond. Each call to a
+    /// large function counts in full: share one call between branches.
+    #[test]
+    fn every_entry_point_stays_within_the_expansion_budget() {
+        const BUDGET: usize = 1_000_000;
+        for source in [
+            super::GEOMETRY.to_string(),
+            super::probe_source(),
+            crate::imported::shader_source(),
+        ] {
+            let module = wgpu::naga::front::wgsl::parse_str(&source).expect("parse");
+            for entry in &module.entry_points {
+                let size = expanded(&module, &entry.function);
+                println!("{} {size}", entry.name);
+                assert!(size <= BUDGET, "{} expands to {size} expressions", entry.name);
+            }
+        }
+    }
 }

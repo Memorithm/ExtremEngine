@@ -3402,11 +3402,11 @@ impl MeshRenderer {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
-                timeout: Some(Duration::from_secs(10)),
+                timeout: Some(Duration::from_secs(400)),
             })
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
         receiver
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(Duration::from_secs(400))
             .map_err(|error| MeshError::Gpu(error.to_string()))?
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
         let mapped = buffer
