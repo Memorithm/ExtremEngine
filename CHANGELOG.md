@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Meshes skinned on the GPU are drawn by the mesh renderer in every pass, with geometry-prepass motion from the skin's previous output (`MeshRenderer::set_skinned_mesh`, `MeshData::with_envelope`).
 - Geometry-prepass motion now covers deformations (foliage wind, pool water heights, CPU-deformed meshes through `MeshRenderer::render_with_history`), and particles, arcs and imported transparent surfaces write a reactivity mask that keeps temporal anti-aliasing from trailing them.
 - Added opt-in temporal anti-aliasing for developed renderers: sub-pixel projection jitter, reprojection along unjittered geometry-buffer motion, neighbourhood clipping, contrast-adaptive sharpening and reconstruction from a dynamic internal resolution (`MeshRenderer::set_temporal`, `FramePass::TemporalResolve`).
 - Added opt-in cascaded sun shadows with texel-snapped, rotation-stable cascades, cross-fading, a variable penumbra from the light size, screen-space contact shadows from the geometry prepass, and a shadow atlas planner for local lights (`MeshRenderer::set_shadow_cascades`, `ShadowAtlas`, docs/OMBRES.md).
