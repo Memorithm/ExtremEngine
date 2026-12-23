@@ -11,6 +11,7 @@ pub use quality_loop::QualityLoop;
 mod extraction;
 pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms, select_camera};
 mod game;
+pub mod get_up;
 pub mod navigation;
 pub mod npc;
 pub mod npc_physics;
