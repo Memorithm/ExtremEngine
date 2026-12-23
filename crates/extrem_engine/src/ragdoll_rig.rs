@@ -252,6 +252,40 @@ impl RigRagdoll {
         Ok(Self { settings, bindings })
     }
 
+    /// Ragdoll settings of the character enlarged by `scale` once `origin`, a point of the
+    /// rig's model space such as the ground between the feet, is brought to zero. The pose
+    /// conversions then take a `world` with the same scale.
+    pub fn scaled_settings(
+        &self,
+        scale: f32,
+        origin: Vec3,
+    ) -> Result<RagdollSettings, RagdollRigError> {
+        if !scale.is_finite() || scale <= 0. || !origin.is_finite() {
+            return Err(RagdollRigError::InvalidOptions);
+        }
+        let place = |p: Vec3| (p - origin) * scale;
+        let mut settings = self.settings.clone();
+        for part in &mut settings.parts {
+            part.position = place(part.position);
+            if let Shape::Capsule {
+                half_height,
+                radius,
+            } = part.shape
+            {
+                part.shape = Shape::capsule(half_height * scale, radius * scale)?;
+            }
+            match &mut part.joint {
+                Some(
+                    RagdollJoint::SwingTwist { pivot, .. }
+                    | RagdollJoint::Hinge { pivot, .. }
+                    | RagdollJoint::Fixed { pivot },
+                ) => *pivot = place(*pivot),
+                None => {}
+            }
+        }
+        Ok(settings)
+    }
+
     /// World poses of the bodies for an animation pose of the character
     /// placed at `world`, ready for `Ragdoll::set_pose` or `drive_to_pose`.
     pub fn body_targets(

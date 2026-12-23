@@ -513,7 +513,7 @@ impl Ui {
             }
         }
         self.rect([0., h - 45., w, 45.], BG);
-        self.button([18., h - 38., 114., 31.], "Relâcher", Action::Again, false);
+        self.button([18., h - 38., 114., 31.], "Replacer", Action::Again, false);
         self.button(
             [140., h - 38., 89., 31.],
             "Usure",

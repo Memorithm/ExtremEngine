@@ -216,6 +216,22 @@ Le rôle `BodyRole::Crate` place dans le Studio des caisses simulées par ce
 moteur en mode Jouer, à côté des véhicules et des mannequins. Le mode d'emploi
 et les limites sont dans `STUDIO_SIMULATION.md`.
 
+## Étape 5b : PNJ et foule (livrée)
+
+- **`npc_physics::NpcBodies` (extrem_engine) :** donne un corps aux personnages
+  d'une foule. À chaque pas : `NpcMovers::update`, `NpcBodies::update`, puis
+  `RigidWorld::step`. Le maillage de navigation tient compte du décor fixe ; ce
+  module ne traite que les corps mobiles.
+- **Marche :** une capsule glisse le long des corps mobiles et les pousse avec
+  une force limitée. La position obtenue est rendue à la foule par
+  `Crowd::displace_agent`, qui reste sur le maillage. Un personnage bloqué
+  0,4 s essaie de passer par un côté, puis par l'autre.
+- **Chute :** un choc assez rapide et assez lourd remplace le personnage par un
+  ragdoll et le retire de la foule. Au repos, il cherche une place libre à moins
+  d'un mètre et y revient.
+- **`RigRagdoll::scaled_settings` :** ragdoll d'un rig d'animation à l'échelle
+  affichée, pour garder le maillage du personnage pendant la chute.
+
 ## Étapes suivantes
 
 
@@ -223,11 +239,10 @@ et les limites sont dans `STUDIO_SIMULATION.md`.
    crémaillère, chemin ; moteurs de swing-twist pour les ragdolls.
 
 
-5b. **Personnage, suite :** branchement sur les PNJ et la foule de
-   navigation, changement de forme (accroupi) avec test de place.
+5b. **Personnage, suite :** changement de forme (accroupi) avec test de place,
+   relevage animé des PNJ.
 6b. **Véhicules et ragdolls, suite :** chenillés et motos, différentiels à
-   glissement limité, barres antiroulis ; ragdoll construit depuis un rig
-   d'animation et moteurs d'articulation vers une pose.
+   glissement limité, barres antiroulis ; moteurs d'articulation vers une pose.
 7b. **Corps mous, suite :** collisions des triangles et auto-collisions,
    ressorts de cisaillement anisotropes, déchirure, attaches aux corps
    rigides, couplage à l'animation (vêtements).

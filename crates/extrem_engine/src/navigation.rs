@@ -398,6 +398,13 @@ impl<'a, Actor: Copy + Ord> NpcMovers<'a, Actor> {
         self.crowd.agent(mover.agent).map(|a| a.position())
     }
 
+    /// Displaces a character to where physics left it; see
+    /// [`Crowd::displace_agent`].
+    pub fn displace(&mut self, actor: Actor, position: [f32; 3]) -> Result<[f32; 3], NpcMoveError> {
+        let agent = self.agent(actor).ok_or(NpcMoveError::UnknownActor)?;
+        Ok(self.crowd.displace_agent(agent, position)?)
+    }
+
     /// Applies a routine order. The same order can be passed every step:
     /// only a change of activity or registered position replans the path.
     pub fn follow(&mut self, actor: Actor, order: Order) -> Result<(), NpcMoveError> {

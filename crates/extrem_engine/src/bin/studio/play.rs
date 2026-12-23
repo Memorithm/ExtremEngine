@@ -619,8 +619,14 @@ impl Session {
                 citizens.attach_skin(id, skin)?;
             }
         }
-        let physical =
+        let mut physical =
             physical_props::Props::spawn(w, &cover, &physical_markers, &studio.cube, &round)?;
+        if let (Some(citizens), Some(physics)) = (
+            &mut citizens,
+            physical.as_mut().and_then(physical_props::Props::rigid),
+        ) {
+            citizens.join_physics(physics, &studio.cube, &round)?;
+        }
         let mut climate = Climate::new(pool, fire, &cover, pos)?;
         let selected = trees
             .into_iter()
@@ -802,7 +808,16 @@ impl Session {
     }
 
     fn step(&mut self, w: &mut World, input: &Input) {
-        if !self.npc_fault && self.citizens.as_mut().is_some_and(|p| p.step(w).is_err()) {
+        let physics = self
+            .physical
+            .as_mut()
+            .and_then(physical_props::Props::rigid);
+        if !self.npc_fault
+            && self
+                .citizens
+                .as_mut()
+                .is_some_and(|p| p.step(w, physics).is_err())
+        {
             self.npc_fault = true;
         }
         let g = GRAVITIES[self.gravity];

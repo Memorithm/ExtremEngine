@@ -264,3 +264,35 @@ fn bind_scale_is_applied_once() {
     let pelvis = rig.joint("pelvis").unwrap();
     assert!((back.transforms[pelvis.0].translation - Vec3::new(0., 0.5, 0.)).length() < 1e-5);
 }
+
+#[test]
+fn a_scaled_ragdoll_stands_on_its_origin_and_maps_back_to_the_pose() {
+    let rig = human();
+    let ragdoll = RigRagdoll::build(&rig, RagdollOptions::default()).unwrap();
+    let (scale, origin) = (0.5, Vec3::new(0.2, 0.1, -0.3));
+    let settings = ragdoll.scaled_settings(scale, origin).unwrap();
+    let mut w = world();
+    let (at, turn) = (Vec3::new(3., 0., 1.), Quat::from_axis_angle(Vec3::Y, 0.7));
+    let bodies = Ragdoll::spawn(&mut w, &settings, at, turn).unwrap();
+    let place = Transform {
+        translation: at - turn.rotate_vec3(origin * scale),
+        rotation: turn,
+        scale: Vec3::ONE * scale,
+    };
+    let bind = rig.bind_pose();
+    let spawned = bodies.pose(&w).unwrap();
+    let wanted = ragdoll.body_targets(&rig, &bind, place).unwrap();
+    for ((p, _), (q, _)) in spawned.iter().zip(&wanted) {
+        assert!((*p - *q).length() < 1e-4, "{p:?} {q:?}");
+    }
+    let back = ragdoll
+        .pose_from_bodies(&rig, &spawned, place, &bind)
+        .unwrap();
+    for (a, b) in back.transforms.iter().zip(&bind.transforms) {
+        assert!((a.translation - b.translation).length() < 1e-3);
+        assert!(angle_between(a.rotation, b.rotation) < 1e-2);
+    }
+    for bad in [0., -1., f32::NAN] {
+        assert!(ragdoll.scaled_settings(bad, origin).is_err());
+    }
+}
