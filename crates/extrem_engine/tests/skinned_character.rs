@@ -210,6 +210,57 @@ mod in_engine {
 
         let model = model();
         probe("before-spawn");
+        {
+            // Temporary: split the first character frame into its parts.
+            use extrem_engine::skinned_character::SkinnedCharacter;
+            use extrem_gpu::{MeshDraw, MeshLight};
+            let probe_model = &model;
+            let mesh = probe_model.mesh().clone();
+            let identity = [
+                1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+            ];
+            let draw = MeshDraw {
+                mesh: mesh.clone(),
+                model: identity,
+                color: [1.; 4],
+                shininess: 0.,
+            };
+            let camera = (extrem_math::Mat4::perspective(0.8, W as f32 / H as f32, 0.1, 50.)
+                .multiply(extrem_math::Mat4::translation(Vec3::new(0., -0.9, -3.2))))
+            .data;
+            let gpu = engine.renderer_mut().gpu_mut();
+            gpu.render_materials(
+                Some(camera),
+                [0., 0.9, 3.2],
+                MeshLight::default(),
+                &[draw.clone()],
+                &[],
+            )
+            .unwrap();
+            probe("static-character-drawn");
+            let skin = SkinnedCharacter::new(gpu.context(), probe_model.asset().clone()).unwrap();
+            probe("skin-created");
+            let mut encoder = gpu
+                .context()
+                .device()
+                .create_command_encoder(&Default::default());
+            skin.skin().encode(&mut encoder);
+            gpu.context().queue().submit([encoder.finish()]);
+            probe("skin-encoded");
+            gpu.set_skinned_mesh(&mesh, Some(skin.skin())).unwrap();
+            probe("skin-attached");
+            gpu.render_materials(
+                Some(camera),
+                [0., 0.9, 3.2],
+                MeshLight::default(),
+                &[draw],
+                &[],
+            )
+            .unwrap();
+            probe("skinned-character-drawn");
+            gpu.set_skinned_mesh(&mesh, None).unwrap();
+            probe("skin-detached");
+        }
         let hero = spawn_character(engine.world_mut(), &model, Transform::IDENTITY).unwrap();
         engine.tick(1. / 60.).unwrap();
         let renderer = engine.renderer();
