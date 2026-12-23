@@ -62,8 +62,9 @@ fn fs_probe(input:VertexOutput)->@location(0) vec4f{
     sun*=media_sun(p);
     var fill=vec3f(frame.light_color_ambient.w);
     if ibl_enabled() {fill=ibl_irradiance(p,n);}
-    let grid=gi_sample(p,n);
-    fill=mix(fill,gi_eval(grid,n),grid.weight);
+    var sh:array<vec3f,9>;
+    let known=gi_gather(p,n,&sh);
+    fill=mix(fill,gi_eval(&sh,n),known);
     let rgb=base*(sun+fill)+local_radiance(p,n,-ray/d,base,1.0,0.0,false);
     return vec4f(clamp(rgb,vec3f(0),vec3f(60000)),d);
 }

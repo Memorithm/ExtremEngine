@@ -299,9 +299,7 @@ struct SceneLight {
     bounced:vec3f,      // sunlight re-emitted by the sun map
     local:vec3f,        // radiance reflected from the local lights
     flame:vec3f,
-    grid:vec3f,         // probe grid irradiance about the normal
-    grid_reflected:vec3f, // and about the mirror direction
-    grid_weight:f32,
+    grid:GiLight,
     environment:EnvironmentLight,
 }
 
@@ -313,13 +311,11 @@ fn leaf_color(s:SurfacePoint,v:vec3f,light:SceneLight)->vec3f{
     let transmission=pow(max(0.0,dot(-l,v)),3.0)*green;
     let diffuse=mix(max(0.0,ndl),abs(ndl)*0.63+0.14,green);
     let sun=frame.light_color_ambient.rgb*frame.light_direction_intensity.w*light.sun;
-    var fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
-    var bounce=.84*light.bounced;
-    if gi_enabled() {
-        fill=mix(fill,light.grid,light.grid_weight);
-        bounce*=1.0-light.grid_weight;
-    }
-    fill*=light.open;
+    let sky_fill=frame.light_color_ambient.w*vec3f(0.7,0.84,0.99)*(0.82+0.18*n.y);
+    let grid_fill=mix(sky_fill,light.grid.toward,light.grid.weight);
+    let fill=select(sky_fill,grid_fill,gi_enabled())*light.open;
+    let sun_map=.84*light.bounced;
+    let bounce=select(sun_map,sun_map*(1.0-light.grid.weight),gi_enabled());
     let sheen=green*max(ndl,0.0)*pow(max(0.0,dot(n,safe_unit(l+v))),23.0);
     let light_leaf=bounce+fill*(.81+.45*s.marbling)+sun*(diffuse*0.36+transmission*vec3f(0.32,0.41,0.19));
     return s.base*(light_leaf+light.flame)+sun*sheen*.096+s.ember+light.local;
@@ -375,13 +371,13 @@ fn surface_color(input:VertexOutput,s:SurfacePoint,v:vec3f,light:SceneLight,sky_
     var indirect=diffuse*light.bounced;
     if gi_enabled() {
         // The probe grid already holds the light bounced by the sun map.
-        let reflected=gi_mirrored(light.grid_reflected,light.environment.reflected,
+        let reflected=gi_mirrored(light.grid.reflected,light.environment.reflected,
             light.environment.specular,roughness);
-        let lit=ibl_response(n,v,base,metal,roughness,light.grid*diffuse_open,reflected*specular_open);
-        ambient=mix(ambient,lit.radiance,light.grid_weight);
+        let lit=ibl_response(n,v,base,metal,roughness,light.grid.toward*diffuse_open,reflected*specular_open);
+        ambient=mix(ambient,lit.radiance,light.grid.weight);
         // Both responses share their specular weight.
-        mirror_environment=mix(mirror_environment,vec4f(lit.specular,1.0),light.grid_weight);
-        indirect*=1.0-light.grid_weight;
+        mirror_environment=mix(mirror_environment,vec4f(lit.specular,1.0),light.grid.weight);
+        indirect*=1.0-light.grid.weight;
     }
     var rgb=direct+ambient+indirect+light.local;
     if frame.options.z>0.0 {
