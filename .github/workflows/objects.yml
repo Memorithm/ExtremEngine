@@ -1,0 +1,75 @@
+name: Objects On Demand
+
+# Runs the whole chain with a real modelling application, downloaded from its
+# publisher for the duration of the job: request, modelling, export, import,
+# placement in a scene.
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/objects.yml"
+      - "crates/extrem_animation/src/gltf**"
+      - "crates/extrem_engine/forge/**"
+      - "crates/extrem_engine/src/animated_object.rs"
+      - "crates/extrem_engine/src/bin/studio/assets.rs"
+      - "crates/extrem_engine/src/bin/studio/forge**"
+      - "crates/extrem_engine/src/bin/studio/world_mcp.rs"
+      - "crates/extrem_engine/tests/studio_objects.rs"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: objects-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Animated object from request to scene (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      SERIES: "5.2"
+      VERSION: "5.2.6"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with:
+          toolchain: stable
+      - name: Install the modelling application where its installer puts it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $base = "https://download.blender.org/release/Blender$env:SERIES"
+          $name = "blender-$env:VERSION-windows-x64"
+          $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+          $sums = Join-Path $env:RUNNER_TEMP 'sums.txt'
+          curl.exe --fail --silent --show-error --location --retry 3 --output $sums "$base/blender-$env:VERSION.sha256"
+          if ($LASTEXITCODE -ne 0) { throw 'Checksums unavailable.' }
+          curl.exe --fail --silent --show-error --location --retry 3 --output $zip "$base/$name.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'Archive unavailable.' }
+          $line = Get-Content $sums | Where-Object { $_ -match "\s$([regex]::Escape($name))\.zip$" }
+          $wanted = ($line -split '\s+')[0]
+          $actual = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          Write-Host "Published: $wanted  Actual: $actual"
+          if (-not $wanted -or $actual -ne $wanted) { throw 'Checksum mismatch.' }
+          $parent = Join-Path $env:ProgramFiles 'Blender Foundation'
+          New-Item -ItemType Directory -Force -Path $parent | Out-Null
+          tar.exe -xf $zip -C $parent
+          if ($LASTEXITCODE -ne 0) { throw 'Extraction failed.' }
+          Rename-Item -LiteralPath (Join-Path $parent $name) -NewName "Blender $env:SERIES"
+      - name: Request, model, import and place two animated objects
+        shell: pwsh
+        run: |
+          $env:EXTREM_OBJECT_EVIDENCE = Join-Path $env:RUNNER_TEMP 'objects'
+          New-Item -ItemType Directory -Force -Path $env:EXTREM_OBJECT_EVIDENCE | Out-Null
+          cargo test --locked -p extrem_engine --test studio_objects -- --include-ignored --nocapture
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: objects-windows-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/objects
+          if-no-files-found: error
+          retention-days: 30

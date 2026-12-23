@@ -2,8 +2,43 @@
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
-const MAX_LINE: usize = 16 * 1024;
+const MAX_LINE: usize = 128 * 1024;
 const LATEST: &str = "2025-11-25";
+
+/// Answer of a tool: a structured value and optional PNG pictures that let the
+/// model see what it made.
+pub(super) struct Reply {
+    pub value: Value,
+    pub pictures: Vec<Vec<u8>>,
+}
+
+impl From<Value> for Reply {
+    fn from(value: Value) -> Self {
+        Self {
+            value,
+            pictures: Vec::new(),
+        }
+    }
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let word = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |w, (i, b)| w | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            text.push(if i <= chunk.len() {
+                char::from(DIGITS[(word >> (18 - 6 * i)) as usize & 63])
+            } else {
+                '='
+            });
+        }
+    }
+    text
+}
 
 #[derive(Clone, Copy, Default)]
 enum Session {
@@ -15,7 +50,7 @@ enum Session {
 
 pub(super) fn run<F>(handler: F) -> io::Result<()>
 where
-    F: FnMut(&str, Value) -> Result<Value, String>,
+    F: FnMut(&str, Value) -> Result<Reply, String>,
 {
     serve(&mut io::stdin().lock(), &mut io::stdout().lock(), handler)
 }
@@ -24,7 +59,7 @@ fn serve<R, W, F>(input: &mut R, output: &mut W, mut handler: F) -> io::Result<(
 where
     R: BufRead,
     W: Write,
-    F: FnMut(&str, Value) -> Result<Value, String>,
+    F: FnMut(&str, Value) -> Result<Reply, String>,
 {
     let mut line = Vec::new();
     let mut session = Session::default();
@@ -145,6 +180,11 @@ fn tool_list() -> Value {
         .as_array_mut()
         .expect("static tool list")
         .push(preview);
+    let objects: Value =
+        serde_json::from_str(super::forge::TOOLS).expect("static object tool list");
+    if let (Some(tools), Value::Array(objects)) = (list["tools"].as_array_mut(), objects) {
+        tools.extend(objects);
+    }
     list
 }
 
@@ -152,8 +192,13 @@ pub(super) fn valid_args(name: &str, args: &Value) -> bool {
     let Some(args) = args.as_object() else {
         return false;
     };
-    if name == "world_templates" {
+    if matches!(name, "world_templates" | "object_guide") {
         return args.is_empty();
+    }
+    // Object plans are checked by the forge, whose messages tell the model
+    // which field to correct.
+    if matches!(name, "object_preview" | "object_create") {
+        return true;
     }
     if !args.keys().all(|k| {
         matches!(
@@ -240,7 +285,7 @@ pub(super) fn valid_args(name: &str, args: &Value) -> bool {
 fn dispatch(
     request: Value,
     session: &mut Session,
-    handler: &mut impl FnMut(&str, Value) -> Result<Value, String>,
+    handler: &mut impl FnMut(&str, Value) -> Result<Reply, String>,
 ) -> Option<Value> {
     let id = request.get("id").cloned();
     let method = request.get("method").and_then(Value::as_str);
@@ -293,7 +338,15 @@ fn dispatch(
             let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
                 return Some(error(id, -32602, "Missing tool name"));
             };
-            if !matches!(name, "world_templates" | "world_preview" | "world_create") {
+            if !matches!(
+                name,
+                "world_templates"
+                    | "world_preview"
+                    | "world_create"
+                    | "object_guide"
+                    | "object_preview"
+                    | "object_create"
+            ) {
                 return Some(error(id, -32602, "Unknown tool"));
             }
             let args = params
@@ -304,9 +357,12 @@ fn dispatch(
                 return Some(error(id, -32602, "Invalid tool arguments"));
             }
             match handler(name, args) {
-                Ok(value) => {
-                    let mut result =
-                        json!({"content": [{"type": "text", "text": value.to_string()}]});
+                Ok(Reply { value, pictures }) => {
+                    let mut content = vec![json!({"type": "text", "text": value.to_string()})];
+                    content.extend(pictures.iter().map(|png| {
+                        json!({"type": "image", "mimeType": "image/png", "data": base64(png)})
+                    }));
+                    let mut result = json!({"content": content});
                     if version >= "2025-06-18" && value.is_object() {
                         result["structuredContent"] = value;
                     }
@@ -331,7 +387,7 @@ mod tests {
 
     fn invoke(
         source: &str,
-        handler: impl FnMut(&str, Value) -> Result<Value, String>,
+        handler: impl FnMut(&str, Value) -> Result<Reply, String>,
     ) -> Vec<Value> {
         let mut output = Vec::new();
         serve(&mut Cursor::new(source), &mut output, handler).unwrap();
@@ -359,12 +415,12 @@ mod tests {
         let replies = invoke(&source, |name, args| {
             assert_eq!(name, "world_create");
             assert_eq!(args["name"], "Île");
-            Ok(json!({"created": true}))
+            Ok(json!({"created": true}).into())
         });
         assert_eq!(replies.len(), 3);
         assert_eq!(replies[0]["result"]["protocolVersion"], LATEST);
         assert_eq!(replies[1]["id"], "list");
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
         assert_eq!(replies[2]["result"]["structuredContent"]["created"], true);
     }
 
@@ -416,7 +472,7 @@ mod tests {
         );
         let replies = invoke(&source, |name, _| {
             if name == "world_templates" {
-                Ok(json!({"templates": ["ile"]}))
+                Ok(json!({"templates": ["ile"]}).into())
             } else {
                 Err("Le projet existe déjà".into())
             }
@@ -424,5 +480,27 @@ mod tests {
         assert_eq!(replies[0]["result"]["protocolVersion"], "2024-11-05");
         assert!(replies[1]["result"].get("structuredContent").is_none());
         assert_eq!(replies[2]["result"]["isError"], true);
+    }
+
+    #[test]
+    fn pictures_follow_the_text_in_base64() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        let source = format!(
+            "{START}{}\n",
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"object_create","arguments":{}}}"#
+        );
+        let replies = invoke(&source, |_, _| {
+            Ok(Reply {
+                value: json!({"file": "a"}),
+                pictures: vec![b"png".to_vec()],
+            })
+        });
+        let content = &replies[1]["result"]["content"];
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["data"], "cG5n");
     }
 }

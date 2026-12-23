@@ -584,14 +584,31 @@ impl Manager {
 pub(super) fn serve_worlds() -> std::io::Result<()> {
     let manager = Manager::default();
     let mut created = 0;
-    world_mcp::run(|name, args| match name {
+    let mut modelled = 0;
+    world_mcp::run(|name, args| {
+        match name {
+        "object_guide" => Ok(forge::guide(&project_names(manager.root.as_deref())).into()),
+        "object_preview" => forge::preview(args)
+            .map(Into::into)
+            .map_err(|e| e.to_string()),
+        "object_create" if modelled < forge::MAX_PER_SESSION => {
+            let root = manager
+                .root
+                .as_deref()
+                .ok_or("Dossier Studio indisponible")?;
+            let reply = forge::create(root, args).map_err(|e| e.to_string())?;
+            modelled += 1;
+            Ok(reply)
+        }
+        "object_create" => Err("Limite d’objets atteinte pour cette session".into()),
         "world_templates" if args.as_object().is_some_and(|v| v.is_empty()) => {
             Ok(serde_json::json!({
                 "templates": starter::PRESETS.map(|(id, label, _)| serde_json::json!({"id": id, "label": label}))
-            }))
+            })
+            .into())
         }
         "world_preview" => AiDraft::validate(args)
-            .map(|draft| draft.receipt())
+            .map(|draft| draft.receipt().into())
             .map_err(|e| e.to_string()),
         "world_create" if created < 8 => {
             let plan: starter::Plan = serde_json::from_value(args)
@@ -607,11 +624,110 @@ pub(super) fn serve_worlds() -> std::io::Result<()> {
                 "name": entry.name,
                 "destination": "Extrem Studio / Projets",
                 "next": "Actualiser, ouvrir le projet, puis F5 pour jouer"
-            }))
+            })
+            .into())
         }
         "world_create" => Err("Limite de créations atteinte pour cette session".into()),
         _ => Err("Outil ou paramètres inconnus".into()),
+    }
     })
+}
+
+fn project_names(root: Option<&Path>) -> Vec<String> {
+    root.and_then(|root| catalog::scan(root).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
+}
+
+/// Folder of an existing project, or the names a model can choose from.
+pub(super) fn project_folder(root: &Path, name: &str) -> Result<(Entry, PathBuf)> {
+    let entry = Entry::find(root, name).map_err(|_| {
+        let names = project_names(Some(root));
+        if names.is_empty() {
+            "Aucun projet dans Studio, créez-en un avec world_create".to_owned()
+        } else {
+            format!(
+                "Projet « {name} » absent. Projets disponibles : {}",
+                names.join(", ")
+            )
+        }
+    })?;
+    let scenes = entry.checked_dir(root)?;
+    let folder = scenes.parent().ok_or("Dossier absent")?.to_owned();
+    Ok((entry, folder))
+}
+
+/// Where an object goes in a scene. `y` is the height its base rests on.
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Placement {
+    pub x: f32,
+    pub z: f32,
+    pub y: Option<f32>,
+    #[serde(default)]
+    pub rotation: f32,
+}
+
+impl Placement {
+    pub fn check(&self) -> Result<()> {
+        if [self.x, self.z, self.y.unwrap_or(0.)]
+            .iter()
+            .any(|v| !(-60. ..=60.).contains(v))
+            || !(-360. ..=360.).contains(&self.rotation)
+        {
+            return Err("place : x, y et z vont de -60 à 60, rotation de -360 à 360".into());
+        }
+        Ok(())
+    }
+}
+
+/// Adds a model of the project's folder to the latest scene and saves the
+/// result as a new version. Earlier versions stay as they were.
+pub(super) fn place_model(
+    root: &Path,
+    entry: &Entry,
+    file: &str,
+    at: Placement,
+) -> Result<serde_json::Value> {
+    at.check()?;
+    let (mut studio, mut world, _) = load(root, entry)?;
+    let index = studio
+        .catalog
+        .items
+        .iter()
+        .position(|item| assets::label(&item.key) == file)
+        .ok_or("Le modèle n’est pas lisible par Studio")?;
+    let y = match at.y {
+        Some(y) => y,
+        None => studio
+            .scene
+            .roots
+            .iter()
+            .filter(|&&id| {
+                world.get::<BodyRole>(id) == Some(&BodyRole::Fixed)
+                    && world.get::<lighting::Lamp>(id).is_none()
+                    && world.get::<Name>(id).is_some_and(|n| {
+                        !n.0.starts_with('@')
+                            && !matches!(MATERIALS[material(&n.0)].0, "Eau" | "Olivier")
+                    })
+            })
+            .filter_map(|&id| play::footing(*world.get::<Transform>(id)?, at.x, at.z))
+            .reduce(f32::max)
+            .unwrap_or(0.),
+    };
+    let scale = studio.catalog.items[index].dimensions;
+    let transform = Transform {
+        translation: Vec3::new(at.x, y + scale.y * 0.5, at.z),
+        rotation: Quat::from_axis_angle(Vec3::Y, at.rotation.to_radians()),
+        scale,
+    };
+    studio.place(&mut world, index, transform)?;
+    let version = studio.write_version(&world)?;
+    Ok(serde_json::json!({
+        "x": at.x, "y": y, "z": at.z, "rotation": at.rotation, "scene": version
+    }))
 }
 
 fn publish_starter(root: &Path, plan: &starter::Plan) -> Result<Entry> {

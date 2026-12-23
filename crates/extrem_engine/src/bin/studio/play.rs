@@ -16,6 +16,7 @@ mod citizens;
 pub(crate) mod impacts;
 #[cfg(test)]
 mod linked_character_tests;
+mod mechanisms;
 pub(crate) mod sky;
 pub(crate) mod studies;
 mod tracks;
@@ -103,6 +104,11 @@ fn bounds(t: Transform) -> Result<Bounds> {
         half,
         top: t.translation.y + half.y,
     })
+}
+/// Top of a solid above or below a point, for resting an object on it.
+pub(super) fn footing(t: Transform, x: f32, z: f32) -> Option<f32> {
+    let b = bounds(t).ok()?;
+    b.contains(Vec3::new(x, 0., z)).then_some(b.top)
 }
 // Outer radius 0.30 m and 0.11 m high. Each band has independent
 // vertices to keep the colour boundary sharp without hardening the normals.
@@ -220,6 +226,8 @@ pub(super) struct Session {
     avatar: avatar::Pilot,
     props: Vec<Immersion>,
     physical: Option<physical_props::Props>,
+    mechanisms: mechanisms::Mechanisms,
+    pub mechanism_fault: bool,
     cover: Vec<Bounds>,
     camera: Entity,
     sky: Entity,
@@ -302,6 +310,9 @@ impl Session {
     }
 
     pub(super) fn physical_hint(&self) -> Option<&'static str> {
+        if self.mechanism_fault {
+            return Some("OBJET ANIMÉ : MOUVEMENT ARRÊTÉ");
+        }
         let props = self.physical.as_ref()?;
         if props.fault {
             Some("OBJETS RIGIDES : SIMULATION ARRÊTÉE")
@@ -336,6 +347,7 @@ impl Session {
         let mut npc_goal = None;
         let mut npc_patrol = None;
         let mut physical_markers = Vec::new();
+        let mut mechanisms = mechanisms::Mechanisms::default();
         let bevel = avatar::bevel(0.07)?;
         for &source in &studio.scene.roots {
             if !visible(original, source) || original.get::<lighting::Lamp>(source).is_some() {
@@ -481,13 +493,22 @@ impl Session {
                 }
                 continue;
             }
-            if role == BodyRole::Decoration || mat.pattern == SurfacePattern::Pool {
-                continue;
-            }
             let name = original
                 .get::<Name>(source)
                 .map_or("", |name| name.0.as_str());
             let material = impacts::material(mat, name);
+            if matches!(role, BodyRole::Fixed | BodyRole::Decoration) && name.starts_with('@') {
+                if let Some(object) = studio.catalog.find(name)?.object() {
+                    let solid = (role == BodyRole::Fixed).then_some(material);
+                    if let Some(still) = mechanisms.add(w, id, object, t, solid)? {
+                        cover.extend(still);
+                        continue;
+                    }
+                }
+            }
+            if role == BodyRole::Decoration || mat.pattern == SurfacePattern::Pool {
+                continue;
+            }
             if matches!(role, BodyRole::Heavy | BodyRole::Floating) {
                 let density = material.density(role == BodyRole::Floating);
                 props.push(Immersion::new(
@@ -671,6 +692,8 @@ impl Session {
                 avatar,
                 props,
                 physical,
+                mechanisms,
+                mechanism_fault: false,
                 cover,
                 camera,
                 sky,
@@ -842,6 +865,14 @@ impl Session {
             let (x, z) = pool.coords(pos)?;
             Some(pool.center.y + pool.field.height(x, z)?)
         });
+        if !self.mechanism_fault {
+            let feet = Vec3::Y * HALF;
+            let mut visitors = vec![pos - feet];
+            if let Some(citizens) = &self.citizens {
+                visitors.extend(citizens.poses(w));
+            }
+            self.mechanism_fault = self.mechanisms.step(w, &visitors, pos).is_err();
+        }
         let depth = level.map_or(-HALF, |h| h - pos.y);
         let speed = if self.swimming {
             if keys.pressed(Shift) { 2.4 } else { 1.5 }

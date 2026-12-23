@@ -115,6 +115,8 @@ jobs:
         run: |
           cargo build --locked --release -p extrem_engine --bin studio
           Copy-Item crates/extrem_engine/src/bin/studio/FONT-LICENSE.txt target/release/
+          New-Item -ItemType Directory -Force target/release/forge | Out-Null
+          Copy-Item crates/extrem_engine/forge/atelier_objet.py, crates/extrem_engine/forge/LICENSE-GPL-3.0.txt target/release/forge/
       - name: First Mesh Draw with optimized shaders
         if: runner.os == 'Windows'
         run: cargo test -p extrem_gpu --test first_draw --release --locked
@@ -125,6 +127,7 @@ jobs:
           path: |
             target/release/studio.exe
             target/release/FONT-LICENSE.txt
+            target/release/forge/
           if-no-files-found: error
           retention-days: 30
       - name: Build and verify Windows installer

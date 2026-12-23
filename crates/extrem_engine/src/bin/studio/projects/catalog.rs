@@ -123,6 +123,14 @@ impl Entry {
         Self::new(name, template)
     }
 
+    /// Reads an existing project by name.
+    pub(super) fn find(root: &Path, name: &str) -> Result<Self> {
+        if !root_dirs(root, false)? {
+            return Err("Aucun projet".into());
+        }
+        Self::read(root, name)
+    }
+
     pub(crate) fn checked_dir(&self, root: &Path) -> Result<PathBuf> {
         if !root_dirs(root, false)? || Self::read(root, &self.name)? != *self {
             return Err("Le projet a changé, actualisez la liste".into());

@@ -109,7 +109,7 @@ fn studio_mcp_publishes_one_project_and_never_replaces_it() {
     for (i, reply) in replies.iter().enumerate() {
         assert_eq!(reply["id"], (i + 1) as u64);
     }
-    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
     assert_eq!(
         replies[2]["result"]["structuredContent"]["templates"]
             .as_array()
