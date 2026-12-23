@@ -324,7 +324,7 @@ impl CharacterModel {
 /// Object-space box that every vertex stays inside for any rotation of the
 /// joints: around the root joint, a sphere whose radius is the longest path
 /// from the root through a vertex's joints to the vertex, grown by the
-/// largest root translation of the asset's clips. Joint scale animation is
+/// translation key displacements summed along that joint's ancestry. Joint scale animation is
 /// not covered.
 pub fn character_envelope(asset: &SkinnedAsset) -> Result<Aabb, CharacterPlaybackError> {
     let skeleton = &asset.skeleton;
@@ -341,25 +341,33 @@ pub fn character_envelope(asset: &SkinnedAsset) -> Result<Aabb, CharacterPlaybac
         .iter()
         .position(|j| j.parent.is_none())
         .unwrap_or(0);
-    let mut radius = 0f32;
-    for v in &asset.vertices {
-        for (joint, weight) in v.influences {
-            if weight > 0. {
-                let reach = depth[joint.0] + (v.position - positions[joint.0]).length();
-                radius = radius.max(reach);
-            }
-        }
-    }
-    let mut travel = 0f32;
+    // Translation keys may move a joint away from its bind offset; a vertex
+    // moves by the sum of the displacements along its joint's ancestry.
+    let mut travel = vec![0f32; skeleton.len()];
     for clip in &asset.clips {
         for track in &clip.translation_tracks {
             let bind = skeleton.joints()[track.joint.0].bind_pose.translation;
             for key in &track.keyframes {
-                travel = travel.max((key.value - bind).length());
+                let t = &mut travel[track.joint.0];
+                *t = t.max((key.value - bind).length());
             }
         }
     }
-    let r = radius + travel;
+    for (i, joint) in skeleton.joints().iter().enumerate() {
+        if let Some(p) = joint.parent {
+            travel[i] += travel[p.0];
+        }
+    }
+    let mut r = 0f32;
+    for v in &asset.vertices {
+        for (joint, weight) in v.influences {
+            if weight > 0. {
+                let reach =
+                    depth[joint.0] + travel[joint.0] + (v.position - positions[joint.0]).length();
+                r = r.max(reach);
+            }
+        }
+    }
     let c = positions[root];
     Aabb::from_min_max([c.x - r, c.y - r, c.z - r], [c.x + r, c.y + r, c.z + r])
         .map_err(CharacterPlaybackError::Mesh)
@@ -410,8 +418,10 @@ fn vertex_colors(asset: &SkinnedAsset) -> Vec<[f32; 3]> {
 }
 
 /// A placed character. The renderer skins it on the GPU every frame from
-/// `pose` and `morph_weights`.
-#[derive(Clone, Debug)]
+/// `pose` and `morph_weights`. Not `Clone`: each instance owns a distinct
+/// mesh, since the renderer binds one skin per mesh; build another with
+/// [`CharacterInstance::new`].
+#[derive(Debug)]
 pub struct CharacterInstance {
     model: CharacterModel,
     /// Local pose of the asset's skeleton.
