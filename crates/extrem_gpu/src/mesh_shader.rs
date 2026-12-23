@@ -8,6 +8,7 @@
 //! | `vertex` | Water displacement, foliage wind, burn front and `vs_main` |
 //! | `light` | Material bindings, sun shadow map and cascades, diffuse bounce, visibility |
 //! | `local` | Photometric local lights looked up through view clusters |
+//! | `occlusion` | Screen-space ambient visibility and reflection outputs |
 //! | `pattern` | Procedural surface finishes and relief |
 //! | `sky` | Sky, celestial bodies, distant landscape and output encoding |
 //! | `fire` | Fire light, flames, smoke, gas and discharges |
@@ -28,6 +29,7 @@ pub(crate) const FORWARD: &str = concat!(
     include_str!("shaders/mesh/vertex.wgsl"),
     include_str!("shaders/mesh/light.wgsl"),
     include_str!("shaders/mesh/local.wgsl"),
+    include_str!("shaders/mesh/occlusion.wgsl"),
     include_str!("shaders/mesh/pattern.wgsl"),
     include_str!("shaders/mesh/sky.wgsl"),
     include_str!("shaders/mesh/fire.wgsl"),
@@ -49,6 +51,7 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("shaders/mesh/vertex.wgsl"),
     include_str!("shaders/mesh/light.wgsl"),
     include_str!("shaders/mesh/local.wgsl"),
+    include_str!("shaders/mesh/occlusion.wgsl"),
     include_str!("shaders/mesh/pattern.wgsl"),
     include_str!("shaders/mesh/sky.wgsl"),
     include_str!("shaders/mesh/fire.wgsl"),
@@ -63,6 +66,109 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("gi/sample.wgsl"),
     include_str!("shaders/mesh/gbuffer.wgsl"),
 );
+
+/// Bindings of the forward pipelines, one entry per declaration in the
+/// modules above. Explicit so the plain and the reflective main pipelines
+/// accept the same bind groups: a new forward binding must be added here.
+pub(crate) fn forward_layout(device: &wgpu::Device) -> wgpu::PipelineLayout {
+    use wgpu::{BufferBindingType, SamplerBindingType, TextureSampleType, TextureViewDimension};
+    let both = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let fragment = wgpu::ShaderStages::FRAGMENT;
+    let entry = |binding, visibility, ty| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty,
+        count: None,
+    };
+    let buffer = |ty| wgpu::BindingType::Buffer {
+        ty,
+        has_dynamic_offset: false,
+        min_binding_size: None,
+    };
+    let uniform = buffer(BufferBindingType::Uniform);
+    let storage = buffer(BufferBindingType::Storage { read_only: true });
+    let sampler = wgpu::BindingType::Sampler;
+    let texture = |view_dimension| wgpu::BindingType::Texture {
+        sample_type: TextureSampleType::Float { filterable: true },
+        view_dimension,
+        multisampled: false,
+    };
+    let depth = |view_dimension| wgpu::BindingType::Texture {
+        sample_type: TextureSampleType::Depth,
+        view_dimension,
+        multisampled: false,
+    };
+    use TextureViewDimension::{CubeArray, D2, D2Array, D3};
+    let group = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some(label),
+            entries,
+        })
+    };
+    let filtering = sampler(SamplerBindingType::Filtering);
+    let frame = group(
+        "Mesh frame",
+        &[
+            entry(0, both, uniform),
+            entry(2, fragment, uniform),
+            entry(3, fragment, storage),
+            entry(4, fragment, storage),
+            entry(5, fragment, storage),
+            entry(20, fragment, storage),
+            entry(21, fragment, uniform),
+            entry(22, fragment, storage),
+        ],
+    );
+    let maps = group(
+        "Mesh surface maps",
+        &[
+            entry(0, fragment, depth(D2)),
+            entry(1, fragment, texture(D2)),
+            entry(2, both, filtering),
+            entry(3, both, texture(D2)),
+            entry(4, fragment, texture(D2)),
+            entry(5, fragment, texture(D2)),
+            entry(6, fragment, texture(D2Array)),
+            entry(7, fragment, texture(D2)),
+            entry(8, fragment, texture(D2)),
+            entry(9, fragment, texture(D3)),
+            entry(10, fragment, uniform),
+            entry(11, fragment, filtering),
+            entry(12, fragment, uniform),
+            entry(13, fragment, depth(D2Array)),
+            entry(14, fragment, sampler(SamplerBindingType::Comparison)),
+            entry(15, fragment, storage),
+            entry(16, fragment, uniform),
+            entry(17, fragment, uniform),
+            entry(20, fragment, uniform),
+            entry(21, fragment, texture(CubeArray)),
+            entry(22, fragment, filtering),
+            entry(23, fragment, storage),
+        ],
+    );
+    let mirror = group(
+        "Mesh reflection inputs",
+        &[
+            entry(0, fragment, texture(D2)),
+            entry(1, fragment, filtering),
+            entry(2, fragment, texture(D3)),
+            entry(3, fragment, storage),
+            entry(4, fragment, texture(D3)),
+        ],
+    );
+    let bed = group(
+        "Mesh pool bed inputs",
+        &[
+            entry(0, fragment, texture(D2)),
+            entry(1, fragment, depth(D2)),
+        ],
+    );
+    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("ExtremEngine forward meshes"),
+        bind_group_layouts: &[Some(&frame), Some(&maps), Some(&mirror), Some(&bed)],
+        immediate_size: 0,
+    })
+}
 
 /// Probe capture and integration source: the forward source, then the
 /// probe entry points.

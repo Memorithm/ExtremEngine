@@ -45,6 +45,8 @@ struct ResidentMesh {
 
 pub(crate) struct Imported {
     forward: wgpu::RenderPipeline,
+    /// Main pass variant that also clears the reflection planes.
+    reflective: Option<wgpu::RenderPipeline>,
     geometry: wgpu::RenderPipeline,
     transparent: wgpu::RenderPipeline,
     /// Transparent surfaces writing their coverage into the reactivity mask.
@@ -140,6 +142,7 @@ impl Imported {
         queue: &wgpu::Queue,
         frame: &wgpu::Buffer,
         media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
         scene_format: wgpu::TextureFormat,
         ibl: &crate::ibl::gpu::IblResources,
     ) -> Result<Self, MeshError> {
@@ -184,6 +187,16 @@ impl Imported {
                     binding: 9,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ]),
@@ -296,6 +309,15 @@ impl Imported {
             depth.clone(),
             &[Some(scene_format.into())],
         );
+        // Screen reflections exist on linear scene targets only.
+        let reflective = (scene_format == crate::develop::SCENE_FORMAT).then(|| {
+            pipeline(
+                "ExtremEngine imported surfaces with reflection planes",
+                "fs_imported_reflective",
+                depth.clone(),
+                &crate::screen_space::reflective_targets(scene_format),
+            )
+        });
         let geometry = pipeline(
             "ExtremEngine imported geometry prepass",
             "fs_imported_geometry",
@@ -429,7 +451,13 @@ impl Imported {
             mapped_at_creation: false,
         });
         let lut = PbrLutTexture::create(device, queue);
-        let frame_group = frame_group(device, &frame_layout, frame, &previous_camera, &lut, media);
+        let frame_group = frame_group(
+            device,
+            &frame_layout,
+            [frame, &previous_camera, visibility],
+            &lut,
+            media,
+        );
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Imported instances"),
             size: MAX_IMPORTED_DRAWS as u64 * INSTANCE_STRIDE,
@@ -439,6 +467,7 @@ impl Imported {
         scope.check()?;
         Ok(Self {
             forward,
+            reflective,
             geometry,
             transparent,
             reactive,
@@ -469,17 +498,18 @@ impl Imported {
         })
     }
 
-    /// Rebuilds the frame group after the participating media changed.
+    /// Rebuilds the frame group after the participating media or the
+    /// screen-space visibility buffer changed.
     pub(crate) fn rebind(
         &mut self,
         device: &wgpu::Device,
         media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
     ) {
         self.frame_group = frame_group(
             device,
             &self.frame_layout,
-            &self.frame,
-            &self.previous_camera,
+            [&self.frame, &self.previous_camera, visibility],
             &self.lut,
             media,
         );
@@ -659,8 +689,13 @@ impl Imported {
     }
 
     /// Draws opaque and masked materials into the main opaque pass; returns the draw calls.
-    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.forward, &self.uncaptured, &self.opaque)
+    /// `reflective` selects the pipeline for a pass with reflection planes.
+    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>, reflective: bool) -> usize {
+        let pipeline = match &self.reflective {
+            Some(pipeline) if reflective => pipeline,
+            _ => &self.forward,
+        };
+        self.draw(pass, pipeline, &self.uncaptured, &self.opaque)
     }
 
     /// Draws opaque and masked materials into the geometry prepass (normal, base colour and
@@ -803,8 +838,7 @@ fn frame_layout_entries(own: &[wgpu::BindGroupLayoutEntry]) -> Vec<wgpu::BindGro
 fn frame_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    frame: &wgpu::Buffer,
-    previous_camera: &wgpu::Buffer,
+    [frame, previous_camera, visibility]: [&wgpu::Buffer; 3],
     lut: &PbrLutTexture,
     media: &crate::volumetric::gpu::MediaResources,
 ) -> wgpu::BindGroup {
@@ -824,6 +858,10 @@ fn frame_group(
         wgpu::BindGroupEntry {
             binding: 9,
             resource: wgpu::BindingResource::Sampler(&lut.sampler),
+        },
+        wgpu::BindGroupEntry {
+            binding: 20,
+            resource: visibility.as_entire_binding(),
         },
     ];
     entries.extend(media.frame_entries());

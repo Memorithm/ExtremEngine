@@ -125,20 +125,56 @@ fn imported_behind(p: vec3f, view: vec3f, roughness: f32) -> vec3f {
     return imported_fill(-view);
 }
 
+// Scales the ambient light by the screen-space visibility of the pixel.
+fn imported_occluded(input: ImportedVertex, s: PbrSurface, f: PbrFrame, env: PbrAmbient) -> PbrAmbient {
+    let open = ambient_visibility(input.clip_position);
+    return PbrAmbient(
+        env.irradiance * diffuse_occlusion(open, s.base_color),
+        env.specular * specular_occlusion(open, dot(f.normal, f.view), s.roughness),
+        env.clearcoat_specular * specular_occlusion(open, dot(f.clearcoat_normal, f.view), s.clearcoat_roughness),
+        env.transmitted,
+    );
+}
+
 @fragment
 fn fs_imported(input: ImportedVertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    return imported_targets(input, front, false).color;
+}
+
+// Main pass with screen reflections, see fs_reflective. The coat keeps the
+// environment: one lobe per pixel is replaced.
+@fragment
+fn fs_imported_reflective(input: ImportedVertex, @builtin(front_facing) front: bool) -> ReflectiveTargets {
+    return imported_targets(input, front, true);
+}
+
+fn imported_targets(input: ImportedVertex, front: bool, reflective: bool) -> ReflectiveTargets {
     let shading = imported_shading(input, front);
-    let s = shading.sample.surface;
+    var s = shading.sample.surface;
     let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
     let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
     let behind = imported_behind(input.world_position, view, s.roughness) * s.base_color;
-    let env = imported_environment(input.world_position, s, f, behind);
+    let env = imported_occluded(input, s, f, imported_environment(input.world_position, s, f, behind));
     let sun = safe_unit(frame.light_direction_intensity.xyz);
     let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w
         * media_sun(input.world_position);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
     rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
-    return encode_target(vec4f(media_surface(input.world_position, rgb), 1.0));
+    var out: ReflectiveTargets;
+    out.color = encode_target(vec4f(media_surface(input.world_position, rgb), 1.0));
+    if reflective && ibl_enabled() {
+        // The ambient response is linear in its inputs: unit specular light
+        // alone gives the weight the environment received, dimmed by the
+        // clouds and fog in front of the surface.
+        s.emissive = vec3f(0.0);
+        let unit = PbrAmbient(vec3f(0.0), vec3f(1.0), vec3f(0.0), vec3f(0.0));
+        let p = input.world_position;
+        let clear = media_surface(p, vec3f(1.0)) - media_surface(p, vec3f(0.0));
+        out.surface = vec4f(f.normal, clamp(s.roughness, 0.0, 1.0));
+        out.weight = vec4f(pbr_ambient(imported_lut, imported_lut_sampler, s, f, unit) * clear, 1.0);
+        out.environment = vec4f(env.specular, 1.0);
+    }
+    return out;
 }
 
 struct ImportedTargets {

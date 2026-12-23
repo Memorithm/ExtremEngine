@@ -128,7 +128,8 @@ fn gi_irradiance(s:GiSample,n:vec3f)->vec3f{return gi_eval(s,n)*gi.spacing.w;}
 // Ambient response of a surface. The distant environment, when there is one,
 // keeps its detail but is scaled to the light that arrives along the
 // reflection; otherwise the grid itself is the reflected radiance.
-fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32)->vec3f{
+fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
+              diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
     let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
     let r=reflect(-v,n);
     let around=gi_irradiance(s,r);
@@ -138,5 +139,6 @@ fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_
         let local=ibl_specular(p,r,roughness)*min(around/max(open,vec3f(1e-4)),vec3f(4));
         specular=mix(local,around,smoothstep(0.35,0.85,roughness));
     }
-    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n),specular);
+    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n)*diffuse_open,
+        specular*specular_open);
 }

@@ -72,12 +72,27 @@ jobs:
             --size 320x180 --spp 512 --out evidence/environment --summary evidence/environment/summary.md \
             --max-noise 0.015 --min-ssim 0.92 --max-mean-delta-e 6 --environment \
             | tee evidence/environment/scores.csv
+          # Again with screen-space occlusion and reflections
+          # (docs/OCCLUSION_ET_REFLEXIONS.md).
+          mkdir -p evidence/screen-space
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence/screen-space --summary evidence/screen-space/summary.md \
+            --max-noise 0.015 --min-ssim 0.94 --max-mean-delta-e 4.5 \
+            --environment --occlusion --reflections \
+            | tee evidence/screen-space/scores.csv
           # And with global illumination probes (docs/ECLAIRAGE_GLOBAL.md).
           mkdir -p evidence/probes
           cargo run --release --locked -p extrem_gpu --example reference_compare -- \
             --size 320x180 --spp 512 --out evidence/probes --summary evidence/probes/summary.md \
             --max-noise 0.015 --min-ssim 0.94 --max-mean-delta-e 3 --environment --probes \
             | tee evidence/probes/scores.csv
+          # Everything together.
+          mkdir -p evidence/combined
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence/combined --summary evidence/combined/summary.md \
+            --max-noise 0.015 --min-ssim 0.95 --max-mean-delta-e 2.5 \
+            --environment --probes --occlusion --reflections \
+            | tee evidence/combined/scores.csv
       - name: Publish scores
         if: always()
         shell: bash
@@ -93,11 +108,23 @@ jobs:
                 echo
                 cat evidence/environment/summary.md
               fi
+              if [[ -f evidence/screen-space/summary.md ]]; then
+                echo
+                echo "#### Avec occlusion et réflexions écran"
+                echo
+                cat evidence/screen-space/summary.md
+              fi
               if [[ -f evidence/probes/summary.md ]]; then
                 echo
                 echo "#### Avec l'éclairage basé image et les sondes d'irradiance"
                 echo
                 cat evidence/probes/summary.md
+              fi
+              if [[ -f evidence/combined/summary.md ]]; then
+                echo
+                echo "#### Avec environnement, sondes, occlusion et réflexions"
+                echo
+                cat evidence/combined/summary.md
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi
