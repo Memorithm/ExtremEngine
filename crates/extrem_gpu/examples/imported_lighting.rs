@@ -72,9 +72,21 @@ impl Block {
 
     fn imported(&self) -> Result<ImportedDraw> {
         let [r, g, b] = self.color;
+        // Loaded files bake the base colour into the mesh; it must not count twice.
+        let vertices = self.mesh.vertices().iter();
+        let baked = MeshData::new_with_normals(
+            vertices
+                .map(|v| MeshVertex {
+                    color: self.color,
+                    ..*v
+                })
+                .collect(),
+            self.mesh.normals().to_vec(),
+            self.mesh.indices().to_vec(),
+        )?;
         let uv = vec![[0.0; 2]; self.mesh.vertices().len()];
         Ok(ImportedDraw {
-            geometry: TexturedGeometry::new(Arc::clone(&self.mesh), uv)?,
+            geometry: TexturedGeometry::new(baked, uv)?,
             material: Arc::new(GltfMaterial {
                 base_color_factor: [r, g, b, 1.0],
                 metallic_factor: 0.0,

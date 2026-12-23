@@ -38,6 +38,8 @@ pub struct ImportedDraw {
 
 struct ResidentMesh {
     source: Arc<TexturedGeometry>,
+    /// The same geometry carrying the vertex colours of the imported shading.
+    stand_in: Arc<crate::MeshData>,
     /// Centre of the object-space bounds, used to order transparent draws.
     center: [f32; 3],
     vertex: wgpu::Buffer,
@@ -542,10 +544,10 @@ impl Imported {
         self.stand_ins = draws
             .iter()
             .zip(&batches)
-            .filter_map(|(draw, &(_, material))| {
+            .filter_map(|(draw, &(mesh, material))| {
                 let (color, material) = self.materials[material].stand_in?;
                 let draw = crate::MeshDraw {
-                    mesh: Arc::clone(draw.geometry.mesh()),
+                    mesh: Arc::clone(&self.meshes[mesh].stand_in),
                     model: draw.model,
                     color,
                     shininess: 0.0,
@@ -858,6 +860,7 @@ fn upload(
     });
     Ok(ResidentMesh {
         source: Arc::clone(geometry),
+        stand_in: stand_in_mesh(geometry)?,
         center,
         vertex: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Imported vertices"),
@@ -934,6 +937,30 @@ fn mean_texel(texture: Option<&crate::MaterialTexture>) -> [f32; 3] {
     })
 }
 
+/// Geometry whose vertex colours are the multipliers of the imported shading. The mesh of a
+/// loaded file already holds its material's base colour, which that shading ignores.
+fn stand_in_mesh(geometry: &TexturedGeometry) -> Result<Arc<crate::MeshData>, MeshError> {
+    let mesh = geometry.mesh();
+    let color = |i: usize| {
+        geometry
+            .colors()
+            .map_or([1.0; 3], |c| [c[i][0], c[i][1], c[i][2]])
+    };
+    let vertices = mesh.vertices();
+    if (0..vertices.len()).all(|i| vertices[i].color == color(i)) {
+        return Ok(Arc::clone(mesh));
+    }
+    let vertices = vertices
+        .iter()
+        .enumerate()
+        .map(|(i, vertex)| crate::MeshVertex {
+            color: color(i),
+            ..*vertex
+        })
+        .collect();
+    crate::MeshData::new_with_normals(vertices, mesh.normals().to_vec(), mesh.indices().to_vec())
+}
+
 /// Colour and uniform finish standing for a textured material in the light passes, or `None`
 /// for materials that let light through: their coverage is not evaluated there.
 fn stand_in_material(material: &GltfMaterial) -> Option<([f32; 4], crate::PbrMaterial)> {
@@ -970,6 +997,29 @@ mod tests {
             ],
         );
         assert_eq!(order, vec![3, 7, 0]);
+    }
+
+    #[test]
+    fn stand_in_mesh_takes_the_colours_of_the_imported_shading() {
+        let mesh = |color| {
+            let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+                .map(|position| crate::MeshVertex { position, color })
+                .to_vec();
+            crate::MeshData::new_with_normals(vertices, vec![[0.0, 0.0, 1.0]; 3], vec![0, 1, 2])
+                .unwrap()
+        };
+        let textured = |mesh: &Arc<crate::MeshData>, colors| {
+            let uv = vec![[0.0; 2]; 3];
+            TexturedGeometry::with_vertex_colors(Arc::clone(mesh), uv, None, None, colors).unwrap()
+        };
+        let white = mesh([1.0; 3]);
+        let same = stand_in_mesh(&textured(&white, None)).unwrap();
+        assert!(Arc::ptr_eq(&same, &white));
+        // A colour baked by the loader is not applied twice.
+        let baked = stand_in_mesh(&textured(&mesh([0.5; 3]), None)).unwrap();
+        assert!(baked.vertices().iter().all(|v| v.color == [1.0; 3]));
+        let tinted = stand_in_mesh(&textured(&white, Some(vec![[0.2, 0.4, 0.6, 1.0]; 3]))).unwrap();
+        assert_eq!(tinted.vertices()[2].color, [0.2, 0.4, 0.6]);
     }
 
     #[test]
