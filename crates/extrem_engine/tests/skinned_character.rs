@@ -233,7 +233,7 @@ mod in_engine {
                 Some(camera),
                 [0., 0.9, 3.2],
                 MeshLight::default(),
-                &[draw.clone()],
+                std::slice::from_ref(&draw),
                 &[],
             )
             .unwrap();
