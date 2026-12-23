@@ -24,6 +24,8 @@ $payload = @{
     'FONT-LICENSE.txt' = Join-Path $studio 'FONT-LICENSE.txt'
     'LICENSE-MIT' = Join-Path $root 'LICENSE-MIT'
     'LICENSE-APACHE' = Join-Path $root 'LICENSE-APACHE'
+    'forge\atelier_objet.py' = Join-Path $root 'crates\extrem_engine\forge\atelier_objet.py'
+    'forge\LICENSE-GPL-3.0.txt' = Join-Path $root 'crates\extrem_engine\forge\LICENSE-GPL-3.0.txt'
 }
 foreach ($file in $payload.Values) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {

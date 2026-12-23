@@ -22,6 +22,8 @@
 //! the root joints, are folded into the joint's bind transform and into its
 //! animation keys. Only the embedded binary chunk is read: external files are
 //! refused.
+pub mod object;
+
 use crate::morph::{MorphClip, MorphError, MorphSet, MorphTarget, MorphTrack};
 use crate::rig::RigDefinition;
 use crate::skin::SkinVertex;
@@ -450,8 +452,8 @@ impl<'a> Document<'a> {
         })
     }
 
-    fn import(&self) -> Result<SkinnedAsset, GltfError> {
-        // Parent of each node, refusing shared children and cycles.
+    /// Parent of each node, refusing shared children and cycles.
+    fn parents(&self) -> Result<Vec<Option<usize>>, GltfError> {
         let mut parent = vec![None; self.nodes.len()];
         for (i, node) in self.nodes.iter().enumerate() {
             for child in array(node, "children")? {
@@ -475,7 +477,11 @@ impl<'a> Document<'a> {
                 }
             }
         }
+        Ok(parent)
+    }
 
+    fn import(&self) -> Result<SkinnedAsset, GltfError> {
+        let parent = self.parents()?;
         let skinned: Vec<usize> = (0..self.nodes.len())
             .filter(|&i| {
                 get(&self.nodes[i], "mesh").is_some() && get(&self.nodes[i], "skin").is_some()
@@ -548,34 +554,7 @@ impl<'a> Document<'a> {
         let folded_nodes: std::collections::HashSet<usize> =
             folded.iter().flatten().copied().collect();
 
-        // Parent-first order.
-        let order: Vec<usize> = if joint_parent
-            .iter()
-            .enumerate()
-            .all(|(s, p)| p.is_none_or(|p| p < s))
-        {
-            (0..joint_nodes.len()).collect()
-        } else {
-            let mut children = vec![Vec::new(); joint_nodes.len()];
-            let mut stack = Vec::new();
-            for (s, p) in joint_parent.iter().enumerate() {
-                match p {
-                    Some(p) => children[*p].push(s),
-                    None => stack.push(s),
-                }
-            }
-            stack.reverse();
-            let mut order = Vec::with_capacity(joint_nodes.len());
-            while let Some(s) = stack.pop() {
-                order.push(s);
-                stack.extend(children[s].iter().rev());
-            }
-            order
-        };
-        let mut new_of_slot = vec![0usize; joint_nodes.len()];
-        for (new, &slot) in order.iter().enumerate() {
-            new_of_slot[slot] = new;
-        }
+        let (order, new_of_slot) = parent_first(&joint_parent);
 
         let mut prefixes = vec![Transform::IDENTITY; joint_nodes.len()];
         let mut joints = Vec::with_capacity(joint_nodes.len());
@@ -1067,6 +1046,39 @@ impl<'a> Document<'a> {
         }
         Ok(None)
     }
+}
+
+/// Parent-first order of a forest given each slot's parent, and the position
+/// of each slot in it. An order that is already parent-first is kept.
+fn parent_first(parents: &[Option<usize>]) -> (Vec<usize>, Vec<usize>) {
+    let order: Vec<usize> = if parents
+        .iter()
+        .enumerate()
+        .all(|(s, p)| p.is_none_or(|p| p < s))
+    {
+        (0..parents.len()).collect()
+    } else {
+        let mut children = vec![Vec::new(); parents.len()];
+        let mut stack = Vec::new();
+        for (s, p) in parents.iter().enumerate() {
+            match p {
+                Some(p) => children[*p].push(s),
+                None => stack.push(s),
+            }
+        }
+        stack.reverse();
+        let mut order = Vec::with_capacity(parents.len());
+        while let Some(s) = stack.pop() {
+            order.push(s);
+            stack.extend(children[s].iter().rev());
+        }
+        order
+    };
+    let mut position = vec![0usize; parents.len()];
+    for (new, &slot) in order.iter().enumerate() {
+        position[slot] = new;
+    }
+    (order, position)
 }
 
 struct AnimationContext<'a> {

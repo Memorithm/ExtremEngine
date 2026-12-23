@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A model connected to the local Studio server can create objects on demand: it describes parts, materials and motions as a bounded plan, an installed modelling application builds it, and the animated object lands in the project, optionally placed in the scene (`object_guide`, `object_preview`, `object_create`, docs/OBJETS_A_LA_DEMANDE.md).
+- Animated objects made of moving parts are imported with their hierarchy, clips and behaviour (`extrem_animation::gltf::object`, `extrem_engine::animated_object`). The Studio plays them, with doors that open for visitors and collisions that follow.
 - The mesh renderer draws on the software adapter of Windows, which crashed on its first draw. The main passes call each large shader function once and select between results instead of branching (docs/ADAPTATEUR_LOGICIEL_WINDOWS.md); images are unchanged.
 - Meshes skinned on the GPU are drawn by the mesh renderer in every pass, with geometry-prepass motion from the skin's previous output (`MeshRenderer::set_skinned_mesh`, `MeshData::with_envelope`).
 - Added opt-in horizon-based ambient occlusion and screen-space reflections that replace the environment's specular light where a ray finds the scene (`MeshRenderer::set_ambient_occlusion`, `MeshRenderer::set_screen_reflections`, docs/OCCLUSION_ET_REFLEXIONS.md).

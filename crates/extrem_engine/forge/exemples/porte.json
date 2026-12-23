@@ -1,0 +1,20 @@
+{
+  "name": "Porte en bois",
+  "materials": [
+    {"name": "chene", "pattern": "planks", "color": "#9a6a3c", "color2": "#5d3a1c", "roughness": 0.65, "scale": 0.8},
+    {"name": "fer", "color": "#3a3d42", "metallic": 1, "roughness": 0.45}
+  ],
+  "parts": [
+    {"name": "montants", "shape": {"kind": "box", "size": [0.12, 2.1, 0.16]}, "position": [0.51, 1.05, 0], "bevel": 0.008, "mirror": "x", "material": "chene"},
+    {"name": "linteau", "shape": {"kind": "box", "size": [1.14, 0.14, 0.16]}, "position": [0, 2.17, 0], "bevel": 0.008, "material": "chene"},
+    {"name": "battant", "shape": {"kind": "box", "size": [0.88, 2.08, 0.05]}, "position": [-0.44, 1.05, 0], "offset": [0.44, 0, 0], "bevel": 0.004, "material": "chene"},
+    {"name": "pentures", "parent": "battant", "shape": {"kind": "box", "size": [0.6, 0.05, 0.065]}, "position": [0.3, -0.7, 0], "array": {"count": 2, "step": [0, 1.4, 0]}, "material": "fer"},
+    {"name": "poignee", "parent": "battant", "shape": {"kind": "tube", "path": [[0, -0.09, 0], [0, -0.07, 0.05], [0, 0.07, 0.05], [0, 0.09, 0]], "radius": 0.01, "smooth": true}, "position": [0.8, 0, 0.025], "solid": false, "material": "fer"}
+  ],
+  "animations": [
+    {"name": "ouvrir", "duration": 1.2, "tracks": [
+      {"part": "battant", "channel": "rotation", "axis": [0, 1, 0], "keys": [{"t": 0, "value": 0}, {"t": 1.2, "value": 95}]}
+    ]}
+  ],
+  "behavior": {"trigger": "proximity", "animation": "ouvrir", "distance": 1.8}
+}

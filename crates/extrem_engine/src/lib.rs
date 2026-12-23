@@ -10,6 +10,7 @@ mod quality_loop;
 pub use quality_loop::QualityLoop;
 mod extraction;
 pub use extraction::{RenderExtractionStats, RenderExtractor, extract_transforms, select_camera};
+pub mod animated_object;
 mod game;
 pub mod get_up;
 pub mod navigation;

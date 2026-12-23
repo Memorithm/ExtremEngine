@@ -2,6 +2,7 @@
 //! never interpreted as filesystem paths.
 use super::*;
 use extrem_engine::ImportedMeshProxy;
+use extrem_engine::animated_object::{ObjectError, ObjectModel};
 use extrem_gpu::{
     ImportedDraw, ImportedGeometry, ImportedStaticMesh, TexturedGeometry, import_static_glb,
     import_static_gltf,
@@ -10,8 +11,8 @@ use extrem_math::Mat4;
 use std::io::Read;
 use std::path::Path;
 
-const FILE_LIMIT: usize = 2 * 1024 * 1024;
-const MAX_FILES: usize = 12;
+pub const FILE_LIMIT: usize = 2 * 1024 * 1024;
+pub const MAX_FILES: usize = 12;
 pub const PAGE: usize = 3;
 pub const SIDE: usize = 40;
 const EXAMPLES: [(&str, &[u8]); 3] = [
@@ -26,6 +27,15 @@ pub struct Asset {
     pub dimensions: Vec3,
     pub preview: Vec<u32>,
     pbr: Option<NativeMaterials>,
+    object: Option<Articulated>,
+}
+
+/// The moving parts of a model, with the change of frame from the file's own
+/// units to the unit box that Studio places.
+#[derive(Clone)]
+pub(super) struct Articulated {
+    pub model: ObjectModel,
+    pub normalize: Mat4,
 }
 pub struct Catalog {
     pub items: Vec<Asset>,
@@ -51,6 +61,25 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
         return Err("fichier trop grand".into());
     }
     Ok(bytes)
+}
+
+fn is_model(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".gltf") || lower.ends_with(".glb")
+}
+
+/// Number of model files in a folder, readable or not.
+pub fn file_count(dir: &Path) -> Result<usize> {
+    Ok(std::fs::read_dir(dir)?
+        .take(1024)
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_model))
+        .count())
+}
+
+/// Whether the catalogue would accept these GLB bytes.
+pub fn check(glb: &[u8]) -> Result<()> {
+    Asset::decode("Objet.glb", glb, None).map(|_| ())
 }
 
 // Stable change detector, not an authentication mechanism.
@@ -82,8 +111,7 @@ impl Catalog {
             let Ok(name) = entry?.file_name().into_string() else {
                 continue;
             };
-            let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".gltf") && !lower.ends_with(".glb") {
+            if !is_model(&name) {
                 continue;
             }
             if name.len() > 56
@@ -148,39 +176,76 @@ impl Asset {
             })?
         };
         let key = format!("@{hash:016x}:{name}");
-        let (geometry, dimensions, normalize) = combine(&parts)?;
-        let pbr = if name.to_ascii_lowercase().ends_with(".glb") {
-            if parts.len() > 64 {
+        let glb = name.to_ascii_lowercase().ends_with(".glb");
+        let object = if glb { articulated(data)? } else { None };
+        let pieces: Vec<(&MeshData, Transform)> = match &object {
+            Some(model) => model
+                .parts()
+                .iter()
+                .map(|p| (&**p.geometry.mesh(), model.rest()[p.joint.0]))
+                .collect(),
+            None => parts
+                .iter()
+                .map(|p| (&**p.geometry.mesh(), Transform::IDENTITY))
+                .collect(),
+        };
+        let metric = object.as_ref().is_some_and(ObjectModel::is_described);
+        let (geometry, dimensions, normalize) = combine(&pieces, metric)?;
+        let pbr = if glb {
+            if parts.len() > 64 || pieces.len() > 64 {
                 return Err("GLB : maximum 64 primitives".into());
             }
             check_texture_budget(&parts)?;
-            let mut draws = Vec::with_capacity(parts.len());
-            for part in parts {
-                let mesh = match part.geometry {
-                    ImportedGeometry::Textured(mesh) => mesh,
-                    ImportedGeometry::Untextured(mesh) => {
-                        let count = mesh.vertices().len();
-                        TexturedGeometry::new(mesh, vec![[0.; 2]; count])?
-                    }
-                };
-                draws.push(ImportedDraw {
-                    geometry: mesh,
-                    material: part.material,
-                    model: normalize.data,
-                });
+            let mut draws = Vec::with_capacity(pieces.len());
+            if let Some(model) = &object {
+                draws.extend(model.draws(model.rest(), normalize));
+            } else {
+                for part in parts {
+                    let mesh = match part.geometry {
+                        ImportedGeometry::Textured(mesh) => mesh,
+                        ImportedGeometry::Untextured(mesh) => {
+                            let count = mesh.vertices().len();
+                            TexturedGeometry::new(mesh, vec![[0.; 2]; count])?
+                        }
+                    };
+                    draws.push(ImportedDraw {
+                        geometry: mesh,
+                        material: part.material,
+                        model: normalize.data,
+                    });
+                }
             }
             Some(NativeMaterials(draws.into()))
         } else {
             None
         };
-        let preview = thumbnail(&geometry, dimensions);
+        let largest = dimensions.x.max(dimensions.y).max(dimensions.z);
+        let preview = thumbnail(&geometry, dimensions * (2.5 / largest));
         Ok(Self {
             key,
             geometry,
             dimensions,
             preview,
             pbr,
+            object: object.map(|model| Articulated { model, normalize }),
         })
+    }
+}
+
+// A file made of several nodes, with clips or with an embedded behaviour is
+// assembled from its node hierarchy. A single static node keeps the mesh-local
+// frame that existing scenes were saved with.
+fn articulated(data: &[u8]) -> Result<Option<ObjectModel>> {
+    match ObjectModel::from_glb(data) {
+        Ok(model)
+            if model.is_described()
+                || !model.asset().clips.is_empty()
+                || model.asset().meshes.len() > 1 =>
+        {
+            Ok(Some(model))
+        }
+        Err(error @ ObjectError::Behavior(_)) => Err(error.into()),
+        _ => Ok(None),
     }
 }
 
@@ -232,9 +297,20 @@ fn check_texture_budget(parts: &[ImportedStaticMesh]) -> Result<()> {
 #[derive(Clone)]
 pub(super) struct NativeMaterials(Arc<[ImportedDraw]>);
 
+impl NativeMaterials {
+    /// Surfaces of an articulated model in a pose of its joints.
+    pub(super) fn posed(object: &Articulated, pose: &[Transform]) -> Self {
+        Self(object.model.draws(pose, object.normalize).collect())
+    }
+}
+
 impl Asset {
     fn native_count(&self) -> usize {
         self.pbr.as_ref().map_or(0, |materials| materials.0.len())
+    }
+
+    pub(super) fn object(&self) -> Option<&Articulated> {
+        self.object.as_ref()
     }
 
     pub(super) fn check_material_capacity(&self, world: &World) -> Result<()> {
@@ -294,17 +370,17 @@ pub(super) fn draws(world: &World) -> Result<Vec<ImportedDraw>> {
 // Rebase each primitive into the same unit bounds used by Studio's handles.
 // The object scale restores the original aspect ratio. Compensate normals
 // for this non-uniform change of coordinates before upload.
-fn combine(parts: &[ImportedStaticMesh]) -> Result<(Arc<MeshData>, Vec3, Mat4)> {
+// Models described in metres keep their real size; others fill 2.5 units.
+fn combine(parts: &[(&MeshData, Transform)], metric: bool) -> Result<(Arc<MeshData>, Vec3, Mat4)> {
     let mut lo = [f32::INFINITY; 3];
     let mut hi = [f32::NEG_INFINITY; 3];
     let mut bytes = 0;
-    for part in parts {
-        let mesh = part.geometry.mesh();
+    for (mesh, place) in parts {
         bytes += mesh.payload_bytes();
         if bytes > FILE_LIMIT {
             return Err("maillage trop lourd".into());
         }
-        let bounds = mesh.local_aabb();
+        let bounds = extrem_gpu::transform_aabb(&place.to_mat4().data, mesh.local_aabb())?;
         for i in 0..3 {
             lo[i] = lo[i].min(bounds.min[i]);
             hi[i] = hi[i].max(bounds.max[i]);
@@ -315,20 +391,24 @@ fn combine(parts: &[ImportedStaticMesh]) -> Result<(Arc<MeshData>, Vec3, Mat4)> 
     if !extent.is_finite() || largest < 1e-6 {
         return Err("dimensions invalides".into());
     }
-    let factor = 2.5 / largest;
+    let factor = if metric { 1. } else { 2.5 / largest };
     let dims = extent * factor;
     let dimensions = Vec3::new(dims.x.max(0.01), dims.y.max(0.01), dims.z.max(0.01));
     let inv = Vec3::new(1.0 / dimensions.x, 1.0 / dimensions.y, 1.0 / dimensions.z);
     let (mut vertices, mut indices, mut normals) = (Vec::new(), Vec::new(), Vec::new());
-    for part in parts {
-        let mesh = part.geometry.mesh();
+    for (mesh, place) in parts {
         let base = vertices.len() as u32;
         indices.extend(mesh.indices().iter().map(|i| i + base));
         for (mut v, n) in mesh.vertices().iter().copied().zip(mesh.normals()) {
-            let p = ((vector(v.position) - vector(lo) - extent * 0.5) * factor).component_mul(inv);
+            let point = place.transform_point(vector(v.position));
+            let p = ((point - vector(lo) - extent * 0.5) * factor).component_mul(inv);
             v.position = [p.x, p.y, p.z];
             vertices.push(v);
-            let normal = vector(*n).component_mul(dimensions);
+            let s = place.scale;
+            let n = place
+                .rotation
+                .rotate_vec3(Vec3::new(n[0] / s.x, n[1] / s.y, n[2] / s.z));
+            let normal = n.component_mul(dimensions);
             normals.push([normal.x, normal.y, normal.z]);
         }
     }

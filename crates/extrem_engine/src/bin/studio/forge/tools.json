@@ -1,0 +1,910 @@
+[
+ {
+  "name": "object_guide",
+  "description": "À appeler avant de créer un objet : état du modeleur 3D, projets existants, conventions et exemples de plans.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {},
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "object_preview",
+  "description": "Vérifier un plan d’objet sans rien modéliser ni écrire. Le message d’erreur indique le champ à corriger.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "object": {
+     "type": "object",
+     "description": "Plan de l’objet. Lire object_guide pour les conventions et des exemples complets.",
+     "properties": {
+      "name": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 40
+      },
+      "materials": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 8,
+       "items": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,32}$"
+         },
+         "pattern": {
+          "type": "string",
+          "enum": [
+           "plain",
+           "wood",
+           "planks",
+           "stone",
+           "bricks",
+           "metal",
+           "rust",
+           "fabric",
+           "marble"
+          ]
+         },
+         "color": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$"
+         },
+         "color2": {
+          "type": "string",
+          "pattern": "^#[0-9a-fA-F]{6}$",
+          "description": "Seconde couleur du motif : veines, joints, taches"
+         },
+         "roughness": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+         },
+         "metallic": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+         },
+         "emission": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 20
+         },
+         "transmission": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "1 pour du verre"
+         },
+         "scale": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 10,
+          "description": "Mètres couverts par une répétition du motif"
+         }
+        },
+        "required": [
+         "name",
+         "color"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "parts": {
+       "type": "array",
+       "minItems": 1,
+       "maxItems": 64,
+       "items": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,32}$"
+         },
+         "parent": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,32}$",
+          "description": "Pièce déclarée plus haut"
+         },
+         "shape": {
+          "oneOf": [
+           {
+            "type": "object",
+            "description": "Pavé centré",
+            "properties": {
+             "kind": {
+              "const": "box"
+             },
+             "size": {
+              "type": "array",
+              "items": {
+               "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Largeur, hauteur, profondeur"
+             }
+            },
+            "required": [
+             "kind",
+             "size"
+            ],
+            "additionalProperties": false
+           },
+           {
+            "type": "object",
+            "description": "Cylindre ou cône vertical centré",
+            "properties": {
+             "kind": {
+              "const": "cylinder"
+             },
+             "radius": {
+              "type": "number",
+              "minimum": 0.002,
+              "maximum": 20
+             },
+             "radius_top": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 20,
+              "description": "Rayon du haut, 0 pour un cône"
+             },
+             "height": {
+              "type": "number",
+              "minimum": 0.002,
+              "maximum": 20
+             },
+             "segments": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 64
+             }
+            },
+            "required": [
+             "kind",
+             "radius",
+             "height"
+            ],
+            "additionalProperties": false
+           },
+           {
+            "type": "object",
+            "description": "Sphère ou ellipsoïde",
+            "properties": {
+             "kind": {
+              "const": "sphere"
+             },
+             "size": {
+              "type": "array",
+              "items": {
+               "type": "number"
+              },
+              "minItems": 3,
+              "maxItems": 3,
+              "description": "Diamètres sur x, y, z"
+             },
+             "segments": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 64
+             }
+            },
+            "required": [
+             "kind",
+             "size"
+            ],
+            "additionalProperties": false
+           },
+           {
+            "type": "object",
+            "description": "Anneau horizontal",
+            "properties": {
+             "kind": {
+              "const": "torus"
+             },
+             "radius": {
+              "type": "number",
+              "minimum": 0.002,
+              "maximum": 20
+             },
+             "tube": {
+              "type": "number",
+              "minimum": 0.002,
+              "maximum": 20
+             },
+             "segments": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 64
+             }
+            },
+            "required": [
+             "kind",
+             "radius",
+             "tube"
+            ],
+            "additionalProperties": false
+           },
+           {
+            "type": "object",
+            "description": "Contour épaissi le long de z, centré",
+            "properties": {
+             "kind": {
+              "const": "extrude"
+             },
+             "outline": {
+              "type": "array",
+              "minItems": 3,
+              "maxItems": 64,
+              "description": "Contour fermé [x, y] sans croisement",
+              "items": {
+               "type": "array",
+               "items": {
+                "type": "number"
+               },
+               "minItems": 2,
+               "maxItems": 2
+              }
+             },
+             "depth": {
+              "type": "number",
+              "minimum": 0.002,
+              "maximum": 20
+             }
+            },
+            "required": [
+             "kind",
+             "outline",
+             "depth"
+            ],
+            "additionalProperties": false
+           },
+           {
+            "type": "object",
+            "description": "Forme tournée autour de y",
+            "properties": {
+             "kind": {
+              "const": "lathe"
+             },
+             "profile": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 32,
+              "description": "Points [rayon, y] du bas vers le haut",
+              "items": {
+               "type": "array",
+               "items": {
+                "type": "number"
+               },
+               "minItems": 2,
+               "maxItems": 2
+              }
+             },
+             "segments": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 64
+             }
+            },
+            "required": [
+             "kind",
+             "profile"
+            ],
+            "additionalProperties": false
+           },
+           {
+            "type": "object",
+            "description": "Tuyau, poignée, câble",
+            "properties": {
+             "kind": {
+              "const": "tube"
+             },
+             "path": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 32,
+              "description": "Points du chemin",
+              "items": {
+               "type": "array",
+               "items": {
+                "type": "number"
+               },
+               "minItems": 3,
+               "maxItems": 3
+              }
+             },
+             "radius": {
+              "type": "number",
+              "minimum": 0.002,
+              "maximum": 20
+             },
+             "segments": {
+              "type": "integer",
+              "minimum": 3,
+              "maximum": 64
+             },
+             "smooth": {
+              "type": "boolean"
+             }
+            },
+            "required": [
+             "kind",
+             "path",
+             "radius"
+            ],
+            "additionalProperties": false
+           }
+          ]
+         },
+         "material": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,32}$"
+         },
+         "position": {
+          "type": "array",
+          "items": {
+           "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Origine (pivot) de la pièce dans son parent"
+         },
+         "rotation": {
+          "type": "array",
+          "items": {
+           "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Degrés autour de x, y, z"
+         },
+         "offset": {
+          "type": "array",
+          "items": {
+           "type": "number"
+          },
+          "minItems": 3,
+          "maxItems": 3,
+          "description": "Décalage de la forme par rapport au pivot"
+         },
+         "bevel": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Arêtes adoucies, en mètres"
+         },
+         "cuts": {
+          "type": "array",
+          "maxItems": 8,
+          "description": "Formes retirées de la pièce",
+          "items": {
+           "type": "object",
+           "properties": {
+            "shape": {
+             "oneOf": [
+              {
+               "type": "object",
+               "description": "Pavé centré",
+               "properties": {
+                "kind": {
+                 "const": "box"
+                },
+                "size": {
+                 "type": "array",
+                 "items": {
+                  "type": "number"
+                 },
+                 "minItems": 3,
+                 "maxItems": 3,
+                 "description": "Largeur, hauteur, profondeur"
+                }
+               },
+               "required": [
+                "kind",
+                "size"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "description": "Cylindre ou cône vertical centré",
+               "properties": {
+                "kind": {
+                 "const": "cylinder"
+                },
+                "radius": {
+                 "type": "number",
+                 "minimum": 0.002,
+                 "maximum": 20
+                },
+                "radius_top": {
+                 "type": "number",
+                 "minimum": 0,
+                 "maximum": 20,
+                 "description": "Rayon du haut, 0 pour un cône"
+                },
+                "height": {
+                 "type": "number",
+                 "minimum": 0.002,
+                 "maximum": 20
+                },
+                "segments": {
+                 "type": "integer",
+                 "minimum": 3,
+                 "maximum": 64
+                }
+               },
+               "required": [
+                "kind",
+                "radius",
+                "height"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "description": "Sphère ou ellipsoïde",
+               "properties": {
+                "kind": {
+                 "const": "sphere"
+                },
+                "size": {
+                 "type": "array",
+                 "items": {
+                  "type": "number"
+                 },
+                 "minItems": 3,
+                 "maxItems": 3,
+                 "description": "Diamètres sur x, y, z"
+                },
+                "segments": {
+                 "type": "integer",
+                 "minimum": 3,
+                 "maximum": 64
+                }
+               },
+               "required": [
+                "kind",
+                "size"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "description": "Anneau horizontal",
+               "properties": {
+                "kind": {
+                 "const": "torus"
+                },
+                "radius": {
+                 "type": "number",
+                 "minimum": 0.002,
+                 "maximum": 20
+                },
+                "tube": {
+                 "type": "number",
+                 "minimum": 0.002,
+                 "maximum": 20
+                },
+                "segments": {
+                 "type": "integer",
+                 "minimum": 3,
+                 "maximum": 64
+                }
+               },
+               "required": [
+                "kind",
+                "radius",
+                "tube"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "description": "Contour épaissi le long de z, centré",
+               "properties": {
+                "kind": {
+                 "const": "extrude"
+                },
+                "outline": {
+                 "type": "array",
+                 "minItems": 3,
+                 "maxItems": 64,
+                 "description": "Contour fermé [x, y] sans croisement",
+                 "items": {
+                  "type": "array",
+                  "items": {
+                   "type": "number"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                 }
+                },
+                "depth": {
+                 "type": "number",
+                 "minimum": 0.002,
+                 "maximum": 20
+                }
+               },
+               "required": [
+                "kind",
+                "outline",
+                "depth"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "description": "Forme tournée autour de y",
+               "properties": {
+                "kind": {
+                 "const": "lathe"
+                },
+                "profile": {
+                 "type": "array",
+                 "minItems": 2,
+                 "maxItems": 32,
+                 "description": "Points [rayon, y] du bas vers le haut",
+                 "items": {
+                  "type": "array",
+                  "items": {
+                   "type": "number"
+                  },
+                  "minItems": 2,
+                  "maxItems": 2
+                 }
+                },
+                "segments": {
+                 "type": "integer",
+                 "minimum": 3,
+                 "maximum": 64
+                }
+               },
+               "required": [
+                "kind",
+                "profile"
+               ],
+               "additionalProperties": false
+              },
+              {
+               "type": "object",
+               "description": "Tuyau, poignée, câble",
+               "properties": {
+                "kind": {
+                 "const": "tube"
+                },
+                "path": {
+                 "type": "array",
+                 "minItems": 2,
+                 "maxItems": 32,
+                 "description": "Points du chemin",
+                 "items": {
+                  "type": "array",
+                  "items": {
+                   "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3
+                 }
+                },
+                "radius": {
+                 "type": "number",
+                 "minimum": 0.002,
+                 "maximum": 20
+                },
+                "segments": {
+                 "type": "integer",
+                 "minimum": 3,
+                 "maximum": 64
+                },
+                "smooth": {
+                 "type": "boolean"
+                }
+               },
+               "required": [
+                "kind",
+                "path",
+                "radius"
+               ],
+               "additionalProperties": false
+              }
+             ]
+            },
+            "position": {
+             "type": "array",
+             "items": {
+              "type": "number"
+             },
+             "minItems": 3,
+             "maxItems": 3,
+             "description": "Dans le repère de la forme"
+            },
+            "rotation": {
+             "type": "array",
+             "items": {
+              "type": "number"
+             },
+             "minItems": 3,
+             "maxItems": 3,
+             "description": "Degrés"
+            }
+           },
+           "required": [
+            "shape"
+           ],
+           "additionalProperties": false
+          }
+         },
+         "array": {
+          "type": "object",
+          "description": "Répète la pièce ; turn la fait tourner autour du pivot",
+          "properties": {
+           "count": {
+            "type": "integer",
+            "minimum": 2,
+            "maximum": 32
+           },
+           "step": {
+            "type": "array",
+            "items": {
+             "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Décalage entre copies"
+           },
+           "turn": {
+            "type": "array",
+            "items": {
+             "type": "number"
+            },
+            "minItems": 3,
+            "maxItems": 3,
+            "description": "Degrés entre copies"
+           }
+          },
+          "required": [
+           "count"
+          ],
+          "additionalProperties": false
+         },
+         "mirror": {
+          "type": "string",
+          "enum": [
+           "x",
+           "y",
+           "z"
+          ],
+          "description": "Ajoute la copie symétrique par rapport à l’origine du parent"
+         },
+         "solid": {
+          "type": "boolean",
+          "description": "false pour laisser passer les personnages"
+         }
+        },
+        "required": [
+         "name",
+         "shape",
+         "material"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "animations": {
+       "type": "array",
+       "maxItems": 8,
+       "items": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9_-]{1,32}$"
+         },
+         "duration": {
+          "type": "number",
+          "minimum": 0.05,
+          "maximum": 60
+         },
+         "tracks": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+           "type": "object",
+           "properties": {
+            "part": {
+             "type": "string",
+             "pattern": "^[a-z0-9_-]{1,32}$"
+            },
+            "channel": {
+             "type": "string",
+             "enum": [
+              "rotation",
+              "position",
+              "scale"
+             ]
+            },
+            "axis": {
+             "type": "array",
+             "items": {
+              "type": "number"
+             },
+             "minItems": 3,
+             "maxItems": 3,
+             "description": "Axe d’une rotation"
+            },
+            "easing": {
+             "type": "string",
+             "enum": [
+              "smooth",
+              "linear"
+             ]
+            },
+            "keys": {
+             "type": "array",
+             "minItems": 2,
+             "maxItems": 64,
+             "items": {
+              "type": "object",
+              "properties": {
+               "t": {
+                "type": "number",
+                "minimum": 0
+               },
+               "value": {
+                "description": "Angle en degrés pour rotation, vecteur sinon",
+                "anyOf": [
+                 {
+                  "type": "number"
+                 },
+                 {
+                  "type": "array",
+                  "items": {
+                   "type": "number"
+                  },
+                  "minItems": 3,
+                  "maxItems": 3,
+                  "description": "x, y, z"
+                 }
+                ]
+               }
+              },
+              "required": [
+               "t",
+               "value"
+              ],
+              "additionalProperties": false
+             }
+            }
+           },
+           "required": [
+            "part",
+            "channel",
+            "keys"
+           ],
+           "additionalProperties": false
+          }
+         }
+        },
+        "required": [
+         "name",
+         "duration",
+         "tracks"
+        ],
+        "additionalProperties": false
+       }
+      },
+      "behavior": {
+       "type": "object",
+       "properties": {
+        "trigger": {
+         "type": "string",
+         "enum": [
+          "manual",
+          "loop",
+          "proximity"
+         ]
+        },
+        "animation": {
+         "type": "string",
+         "pattern": "^[a-z0-9_-]{1,32}$"
+        },
+        "distance": {
+         "type": "number",
+         "minimum": 0.3,
+         "maximum": 20
+        }
+       },
+       "additionalProperties": false
+      }
+     },
+     "required": [
+      "name",
+      "materials",
+      "parts"
+     ],
+     "additionalProperties": false
+    }
+   },
+   "required": [
+    "object"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": true,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ },
+ {
+  "name": "object_create",
+  "description": "Modéliser, texturer et animer un objet, puis l’ajouter à un projet Studio. Renvoie des images de l’objet au repos et en mouvement. N’écrase jamais un fichier.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "project": {
+     "type": "string",
+     "description": "Nom d’un projet existant"
+    },
+    "object": {
+     "type": "object",
+     "description": "Même plan que le champ object de object_preview."
+    },
+    "place": {
+     "type": "object",
+     "description": "Pose l’objet dans une nouvelle version de la scène. Sans y, la base repose sur le sol le plus haut à cet endroit.",
+     "properties": {
+      "x": {
+       "type": "number",
+       "minimum": -60,
+       "maximum": 60
+      },
+      "z": {
+       "type": "number",
+       "minimum": -60,
+       "maximum": 60
+      },
+      "y": {
+       "type": "number",
+       "minimum": -60,
+       "maximum": 60
+      },
+      "rotation": {
+       "type": "number",
+       "minimum": -360,
+       "maximum": 360,
+       "description": "Degrés autour de la verticale"
+      }
+     },
+     "required": [
+      "x",
+      "z"
+     ],
+     "additionalProperties": false
+    },
+    "picture": {
+     "type": "boolean",
+     "description": "false pour ne pas calculer les images"
+    }
+   },
+   "required": [
+    "project",
+    "object"
+   ],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": false,
+   "openWorldHint": false
+  }
+ }
+]

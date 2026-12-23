@@ -108,6 +108,10 @@ scène conserve les nouvelles hauteurs pour l’éditeur et la simulation.
 
 L’outil agit sur les terrasses de Studio, pas sur un terrain voxel, une
 surface continue ou une carte de hauteurs importée.
+
+Le même serveur fabrique aussi des objets animés à la demande :
+[OBJETS_A_LA_DEMANDE.md](OBJETS_A_LA_DEMANDE.md).
+
 ## Brouillon local IA / MCP
 
 Un modèle ou un outil peut produire un JSON de plan respectant le contrat du

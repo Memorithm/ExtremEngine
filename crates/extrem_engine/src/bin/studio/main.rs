@@ -4,6 +4,7 @@ mod camera;
 mod character_export;
 mod depth;
 mod forecast;
+mod forge;
 mod heightmap;
 mod landforms;
 mod lens;

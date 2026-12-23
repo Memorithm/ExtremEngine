@@ -24,6 +24,8 @@ Source: "{#StudioDir}\studio.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StudioDir}\FONT-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectDir}\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ProjectDir}\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#ProjectDir}\crates\extrem_engine\forge\atelier_objet.py"; DestDir: "{app}\forge"; Flags: ignoreversion
+Source: "{#ProjectDir}\crates\extrem_engine\forge\LICENSE-GPL-3.0.txt"; DestDir: "{app}\forge"; Flags: ignoreversion
 
 [Icons]
 Name: "{userprograms}\Extrem Studio"; Filename: "{app}\studio.exe"; WorkingDir: "{app}"
