@@ -10,7 +10,7 @@ struct SkyUniforms {
     sun:vec4f,         // unit direction to the sun, angular radius
     sun_light:vec4f,   // pre-exposed top-of-atmosphere illuminance RGB, exposure
     sun_seen:vec4f,    // transmittance from the camera to the sun, aerial range
-    world:vec4f,       // kilometres per world unit, eye altitude offset, reserved
+    world:vec4f,       // kilometres per world unit, reserved, pre-exposed star radiance
 };
 
 const SKY_PI:f32=3.14159265358979;

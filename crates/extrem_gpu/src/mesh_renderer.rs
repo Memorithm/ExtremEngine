@@ -127,6 +127,14 @@ pub struct MeshRenderer {
     captured_color: Option<wgpu::Texture>,
     depth: wgpu::Texture,
     pipeline: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    forward_layout: wgpu::PipelineLayout,
+    /// Opaque pipeline that also fills the reflection planes, built when
+    /// screen reflections are first enabled.
+    reflective_pipeline: Option<wgpu::RenderPipeline>,
+    screen: crate::screen_space::ScreenSpace,
+    /// Visibility buffer of cameras without screen-space occlusion.
+    open_sky: wgpu::Buffer,
     sensor_offset: [f32; 2],
     frame_uniforms: wgpu::Buffer,
     frame_bind: wgpu::BindGroup,
@@ -155,8 +163,8 @@ pub struct MeshRenderer {
     weather: Option<crate::Weather>,
     particles: Option<crate::weather::Layer>,
     geometry: Option<crate::geometry::Geometry>,
-    /// The caller asked for the geometry planes (the temporal resolve may
-    /// keep them allocated on its own).
+    /// The caller asked for the geometry planes; the temporal resolve and the
+    /// screen-space effects may keep them allocated on their own.
     geometry_requested: bool,
     temporal: Option<crate::temporal::Temporal>,
     imported: Option<crate::imported::Imported>,
@@ -170,8 +178,12 @@ pub struct MeshRenderer {
     environment_stale: bool,
     /// Counts bakes, so that the probe grid notices a new environment.
     environment_version: u64,
+    /// Counts changes of the participating media, for the same purpose.
+    media_version: u64,
     probes: crate::gi::gpu::ProbeGrid,
     clusters: crate::light_clusters::Clusters,
+    media: crate::volumetric::gpu::MediaResources,
+    volumetrics: Option<crate::Volumetrics>,
     local: Option<crate::LocalLights>,
     /// Tile planner of the local shadow atlas and the side it plans for.
     shadow_atlas: Option<(u32, crate::ShadowAtlas)>,
@@ -317,59 +329,21 @@ impl MeshRenderer {
             label: Some("ExtremEngine lit indexed mesh shader"),
             source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::mesh_shader::FORWARD)),
         });
-        let vertices = wgpu::vertex_attr_array![
-            0 => Float32x3,
-            1 => Float32x3,
-            2 => Float32x3
-        ];
-        let instances_layout = wgpu::vertex_attr_array![
-            3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
-            6 => Float32x4, 7 => Float32x4, 8 => Float32x4
-        ];
-        let buffers = [
-            Some(wgpu::VertexBufferLayout {
-                array_stride: 36,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &vertices,
-            }),
-            Some(wgpu::VertexBufferLayout {
-                array_stride: INSTANCE_STRIDE as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &instances_layout,
-            }),
-        ];
+        let buffers = mesh_buffers();
         let targets = [Some(wgpu::ColorTargetState {
             format: scene_format,
             blend: Some(wgpu::BlendState::REPLACE),
             write_mask: wgpu::ColorWrites::ALL,
         })];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ExtremEngine lit opaque indexed mesh pipeline"),
-            layout: None,
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers,
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &targets,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let forward_layout = crate::mesh_shader::forward_layout(device);
+        let pipeline = forward_pipeline(
+            device,
+            &shader,
+            &forward_layout,
+            "ExtremEngine lit opaque indexed mesh pipeline",
+            "fs_main",
+            &targets,
+        );
         let sun_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Sun shadow depth"),
             layout: None,
@@ -414,10 +388,17 @@ impl MeshRenderer {
             mapped_at_creation: false,
         });
         let clusters = crate::light_clusters::Clusters::new(device);
+        let open_sky = crate::screen_space::blank_visibility(device);
+        let media = crate::volumetric::gpu::MediaResources::new(device);
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ExtremEngine mesh frame binding"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &crate::light_clusters::frame_group(&frame_uniforms, &clusters),
+            entries: &crate::light_clusters::frame_group(
+                &frame_uniforms,
+                &clusters,
+                &media,
+                &open_sky,
+            ),
         });
         let sun_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Sun uniforms"),
@@ -443,8 +424,22 @@ impl MeshRenderer {
             std::array::from_fn(|_| None),
             &cascades,
         );
-        let optics = pool::Optics::new(device, &pipeline, scene_format, &clusters);
-        let mirror = reflection::Mirror::new(device, &pipeline, scene_format, &clusters);
+        let optics = pool::Optics::new(
+            device,
+            &pipeline,
+            scene_format,
+            &clusters,
+            &media,
+            &open_sky,
+        );
+        let mirror = reflection::Mirror::new(
+            device,
+            &pipeline,
+            scene_format,
+            &clusters,
+            &media,
+            &open_sky,
+        );
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: ((MAX_FRAME_DRAWS + 1 + crate::MAX_IMPORTED_DRAWS) * INSTANCE_STRIDE) as u64,
@@ -470,6 +465,11 @@ impl MeshRenderer {
             captured_color: None,
             depth,
             pipeline,
+            shader,
+            forward_layout,
+            reflective_pipeline: None,
+            screen: Default::default(),
+            open_sky,
             frame_uniforms,
             frame_bind,
             sun_pipeline,
@@ -509,8 +509,11 @@ impl MeshRenderer {
             environment: None,
             environment_stale: false,
             environment_version: 0,
+            media_version: 0,
             probes,
             clusters,
+            media,
+            volumetrics: None,
             local: None,
             shadow_atlas: None,
         })
@@ -672,7 +675,106 @@ impl MeshRenderer {
     /// Photometric state used by the latest physical frame at this eye height.
     pub fn physical_sky_state(&self, eye_y: f32) -> Option<crate::SkyState> {
         let (sky, tables) = (self.physical.as_ref()?, self.sky_tables.as_ref()?);
-        sky.evaluate_with(tables, eye_y).ok()
+        let state = sky.evaluate_with(tables, eye_y).ok()?;
+        Some(match self.clouds() {
+            Some(layer) => state.under_clouds(sky, layer, eye_y),
+            None => state,
+        })
+    }
+
+    /// Opt-in fog and clouds (see [`crate::volumetric`]). The fog scatters the
+    /// sun, its cascaded or scene-fitted shadows, the clouds' shadow and every
+    /// local light. Clouds need the physical sky and are ignored without it;
+    /// they shade surfaces, dim the frame light and appear in reflections and
+    /// in physical-sky environment lighting. Requires perspective cameras for
+    /// the fog volume and the cloud view. `None` restores every image exactly.
+    pub fn set_volumetrics(
+        &mut self,
+        volumetrics: Option<crate::Volumetrics>,
+    ) -> Result<(), MeshError> {
+        if let Some(v) = &volumetrics {
+            v.validate()?;
+        }
+        let active = volumetrics.filter(|v| v.fog.is_some() || v.clouds.is_some());
+        if active.is_none() && self.volumetrics.is_some() {
+            self.media.disable(self.context.queue());
+            self.environment_stale = true;
+        }
+        // The clock alone changes nothing until the maps are refreshed.
+        let still = |v: crate::Volumetrics| crate::Volumetrics { time_s: 0.0, ..v };
+        if active.map(still) != self.volumetrics.map(still) {
+            self.media_version += 1;
+        }
+        self.volumetrics = active;
+        Ok(())
+    }
+
+    fn clouds(&self) -> Option<&crate::CloudLayer> {
+        self.volumetrics
+            .as_ref()?
+            .active_clouds(self.physical.is_some())
+    }
+
+    /// Uploads the media of this frame, refreshes their maps and returns the
+    /// light with the diffuse part scattered by the fog.
+    fn prepare_media(
+        &mut self,
+        camera: [f32; 16],
+        eye: [f32; 3],
+        mut light: MeshLight,
+        ambient: Option<([f32; 3], [f32; 3])>,
+        sky_changed: bool,
+    ) -> Result<MeshLight, MeshError> {
+        let Some(settings) = &self.volumetrics else {
+            return Ok(light);
+        };
+        let d = light.direction_to_light;
+        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+        let direction = d.map(|v| v / length);
+        let sky = self.physical.as_ref();
+        let metres = sky.map_or(1.0, |s| s.metres_per_unit);
+        // Without a photometric sky the ambient takes the authored sky tint.
+        let (above, under) = ambient.unwrap_or_else(|| {
+            let tint = [0.75, 0.88, 1.0].map(|t| t * light.ambient);
+            (tint, tint)
+        });
+        let inputs = crate::volumetric::FrameInputs {
+            camera,
+            eye,
+            extent: self.render_extent(),
+            light: (direction, light.color.map(|c| c * light.intensity)),
+            sky: above,
+            under,
+            metres_per_unit: metres,
+            origin_altitude_m: sky.map_or(0.0, |s| s.origin_altitude_m),
+            planet_radius_m: sky.map_or(6.36e6, |s| s.model.bottom_radius_km * 1e3),
+            physical: sky.is_some(),
+        };
+        light.ambient = (light.ambient
+            + settings.fog_fill((direction, light.intensity), eye[1] * metres))
+        .min(1.0);
+        let device = self.context.device();
+        let (replaced, refreshed) = self.media.prepare(
+            device,
+            self.context.queue(),
+            settings,
+            &inputs,
+            &self.sky,
+            sky_changed,
+        )?;
+        if replaced {
+            let (clusters, media) = (&self.clusters, &self.media);
+            self.mirror
+                .rebind(device, &self.pipeline, clusters, media, &self.open_sky);
+            self.optics
+                .rebind(device, &self.pipeline, clusters, media, &self.open_sky);
+            self.rebind_main_view();
+        }
+        if refreshed {
+            self.media_version += 1;
+            self.environment_stale = true;
+        }
+        Ok(light)
     }
 
     /// Set after atmosphere. Negative values advance a freezing front,
@@ -1039,16 +1141,16 @@ impl MeshRenderer {
     /// Opt in to the geometry prepass. Its planes (see [`crate::GeometryPlane`])
     /// are written for the main camera only, before and independently of the
     /// shaded passes, which neither read them nor change when they are enabled.
-    /// Disabling releases the planes and the motion history.
-    /// While the temporal resolve is active the planes stay allocated, since
-    /// it reads them; they are released when both are off.
+    /// Disabling releases the planes and the motion history. While the
+    /// temporal resolve, screen-space occlusion or reflections are active the
+    /// planes stay allocated, since those read them.
     pub fn set_geometry_buffers(&mut self, enabled: bool) -> Result<(), MeshError> {
         self.geometry_requested = enabled;
         self.ensure_geometry()
     }
 
     fn ensure_geometry(&mut self) -> Result<(), MeshError> {
-        if !self.geometry_requested && self.temporal.is_none() {
+        if !self.geometry_requested && self.temporal.is_none() && !self.screen.is_active() {
             self.geometry = None;
         } else if self.geometry.is_none() {
             self.geometry = Some(crate::geometry::Geometry::new(
@@ -1057,6 +1159,111 @@ impl MeshRenderer {
             )?);
         }
         Ok(())
+    }
+
+    /// Opt in to horizon-based ambient occlusion of the main camera. It
+    /// scales the ambient and environment light of opaque surfaces, never the
+    /// sun, local lights or the sun's bounce, and brings its own geometry
+    /// prepass. `None` restores the exact previous images.
+    pub fn set_ambient_occlusion(
+        &mut self,
+        settings: Option<crate::AmbientOcclusion>,
+    ) -> Result<(), MeshError> {
+        self.screen.set_occlusion(self.context.device(), settings)?;
+        self.ensure_geometry()?;
+        if settings.is_none() {
+            self.rebind_visibility()?;
+        }
+        Ok(())
+    }
+
+    /// Current ambient occlusion settings, or `None` when it is off.
+    pub fn ambient_occlusion(&self) -> Option<crate::AmbientOcclusion> {
+        self.screen.occlusion
+    }
+
+    /// Opt in to screen-space reflections of the main camera on a developed
+    /// renderer; others return `MeshError::InvalidColor`. They take effect
+    /// while [`Self::set_environment_lighting`] is active: rays that find the
+    /// scene on screen replace the environment's specular radiance, the
+    /// others keep it. Imported surfaces and terrain are reflected but do not
+    /// reflect. `None` restores the exact previous images.
+    pub fn set_screen_reflections(
+        &mut self,
+        settings: Option<crate::ScreenReflections>,
+    ) -> Result<(), MeshError> {
+        if self.develop.is_none() && settings.is_some() {
+            return Err(MeshError::InvalidColor);
+        }
+        let device = self.context.device();
+        self.screen.set_reflections(device, settings)?;
+        if settings.is_some() && self.reflective_pipeline.is_none() {
+            let scope = GpuScopes::new(device);
+            let pipeline = forward_pipeline(
+                device,
+                &self.shader,
+                &self.forward_layout,
+                "ExtremEngine lit opaque meshes with reflection planes",
+                "fs_reflective",
+                &crate::screen_space::reflective_targets(self.scene_format),
+            );
+            scope.check()?;
+            self.reflective_pipeline = Some(pipeline);
+        }
+        self.ensure_geometry()
+    }
+
+    /// Current screen reflection settings, or `None` when they are off.
+    pub fn screen_reflections(&self) -> Option<crate::ScreenReflections> {
+        self.screen.reflections
+    }
+
+    /// Points the main camera's frame groups at the current participating
+    /// media and visibility buffer.
+    fn rebind_main_view(&mut self) {
+        let device = self.context.device();
+        let visibility = self.screen.visibility().unwrap_or(&self.open_sky);
+        self.frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ExtremEngine mesh frame binding"),
+            layout: &self.pipeline.get_bind_group_layout(0),
+            entries: &crate::light_clusters::frame_group(
+                &self.frame_uniforms,
+                &self.clusters,
+                &self.media,
+                visibility,
+            ),
+        });
+    }
+
+    fn rebind_visibility(&mut self) -> Result<(), MeshError> {
+        let scope = GpuScopes::new(self.context.device());
+        self.rebind_main_view();
+        scope.check()
+    }
+
+    /// Reads the ambient visibility of the last submitted frame, one value in
+    /// `[0, 1]` per pixel in top-to-bottom rows. Fails while occlusion is off.
+    pub fn read_ambient_visibility(&self) -> Result<Vec<f32>, MeshError> {
+        let buffer = self
+            .screen
+            .visibility()
+            .filter(|_| self.has_frame)
+            .ok_or(MeshError::ReadbackUnavailable)?;
+        let bytes = crate::ibl::gpu::read_buffer(
+            self.context.device(),
+            self.context.queue(),
+            buffer.size(),
+            |encoder, staging| {
+                encoder.copy_buffer_to_buffer(buffer, 0, staging, 0, buffer.size());
+            },
+        )?;
+        let mut values = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        // The header holds the extent the buffer was traced at.
+        let width = values.next().unwrap_or(0.0) as usize;
+        let height = values.next().unwrap_or(0.0) as usize;
+        Ok(values.skip(2).take(width * height).collect())
     }
 
     /// Opt in to cascaded sun shadows (see [`crate::ShadowCascades`]). They
@@ -1306,7 +1513,8 @@ impl MeshRenderer {
         }
         let scope = GpuScopes::new(device);
         if sky_source {
-            self.ibl.capture_sky(device, queue, &self.sky, 0);
+            self.ibl
+                .capture_sky(device, queue, &self.sky, &self.media, 0);
         }
         let probes: Vec<crate::ReflectionProbe> = lighting.probes.iter().map(|(p, _)| *p).collect();
         self.ibl.configure(queue, lighting.intensity, &probes);
@@ -1410,6 +1618,7 @@ impl MeshRenderer {
             shadows,
             self.environment.is_some(),
             self.environment_version,
+            self.media_version,
         )
             .hash(&mut hash);
         self.physical.is_some().hash(&mut hash);
@@ -1642,17 +1851,25 @@ impl MeshRenderer {
             _ => unjittered,
         };
         let mut sky_exposure = None;
+        let mut sky_ambient = None;
+        let mut sky_changed = false;
         let light = match (&self.physical, &self.sky_tables) {
             (Some(sky), Some(tables)) => {
-                let state = sky.evaluate_with(tables, camera_position[1])?;
+                let mut state = sky.evaluate_with(tables, camera_position[1])?;
+                let clear = state.sky_illuminance;
+                if let Some(layer) = self.clouds() {
+                    state = state.under_clouds(sky, layer, camera_position[1]);
+                }
+                let radiance = |e: [f32; 3]| e.map(|v| v / std::f32::consts::PI * state.exposure);
+                sky_ambient = Some((radiance(clear), radiance(state.sky_illuminance)));
                 let device = self.context.device();
                 let scope = GpuScopes::new(device);
-                let changed = self.sky.update(
+                sky_changed = self.sky.update(
                     device,
                     self.context.queue(),
                     state.uniforms(sky, camera_position[1]),
                 );
-                if changed {
+                if sky_changed {
                     self.environment_stale = true;
                 }
                 scope.check()?;
@@ -1660,6 +1877,11 @@ impl MeshRenderer {
                 state.light(sky, light)
             }
             _ => light,
+        };
+        let light = if self.width > 0 && self.height > 0 {
+            self.prepare_media(camera, camera_position, light, sky_ambient, sky_changed)?
+        } else {
+            light
         };
         self.refresh_environment()?;
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
@@ -1802,6 +2024,24 @@ impl MeshRenderer {
                 surface_status: Some(SurfaceFrameStatus::Occluded),
                 ..MeshFrameReport::default()
             });
+        }
+        if self.screen.is_active() {
+            let spacing = self
+                .probes
+                .active
+                .as_ref()
+                .map(|grid| grid.settings.spacing);
+            let view = crate::screen_space::FrameView {
+                camera: &camera,
+                eye: camera_position,
+                extent,
+                frame: self.temporal.as_ref().map_or(0, |t| t.frame()),
+                reach: spacing.map_or(f32::INFINITY, |s| s[0].min(s[1]).min(s[2])),
+            };
+            let (device, queue) = (self.context.device(), self.context.queue());
+            if self.screen.prepare(device, queue, &view)? {
+                self.rebind_visibility()?;
+            }
         }
         let scope = GpuScopes::new(self.context.device());
         let acquired = self.surface.as_ref().map(|surface| {
@@ -2091,7 +2331,7 @@ impl MeshRenderer {
                 .write_buffer(&self.instances, 0, &self.instance_bytes);
         }
         let contact = cascade_frame.is_some()
-            && self.geometry.is_some()
+            && (self.geometry_requested || self.temporal.is_some())
             && self.cascades.settings.is_some_and(|s| s.contact.is_some());
         if self.cascades.configure_local(
             self.context.device(),
@@ -2144,6 +2384,7 @@ impl MeshRenderer {
             let weather = self.weather.map_or([0.0; 2], |w| [w.seconds, w.wind]);
             geometry.upload(self.context.queue(), &unjittered, &previous, weather);
         }
+        let reflective = self.screen.reflections.is_some() && self.environment.is_some();
         let history = self
             .geometry
             .as_ref()
@@ -2155,7 +2396,12 @@ impl MeshRenderer {
                 &history,
                 &unjittered,
                 camera_position,
-                &crate::light_clusters::frame_group(&self.frame_uniforms, &self.clusters),
+                &crate::light_clusters::frame_group(
+                    &self.frame_uniforms,
+                    &self.clusters,
+                    &self.media,
+                    self.screen.visibility().unwrap_or(&self.open_sky),
+                ),
                 &self.maps.imported_entries(&self.cascades),
             );
         }
@@ -2177,7 +2423,11 @@ impl MeshRenderer {
             irradiance_probes: !probe_batch.probes.is_empty(),
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
+            cloud_view: self.clouds().is_some(),
+            fog_volume: self.volumetrics.is_some_and(|v| v.fog.is_some()),
             geometry_prepass: self.geometry_requested,
+            ambient_occlusion: self.screen.occlusion.is_some(),
+            screen_reflections: reflective,
             temporal_resolve: self.temporal.is_some(),
             lens: self.objective.is_some() || self.develop.is_some(),
             annotations: self.overlay.is_some(),
@@ -2255,7 +2505,7 @@ impl MeshRenderer {
                             camera: SceneCamera::Reflection,
                             terrain: terrain_instance,
                         };
-                        self.encode_scene(&mut encoder, view, layers);
+                        self.encode_scene(&mut encoder, view, layers, None);
                     }
                 }
                 FramePass::SubmergedSurfaces => {
@@ -2270,7 +2520,7 @@ impl MeshRenderer {
                             camera: SceneCamera::Submerged,
                             terrain: terrain_instance,
                         };
-                        self.encode_scene(&mut encoder, view, layers);
+                        self.encode_scene(&mut encoder, view, layers, None);
                     }
                 }
                 FramePass::GeometryPrepass => {
@@ -2336,7 +2586,27 @@ impl MeshRenderer {
                         }
                     }
                 }
-                FramePass::Opaque => {
+                FramePass::AmbientOcclusion => {
+                    if let Some(planes) = self.geometry.as_ref().and_then(|g| g.planes()) {
+                        self.screen
+                            .encode_occlusion(self.context.device(), &mut encoder, planes);
+                    }
+                }
+                FramePass::CloudView => {
+                    self.media
+                        .encode_clouds(self.context.device(), &mut encoder, &self.sky)
+                }
+                FramePass::FogVolume => self.media.encode_fog(
+                    self.context.device(),
+                    &mut encoder,
+                    &crate::volumetric::gpu::FogScene {
+                        frame: &self.frame_uniforms,
+                        lights: self.clusters.frame_entries(),
+                        sun_depth: &self.maps.depth,
+                        cascades: &self.cascades,
+                    },
+                ),
+                FramePass::Opaque | FramePass::ScreenReflections => {
                     let color = jittered
                         .as_ref()
                         .map(|j| &j.0)
@@ -2362,7 +2632,26 @@ impl MeshRenderer {
                         camera: SceneCamera::Main,
                         terrain: terrain_instance,
                     };
-                    encoded_draw_calls = self.encode_scene(&mut encoder, view, layers);
+                    let planes = self.screen.reflective_planes().filter(|_| reflective);
+                    if pass == FramePass::Opaque {
+                        encoded_draw_calls = self.encode_scene(&mut encoder, view, layers, planes);
+                    } else if let Some(planes) = self.geometry.as_ref().and_then(|g| g.planes()) {
+                        let inputs = crate::screen_space::ReflectionInputs {
+                            planes,
+                            color,
+                            ibl: &self.ibl,
+                        };
+                        let device = self.context.device();
+                        self.screen
+                            .encode_reflections(device, &mut encoder, &inputs);
+                        if layers {
+                            self.encode_layers(&mut encoder, color, depth);
+                        }
+                    }
+                    // Blended surfaces cover the finished opaque image.
+                    if pass == FramePass::Opaque && planes.is_some() {
+                        continue;
+                    }
                     // Every intermediate and offscreen target is sampleable; a presented frame
                     // only where the surface allows it.
                     let sampleable = surface_texture.is_none()
@@ -2546,9 +2835,18 @@ impl MeshRenderer {
         let Some(grid) = &self.probes.active else {
             return Ok(());
         };
-        let frame = crate::light_clusters::frame_group(&self.frame_uniforms, &self.clusters);
+        let camera = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: self.frame_uniforms.as_entire_binding(),
+        };
+        let mut frame = vec![camera.clone()];
+        frame.extend(self.clusters.frame_entries());
+        frame.extend(self.media.frame_entries());
+        let mut integration = vec![camera];
+        integration.extend(self.media.frame_entries());
         let inputs = crate::gi::gpu::CaptureInputs {
             frame: &frame,
+            integration: &integration,
             maps: &self.maps.capture_entries(&self.cascades),
             sky: &self.maps.sky_entries(),
             instances: &self.instances,
@@ -2682,21 +2980,29 @@ impl MeshRenderer {
 
     /// Encodes one forward-shaded camera view and returns its mesh draw calls.
     /// `layers` enables lightning arcs and weather particles for this frame.
+    /// `reflective` adds the planes read by the screen reflection pass.
     fn encode_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         view: SceneView<'_>,
         layers: bool,
+        reflective: Option<[&wgpu::TextureView; 3]>,
     ) -> usize {
-        let attachments = [Some(wgpu::RenderPassColorAttachment {
-            view: view.color,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(self.clear),
-                store: wgpu::StoreOp::Store,
-            },
-        })];
+        let attachment = |view, clear| {
+            Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(clear),
+                    store: wgpu::StoreOp::Store,
+                },
+            })
+        };
+        let mut attachments = vec![attachment(view.color, self.clear)];
+        for plane in reflective.into_iter().flatten() {
+            attachments.push(attachment(plane, wgpu::Color::TRANSPARENT));
+        }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some(view.label),
             color_attachments: &attachments,
@@ -2712,7 +3018,11 @@ impl MeshRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        let reflective = reflective.is_some();
+        pass.set_pipeline(match &self.reflective_pipeline {
+            Some(pipeline) if reflective => pipeline,
+            _ => &self.pipeline,
+        });
         pass.set_bind_group(0, view.uniforms, &[]);
         pass.set_bind_group(2, view.groups[0], &[]);
         pass.set_bind_group(3, view.groups[1], &[]);
@@ -2728,7 +3038,11 @@ impl MeshRenderer {
         // Terrain uses the regular pipeline state, which the imported draws replace.
         let mut calls = calls + self.draw_terrain(&mut pass, view.terrain);
         if let Some(imported) = self.imported.as_ref().filter(|i| main && !i.is_empty()) {
-            calls += imported.draw_forward(&mut pass);
+            calls += imported.draw_forward(&mut pass, reflective);
+        }
+        // With reflection planes these layers follow the reflection pass.
+        if reflective {
+            return calls;
         }
         if let Some(arcs) = self
             .arcs
@@ -2746,6 +3060,47 @@ impl MeshRenderer {
             }
         }
         calls
+    }
+
+    /// Draws lightning arcs and weather particles over a finished main view.
+    fn encode_layers(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) {
+        if self.arcs.is_none() && self.particles.is_none() {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ExtremEngine layers over reflections"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        if let Some(arcs) = &self.arcs {
+            arcs.draw(&mut pass, false);
+        }
+        if let Some(layer) = &self.particles {
+            layer.draw(&mut pass);
+        }
     }
 
     /// Arms a bounded, single-frame copy before the surface frame is presented.
@@ -2878,6 +3233,24 @@ impl MeshRenderer {
         consume: impl FnMut(&[u8]),
     ) -> Result<(), MeshError> {
         self.read_texels(texture, aspect, 4, consume)
+    }
+
+    /// Transmittance texels of the cloud shadow map.
+    #[cfg(test)]
+    pub(crate) fn cloud_shadow_map(&self) -> Result<Vec<f32>, MeshError> {
+        let mut values = Vec::new();
+        self.read_texels(
+            self.media.shadow_texture(),
+            wgpu::TextureAspect::All,
+            8,
+            |row| {
+                values.extend(
+                    row.chunks_exact(8)
+                        .map(|t| crate::geometry::half_to_f32(u16::from_le_bytes([t[0], t[1]]))),
+                );
+            },
+        )?;
+        Ok(values)
     }
 
     fn read_texels(
@@ -3016,6 +3389,67 @@ fn visit_consecutive_batches<T: Copy + PartialEq>(
         start = end;
     }
     batches
+}
+
+/// Vertex and instance layouts of [`MeshData`] draws.
+fn mesh_buffers() -> [Option<wgpu::VertexBufferLayout<'static>>; 2] {
+    const VERTICES: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![
+        0 => Float32x3, 1 => Float32x3, 2 => Float32x3
+    ];
+    const INSTANCES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+        3 => Float32x4, 4 => Float32x4, 5 => Float32x4,
+        6 => Float32x4, 7 => Float32x4, 8 => Float32x4
+    ];
+    [
+        Some(wgpu::VertexBufferLayout {
+            array_stride: 36,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &VERTICES,
+        }),
+        Some(wgpu::VertexBufferLayout {
+            array_stride: INSTANCE_STRIDE as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &INSTANCES,
+        }),
+    ]
+}
+
+/// Opaque mesh pipeline over the shared forward layout.
+fn forward_pipeline(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    label: &str,
+    entry: &str,
+    targets: &[Option<wgpu::ColorTargetState>],
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &mesh_buffers(),
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets,
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// Draws the overlay over a finished display image, sharing the scene depth.

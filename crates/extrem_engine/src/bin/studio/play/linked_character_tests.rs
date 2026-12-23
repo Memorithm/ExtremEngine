@@ -253,11 +253,14 @@ fn limp_skin(studio: &Studio, original: &mut World) -> Result<()> {
     };
     let (_, standing, edge) = shape(world);
     assert!(standing > 1.);
-    let mut lowest = standing;
+    let (mut lowest, mut last) = (standing, standing);
     for _ in 0..1800 {
         run.step(world, &Input::default());
         let (low, high, stretched) = shape(world);
         lowest = lowest.min(high);
+        // Falling and getting up are movements, not a swap of poses.
+        assert!((high - last).abs() < 0.2, "{last} {high}");
+        last = high;
         assert!(low > -0.25, "{low}");
         assert!(stretched < 4. * edge + 0.05, "{stretched} {edge}");
         assert_eq!(world.get::<Visibility>(actor), None);

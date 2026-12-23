@@ -55,6 +55,8 @@ struct ResidentMaterial {
 
 pub(crate) struct Imported {
     forward: wgpu::RenderPipeline,
+    /// Main pass variant that also clears the reflection planes.
+    reflective: Option<wgpu::RenderPipeline>,
     geometry: wgpu::RenderPipeline,
     transparent: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
@@ -182,7 +184,7 @@ impl Imported {
         let both = wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT;
         let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Imported frame"),
-            entries: &[
+            entries: &frame_layout_entries(&[
                 uniform(0, both),
                 uniform(1, wgpu::ShaderStages::VERTEX),
                 uniform(2, wgpu::ShaderStages::FRAGMENT),
@@ -205,7 +207,17 @@ impl Imported {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
-            ],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ]),
         });
         let background_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Imported background"),
@@ -327,6 +339,15 @@ impl Imported {
             depth.clone(),
             &[Some(scene_format.into())],
         );
+        // Screen reflections exist on linear scene targets only.
+        let reflective = (scene_format == crate::develop::SCENE_FORMAT).then(|| {
+            pipeline(
+                "ExtremEngine imported surfaces with reflection planes",
+                "fs_imported_reflective",
+                depth.clone(),
+                &crate::screen_space::reflective_targets(scene_format),
+            )
+        });
         let geometry = pipeline(
             "ExtremEngine imported geometry prepass",
             "fs_imported_geometry",
@@ -461,6 +482,7 @@ impl Imported {
         scope.check()?;
         Ok(Self {
             forward,
+            reflective,
             geometry,
             transparent,
             frame_layout,
@@ -724,8 +746,13 @@ impl Imported {
     }
 
     /// Draws opaque and masked materials into the main opaque pass; returns the draw calls.
-    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
-        self.draw(pass, &self.forward, None, &self.opaque)
+    /// `reflective` selects the pipeline for a pass with reflection planes.
+    pub(crate) fn draw_forward(&self, pass: &mut wgpu::RenderPass<'_>, reflective: bool) -> usize {
+        let pipeline = match &self.reflective {
+            Some(pipeline) if reflective => pipeline,
+            _ => &self.forward,
+        };
+        self.draw(pass, pipeline, None, &self.opaque)
     }
 
     /// Draws opaque and masked materials into the geometry prepass (normal, base colour and
@@ -853,6 +880,12 @@ impl Imported {
         pass.set_bind_group(0, &source_group, &[]);
         pass.draw(0..3, 0..1);
     }
+}
+
+/// Layout entries of the frame group: the pipeline's own, then the media.
+fn frame_layout_entries(own: &[wgpu::BindGroupLayoutEntry]) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let media = crate::volumetric::gpu::MediaResources::layout_entries();
+    own.iter().chain(&media).copied().collect()
 }
 
 fn upload(

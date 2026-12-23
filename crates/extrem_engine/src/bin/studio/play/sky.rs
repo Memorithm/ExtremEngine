@@ -18,7 +18,23 @@ pub(crate) enum Control {
     Shafts,
     Lightning,
     Physical,
+    Clouds,
+    Mist,
     Regime(Regime),
+}
+
+/// Height of the sun below which the moon lights the physical sky: the end of
+/// civil twilight, when both give a comparable illuminance.
+const NIGHTFALL: f32 = -0.12;
+
+/// Fraction of the sky covered by the clouds of a weather regime.
+fn cover(regime: Regime, rain: i32) -> f32 {
+    match regime {
+        Regime::Local => 0.35 + 0.2 * rain.clamp(0, 3) as f32,
+        Regime::Storm => 0.97,
+        Regime::Cyclone => 0.9,
+        Regime::Drought => 0.1,
+    }
 }
 
 #[derive(Clone)]
@@ -37,6 +53,14 @@ pub(crate) struct Sky {
     pub lightning: bool,
     /// Opt-in physical atmosphere in place of the authored sky.
     pub physical: bool,
+    /// Volumetric clouds, drawn only in the physical sky.
+    pub clouds: bool,
+    /// Volumetric fog at the mist level, in place of the authored haze.
+    pub mist: bool,
+    /// Cloud cover drifting towards that of the weather.
+    cover: f32,
+    /// Steps since the start, driving clouds and fog banks across regimes.
+    drift: u64,
     age: u64,
     anchor: Vec3,
 }
@@ -57,6 +81,10 @@ impl Sky {
             shafts: true,
             lightning: false,
             physical: false,
+            clouds: false,
+            mist: false,
+            cover: cover(Regime::Local, 0),
+            drift: 0,
             age: 0,
             anchor,
         }
@@ -85,6 +113,11 @@ impl Sky {
             Control::Shafts => self.shafts = !self.shafts,
             Control::Lightning => self.lightning = !self.lightning,
             Control::Physical => self.physical = !self.physical,
+            Control::Clouds => {
+                self.clouds = !(self.clouds && self.physical);
+                self.physical |= self.clouds;
+            }
+            Control::Mist => self.mist = !self.mist,
             Control::Regime(mode) if mode != self.regime => {
                 self.age = 0;
                 self.regime = mode;
@@ -105,8 +138,12 @@ impl Sky {
         }
         f
     }
-    pub fn step(&mut self) {
+    pub fn step(&mut self, rain: i32) {
         if self.enabled {
+            self.drift = self.drift.wrapping_add(1);
+            // Clouds gather and part over about ten seconds.
+            let target = cover(self.regime, rain);
+            self.cover += (target - self.cover).clamp(-1. / 1200., 1. / 1200.);
             self.age = self.age.wrapping_add(1);
             let before = self.clock.minutes();
             self.clock.step();
@@ -122,14 +159,18 @@ impl Sky {
         self.enabled && self.clock.season == Season::Winter && self.regime != Regime::Drought
     }
     pub fn atmosphere(&self, f: Front) -> Option<extrem_gpu::Atmosphere> {
+        // The volumetric fog carries the haze and the sun rays. Under
+        // volumetric clouds the authored haze, which ignores them, is left out
+        // and the mist level only thickens the air of the physical sky.
+        let volumetric = self.volumetrics().is_some();
         self.enabled.then(|| extrem_gpu::Atmosphere {
             sun: xyz(self.clock.sun()),
             moon: xyz(self.clock.moon()),
             phase: self.phase,
             glints: self.glints,
             stars: self.stars,
-            fog: self.fog as f32 / 5.,
-            shafts: self.shafts,
+            fog: if volumetric { 0. } else { self.fog as f32 / 5. },
+            shafts: self.shafts && !volumetric,
             storm: matches!(f.regime, Regime::Storm | Regime::Cyclone),
             flash: f.flash,
             eye: (f.regime == Regime::Cyclone).then_some([f.eye.x, f.eye.z]),
@@ -140,12 +181,51 @@ impl Sky {
             drought: f.regime == Regime::Drought,
         })
     }
-    /// Physical sky following the calendar sun. Mist raises the aerosol load.
+    /// Physical sky following the calendar sun, then the moon and stars once
+    /// twilight has faded. Mist raises the aerosol load.
     pub fn physical(&self) -> Option<extrem_gpu::PhysicalSky> {
         (self.enabled && self.physical).then(|| {
-            let mut sky = extrem_gpu::PhysicalSky::earth(xyz(self.clock.sun()));
+            let sun = self.clock.sun();
+            let mut sky = if sun.y > NIGHTFALL {
+                extrem_gpu::PhysicalSky::earth(xyz(sun))
+            } else {
+                extrem_gpu::PhysicalSky::moonlit(xyz(self.clock.moon()), self.fraction())
+            };
+            if !self.stars {
+                sky.star_luminance = 0.;
+            }
             sky.model = sky.model.with_turbidity(1. + 0.6 * self.fog as f32);
             sky
+        })
+    }
+    fn fog_volume(&self) -> Option<extrem_gpu::HeightFog> {
+        let level = usize::try_from(self.fog).ok()?.checked_sub(1)?;
+        (self.enabled && self.mist).then(|| extrem_gpu::HeightFog {
+            visibility_m: [800., 300., 140., 70., 35.][level.min(4)],
+            falloff_m: 14.,
+            turbulence: 0.4,
+            wind: [0.8, 0.3],
+            range_m: 120.,
+            ..extrem_gpu::HeightFog::default()
+        })
+    }
+    /// Clouds and fog following the weather, `None` when both are off.
+    pub fn volumetrics(&self) -> Option<extrem_gpu::Volumetrics> {
+        let clouds = (self.enabled && self.physical && self.clouds).then(|| {
+            // Rain clouds flatten into a deck, fair-weather ones tower.
+            let deck = ((self.cover - 0.5) / 0.4).clamp(0., 1.);
+            extrem_gpu::CloudLayer {
+                base_m: 1500. - 700. * deck,
+                coverage: self.cover,
+                cumuliform: 0.8 - 0.5 * deck,
+                ..extrem_gpu::CloudLayer::default()
+            }
+        });
+        let fog = self.fog_volume();
+        (clouds.is_some() || fog.is_some()).then(|| extrem_gpu::Volumetrics {
+            fog,
+            clouds,
+            time_s: (self.drift % (86_400 * 120)) as f32 / 120.,
         })
     }
     pub fn light(&self, mut light: DirectionalLight, f: Front) -> DirectionalLight {
@@ -190,12 +270,12 @@ mod tests {
         assert_eq!(a.phase, 7);
         a.clock.set_minutes(719);
         for _ in 0..10 {
-            a.step();
+            a.step(0);
         }
         assert_eq!(a.phase, 0);
         a.control(Control::LunarCycle);
         for _ in 0..14400 {
-            a.step();
+            a.step(0);
         }
         assert_eq!(a.phase, 0);
     }
@@ -214,5 +294,59 @@ mod tests {
         }
         a.control(Control::Enable);
         assert!(a.physical().is_none());
+    }
+
+    #[test]
+    fn night_is_lit_by_the_moon_and_stars_follow_their_switch() {
+        let mut a = Sky::new(Vec3::ZERO);
+        a.control(Control::Physical);
+        a.control(Control::SetHour(0));
+        let night = a.physical().unwrap();
+        assert_eq!(night.sun_direction, xyz(a.clock.moon()));
+        assert!(night.star_luminance > 0. && night.sun_illuminance_lux < 1.);
+        a.control(Control::Stars);
+        assert_eq!(a.physical().unwrap().star_luminance, 0.);
+        a.control(Control::SetHour(12));
+        assert_eq!(a.physical().unwrap().sun_direction, xyz(a.clock.sun()));
+    }
+
+    #[test]
+    fn clouds_and_fog_follow_the_weather() {
+        let mut a = Sky::new(Vec3::ZERO);
+        a.control(Control::Enable);
+        assert!(a.volumetrics().is_none());
+        // Clouds bring the physical sky, and leave with it.
+        a.control(Control::Clouds);
+        assert!(a.physical && a.volumetrics().unwrap().clouds.is_some());
+        a.control(Control::Physical);
+        assert!(a.volumetrics().is_none());
+        a.control(Control::Clouds);
+        a.control(Control::Mist);
+        for regime in [
+            Regime::Storm,
+            Regime::Cyclone,
+            Regime::Drought,
+            Regime::Local,
+        ] {
+            a.control(Control::Regime(regime));
+            for rain in 0..=3 {
+                for _ in 0..1300 {
+                    a.step(rain);
+                }
+                let media = a.volumetrics().unwrap();
+                media.validate().unwrap();
+                let expected = cover(regime, rain);
+                assert!((media.clouds.unwrap().coverage - expected).abs() < 1e-3);
+            }
+        }
+        // The volumetric fog replaces the authored haze and its rays.
+        let front = a.front(0, 0);
+        let air = a.atmosphere(front).unwrap();
+        assert!(air.fog == 0. && !air.shafts);
+        a.fog = 0;
+        assert!(a.volumetrics().unwrap().fog.is_none());
+        a.control(Control::Clouds);
+        assert!(a.volumetrics().is_none());
+        assert!(a.atmosphere(front).unwrap().shafts);
     }
 }

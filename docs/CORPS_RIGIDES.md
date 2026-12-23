@@ -228,7 +228,16 @@ et les limites sont dans `STUDIO_SIMULATION.md`.
   0,4 s essaie de passer par un côté, puis par l'autre.
 - **Chute :** un choc assez rapide et assez lourd remplace le personnage par un
   ragdoll et le retire de la foule. Au repos, il cherche une place libre à moins
-  d'un mètre et y revient.
+  d'un mètre, s'y relève, puis revient dans la foule.
+- **Relevage (`get_up::GetUp`) :** part de la pose exacte du ragdoll. Sur le
+  ventre, un personnage à deux jambes passe à quatre pattes puis sur un genou ;
+  sur le dos, il s'assied puis s'accroupit. Les autres créatures se redressent
+  directement. Les os gardent leur longueur, le point le plus bas touche le sol
+  et le pied d'appui ne glisse pas. Les limites d'articulation ne sont pas
+  vérifiées pendant ce mouvement, et le sol est supposé plat sous le personnage.
+  `NpcBodies::pose` donne la pose à afficher, pendant la chute comme pendant le
+  relevage ; un nouveau choc fait retomber depuis la pose atteinte. La durée se
+  règle avec `NpcPhysicsSettings::rise_time`.
 - **`RigRagdoll::scaled_settings` :** ragdoll d'un rig d'animation à l'échelle
   affichée, pour garder le maillage du personnage pendant la chute.
 
@@ -239,8 +248,7 @@ et les limites sont dans `STUDIO_SIMULATION.md`.
    crémaillère, chemin ; moteurs de swing-twist pour les ragdolls.
 
 
-5b. **Personnage, suite :** changement de forme (accroupi) avec test de place,
-   relevage animé des PNJ.
+5b. **Personnage, suite :** changement de forme (accroupi) avec test de place.
 6b. **Véhicules et ragdolls, suite :** chenillés et motos, différentiels à
    glissement limité, barres antiroulis ; moteurs d'articulation vers une pose.
 7b. **Corps mous, suite :** collisions des triangles et auto-collisions,

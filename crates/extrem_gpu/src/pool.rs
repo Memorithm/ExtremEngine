@@ -112,12 +112,28 @@ pub(super) struct Optics {
     pub foam: bool,
     pub turbidity: f32,
 }
+fn frame_bind(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    camera: &wgpu::Buffer,
+    clusters: &crate::light_clusters::Clusters,
+    media: &crate::volumetric::gpu::MediaResources,
+    visibility: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Pool bed frame"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &crate::light_clusters::frame_group(camera, clusters, media, visibility),
+    })
+}
 impl Optics {
     pub fn new(
         device: &wgpu::Device,
         pipeline: &wgpu::RenderPipeline,
         format: wgpu::TextureFormat,
         clusters: &crate::light_clusters::Clusters,
+        media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
     ) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Pool bed camera"),
@@ -125,11 +141,7 @@ impl Optics {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Pool bed frame"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &crate::light_clusters::frame_group(&camera, clusters),
-        });
+        let bind = frame_bind(device, pipeline, &camera, clusters, media, visibility);
         Self {
             camera,
             bind,
@@ -139,6 +151,17 @@ impl Optics {
             foam: true,
             turbidity: 0.2,
         }
+    }
+    /// Rebuilds the frame group after the participating media changed.
+    pub fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        clusters: &crate::light_clusters::Clusters,
+        media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
+    ) {
+        self.bind = frame_bind(device, pipeline, &self.camera, clusters, media, visibility);
     }
     pub fn prepare(
         &mut self,

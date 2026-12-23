@@ -72,7 +72,7 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
 
 ### Vague 3 — monde
 
-10. **Occlusion et réflexions écran.** Occlusion ambiante par horizon,
+10. **Occlusion et réflexions écran** *(livré, voir [OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md))*. Occlusion ambiante par horizon,
     réflexions écran avec repli sur les sondes, débruitage temporel.
 11. **Éclairage global dynamique.** Grille de sondes d'irradiance avec
     visibilité, mise à jour progressive, intégration au terrain et aux voxels.
@@ -80,6 +80,7 @@ avancer en parallèle s'ils ne touchent pas les mêmes fichiers.
     voir [ECLAIRAGE_GLOBAL.md](ECLAIRAGE_GLOBAL.md).*
 12. **Nuages et brouillard volumétriques.** Nuages raymarchés éclairés par
     l'atmosphère, brouillard en froxels avec ombres et lumières locales.
+    *Livré (opt-in), voir [NUAGES_ET_BROUILLARD.md](NUAGES_ET_BROUILLARD.md).*
 13. **Eau et océan.** Spectre de vagues par FFT, écume, caustiques,
     réfraction écran, transition sous-marine.
 14. **Végétation et terrain.** Instanciation GPU, LOD et imposteurs,

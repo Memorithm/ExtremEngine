@@ -61,6 +61,8 @@ struct Pending {
 /// Bind group resources shared with the shaded passes.
 pub(crate) struct CaptureInputs<'a> {
     pub frame: &'a [wgpu::BindGroupEntry<'a>],
+    /// Frame entries of the integration, which looks up the sky.
+    pub integration: &'a [wgpu::BindGroupEntry<'a>],
     pub maps: &'a [wgpu::BindGroupEntry<'a>],
     pub sky: &'a [wgpu::BindGroupEntry<'a>],
     pub instances: &'a wgpu::Buffer,
@@ -328,7 +330,7 @@ impl ActiveGrid {
         let frame = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Probe integration frame"),
             layout: &passes.project.get_bind_group_layout(0),
-            entries: &inputs.frame[..1],
+            entries: inputs.integration,
         });
         let sky = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Probe integration sky"),

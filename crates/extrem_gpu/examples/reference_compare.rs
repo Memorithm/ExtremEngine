@@ -4,23 +4,29 @@
 //! ```text
 //! cargo run --release -p extrem_gpu --example reference_compare -- \
 //!     [--size WxH] [--spp N] [--out DIR] [--summary FILE] \
-//!     [--max-noise X] [--min-ssim X] [--max-mean-delta-e X] [--environment] [--probes]
+//!     [--max-noise X] [--min-ssim X] [--max-mean-delta-e X] [--environment] \
+//!     [--probes] [--occlusion] [--reflections]
 //! ```
 //!
 //! `--environment` lights the real-time image with image-based lighting from
 //! the scene's uniform sky instead of the flat ambient term. `--probes` adds
 //! global illumination by a grid of irradiance probes, refreshed until settled.
+//! `--occlusion` adds screen-space ambient occlusion and `--reflections`, which
+//! needs `--environment`, screen-space reflections; the latter are compared
+//! from linear radiance with the reference's own display transform.
 //!
 //! Prints one CSV row per scene. Writes `<scene>-reference.ppm`,
 //! `<scene>-realtime.ppm`, `<scene>-delta-e.ppm` and `<scene>-reference.pfm`.
 //! Exits with an error when a gate fails: the reference is not converged
 //! enough, or the real-time image falls below the regression floor.
 use extrem_gpu::{
-    EnvironmentCube, EnvironmentLighting, EnvironmentSource, IrradianceProbes, MeshData, MeshDraw,
-    MeshLight, MeshRenderer, MeshVertex, PbrMaterial, SurfacePattern,
+    AmbientOcclusion, EnvironmentCube, EnvironmentLighting, EnvironmentSource, IrradianceProbes,
+    MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, PostProcess,
+    ScreenReflections, SurfacePattern,
 };
 use extrem_reference::{
-    Comparison, DisplayImage, RenderSettings, Scene, compare, delta_e_map, render_converged, scenes,
+    Comparison, DisplayImage, LinearImage, RenderSettings, Scene, compare, delta_e_map,
+    render_converged, scenes,
 };
 use std::error::Error;
 use std::fmt::Write as _;
@@ -35,16 +41,34 @@ struct Gates {
     max_mean_delta_e: f32,
 }
 
+/// Opt-in lighting of the real-time image.
+#[derive(Clone, Copy, Default)]
+struct Lighting {
+    environment: bool,
+    probes: bool,
+    occlusion: bool,
+    reflections: bool,
+}
+
 /// Same scene, real-time path: one draw and one physically based material per object.
 fn realtime(
     scene: &Scene,
     width: u32,
     height: u32,
-    environment: bool,
-    probes: bool,
+    lighting: Lighting,
 ) -> Result<(DisplayImage, String), Box<dyn Error>> {
-    let mut gpu = MeshRenderer::headless(width, height)?;
-    if environment {
+    let mut gpu = if lighting.reflections {
+        MeshRenderer::headless_developed(width, height, PostProcess::default())?
+    } else {
+        MeshRenderer::headless(width, height)?
+    };
+    if lighting.occlusion {
+        gpu.set_ambient_occlusion(Some(AmbientOcclusion::default()))?;
+    }
+    if lighting.reflections {
+        gpu.set_screen_reflections(Some(ScreenReflections::default()))?;
+    }
+    if lighting.environment {
         let cube = EnvironmentCube::uniform(16, scene.sky.radiance)?;
         gpu.set_environment_lighting(Some(EnvironmentLighting::new(EnvironmentSource::Cube(
             std::sync::Arc::new(cube),
@@ -52,10 +76,12 @@ fn realtime(
     }
     let adapter = gpu.adapter_description();
     gpu.set_surface_maps(None, true)?;
-    // The clear colour bypasses shading: give it the display value of the sky.
+    // The clear colour bypasses shading: give it the stored value of the sky.
     let sky = scene.sky.radiance.map(|c| {
         let c = c.clamp(0.0, 1.0);
-        if c <= 0.003_130_8 {
+        if lighting.reflections {
+            c
+        } else if c <= 0.003_130_8 {
             12.92 * c
         } else {
             1.055 * c.powf(1.0 / 2.4) - 0.055
@@ -102,7 +128,7 @@ fn realtime(
     let camera = scene
         .camera
         .view_projection(width as f32 / height as f32, 0.05, 100.0);
-    if probes {
+    if lighting.probes {
         // Half-metre probes around everything but the ground slab's far edges.
         gpu.set_irradiance_probes(Some(IrradianceProbes::covering(
             [-2.75, -0.1, -2.75],
@@ -122,6 +148,15 @@ fn realtime(
             break;
         }
     }
+    if lighting.reflections {
+        let pixels = gpu.read_radiance()?;
+        let image = LinearImage {
+            width,
+            height,
+            pixels: pixels.iter().map(|p| [p[0], p[1], p[2]]).collect(),
+        };
+        return Ok((image.to_display(1.0), adapter));
+    }
     let rgba = gpu.read_rgba()?;
     Ok((DisplayImage::from_rgba(width, height, &rgba)?, adapter))
 }
@@ -140,8 +175,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         min_ssim: 0.0,
         max_mean_delta_e: f32::INFINITY,
     };
-    let mut environment = false;
-    let mut probes = false;
+    let mut lighting = Lighting::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -158,10 +192,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--max-noise" => gates.max_noise = value()?.parse()?,
             "--min-ssim" => gates.min_ssim = value()?.parse()?,
             "--max-mean-delta-e" => gates.max_mean_delta_e = value()?.parse()?,
-            "--environment" => environment = true,
-            "--probes" => probes = true,
+            "--environment" => lighting.environment = true,
+            "--probes" => lighting.probes = true,
+            "--occlusion" => lighting.occlusion = true,
+            "--reflections" => lighting.reflections = true,
             other => return Err(format!("unknown argument {other}").into()),
         }
+    }
+    if lighting.reflections && !lighting.environment {
+        return Err("--reflections needs --environment".into());
     }
     std::fs::create_dir_all(&out)?;
     let mut summary = String::from(
@@ -180,8 +219,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             out.join(format!("{name}-reference.pfm")),
         )?))?;
         let reference_display = reference.image.to_display(1.0);
-        let (live, adapter) =
-            realtime(&scene, settings.width, settings.height, environment, probes)?;
+        let (live, adapter) = realtime(&scene, settings.width, settings.height, lighting)?;
         eprintln!("adapter={adapter}");
         let Comparison {
             ssim,

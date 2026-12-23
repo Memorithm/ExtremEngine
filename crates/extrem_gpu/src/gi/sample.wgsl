@@ -138,9 +138,11 @@ fn gi_reflected(s:GiSample,p:vec3f,r:vec3f,roughness:f32)->vec3f{
     return around;
 }
 
-// Ambient response of a surface.
-fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32)->vec3f{
+// Ambient response of a surface, dimmed by the ambient occlusion factors.
+fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
+              diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
     let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
     let specular=gi_reflected(s,p,reflect(-v,n),roughness);
-    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n),specular);
+    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n)*diffuse_open,
+        specular*specular_open);
 }

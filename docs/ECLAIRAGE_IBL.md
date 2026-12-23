@@ -73,8 +73,9 @@ compte, avec naga, les textures et tampons réellement utilisés par chaque poin
 d'entrée des shaders maillé, G-buffer et importé (le terrain passe par le pipeline maillé), et échoue au-delà de
 16 et 8. Bilan actuel : `fs_main` 16, `fs_imported` 15, `fs_imported_transparent` 16.
 
-Limites connues : pas d'occlusion spéculaire ni d'occlusion ambiante (chantier
-10) ; les finitions procédurales des métaux unis (brossage) restent actives ;
+Limites connues : l'occlusion ambiante et spéculaire et les réflexions écran sont
+des modes séparés ([OCCLUSION_ET_REFLEXIONS.md](OCCLUSION_ET_REFLEXIONS.md)) ;
+les finitions procédurales des métaux unis (brossage) restent actives ;
 une recapture du ciel coûte une cuisson complète (à mesurer avant de
 l'animer à chaque image).
 
