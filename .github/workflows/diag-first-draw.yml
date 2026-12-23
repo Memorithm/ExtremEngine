@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-i
+  group: diag-first-draw-j
   cancel-in-progress: true
 jobs:
   build:
@@ -30,19 +30,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {"name": "gi", "v": "new", "dbg": 1, "edit": "fn gi_sample(=>fn gi_sample(p:vec3f,n:vec3f)->GiSample{return GiSample();} fn gi_sample_off("}
-          - {"name": "local", "v": "new", "dbg": 1, "edit": "fn local_radiance(=>fn local_radiance(p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal:f32,glossy:bool)->vec3f{return vec3f(0);} fn local_radiance_off("}
-          - {"name": "ibl", "v": "new", "dbg": 1, "edit": "fn ibl_lookup(=>fn ibl_lookup(p:vec3f,n:vec3f,r:vec3f,roughness:f32)->EnvironmentLight{return EnvironmentLight();} fn ibl_lookup_off("}
-          - {"name": "weather", "v": "new", "dbg": 1, "edit": "fn weathering(=>fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{return Weathering(tint,vec2f(0),roughness);} fn weathering_off("}
-          - {"name": "surf", "v": "new", "dbg": 1, "edit": "fn surface_point(=>fn surface_point(input:VertexOutput,span:vec3f)->SurfacePoint{return SurfacePoint();} fn surface_point_off("}
-          - {"name": "surf+scolor", "v": "new", "dbg": 1, "edit": "fn surface_point(=>fn surface_point(input:VertexOutput,span:vec3f)->SurfacePoint{return SurfacePoint();} fn surface_point_off(@@fn surface_color(=>fn surface_color(input:VertexOutput,s:SurfacePoint,v:vec3f,light:SceneLight,sky_seen:vec3f)->vec3f{return vec3f(0);} fn surface_color_off("}
-          - {"name": "gas", "v": "new", "dbg": 1, "edit": "fn through_gas(=>fn through_gas(point:vec3f,background:vec4f)->vec4f{return background;} fn through_gas_off("}
-          - {"name": "pool+poolc+gas", "v": "new", "dbg": 1, "edit": "fn pool_point(=>fn pool_point(input:VertexOutput,v:vec3f)->PoolPoint{return PoolPoint();} fn pool_point_off(@@fn pool_color(=>fn pool_color(input:VertexOutput,s:PoolPoint,v:vec3f,shade:f32,sky:vec3f)->vec3f{return vec3f(0);} fn pool_color_off(@@fn through_gas(=>fn through_gas(point:vec3f,background:vec4f)->vec4f{return background;} fn through_gas_off("}
-          - {"name": "surf+pool+gas+land", "v": "new", "dbg": 1, "edit": "fn surface_point(=>fn surface_point(input:VertexOutput,span:vec3f)->SurfacePoint{return SurfacePoint();} fn surface_point_off(@@fn pool_point(=>fn pool_point(input:VertexOutput,v:vec3f)->PoolPoint{return PoolPoint();} fn pool_point_off(@@fn through_gas(=>fn through_gas(point:vec3f,background:vec4f)->vec4f{return background;} fn through_gas_off(@@fn landscape_color(=>fn landscape_color(dir:vec3f,discs:bool)->vec3f{return vec3f(0);} fn landscape_color_off("}
-          - {"name": "gi+local+shadow+bounce+ibl", "v": "new", "dbg": 1, "edit": "fn gi_sample(=>fn gi_sample(p:vec3f,n:vec3f)->GiSample{return GiSample();} fn gi_sample_off(@@fn local_radiance(=>fn local_radiance(p:vec3f,n:vec3f,v:vec3f,base:vec3f,rough:f32,metal:f32,glossy:bool)->vec3f{return vec3f(0);} fn local_radiance_off(@@fn shadow_visibility(=>fn shadow_visibility(point: vec3f, nl: f32) -> f32 {return 1.0;} fn shadow_visibility_off(@@fn bounce_light(=>fn bounce_light(point:vec3f,n:vec3f)->vec3f{return vec3f(0);} fn bounce_light_off(@@fn ibl_lookup(=>fn ibl_lookup(p:vec3f,n:vec3f,r:vec3f,roughness:f32)->EnvironmentLight{return EnvironmentLight();} fn ibl_lookup_off("}
-          - {"name": "shadow", "v": "new", "dbg": 1, "edit": "fn shadow_visibility(=>fn shadow_visibility(point: vec3f, nl: f32) -> f32 {return 1.0;} fn shadow_visibility_off("}
-          - {"name": "scolor", "v": "new", "dbg": 1, "edit": "fn surface_color(=>fn surface_color(input:VertexOutput,s:SurfacePoint,v:vec3f,light:SceneLight,sky_seen:vec3f)->vec3f{return vec3f(0);} fn surface_color_off("}
-          - {"name": "base", "v": "new", "dbg": 1, "edit": ""}
+          - {"name": "base-dbg1", "v": "new", "dbg": 1, "edit": ""}
+          - {"name": "base-dbg0", "v": "new", "dbg": 0, "edit": ""}
+          - {"name": "base-dbg1-argpbr", "v": "new", "dbg": 1, "edit": "", "arg": "pbr"}
+          - {"name": "base-dbg0-argpbr", "v": "new", "dbg": 0, "edit": "", "arg": "pbr"}
+          - {"name": "base-dbg1-argssr", "v": "new", "dbg": 1, "edit": "", "arg": "ssr"}
+          - {"name": "base-dbg0-argssr", "v": "new", "dbg": 0, "edit": "", "arg": "ssr"}
+          - {"name": "base-dbg1-cdb1", "v": "new", "dbg": 1, "edit": "", "cdb": "1"}
+          - {"name": "base-dbg0-cdb1", "v": "new", "dbg": 0, "edit": "", "cdb": "1"}
+          - {"name": "base-dbg1-cdb1-argssr", "v": "new", "dbg": 1, "edit": "", "cdb": "1", "arg": "ssr"}
+          - {"name": "base-dbg0-cdb1-argssr", "v": "new", "dbg": 0, "edit": "", "cdb": "1", "arg": "ssr"}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
