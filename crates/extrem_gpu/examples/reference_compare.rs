@@ -5,23 +5,24 @@
 //! cargo run --release -p extrem_gpu --example reference_compare -- \
 //!     [--size WxH] [--spp N] [--out DIR] [--summary FILE] \
 //!     [--max-noise X] [--min-ssim X] [--max-mean-delta-e X] [--environment] \
-//!     [--occlusion] [--reflections]
+//!     [--probes] [--occlusion] [--reflections]
 //! ```
 //!
 //! `--environment` lights the real-time image with image-based lighting from
-//! the scene's uniform sky instead of the flat ambient term. `--occlusion`
-//! adds screen-space ambient occlusion and `--reflections`, which needs
-//! `--environment`, screen-space reflections; the latter are compared from
-//! linear radiance with the reference's own display transform.
+//! the scene's uniform sky instead of the flat ambient term. `--probes` adds
+//! global illumination by a grid of irradiance probes, refreshed until settled.
+//! `--occlusion` adds screen-space ambient occlusion and `--reflections`, which
+//! needs `--environment`, screen-space reflections; the latter are compared
+//! from linear radiance with the reference's own display transform.
 //!
 //! Prints one CSV row per scene. Writes `<scene>-reference.ppm`,
 //! `<scene>-realtime.ppm`, `<scene>-delta-e.ppm` and `<scene>-reference.pfm`.
 //! Exits with an error when a gate fails: the reference is not converged
 //! enough, or the real-time image falls below the regression floor.
 use extrem_gpu::{
-    AmbientOcclusion, EnvironmentCube, EnvironmentLighting, EnvironmentSource, MeshData, MeshDraw,
-    MeshLight, MeshRenderer, MeshVertex, PbrMaterial, PostProcess, ScreenReflections,
-    SurfacePattern,
+    AmbientOcclusion, EnvironmentCube, EnvironmentLighting, EnvironmentSource, IrradianceProbes,
+    MeshData, MeshDraw, MeshLight, MeshRenderer, MeshVertex, PbrMaterial, PostProcess,
+    ScreenReflections, SurfacePattern,
 };
 use extrem_reference::{
     Comparison, DisplayImage, LinearImage, RenderSettings, Scene, compare, delta_e_map,
@@ -44,6 +45,7 @@ struct Gates {
 #[derive(Clone, Copy, Default)]
 struct Lighting {
     environment: bool,
+    probes: bool,
     occlusion: bool,
     reflections: bool,
 }
@@ -126,13 +128,26 @@ fn realtime(
     let camera = scene
         .camera
         .view_projection(width as f32 / height as f32, 0.05, 100.0);
-    gpu.render_materials(
-        Some(camera.data),
-        scene.camera.position,
-        light,
-        &draws,
-        &materials,
-    )?;
+    if lighting.probes {
+        // Half-metre probes around everything but the ground slab's far edges.
+        gpu.set_irradiance_probes(Some(IrradianceProbes::covering(
+            [-2.75, -0.1, -2.75],
+            [2.75, 3.0, 2.75],
+            0.5,
+        )?))?;
+    }
+    loop {
+        gpu.render_materials(
+            Some(camera.data),
+            scene.camera.position,
+            light,
+            &draws,
+            &materials,
+        )?;
+        if gpu.irradiance_probes_settled() {
+            break;
+        }
+    }
     if lighting.reflections {
         let pixels = gpu.read_radiance()?;
         let image = LinearImage {
@@ -178,6 +193,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--min-ssim" => gates.min_ssim = value()?.parse()?,
             "--max-mean-delta-e" => gates.max_mean_delta_e = value()?.parse()?,
             "--environment" => lighting.environment = true,
+            "--probes" => lighting.probes = true,
             "--occlusion" => lighting.occlusion = true,
             "--reflections" => lighting.reflections = true,
             other => return Err(format!("unknown argument {other}").into()),

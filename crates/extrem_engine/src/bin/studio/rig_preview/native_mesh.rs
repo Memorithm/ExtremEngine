@@ -1,6 +1,7 @@
 //! Strict reader for the geometry subset written by extrem_character::to_glb.
 use crate::Result;
-use extrem_animation::morph::{Expression, MorphDriver, MorphSet, MorphTarget};
+use extrem_animation::face::Expression;
+use extrem_animation::morph::{MorphDriver, MorphSet, MorphTarget};
 use extrem_animation::{Skeleton, rig::RigDefinition};
 use extrem_math::{Mat4, Vec3};
 use serde_json::Value;
@@ -138,7 +139,7 @@ fn face_data(json: &Value, bin: &[u8], prim: &Value, n: usize) -> Result<Option<
         || extras
             .expressions
             .iter()
-            .any(|e| morphs.expression_weights(e).is_err())
+            .any(|e| !e.joints.is_empty() || morphs.expression_weights(e).is_err())
     {
         return Err(INVALID.into());
     }

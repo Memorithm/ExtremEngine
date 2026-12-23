@@ -80,6 +80,12 @@ jobs:
             --max-noise 0.015 --min-ssim 0.94 --max-mean-delta-e 4.5 \
             --environment --occlusion --reflections \
             | tee evidence/screen-space/scores.csv
+          # And with global illumination probes (docs/ECLAIRAGE_GLOBAL.md).
+          mkdir -p evidence/probes
+          cargo run --release --locked -p extrem_gpu --example reference_compare -- \
+            --size 320x180 --spp 512 --out evidence/probes --summary evidence/probes/summary.md \
+            --max-noise 0.015 --min-ssim 0.94 --max-mean-delta-e 3 --environment --probes \
+            | tee evidence/probes/scores.csv
       - name: Publish scores
         if: always()
         shell: bash
@@ -100,6 +106,12 @@ jobs:
                 echo "#### Avec occlusion et réflexions écran"
                 echo
                 cat evidence/screen-space/summary.md
+              fi
+              if [[ -f evidence/probes/summary.md ]]; then
+                echo
+                echo "#### Avec l'éclairage basé image et les sondes d'irradiance"
+                echo
+                cat evidence/probes/summary.md
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           fi

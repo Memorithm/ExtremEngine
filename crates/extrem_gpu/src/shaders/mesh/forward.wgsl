@@ -7,7 +7,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
 struct ReflectiveTargets {
     @location(0) color: vec4f,
     @location(1) surface: vec4f, // unit shading normal, roughness
-    @location(2) weight: vec4f, // environment specular weight, its occlusion
+    @location(2) weight: vec4f, // environment specular weight
+    @location(3) environment: vec4f, // specular radiance it was applied to
 }
 
 // Main camera with screen reflections: the same colour, plus what the
@@ -23,7 +24,7 @@ fn fs_reflective(input: VertexOutput) -> ReflectiveTargets {
         let dark = aerial_layer(p, through_gas(p, vec4f(0.0, 0.0, 0.0, 1.0))).rgb;
         weight = vec4f(weight.rgb * clamp(lit - dark, vec3f(0.0), vec3f(1.0)), weight.a);
     }
-    return ReflectiveTargets(color, mirror_surface, weight);
+    return ReflectiveTargets(color, mirror_surface, weight, mirror_environment);
 }
 
 fn shade_main(input: VertexOutput) -> vec4<f32> {
@@ -57,6 +58,10 @@ fn shade_main(input: VertexOutput) -> vec4<f32> {
     var ambient = vec3<f32>(frame.light_color_ambient.w);
     if ibl_enabled() {
         ambient = ibl_irradiance(input.world_position, normal);
+    }
+    if gi_enabled() {
+        let grid = gi_sample(input.world_position, normal);
+        ambient = mix(ambient, gi_irradiance(grid, normal), grid.weight);
     }
     ambient *= diffuse_occlusion(ambient_visibility(input.clip_position), input.color.rgb);
     let illumination = ambient

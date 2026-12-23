@@ -1,13 +1,14 @@
 //! Morph targets (blend shapes): per-vertex offsets mixed by weights.
 //!
 //! A [`MorphSet`] stores sparse offsets for a mesh. Weights come from
-//! keyframed [`MorphClip`]s, from named [`Expression`] presets, or from the
+//! keyframed [`MorphClip`]s, from [`Expression`] presets, or from the
 //! skeleton through [`MorphDriver`]s, so a face can be animated by the same
 //! clips, blend spaces and state machines that move its joints. Weights from
 //! several sources are mixed with [`blend_morph_weights`] and
 //! [`add_morph_weights`], then [`MorphSet::apply`] deforms the bind mesh
 //! before skinning.
 
+use crate::face::Expression;
 use crate::{InterpolationMode, JointId, Keyframe, LocalPose, Skeleton, clamp_or_loop_time};
 use extrem_math::{Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -163,10 +164,11 @@ impl MorphSet {
         vec![0.0; self.targets.len()]
     }
 
-    /// Weights of a named expression; targets it does not list stay at zero.
+    /// Target weights of an expression; targets it does not list stay at
+    /// zero. Its joint offsets are left to [`crate::face::FacePose`].
     pub fn expression_weights(&self, expression: &Expression) -> Result<Vec<f32>, MorphError> {
         let mut weights = self.neutral_weights();
-        for (name, weight) in &expression.weights {
+        for (name, weight) in &expression.morphs {
             if !weight.is_finite() {
                 return Err(MorphError::NonFinite);
             }
@@ -240,23 +242,6 @@ impl MorphSet {
     }
 }
 
-/// A named mix of targets, such as a facial expression or a viseme.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Expression {
-    pub name: String,
-    /// `(target name, weight)` pairs.
-    pub weights: Vec<(String, f32)>,
-}
-
-impl Expression {
-    pub fn new(name: impl Into<String>, weights: &[(&str, f32)]) -> Self {
-        Self {
-            name: name.into(),
-            weights: weights.iter().map(|(n, w)| ((*n).to_owned(), *w)).collect(),
-        }
-    }
-}
-
 /// Keyframed weight of one target.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MorphTrack {
@@ -288,11 +273,12 @@ impl MorphClip {
         Ok(clip)
     }
 
-    /// A clip that eases from neutral into `expression` and back:
+    /// A clip that eases from neutral into the target weights of
+    /// `expression` and back:
     /// zero at the start and end, full weight at mid-duration.
     pub fn pulse(expression: &Expression, duration: f32) -> Result<Self, MorphError> {
         let tracks = expression
-            .weights
+            .morphs
             .iter()
             .map(|(target, w)| MorphTrack {
                 target: target.clone(),
@@ -607,6 +593,13 @@ mod tests {
     }
 
     #[test]
+    fn earlier_expression_files_keep_their_weights() {
+        let e: Expression =
+            serde_json::from_str(r#"{"name":"smile","weights":[["up",0.8]]}"#).expect("read");
+        assert_eq!(set().expression_weights(&e), Ok(vec![0.8, 0.0]));
+    }
+
+    #[test]
     fn apply_adds_weighted_offsets() {
         let set = set();
         let base = vec![Vec3::ZERO; 3];
@@ -622,7 +615,7 @@ mod tests {
     #[test]
     fn clips_expressions_and_blends() {
         let set = set();
-        let smile = Expression::new("smile", &[("up", 0.8)]);
+        let smile = Expression::morphs_only("smile", &[("up", 0.8)]);
         assert_eq!(set.expression_weights(&smile), Ok(vec![0.8, 0.0]));
         let clip = MorphClip::pulse(&smile, 2.0)
             .expect("clip")
@@ -637,7 +630,7 @@ mod tests {
         add_morph_weights(&mut base, &[0.5, 0.5], 1.0).expect("add");
         assert_eq!(base, vec![1.0, 0.6]);
         assert!(
-            MorphClip::pulse(&Expression::new("x", &[("nope", 1.0)]), 1.0)
+            MorphClip::pulse(&Expression::morphs_only("x", &[("nope", 1.0)]), 1.0)
                 .expect("clip")
                 .bind(&set)
                 .is_err()

@@ -33,7 +33,9 @@ fn specular_occlusion(visible:f32,n_v:f32,roughness:f32)->f32{
 }
 
 // What the screen reflection pass needs to replace the environment specular
-// of a pixel: shading normal and roughness, then the specular weight with the
-// occlusion already applied to the environment. A zero weight opts out.
+// of a pixel: shading normal and roughness, the specular weight, and the
+// environment radiance it weighted, occluded and localized by the probe grid.
+// A zero weight opts out.
 var<private> mirror_surface:vec4f=vec4f(0.0);
 var<private> mirror_weight:vec4f=vec4f(0.0);
+var<private> mirror_environment:vec4f=vec4f(0.0);

@@ -12,7 +12,7 @@ const VIEW_BYTES: u64 = 2 * 64 + 5 * 16;
 /// Extent header of the visibility buffer read by the forward shader.
 const HEADER_BYTES: u64 = 16;
 const TRACED_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
-/// Shading normal and roughness, then specular weight and its occlusion.
+/// Shading normal and roughness, specular weight, and the radiance it weighted.
 const PLANE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 const OCCLUSION_SHADER: &str = concat!(
@@ -108,8 +108,8 @@ impl ScreenReflections {
 /// Colour targets of the reflective opaque pipelines.
 pub(crate) fn reflective_targets(
     scene: wgpu::TextureFormat,
-) -> [Option<wgpu::ColorTargetState>; 3] {
-    [scene, PLANE_FORMAT, PLANE_FORMAT].map(|format| Some(format.into()))
+) -> [Option<wgpu::ColorTargetState>; 4] {
+    [scene, PLANE_FORMAT, PLANE_FORMAT, PLANE_FORMAT].map(|format| Some(format.into()))
 }
 
 /// Visibility buffer bound by cameras without screen-space occlusion.
@@ -144,6 +144,7 @@ struct ReflectionTargets {
     extent: (u32, u32),
     surface: wgpu::TextureView,
     weight: wgpu::TextureView,
+    environment: wgpu::TextureView,
     traced: wgpu::TextureView,
 }
 
@@ -221,7 +222,9 @@ impl ScreenSpace {
     /// Uploads the frame's camera and allocates planes for `extent`. Returns
     /// true when the visibility buffer was replaced. `frame` counts the frames
     /// of a temporal accumulation, whose samples then differ from one frame
-    /// to the next; it stays zero without accumulation.
+    /// to the next; it stays zero without accumulation. `reach` caps the
+    /// occlusion radius: a probe grid already holds what is occluded beyond
+    /// its spacing.
     pub fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -230,8 +233,9 @@ impl ScreenSpace {
         eye: [f32; 3],
         extent: (u32, u32),
         frame: u64,
+        reach: f32,
     ) -> Result<bool, MeshError> {
-        let bytes = self.view_bytes(camera, eye, extent, frame)?;
+        let bytes = self.view_bytes(camera, eye, extent, frame, reach)?;
         let scope = GpuScopes::new(device);
         let view = self.view.get_or_insert_with(|| {
             device.create_buffer(&wgpu::BufferDescriptor {
@@ -288,6 +292,7 @@ impl ScreenSpace {
                     extent,
                     surface: plane("Reflective surface", PLANE_FORMAT, U::RENDER_ATTACHMENT),
                     weight: plane("Reflective weight", PLANE_FORMAT, U::RENDER_ATTACHMENT),
+                    environment: plane("Replaced radiance", PLANE_FORMAT, U::RENDER_ATTACHMENT),
                     traced: plane("Traced reflections", TRACED_FORMAT, U::STORAGE_BINDING),
                 });
             }
@@ -302,6 +307,7 @@ impl ScreenSpace {
         eye: [f32; 3],
         (width, height): (u32, u32),
         frame: u64,
+        reach: f32,
     ) -> Result<Vec<u8>, MeshError> {
         let project = eye_relative(camera, eye);
         let inverse = crate::cascades::inverse(&project).ok_or(MeshError::InvalidMatrix)?;
@@ -314,7 +320,7 @@ impl ScreenSpace {
         let settings = [
             [w, h, 1.0 / w, 1.0 / h],
             [eye[0], eye[1], eye[2], 0.0],
-            [o.radius, o.slices as f32, o.steps as f32, 0.0],
+            [o.radius.min(reach), o.slices as f32, o.steps as f32, 0.0],
             [r.max_distance, r.thickness, r.steps as f32, r.rays as f32],
             [r.max_roughness, turn[0], turn[1], 0.0],
         ];
@@ -371,9 +377,9 @@ impl ScreenSpace {
     }
 
     /// Extra colour targets of the opaque pass, once reflections are prepared.
-    pub fn reflective_planes(&self) -> Option<[&wgpu::TextureView; 2]> {
+    pub fn reflective_planes(&self) -> Option<[&wgpu::TextureView; 3]> {
         let targets = self.reflection_passes.as_ref()?.targets.as_ref()?;
-        Some([&targets.surface, &targets.weight])
+        Some([&targets.surface, &targets.weight, &targets.environment])
     }
 
     /// Traces reflections in the finished opaque colour and adds them to it.
@@ -397,6 +403,7 @@ impl ScreenSpace {
             entry(1, TextureView(&depth)),
             entry(6, TextureView(&targets.surface)),
             entry(7, TextureView(&targets.weight)),
+            entry(10, TextureView(&targets.environment)),
         ];
         let environment = [
             entry(20, inputs.ibl.uniforms.as_entire_binding()),
@@ -420,10 +427,7 @@ impl ScreenSpace {
         ];
         let mut entries = shared.to_vec();
         entries.push(entry(9, TextureView(&targets.traced)));
-        let composite = [
-            group(passes.composite.get_bind_group_layout(0), &entries),
-            group(passes.composite.get_bind_group_layout(1), &environment),
-        ];
+        let composite = group(passes.composite.get_bind_group_layout(0), &entries);
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("Screen reflection rays"),
@@ -453,9 +457,7 @@ impl ScreenSpace {
             multiview_mask: None,
         });
         pass.set_pipeline(&passes.composite);
-        for (index, group) in composite.iter().enumerate() {
-            pass.set_bind_group(index as u32, group, &[]);
-        }
+        pass.set_bind_group(0, &composite, &[]);
         pass.draw(0..3, 0..1);
     }
 }

@@ -53,6 +53,7 @@ Une limite s'exprime dans le repère de repos de l'articulation. La rotation loc
 
 - **Charnière** (`hinge`) : un seul degré de liberté autour de `axis`, entre `min` et `max` radians. Tout mouvement hors de l'axe est retiré.
 - **Rotule** (`ball_socket`) : cône elliptique de balancement et torsion bornée. `twist_axis` suit l'os. `swing_axis` donne le premier demi-axe du cône (`swing_limit_1`). Le second (`swing_limit_2`) est porté par `twist_axis × swing_axis`. La torsion peut être asymétrique (`twist_min`, `twist_max`). Hors du cône, le balancement est ramené radialement sur l'ellipse. Un demi-axe nul bloque cette direction.
+- **Rotule asymétrique** (`asymmetric_socket`) : comme la rotule, mais le cône porte une portée différente de chaque côté de ses deux axes (`swing_positive_1`, `swing_negative_1`, `swing_positive_2`, `swing_negative_2`). Il est formé de quatre quarts d'ellipse qui partagent leurs demi-axes, si bien que la limite est continue. La hanche du gabarit humanoïde l'utilise : flexion 1,9 rad mais extension 0,35, abduction 0,8 mais adduction 0,4. En miroir, les portées le long du premier axe changent de côté, ce qui donne au membre opposé le mouvement symétrique.
 - **Fixe** (`fixed`) : l'articulation garde sa rotation de repos.
 
 `Rig::constrain(&mut pose)` applique toutes les limites et renvoie le nombre d'articulations déplacées. `Rig::admits(&pose, tolérance)` vérifie une pose sans la modifier. La contrainte est idempotente : une seconde application ne déplace rien.
@@ -105,6 +106,17 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 - `extrem_gpu::skinning::GpuSkin` exécute le skinning dans une passe de calcul. Les sommets de repos (position, normale, quatre articulations et poids) sont validés puis téléversés une fois. À chaque image, `upload` reçoit soit des matrices (`modèle × inverse de liaison`, colonnes d'abord) soit des quaternions duaux (`[réel.xyzw, dual.xyzw]`), et `encode` enregistre la passe. La sortie contient deux `vec4` par sommet (position, normale) et sert aussi de tampon de sommets. Une palette refusée laisse la précédente en place. Jusqu'à 1 024 articulations et 1 048 576 sommets.
 - `skin_cpu` effectue exactement les mêmes calculs sur le processeur, avec les mêmes contrôles, pour les comparaisons et les hôtes sans carte graphique. Les tests comparent la passe GPU, `skin_cpu` et les références d'`extrem_animation`.
 
+## Import des personnages glTF
+
+`gltf::import_skinned_glb` lit un fichier glTF binaire contenant un maillage articulé et rend un `SkinnedAsset` : squelette, sommets de repos avec quatre influences (poids normalisés), coordonnées de texture, triangles, cibles de déformation, poids par défaut, clips d'articulations, clips de poids des cibles et, s'il est présent, le rig `extrem.rig` intégré par l'export des personnages créés depuis une image.
+
+- Un seul nœud porte à la fois un maillage et une peau ; ses primitives (triangles) sont fusionnées. Les normales absentes sont calculées.
+- Les articulations gardent l'ordre du fichier quand chaque parent précède ses enfants, sinon elles sont réordonnées en profondeur et les influences sont renumérotées. Les nœuds fixes situés entre deux articulations, ou au-dessus des racines, sont intégrés à la transformation de liaison de l'articulation et à ses clés d'animation ; la palette de liaison reste l'identité.
+- Les échantillonneurs `STEP` et `LINEAR` sont pris en charge (rotations interpolées sphériquement). Les matrices de nœud sont décomposées ; le cisaillement est refusé.
+- Le lecteur refuse ce qu'il ne sait pas lire exactement : fichiers externes, extensions requises, splines cubiques, plus de quatre influences, plusieurs maillages articulés, nœud intermédiaire animé, accesseur hors de sa vue, rig intégré dont les articulations ne correspondent pas. Tailles bornées : 256 Mio, 1 024 articulations, 1 048 576 sommets.
+
+`extrem_engine::skinned_character::SkinnedCharacter` joue un `SkinnedAsset` sur la carte graphique : il téléverse une fois les sommets de repos et les cibles de déformation dans `GpuSkin`, puis à chaque image seulement les poids des cibles (`set_morph_weights`) et la palette ; il transforme une pose ou un clip en palette linéaire ou par quaternions duaux (`set_pose`, `play`). Dans la passe GPU, chaque sommet lit la liste de ses décalages (cible, position, normale), ajoute ceux dont le poids n'est pas nul dans l'ordre des cibles, renormalise la normale déplacée (ou garde celle de repos si la somme s'annule), puis est articulé. `morph_cpu` refait ce calcul sur le processeur. Jusqu'à 256 cibles et 4 194 304 décalages ; `update_rest` reste disponible pour remplacer toute la forme de repos. `GpuSkin::previous_output` conserve la sortie de la passe précédente, de même disposition, pour les vecteurs de mouvement ; à la première passe elle est égale à la sortie.
+
 ## Cibles de déformation du visage
 
 `morph::MorphSet` regroupe les cibles d'un maillage : chaque `MorphTarget` liste ses sommets (strictement croissants) avec un décalage de position et de normale pour un poids de 1. `apply` ajoute la somme pondérée des décalages au maillage de liaison, avant le skinning, et renormalise les normales touchées. La construction refuse les noms dupliqués, les sommets hors maillage ou désordonnés et les valeurs non finies.
@@ -112,12 +124,12 @@ Dans les rôles, `segment` numérote les articulations successives d'une même p
 Les poids viennent de trois sources compatibles avec l'animation des articulations :
 
 - `MorphClip` : pistes de poids par cible nommée, avec la même interpolation et le même temps (boucle ou arrêt) que les clips d'articulations ; `bind` résout les noms une fois, `sample` donne les poids. `MorphClip::pulse` passe du neutre à une expression puis revient.
-- `Expression` : mélange nommé de cibles (émotion, clignement, visème) ; `MorphSet::expression_weights` le traduit en poids.
+- `face::Expression` : expression nommée (émotion, clignement, visème) ; `MorphSet::expression_weights` traduit ses poids de cibles, ses décalages d'articulations relèvent de `FacePose`.
 - `MorphDriver` : une articulation du visage pilote une cible selon sa rotation autour d'un axe, relative à la pose de liaison (0 au premier angle, 1 au second, borné). Une piste qui ouvre la mâchoire joue donc aussi la bouche ouverte. Plusieurs pilotes sur une même cible gardent la valeur la plus forte.
 
 `blend_morph_weights` mélange des listes de poids comme un mélange de poses (poids normalisés) et `add_morph_weights` ajoute une couche additive bornée à [0, 1].
 
-Une `morph::Expression` (poids nommés seuls) se convertit en `face::Expression` sans décalage d'articulation.
+`Expression::morphs_only` construit une expression faite de poids de cibles seuls.
 
 ## Visage
 
@@ -131,7 +143,7 @@ Le visage s'appuie sur les cibles de `morph` ci-dessus : il n'existe qu'un seul 
 
 `extrem_engine::ragdoll_rig` relie les rigs au moteur de corps rigides.
 
-- `RigRagdoll::build` dérive une poupée de n'importe quel rig validé. Les articulations dont le rôle porte le poids (bassin, colonne, thorax, cou, tête, membres, pattes, queue, ailes, tentacules) reçoivent une capsule, de même que les os assez longs sans rôle. La capsule va de l'articulation à son enfant principal (le premier enfant retenu du même côté, sinon le premier enfant retenu) ; un os terminal s'étend jusqu'à son descendant le plus éloigné. La masse totale est répartie selon le volume des os. Chaque limite devient son équivalent physique : charnière, rotule (cône circulaire égal au plus grand demi-axe du cône elliptique, torsion identique) ou attache fixe. Une articulation libre devient une rotule sans butée utile.
+- `RigRagdoll::build` dérive une poupée de n'importe quel rig validé. Les articulations dont le rôle porte le poids (bassin, colonne, thorax, cou, tête, membres, pattes, queue, ailes, tentacules) reçoivent une capsule, de même que les os assez longs sans rôle. La capsule va de l'articulation à son enfant principal (le premier enfant retenu du même côté, sinon le premier enfant retenu) ; un os terminal s'étend jusqu'à son descendant le plus éloigné. La masse totale est répartie selon le volume des os. Chaque limite devient son équivalent physique : charnière, rotule (cône circulaire égal à la plus grande portée du cône, elliptique ou asymétrique, torsion identique) ou attache fixe. Une articulation libre devient une rotule sans butée utile.
 - `body_targets` calcule la pose monde des corps pour une pose d'animation, à passer à `Ragdoll::set_pose` ou `drive_to_pose`. `pose_from_bodies` fait l'inverse : les articulations portant un corps prennent son orientation, le premier corps donne aussi la position du bassin, les autres articulations gardent la pose de base. L'aller-retour est exact.
 - `blend_with_physics` mélange l'animation et la pose physique pour les chutes et les relevés.
 - Les parties d'une poupée sont placées sur une couche de collision (1 par défaut) ; le monde doit désactiver les collisions de cette couche avec elle-même, les articulations maintenant les parties séparées.
@@ -144,11 +156,11 @@ Le visage s'appuie sur les cibles de `morph` ci-dessus : il n'existe qu'un seul 
 
 ## Feuille de route
 
-1. **Format de rig, rotules contraintes et gabarits** — livré.
+1. **Format de rig, rotules contraintes et gabarits** — livré, y compris les rotules asymétriques.
 2. **Mélange avancé** : mélange à N entrées, espaces de mélange 1D et 2D, machine à états avec transitions synchronisées, événements de clip — livré.
 3. **Cinématique inverse généralisée** : chaînes longues par approche itérative respectant les limites, pieds au sol sur terrain, regard tête et yeux, mains sur cible, plusieurs effecteurs — livré.
 4. **Déplacement racine et reciblage** : extraction du déplacement de la racine, transfert d'animations entre rigs différents à l'aide des rôles anatomiques — livré.
-5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré. L'import des peaux et animations glTF reste à brancher sur ce contrat.
+5. **Skinning GPU** : linéaire et par quaternions duaux dans la couche GPU — livré, avec l'import glTF des peaux, cibles et animations (`gltf`, `SkinnedCharacter`). Les cibles de déformation sont appliquées sur la carte graphique dans la même passe que l'articulation.
 6. **Visage** : cibles de déformation, expressions et visèmes pilotés par les articulations du visage — livré (module `morph` pour les cibles, clips de poids et pilotes, `face` pour les expressions mêlant cibles et articulations et pour les visèmes) ; les personnages créés depuis une image ont 19 cibles.
 7. **Corps physique** : poupée articulée couplée au moteur de corps rigides, avec transition entre animation et physique — livré.
 8. **Locomotion procédurale** : démarche des créatures à pattes multiples, queues et tentacules dynamiques — livré.

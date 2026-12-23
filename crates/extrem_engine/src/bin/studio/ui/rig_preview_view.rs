@@ -199,10 +199,10 @@ impl Ui {
             Ok(None) => (),
             Err(_) => self.text(x + 24., top + 100., "Visage hors limites", DIM),
         }
-        for (i, name) in preview.expressions().iter().enumerate().take(20) {
+        for (i, name) in preview.expressions().iter().enumerate().take(22) {
             let (col, row) = ((i % 2) as f32, (i / 2) as f32);
             self.button(
-                [x + 17. + col * 110., y + 290. + row * 25., 106., 22.],
+                [x + 17. + col * 110., y + 290. + row * 23., 106., 21.],
                 &expression_label(name),
                 Action::RigPreview(Command::Expression(i as u8)),
                 preview.expression() == i,
@@ -225,8 +225,27 @@ fn expression_label(name: &str) -> String {
     if let Some((_, label)) = known.iter().find(|(k, _)| *k == name) {
         return (*label).to_owned();
     }
-    match name.strip_prefix("viseme_") {
-        Some(shape) => format!("Son « {} »", shape.to_uppercase()),
+    let sounds = [
+        ("open_a", "A"),
+        ("mid_e", "E"),
+        ("close_i", "I"),
+        ("round_o", "O"),
+        ("round_u", "OU"),
+        ("bilabial", "M B P"),
+        ("labiodental", "F V"),
+        ("dental", "TH"),
+        ("alveolar", "T D"),
+        ("velar", "K G"),
+        ("postalveolar", "CH J"),
+        ("sibilant", "S Z"),
+        ("nasal", "N L"),
+        ("rhotic", "R"),
+    ];
+    match name.strip_prefix("viseme:") {
+        Some(shape) => match sounds.iter().find(|(k, _)| *k == shape) {
+            Some((_, sound)) => format!("Son {sound}"),
+            None => shape.chars().take(12).collect(),
+        },
         None => name.chars().take(12).collect(),
     }
 }

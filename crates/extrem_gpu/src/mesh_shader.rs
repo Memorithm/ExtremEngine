@@ -17,6 +17,8 @@
 //! | `forward` | Forward fragment entry point `fs_main` |
 //! | `sky/common`, `sky/sample` | Physical sky and aerial perspective lookups |
 //! | `ibl/sample` | Image-based lighting: harmonics, prefiltered cubes, probes |
+//! | `gi/sample` | Global illumination probe grid lookups |
+//! | `gi/capture` | Probe capture and integration, appended only to its own module |
 //! | `gbuffer` | Geometry prepass entry points, appended only to its own module |
 
 /// Forward shading source, used by the opaque, reflection and submerged
@@ -36,6 +38,7 @@ pub(crate) const FORWARD: &str = concat!(
     include_str!("sky/common.wgsl"),
     include_str!("sky/sample.wgsl"),
     include_str!("ibl/sample.wgsl"),
+    include_str!("gi/sample.wgsl"),
 );
 
 /// Geometry prepass source. The forward source is reused unchanged so both
@@ -55,6 +58,7 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("sky/common.wgsl"),
     include_str!("sky/sample.wgsl"),
     include_str!("ibl/sample.wgsl"),
+    include_str!("gi/sample.wgsl"),
     include_str!("shaders/mesh/gbuffer.wgsl"),
 );
 
@@ -132,6 +136,7 @@ pub(crate) fn forward_layout(device: &wgpu::Device) -> wgpu::PipelineLayout {
             entry(20, fragment, uniform),
             entry(21, fragment, texture(CubeArray)),
             entry(22, fragment, filtering),
+            entry(23, fragment, storage),
         ],
     );
     let mirror = group(
@@ -158,6 +163,12 @@ pub(crate) fn forward_layout(device: &wgpu::Device) -> wgpu::PipelineLayout {
     })
 }
 
+/// Probe capture and integration source: the forward source, then the
+/// probe entry points.
+pub(crate) fn probe_source() -> String {
+    format!("{FORWARD}{}", include_str!("gi/capture.wgsl"))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -171,6 +182,20 @@ mod tests {
         )
         .validate(&module)
         .unwrap_or_else(|e| panic!("{}", e.emit_to_string(super::FORWARD)));
+    }
+
+    #[test]
+    fn probe_module_validates() {
+        use wgpu::naga;
+        let source = super::probe_source();
+        let module = naga::front::wgsl::parse_str(&source)
+            .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
     }
 
     #[test]

@@ -108,7 +108,7 @@ fn fs_imported(input: ImportedVertex, @builtin(front_facing) front: bool) -> @lo
 // a zero weight clears what they cover.
 @fragment
 fn fs_imported_reflective(input: ImportedVertex, @builtin(front_facing) front: bool) -> ReflectiveTargets {
-    return ReflectiveTargets(imported_color(input, front), vec4f(0.0), vec4f(0.0));
+    return ReflectiveTargets(imported_color(input, front), vec4f(0.0), vec4f(0.0), vec4f(0.0));
 }
 
 fn imported_color(input: ImportedVertex, front: bool) -> vec4f {

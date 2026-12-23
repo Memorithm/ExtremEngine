@@ -109,27 +109,33 @@ fn ibl_dfg(n_v:f32,roughness:f32)->vec2f{
     return mix(top,bottom,fy);
 }
 
-// Split-sum ambient response of an opaque dielectric/metal surface with
-// multiple-scattering compensation, as brdf::evaluate_ambient without layers.
-// Occlusion scales the diffuse and specular terms; the specular weight is
-// returned for the screen reflection pass, which may replace that term.
-struct IblAmbient {
+// Ambient response of a surface and its specular part, kept apart for the
+// screen reflection pass, which may replace that part.
+struct AmbientResponse {
     radiance:vec3f,
+    specular:vec3f,        // reflected environment radiance, before its weight
     specular_weight:vec3f,
 }
-fn ibl_ambient(p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
-               diffuse_open:vec3f,specular_open:f32)->IblAmbient{
+// Split-sum response of an opaque dielectric/metal surface to diffuse and
+// specular environment light, with multiple-scattering compensation, as
+// brdf::evaluate_ambient without layers. Occlusion already scales the inputs.
+fn ibl_response(n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness:f32,irradiance:vec3f,specular:vec3f)->AmbientResponse{
     let n_v=clamp(dot(n,v),1e-4,1.0);
-    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
     let f0=mix(vec3f(0.04),base,metal);
     let dfg=ibl_dfg(n_v,roughness);
     let ems=1.0-(dfg.x+dfg.y);
     let fss_ess=f0*dfg.x+vec3f(dfg.y);
     let f_avg=f0+(vec3f(1.0)-f0)/21.0;
     let fms_ems=fss_ess*f_avg/(vec3f(1.0)-ems*f_avg)*ems;
-    let irradiance=ibl_irradiance(p,n)*diffuse_open;
-    let r=reflect(-v,n);
     let k_d=max(vec3f(1.0)-fss_ess-fms_ems,vec3f(0.0));
-    return IblAmbient(fss_ess*(ibl_specular(p,r,roughness)*specular_open)+fms_ems*irradiance
-        +base*(1.0-metal)*k_d*irradiance,fss_ess);
+    return AmbientResponse(fss_ess*specular+fms_ems*irradiance+base*(1.0-metal)*k_d*irradiance,
+        specular,fss_ess);
+}
+
+fn ibl_ambient(p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
+               diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
+    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
+    let r=reflect(-v,n);
+    return ibl_response(n,v,base,metal,roughness,ibl_irradiance(p,n)*diffuse_open,
+        ibl_specular(p,r,roughness)*specular_open);
 }

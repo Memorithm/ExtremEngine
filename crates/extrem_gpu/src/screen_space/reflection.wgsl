@@ -7,9 +7,10 @@
 @group(0) @binding(2) var normal_plane:texture_2d<f32>;
 @group(0) @binding(5) var scene_color:texture_2d<f32>;
 @group(0) @binding(6) var surface_plane:texture_2d<f32>; // shading normal, roughness
-@group(0) @binding(7) var weight_plane:texture_2d<f32>;  // specular weight, occlusion
+@group(0) @binding(7) var weight_plane:texture_2d<f32>;  // specular weight
 @group(0) @binding(8) var traced_out:texture_storage_2d<rgba16float,write>;
 @group(0) @binding(9) var traced:texture_2d<f32>;
+@group(0) @binding(10) var environment_plane:texture_2d<f32>; // radiance that weight was applied to
 
 struct Probe {
     behind:bool, // the ray is behind the depth plane here
@@ -131,6 +132,10 @@ fn trace_reflections(@builtin(global_invocation_id) id:vec3u){
     let phase=over_time(vec2f((f32(tile_rank(id.xy+vec2u(1u,2u)))+0.5)/16.0)).x;
     let rays=select(u32(view.march.w),1u,roughness<0.04);
     let trust=1.0-smoothstep(0.75*view.limit.x,view.limit.x,roughness);
+    // The surface saw the distant environment occluded and scaled to the light
+    // around it; what a hit replaces along its own ray carries the same change.
+    let distant=ibl_specular(p+view.eye.xyz,reflect(-v,n),roughness);
+    let change=min(textureLoad(environment_plane,id.xy,0).rgb/max(distant,vec3f(1e-6)),vec3f(64.0));
     var sum=vec3f(0.0);
     var count=0.0;
     for(var i=0u;i<rays;i++){
@@ -144,7 +149,7 @@ fn trace_reflections(@builtin(global_invocation_id) id:vec3u){
         let hit=march(origin,d,phase);
         if hit.z<=0.0 {continue;}
         let found=textureLoad(scene_color,vec2u(hit.xy),0).rgb;
-        let missing=ibl_specular(p+view.eye.xyz,d,0.5*roughness)*weight.a;
+        let missing=ibl_specular(p+view.eye.xyz,d,0.5*roughness)*change;
         sum+=hit.z*(found-missing);
     }
     textureStore(traced_out,id.xy,vec4f(sum*trust/max(count,1.0),1.0));
@@ -167,13 +172,12 @@ fn fs_composite(@builtin(position) at:vec4f)->@location(0) vec4f{
     let depth=textureLoad(depth_plane,px,0);
     if depth>=1.0 || !reflects(weight,surface.w) {discard;}
     let p=relative(at.xy,depth);
-    let v=towards_eye(at.xy,p);
     let n=normalize(surface.xyz);
     let size=vec2i(view.size.xy);
     let tolerance=2.0*length(relative(at.xy+vec2f(1.0,0.0),depth)-p);
     let spread=smoothstep(0.04,0.2,surface.w);
     // Never remove more than the environment contributed here.
-    let environment=ibl_specular(p+view.eye.xyz,reflect(-v,n),surface.w)*weight.a;
+    let environment=textureLoad(environment_plane,px,0).rgb;
     var samples:array<vec4f,25>;
     var typical=0.0;
     var total=0.0;
