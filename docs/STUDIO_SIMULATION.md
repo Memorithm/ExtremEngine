@@ -286,12 +286,15 @@ la navigation avec les colliders fixes du mode Jouer ; les objets mobiles et
 l’eau ne deviennent pas des surfaces de navigation. Un but ou un départ sans
 chemin empêche de lancer la prévisualisation au lieu de téléporter le PNJ.
 
-## Véhicules et mannequins articulés
+## Véhicules, mannequins articulés et caisses
 
 Dans **Monde → Ajouter un véhicule**, choisissez un point au sol à la souris.
 Dans **Personnages → Ajouter un mannequin articulé**, placez de la même façon
 un mannequin physique. Sauvegardez la scène pour conserver leurs positions.
-Les volumes d’édition servent de repères ; les roues et le mannequin assemblé
+Dans **Monde → Ajouter une caisse physique**, placez une caisse ; vous pouvez
+ensuite changer sa taille et son matériau. Le bouton de rôle transforme aussi
+tout objet simple en caisse. Pour ces deux premiers objets, les volumes
+d’édition servent de repères ; les roues et le mannequin assemblé
 se matérialisent en jeu.
 
 Dans **F5**, approchez-vous du véhicule et appuyez sur **Q** pour monter et
@@ -299,10 +302,16 @@ descendre. Les flèches pilotent et **Espace** freine. Le mannequin tombe en
 utilisant les articulations physiques natives. **Échap** revient à l’éditeur
 sans enregistrer le déplacement des corps.
 
-Cette première version accepte huit véhicules ou mannequins au total et
-copie jusqu’à 512 obstacles fixes dans la simulation rigide. Elle ne relie
-pas encore les véhicules ni les mannequins au solveur des joueurs, de l’eau
-ou des éléments flottants. Le mannequin ne remplace pas le squelette animé
+Les caisses basculent, s’empilent et cèdent aux véhicules. En marchant contre
+une caisse, vous la poussez si elle n’est pas trop lourde ; vous pouvez aussi
+monter dessus. Son poids vient de sa taille et de son matériau, comme une boîte
+creuse. **Relâcher** les objets remet les caisses à leur place.
+
+Cette version accepte huit véhicules ou mannequins, 64 caisses, et copie
+jusqu’à 512 obstacles fixes dans la simulation rigide. Le marcheur bouscule
+aussi les mannequins, mais il traverse encore les véhicules. L’eau, les PNJ et
+les objets lourds ou flottants n’agissent pas sur ces corps. Face au marcheur,
+une caisse inclinée compte comme la boîte droite qui l’entoure. Le mannequin ne remplace pas le squelette animé
 d’un PNJ.
 
 ## Capture de l’éditeur
