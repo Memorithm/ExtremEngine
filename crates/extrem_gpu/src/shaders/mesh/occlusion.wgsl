@@ -10,10 +10,10 @@ struct ScreenOcclusion {
 
 // Cosine-weighted fraction of the hemisphere open at this pixel.
 fn ambient_visibility(clip:vec4f)->f32{
-    if screen_occlusion.extent.z==0.0 {return 1.0;}
     let size=vec2u(screen_occlusion.extent.xy);
     let px=min(vec2u(clip.xy),size-1u);
-    return screen_occlusion.visibility[px.y*size.x+px.x];
+    let enabled=screen_occlusion.extent.z!=0.0;
+    return select(1.0,screen_occlusion.visibility[select(0u,px.y*size.x+px.x,enabled)],enabled);
 }
 
 // Diffuse visibility with the light re-reflected inside the occluded part by

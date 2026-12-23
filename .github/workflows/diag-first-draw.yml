@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-j
+  group: diag-first-draw-k
   cancel-in-progress: true
 jobs:
   build:
@@ -32,14 +32,14 @@ jobs:
         include:
           - {"name": "base-dbg1", "v": "new", "dbg": 1, "edit": ""}
           - {"name": "base-dbg0", "v": "new", "dbg": 0, "edit": ""}
-          - {"name": "base-dbg1-argpbr", "v": "new", "dbg": 1, "edit": "", "arg": "pbr"}
           - {"name": "base-dbg0-argpbr", "v": "new", "dbg": 0, "edit": "", "arg": "pbr"}
           - {"name": "base-dbg1-argssr", "v": "new", "dbg": 1, "edit": "", "arg": "ssr"}
           - {"name": "base-dbg0-argssr", "v": "new", "dbg": 0, "edit": "", "arg": "ssr"}
-          - {"name": "base-dbg1-cdb1", "v": "new", "dbg": 1, "edit": "", "cdb": "1"}
           - {"name": "base-dbg0-cdb1", "v": "new", "dbg": 0, "edit": "", "cdb": "1"}
-          - {"name": "base-dbg1-cdb1-argssr", "v": "new", "dbg": 1, "edit": "", "cdb": "1", "arg": "ssr"}
           - {"name": "base-dbg0-cdb1-argssr", "v": "new", "dbg": 0, "edit": "", "cdb": "1", "arg": "ssr"}
+          - {"name": "weather-dbg0-argssr", "v": "new", "dbg": 0, "edit": "fn weathering(=>fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{return Weathering(tint,vec2f(0),roughness);} fn weathering_off(", "arg": "ssr"}
+          - {"name": "gas-dbg0-argssr", "v": "new", "dbg": 0, "edit": "fn through_gas(=>fn through_gas(point:vec3f,background:vec4f)->vec4f{return background;} fn through_gas_off(", "arg": "ssr"}
+          - {"name": "land-dbg0-argssr", "v": "new", "dbg": 0, "edit": "fn landscape_color(=>fn landscape_color(dir:vec3f,discs:bool)->vec3f{return vec3f(0);} fn landscape_color_off(", "arg": "ssr"}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093

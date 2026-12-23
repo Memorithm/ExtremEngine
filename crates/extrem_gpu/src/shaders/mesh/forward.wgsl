@@ -69,55 +69,60 @@ fn shade_main(input: VertexOutput, reflective: bool) -> vec4<f32> {
     s.rough=select(s.rough,1.0,plain);
 
     // Light.
-    let screen=media_uv(p);
+    let lit=!(dome | pool);
     let detailed=dome & media_main_camera();
     var sky=vec3f(0.0);
-    if mirrors_sky {sky=sky_color(ray,screen,detailed);}
+    if mirrors_sky {sky=sky_color(ray,media_uv(p),detailed);}
     var light:SceneLight;
     if !dome {
         let above=media_sun(p);
         light.sun=shadow_visibility(p,facing)*above;
-        if !pool {
-            light.local=local_radiance(p,s.n,v,s.base,s.rough,s.metal,!(foliage | plain));
-            light.open=ambient_visibility(input.clip_position);
-            if !plain {
-                light.bounced=bounce_light(p,s.n)*above;
-                light.flame=fire_light(p,s.n);
-            }
-            if !foliage {light.environment=ibl_lookup(p,s.n,ray,s.rough);}
-            light.grid=gi_light(p,select(safe_unit(input.world_normal),s.n,foliage | plain),s.n,ray);
-        }
+        if lit & !plain {light.bounced=bounce_light(p,s.n)*above;}
+    }
+    light.open=ambient_visibility(input.clip_position);
+    light.flame=fire_light(p,s.n);
+    if lit {
+        light.local=local_radiance(p,s.n,v,s.base,s.rough,s.metal,!(foliage | plain));
+        light.environment=ibl_lookup(p,s.n,ray,s.rough);
+        light.grid=gi_light(p,select(safe_unit(input.world_normal),s.n,foliage | plain),s.n,ray);
     }
 
     // Response.
     var rgb=sky;
-    // The authored sky keeps its own cloud deck and only receives the fog.
-    if dome & (!physical_sky_enabled() | detailed) {rgb=media_fog_layer(screen,ray,FOG_HORIZON,sky);}
     if pool {rgb=pool_color(input,water,v,light.sun,sky);}
     rgb=select(rgb,plain_color(input,s,light),plain);
     rgb=select(rgb,leaf_color(s,v,light),foliage);
-    if !(dome | pool | plain | foliage) {rgb=surface_color(input,s,v,light,sky);}
+    if lit & !(plain | foliage) {rgb=surface_color(input,s,v,light,sky);}
 
     // Air between the surface and the eye. It dims what screen reflections
     // replace too: its transmittance is what separates white from black.
     let weighed=reflective & (max(mirror_weight.r,max(mirror_weight.g,mirror_weight.b))>0.0);
     let gas=!plain & (frame.options.w>=0.0);
-    let base=select(max(rgb,vec3f(0)),rgb,plain);
+    // The pool bed is seen through the water alone. The physical sky already
+    // holds its fog, except at full detail.
+    let hazy=select(plain | gas,!physical_sky_enabled() | detailed,dome);
+    let base=select(max(rgb,vec3f(0)),rgb,plain | dome);
     var shown=vec3f(0.0);
-    var lit=vec3f(0.0);
-    var dark=vec3f(0.0);
+    var white=vec3f(0.0);
+    var black=vec3f(0.0);
     for(var i=0;i<select(1,3,weighed);i++) {
         var c=select(base,vec3f(f32(2-i)),i>0);
-        // The pool bed is seen through the water alone.
-        if gas {c=through_gas(p,vec4f(c,1.0)).rgb;}
-        if gas & !dome {c=physical_aerial(p,c);}
-        if plain | (gas & !dome) {c=media_surface(p,c);}
+        // Smoke and flames stand in front of the sky's haze, and behind the
+        // haze of nearer surfaces.
+        for(var step=0;step<2;step++) {
+            if (step==0)!=dome {
+                if gas {c=through_gas(p,vec4f(max(c,vec3f(0)),1.0)).rgb;}
+            } else if hazy {
+                if !(plain | dome) {c=physical_aerial(p,c);}
+                c=media_layer(p,c,dome);
+            }
+        }
         shown=select(shown,c,i==0);
-        lit=dark;
-        dark=c;
+        white=black;
+        black=c;
     }
     if weighed {
-        mirror_weight=vec4f(mirror_weight.rgb*clamp(lit-dark,vec3f(0.0),vec3f(1.0)),mirror_weight.a);
+        mirror_weight=vec4f(mirror_weight.rgb*clamp(white-black,vec3f(0.0),vec3f(1.0)),mirror_weight.a);
     }
     // Vertex-colour surfaces skip the display curve and keep their opacity.
     let flat_color=vec4f(clamp(shown,vec3f(0.0),vec3f(1.0)),input.color.a);

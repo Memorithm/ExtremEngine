@@ -115,21 +115,26 @@ fn media_fog_layer(uv:vec2f,ray:vec3f,span:f32,c:vec3f)->vec3f{
     return out;
 }
 
+const FOG_HORIZON:f32=60000.0;
+
 // Clouds and fog in front of a surface, seen from the current camera.
-fn media_surface(p:vec3f,c:vec3f)->vec3f{
+fn media_surface(p:vec3f,c:vec3f)->vec3f{return media_layer(p,c,false);}
+// The same in front of a surface or of the sky dome, whose clouds are part of
+// its colour and whose fog reaches the horizon.
+fn media_layer(p:vec3f,c:vec3f,dome:bool)->vec3f{
     let delta=p-frame.camera_position_specular.xyz;
     let units=length(delta);
     var out=c;
     if units>0.0 {
         let span=units*media.eye.w;
         let uv=media_uv(p);
-        if (media.ambient.w>0.0) & media_main_camera() {
+        if (media.ambient.w>0.0) & media_main_camera() & !dome {
             let far=media_cloud_view(uv,1u).r*1000.0;
             let behind=smoothstep(0.85,1.15,span/max(far,1.0));
             let cloud=media_cloud_view(uv,0u);
             out=select(out,mix(out,out*cloud.a+cloud.rgb,behind),behind>0.0);
         }
-        out=media_fog_layer(uv,delta/units,span,out);
+        out=media_fog_layer(uv,select(delta/units,safe_unit(delta),dome),select(span,FOG_HORIZON,dome),out);
     }
     return out;
 }
@@ -143,5 +148,3 @@ fn media_environment(dir:vec3f,c:vec3f)->vec3f{
     }
     return out;
 }
-
-const FOG_HORIZON:f32=60000.0;
