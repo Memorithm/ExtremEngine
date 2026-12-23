@@ -322,6 +322,36 @@ impl GetUp {
         result
     }
 
+    /// Ends the movement in another standing pose: `rotations` gives the orientation of
+    /// each part, in the frame of the settings' parts (for instance arms along the body
+    /// for a character whose settings hold them out). Ignored unless there is one
+    /// finite rotation per part.
+    pub fn ending_in(mut self, rotations: &[Quat]) -> Self {
+        if rotations.len() != self.parts.len() || rotations.iter().any(|q| !q.is_finite()) {
+            return self;
+        }
+        let turned: Vec<Quat> = rotations
+            .iter()
+            .zip(&self.parts)
+            .map(|(q, p)| (q.normalized() * p.rotation.inverse()).normalized())
+            .collect();
+        let turns: Vec<Quat> = self
+            .parts
+            .iter()
+            .zip(&turned)
+            .map(|(p, &own)| match p.parent {
+                Some(k) => (turned[k].inverse() * own).normalized(),
+                None => own,
+            })
+            .collect();
+        for path in [&mut self.face_down, &mut self.face_up] {
+            if let Some(last) = path.keys.last_mut() {
+                last.turns = turns.clone();
+            }
+        }
+        self
+    }
+
     /// Left and right shins of an upright character with two legs.
     fn legs(&self) -> Option<[usize; 2]> {
         let mut shins = [None; 2];

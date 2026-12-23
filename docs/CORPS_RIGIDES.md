@@ -237,7 +237,8 @@ et les limites sont dans `STUDIO_SIMULATION.md`.
   vérifiées pendant ce mouvement, et le sol est supposé plat sous le personnage.
   `NpcBodies::pose` donne la pose à afficher, pendant la chute comme pendant le
   relevage ; un nouveau choc fait retomber depuis la pose atteinte. La durée se
-  règle avec `NpcPhysicsSettings::rise_time`.
+  règle avec `NpcPhysicsSettings::rise_time`. `GetUp::ending_in` fait finir le
+  mouvement dans une autre pose debout, par exemple les bras le long du corps.
 - **`RigRagdoll::scaled_settings` :** ragdoll d'un rig d'animation à l'échelle
   affichée, pour garder le maillage du personnage pendant la chute.
 
