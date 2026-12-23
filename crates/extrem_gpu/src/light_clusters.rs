@@ -267,14 +267,16 @@ fn read_words(
 }
 
 /// Frame group of a shaded pass: its camera uniforms, the local lights and
-/// the participating media.
+/// the participating media, then its screen-space ambient visibility.
 pub(crate) fn frame_group<'a>(
     camera: &'a wgpu::Buffer,
     clusters: &'a Clusters,
     media: &'a crate::volumetric::gpu::MediaResources,
+    visibility: &'a wgpu::Buffer,
 ) -> Vec<wgpu::BindGroupEntry<'a>> {
     let mut entries = vec![entry(0, camera)];
     entries.extend(clusters.frame_entries());
     entries.extend(media.frame_entries());
+    entries.push(entry(20, visibility));
     entries
 }

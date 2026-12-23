@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Meshes skinned on the GPU are drawn by the mesh renderer in every pass, with geometry-prepass motion from the skin's previous output (`MeshRenderer::set_skinned_mesh`, `MeshData::with_envelope`).
+- Added opt-in horizon-based ambient occlusion and screen-space reflections that replace the environment's specular light where a ray finds the scene (`MeshRenderer::set_ambient_occlusion`, `MeshRenderer::set_screen_reflections`, docs/OCCLUSION_ET_REFLEXIONS.md).
 - Added opt-in volumetric media: froxel height fog lit by the shadowed sun and local lights, and a raymarched cloud layer with ground shadows that reaches reflections, image-based lighting and exposure (`MeshRenderer::set_volumetrics`, Studio **Nuages 3D** and **Brouillard**, docs/NUAGES_ET_BROUILLARD.md). The physical sky gained a moonlit night with stars (`PhysicalSky::moonlit`).
 - Geometry-prepass motion now covers deformations (foliage wind, pool water heights, CPU-deformed meshes through `MeshRenderer::render_with_history`), and particles, arcs and imported transparent surfaces write a reactivity mask that keeps temporal anti-aliasing from trailing them.
 - Added opt-in temporal anti-aliasing for developed renderers: sub-pixel projection jitter, reprojection along unjittered geometry-buffer motion, neighbourhood clipping, contrast-adaptive sharpening and reconstruction from a dynamic internal resolution (`MeshRenderer::set_temporal`, `FramePass::TemporalResolve`).

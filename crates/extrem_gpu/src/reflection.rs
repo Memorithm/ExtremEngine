@@ -112,11 +112,12 @@ fn frame_bind(
     camera: &wgpu::Buffer,
     clusters: &crate::light_clusters::Clusters,
     media: &crate::volumetric::gpu::MediaResources,
+    visibility: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("Reflected frame"),
         layout: &pipeline.get_bind_group_layout(0),
-        entries: &crate::light_clusters::frame_group(camera, clusters, media),
+        entries: &crate::light_clusters::frame_group(camera, clusters, media, visibility),
     })
 }
 impl Mirror {
@@ -126,6 +127,7 @@ impl Mirror {
         format: wgpu::TextureFormat,
         clusters: &crate::light_clusters::Clusters,
         media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
     ) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Reflected camera"),
@@ -133,7 +135,7 @@ impl Mirror {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = frame_bind(device, pipeline, &camera, clusters, media);
+        let bind = frame_bind(device, pipeline, &camera, clusters, media, visibility);
         let volume = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Gas density and heat"),
             size: VOLUME,
@@ -183,8 +185,9 @@ impl Mirror {
         pipeline: &wgpu::RenderPipeline,
         clusters: &crate::light_clusters::Clusters,
         media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
     ) {
-        self.bind = frame_bind(device, pipeline, &self.camera, clusters, media);
+        self.bind = frame_bind(device, pipeline, &self.camera, clusters, media, visibility);
     }
     pub fn prepare(
         &mut self,

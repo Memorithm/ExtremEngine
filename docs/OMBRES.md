@@ -69,6 +69,15 @@ rectangle UV rentré d'un texel. L'atlas occupe une couche supplémentaire du
 tableau de profondeur des cascades ; son rendu et son échantillonnage sont
 décrits dans RENDU_LUMIERES.md (section Ombres).
 
+## Surfaces importées
+
+Les modèles glTF importés reçoivent les ombres du soleil (carte ajustée,
+cascades, contact) et des lumières locales. Une surface opaque projette aussi
+son ombre : les passes d'ombre dessinent sa géométrie comme un maillage
+ordinaire. Une surface masquée, fondue ou transmissive ne projette rien.
+Contrôle : `cargo run --release -p extrem_gpu --example imported_lighting`
+(sol identique au bit que la caisse soit importée ou non).
+
 ## Contrat GPU
 
 - Groupe 1, bindings 12 à 15 du shader maillé : uniformes des cascades,

@@ -125,18 +125,24 @@ fn gi_eval(s:GiSample,n:vec3f)->vec3f{
 // Radiance a white Lambert surface reflects from the grid.
 fn gi_irradiance(s:GiSample,n:vec3f)->vec3f{return gi_eval(s,n)*gi.spacing.w;}
 
-// Ambient response of a surface. The distant environment, when there is one,
-// keeps its detail but is scaled to the light that arrives along the
-// reflection; otherwise the grid itself is the reflected radiance.
-fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32)->vec3f{
-    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
-    let r=reflect(-v,n);
+// Light arriving around the mirror direction r. The distant environment, when
+// there is one, keeps its detail but is scaled to the light that arrives there;
+// otherwise the grid itself is the reflected radiance.
+fn gi_reflected(s:GiSample,p:vec3f,r:vec3f,roughness:f32)->vec3f{
     let around=gi_irradiance(s,r);
-    var specular=around;
     if ibl_enabled() {
         let open=ibl_irradiance(p,r);
         let local=ibl_specular(p,r,roughness)*min(around/max(open,vec3f(1e-4)),vec3f(4));
-        specular=mix(local,around,smoothstep(0.35,0.85,roughness));
+        return mix(local,around,smoothstep(0.35,0.85,roughness));
     }
-    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n),specular);
+    return around;
+}
+
+// Ambient response of a surface, dimmed by the ambient occlusion factors.
+fn gi_ambient(s:GiSample,p:vec3f,n:vec3f,v:vec3f,base:vec3f,metal:f32,roughness_in:f32,
+              diffuse_open:vec3f,specular_open:f32)->AmbientResponse{
+    let roughness=clamp(roughness_in,IBL_MIN_ROUGHNESS,1.0);
+    let specular=gi_reflected(s,p,reflect(-v,n),roughness);
+    return ibl_response(n,v,base,metal,roughness,gi_irradiance(s,n)*diffuse_open,
+        specular*specular_open);
 }

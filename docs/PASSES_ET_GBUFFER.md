@@ -15,9 +15,11 @@ Une trame maillée éclairée n'est plus encodée comme une suite fixe d'appels 
 | `PoolReflection` | grappes, soleil, rebond | reflet du bassin |
 | `SubmergedSurfaces` | grappes, soleil, rebond | fond du bassin |
 | `GeometryPrepass` | — | G-buffer |
+| `AmbientOcclusion` | G-buffer | visibilité ambiante |
 | `CloudView` | — | luminance, transmittance et distance des nuages |
 | `FogVolume` | grappes, atlas d'ombres, profondeur solaire | brouillard intégré depuis l'œil |
-| `Opaque` | grappes, soleil, rebond, reflet, fond, nuages, brouillard | couleur et profondeur de scène |
+| `Opaque` | visibilité ambiante, grappes, soleil, rebond, reflet, fond, nuages, brouillard | couleur et profondeur de scène |
+| `ScreenReflections` | G-buffer, couleur et profondeur de scène | couleur de scène |
 | `TemporalResolve` | couleur de scène, G-buffer | couleur de scène accumulée |
 | `Lens` | couleur et profondeur de scène | image développée |
 | `Annotations` | image développée | image développée |

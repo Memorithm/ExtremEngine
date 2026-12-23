@@ -49,6 +49,8 @@ pub use shadow_atlas::{
     ShadowView,
 };
 mod geometry;
+mod screen_space;
+pub use screen_space::{AmbientOcclusion, ScreenReflections};
 mod temporal;
 pub use temporal::{
     MAX_JITTER_PHASES, MIN_RENDER_SCALE, TemporalSettings, jitter as temporal_jitter,

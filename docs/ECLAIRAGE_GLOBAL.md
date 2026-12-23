@@ -67,8 +67,9 @@ ombrées.
 
 ## Limites
 
-- Les surfaces glTF importées ont leur propre pipeline : elles ne reçoivent
-  pas encore la grille et n'y apparaissent pas.
+- Une surface glTF importée opaque est capturée avec la couleur moyenne de sa
+  texture ; masquée, fondue ou transmissive, elle n'est pas capturée. Son
+  émission propre n'éclaire pas la grille.
 - Le terrain heightmap est capturé au niveau de détail choisi pour la caméra.
   Changer ce niveau seul ne relance pas la grille ; changer ses échantillons,
   son étendue ou son matériau la relance.

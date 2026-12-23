@@ -243,6 +243,11 @@ impl Temporal {
         self.jitter
     }
 
+    /// Number of frames prepared so far.
+    pub(crate) fn frame(&self) -> u64 {
+        self.frame
+    }
+
     /// Advances the jitter sequence and returns the offset for this frame.
     pub(crate) fn next_jitter(&mut self) -> [f32; 2] {
         self.jitter = jitter(self.frame, self.settings.phases);
