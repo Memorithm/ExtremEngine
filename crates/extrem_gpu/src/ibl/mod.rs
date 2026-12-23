@@ -881,7 +881,8 @@ impl EnvironmentBaker {
             .sky
             .get_or_insert_with(|| crate::sky::gpu::SkyTables::new(device));
         tables.update(device, queue, state.uniforms(sky, eye_y));
-        self.resources.capture_sky(device, queue, tables, 0);
+        let media = crate::volumetric::gpu::MediaResources::new(device);
+        self.resources.capture_sky(device, queue, tables, &media, 0);
         scope.check()?;
         let source = self.resources.read_level(device, queue, false, 0, 0)?;
         Ok((source, self.read()?))

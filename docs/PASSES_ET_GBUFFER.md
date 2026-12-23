@@ -16,7 +16,9 @@ Une trame maillée éclairée n'est plus encodée comme une suite fixe d'appels 
 | `SubmergedSurfaces` | grappes, soleil, rebond | fond du bassin |
 | `GeometryPrepass` | — | G-buffer |
 | `AmbientOcclusion` | G-buffer | visibilité ambiante |
-| `Opaque` | visibilité ambiante, grappes, soleil, rebond, reflet, fond | couleur et profondeur de scène |
+| `CloudView` | — | luminance, transmittance et distance des nuages |
+| `FogVolume` | grappes, atlas d'ombres, profondeur solaire | brouillard intégré depuis l'œil |
+| `Opaque` | visibilité ambiante, grappes, soleil, rebond, reflet, fond, nuages, brouillard | couleur et profondeur de scène |
 | `ScreenReflections` | G-buffer, couleur et profondeur de scène | couleur de scène |
 | `TemporalResolve` | couleur de scène, G-buffer | couleur de scène accumulée |
 | `Lens` | couleur et profondeur de scène | image développée |
@@ -26,7 +28,7 @@ Les dépendances se déduisent des lectures et écritures déclarées, l'ordre v
 
 ## Shader maillé en modules (`extrem_gpu`)
 
-`mesh.wgsl` est découpé dans `crates/extrem_gpu/src/shaders/mesh/` : `frame`, `vertex`, `light`, `pattern`, `sky`, `fire`, `water`, `surface`, `forward`. `mesh_shader::FORWARD` les concatène dans cet ordre, suivis de `sky/common.wgsl` et `sky/sample.wgsl` ; le source obtenu est identique octet pour octet à l'ancien assemblage. Le module de la prépasse (`mesh_shader::GEOMETRY`) reprend ce source tel quel et ajoute `gbuffer.wgsl`.
+`mesh.wgsl` est découpé dans `crates/extrem_gpu/src/shaders/mesh/` : `frame`, `vertex`, `light`, `pattern`, `sky`, `fire`, `water`, `surface`, `forward`. `mesh_shader::FORWARD` les concatène dans cet ordre, suivis des modules du ciel, de l'éclairage basé image et des milieux participants (`volumetric/`). Le module de la prépasse (`mesh_shader::GEOMETRY`) reprend ce source tel quel et ajoute `gbuffer.wgsl`.
 
 ## Prépasse géométrie et G-buffer (opt-in)
 

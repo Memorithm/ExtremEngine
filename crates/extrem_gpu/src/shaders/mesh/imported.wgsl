@@ -156,18 +156,22 @@ fn imported_targets(input: ImportedVertex, front: bool, reflective: bool) -> Ref
     let behind = imported_behind(input.world_position, view, s.roughness) * s.base_color;
     let env = imported_occluded(input, s, f, imported_environment(input.world_position, s, f, behind));
     let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w
+        * media_sun(input.world_position);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
     rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
     var out: ReflectiveTargets;
-    out.color = encode_target(vec4f(rgb, 1.0));
+    out.color = encode_target(vec4f(media_surface(input.world_position, rgb), 1.0));
     if reflective && ibl_enabled() {
         // The ambient response is linear in its inputs: unit specular light
-        // alone gives the weight the environment received.
+        // alone gives the weight the environment received, dimmed by the
+        // clouds and fog in front of the surface.
         s.emissive = vec3f(0.0);
         let unit = PbrAmbient(vec3f(0.0), vec3f(1.0), vec3f(0.0), vec3f(0.0));
+        let p = input.world_position;
+        let clear = media_surface(p, vec3f(1.0)) - media_surface(p, vec3f(0.0));
         out.surface = vec4f(f.normal, clamp(s.roughness, 0.0, 1.0));
-        out.weight = vec4f(pbr_ambient(imported_lut, imported_lut_sampler, s, f, unit), 1.0);
+        out.weight = vec4f(pbr_ambient(imported_lut, imported_lut_sampler, s, f, unit) * clear, 1.0);
         out.environment = vec4f(env.specular, 1.0);
     }
     return out;
@@ -234,16 +238,23 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
     let view = safe_unit(frame.camera_position_specular.xyz - input.world_position);
     let f = PbrFrame(shading.normal, shading.clearcoat_normal, view);
     let captured = imported_view.x > 0.0;
+    // Clouds and fog in front of the surface: light added, transmittance.
+    let haze = media_surface(input.world_position, vec3f(0.0));
+    let clear = media_surface(input.world_position, vec3f(1.0)) - haze;
     var transmitted = vec3f(0.0);
     if s.transmission > 0.0 && captured {
         // Thin-walled bend: follow the refracted ray a short way into the surface.
         let refracted = refract(-view, shading.normal, 1.0 / max(s.ior, 1.0));
         let bent = input.world_position + (refracted + view) * 0.35;
         transmitted = imported_background_at(imported_screen_uv(bent), s.roughness);
+        // The capture was already seen through these media; they are applied
+        // once, below, to everything leaving the surface.
+        transmitted = max(transmitted - haze, vec3f(0.0)) / max(clear, vec3f(1e-3));
     }
     let env = imported_environment(input.world_position, s, f, transmitted);
     let sun = safe_unit(frame.light_direction_intensity.xyz);
-    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w;
+    let radiance = frame.light_color_ambient.rgb * frame.light_direction_intensity.w
+        * media_sun(input.world_position);
     var rgb = pbr_ambient(imported_lut, imported_lut_sampler, s, f, env);
     rgb += pbr_direct(imported_lut, imported_lut_sampler, s, f, sun, radiance);
     let blended = pbr_material.extra.y == 2.0;
@@ -252,7 +263,9 @@ fn fs_imported_transparent(input: ImportedVertex, @builtin(front_facing) front: 
     if s.transmission > 0.0 && !captured {
         through = clamp(s.transmission * (1.0 - s.metallic), 0.0, 1.0);
     }
-    let encoded = encode_target(vec4f(rgb, 1.0)).rgb;
+    // The part of the destination kept by a transmissive surface has its haze.
+    let seen = rgb * clear + haze * (1.0 - through);
+    let encoded = encode_target(vec4f(seen, 1.0)).rgb;
     // Premultiplied: reflected light is added, the destination is kept by 1 - alpha.
     let alpha = coverage * (1.0 - through);
     return vec4f(encoded * coverage, alpha);

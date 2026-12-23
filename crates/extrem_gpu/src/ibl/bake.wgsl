@@ -15,6 +15,8 @@ struct Bake {
 @group(0) @binding(5) var bake_faces:texture_2d_array<f32>;
 @group(0) @binding(6) var bake_cube:texture_cube<f32>;
 @group(0) @binding(7) var<storage,read_write> bake_sh:array<vec4f,9>;
+@group(0) @binding(8) var bake_media:texture_2d<f32>;
+@group(0) @binding(9) var<uniform> bake_media_frame:VolumetricFrame;
 
 const IBL_PI:f32=3.14159265358979;
 
@@ -37,7 +39,8 @@ fn ibl_texel_dir(id:vec3u,size:u32)->vec3f{
     return ibl_cube_dir(id.z,(vec2f(id.xy)+0.5)/f32(size));
 }
 
-// Pre-exposed sky radiance without the solar disc (sample.wgsl minus the sun).
+// Pre-exposed sky radiance without the solar disc (sample.wgsl minus the sun),
+// seen through the clouds and the fog when they are enabled.
 @compute @workgroup_size(8,8,1)
 fn capture_sky(@builtin(global_invocation_id) id:vec3u){
     let size=textureDimensions(bake_out).x;
@@ -45,7 +48,11 @@ fn capture_sky(@builtin(global_invocation_id) id:vec3u){
     let d=ibl_texel_dir(id,size);
     let a=sky_frame_dir(bake_sky,d);
     let uv=view_uv(bake_sky,bake_sky.shell.z,a.x,a.y,vec2f(VIEW_SIZE));
-    let l=textureSampleLevel(bake_sky_view,bake_linear,uv,0.0).rgb;
+    var l=textureSampleLevel(bake_sky_view,bake_linear,uv,0.0).rgb;
+    if bake_media_frame.ground.w>0.0 {
+        let layer=textureSampleLevel(bake_media,bake_linear,octa_uv(d),0.0);
+        l=l*layer.a+layer.rgb;
+    }
     textureStore(bake_out,vec2i(id.xy),i32(id.z),vec4f(l,1.0));
 }
 

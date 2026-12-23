@@ -49,7 +49,10 @@ impl<'a> Scene<'a> {
         movers.add(0, [0.; 3], AgentParams::default()).unwrap();
         let mut bodies = NpcBodies::new(NpcPhysicsSettings::default()).unwrap();
         let fall = Arc::new(RagdollSettings::humanoid(1.8, 70.).unwrap());
-        bodies.add(&mut world, &movers, 0, 1.8, fall).unwrap();
+        let get_up = Arc::new(GetUp::humanoid(&fall));
+        bodies
+            .add(&mut world, &movers, 0, 1.8, fall, get_up)
+            .unwrap();
         Self {
             world,
             movers,
@@ -72,7 +75,7 @@ impl<'a> Scene<'a> {
     fn run(&mut self, steps: usize) -> Vec<NpcPosture> {
         let mut seen = Vec::new();
         for _ in 0..steps {
-            if self.bodies.ragdoll(0).is_none() {
+            if self.movers.agent(0).is_some() {
                 self.movers.follow(0, self.order).unwrap();
             }
             self.movers.update(DT).unwrap();
@@ -197,11 +200,11 @@ fn bodies_come_and_go_with_their_actors() {
     let mesh = floor();
     let mut scene = Scene::new(&mesh);
     let fall = Arc::new(RagdollSettings::humanoid(1.8, 70.).unwrap());
+    let get_up = Arc::new(GetUp::humanoid(&fall));
     let (world, movers) = (&mut scene.world, &mut scene.movers);
     let mut add = |actor, height| {
-        scene
-            .bodies
-            .add(world, movers, actor, height, Arc::clone(&fall))
+        let (fall, get_up) = (Arc::clone(&fall), Arc::clone(&get_up));
+        scene.bodies.add(world, movers, actor, height, fall, get_up)
     };
     assert_eq!(add(0, 1.8), Err(NpcPhysicsError::DuplicateActor));
     assert_eq!(add(9, 1.8), Err(NpcPhysicsError::UnknownActor));
@@ -218,4 +221,66 @@ fn bodies_come_and_go_with_their_actors() {
         ..NpcPhysicsSettings::default()
     };
     assert!(NpcBodies::<u32>::new(bad).is_err());
+}
+
+/// Largest move of a part between two steps, over `steps`.
+fn largest_jump(scene: &mut Scene<'_>, steps: usize) -> f32 {
+    let mut last: Option<Vec<(Vec3, Quat)>> = None;
+    let mut jump = 0.0f32;
+    for _ in 0..steps {
+        scene.run(1);
+        let pose = scene.bodies.pose(&scene.world, 0).unwrap();
+        if let (Some(a), Some(b)) = (&last, &pose) {
+            for (a, b) in a.iter().zip(b) {
+                jump = jump.max((a.0 - b.0).length());
+            }
+        }
+        last = pose;
+    }
+    jump
+}
+
+#[test]
+fn getting_up_is_continuous_and_happens_outside_the_crowd() {
+    let mesh = floor();
+    let mut scene = Scene::new(&mesh);
+    scene.order = Order::Idle;
+    let push = Vec3::new(0., 0., 3.);
+    let (world, movers) = (&mut scene.world, &mut scene.movers);
+    scene.bodies.knock_down(world, movers, 0, push).unwrap();
+    while !scene.bodies.is_rising(0) {
+        assert!(scene.run(1).is_empty());
+    }
+    assert!(scene.bodies.ragdoll(0).is_none());
+    assert_eq!(scene.movers.agent(0), None);
+    // Within 5 m/s for every part, including on the first step.
+    let jump = largest_jump(&mut scene, 150);
+    assert!(jump < 5. * DT, "{jump}");
+    let head = scene.bodies.pose(&scene.world, 0).unwrap().unwrap()[2].0;
+    assert!(head.y > 1.4, "{head:?}");
+    assert_eq!(scene.run(30), [NpcPosture::Rose]);
+    assert_eq!(scene.bodies.pose(&scene.world, 0).unwrap(), None);
+    assert!(scene.movers.agent(0).is_some());
+}
+
+#[test]
+fn a_hit_while_getting_up_knocks_down_again_from_that_pose() {
+    let mesh = floor();
+    let mut scene = Scene::new(&mesh);
+    scene.order = Order::Idle;
+    let (world, movers) = (&mut scene.world, &mut scene.movers);
+    scene.bodies.knock_down(world, movers, 0, Vec3::Z).unwrap();
+    while !scene.bodies.is_rising(0) {
+        scene.run(1);
+    }
+    scene.run(90);
+    let before = scene.bodies.pose(&scene.world, 0).unwrap().unwrap();
+    let (world, movers) = (&mut scene.world, &mut scene.movers);
+    scene.bodies.knock_down(world, movers, 0, Vec3::Z).unwrap();
+    let after = scene.bodies.pose(&scene.world, 0).unwrap().unwrap();
+    for (a, b) in before.iter().zip(&after) {
+        assert!((a.0 - b.0).length() < 1e-4);
+    }
+    assert_eq!(scene.run(900), [NpcPosture::Rose]);
+    assert_eq!(scene.world.bodies().count(), 2);
 }

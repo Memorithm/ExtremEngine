@@ -100,6 +100,10 @@ l'image ne scintille pas.
 Un rayon isolé qui touche un reflet du soleil est borné à seize fois la radiance
 typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 
+Les nuages et le brouillard ([NUAGES_ET_BROUILLARD.md](NUAGES_ET_BROUILLARD.md))
+atténuent aussi le poids spéculaire : une réflexion ne ressort pas à travers eux.
+La passe opaque lit alors 8 tampons de stockage, la limite portable.
+
 ## Limites
 
 - Ce qui n'est pas à l'écran n'occulte pas et ne se reflète pas.

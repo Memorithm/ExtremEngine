@@ -81,6 +81,7 @@ jobs:
           cargo run -p extrem_gpu --example heightmap_qualification --locked | tee evidence/heightmap.txt
           cargo run --release -p extrem_gpu --example ibl_qualification --locked -- evidence/ibl | tee evidence/ibl-checks.txt
           cargo run --release -p extrem_gpu --example screen_space --locked -- evidence/screen-space | tee evidence/screen-space.txt
+          cargo run --release -p extrem_gpu --example volumetric_qualification --locked -- evidence/volumetric | tee evidence/volumetric.txt
           cargo run --release -p extrem_gpu --example irradiance_probes --locked -- evidence/irradiance-probes | tee evidence/irradiance-probes.txt
           cargo run -p extrem_engine --example mesh_scene --locked -- --headless evidence/mesh-cubes.ppm | tee evidence/cube-scene.txt
           cargo run -p extrem_engine --example relay --locked -- --headless evidence/relay.ppm | tee evidence/relay.txt

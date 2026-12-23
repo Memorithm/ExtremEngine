@@ -28,6 +28,10 @@ pub enum FramePass {
     GeometryPrepass,
     /// Ambient visibility of the main camera, from the geometry buffer.
     AmbientOcclusion,
+    /// Clouds marched for the main camera.
+    CloudView,
+    /// Fog froxels of the main camera, lit by the sun and the local lights.
+    FogVolume,
     /// Main-camera shaded opaque meshes and their layered effects.
     Opaque,
     /// Specular radiance found on screen, replacing the environment's in the
@@ -44,7 +48,7 @@ pub enum FramePass {
 
 impl FramePass {
     /// Every pass in canonical order.
-    pub const ALL: [FramePass; 14] = [
+    pub const ALL: [FramePass; 16] = [
         FramePass::LightClusters,
         FramePass::LocalShadows,
         FramePass::SunShadow,
@@ -54,6 +58,8 @@ impl FramePass {
         FramePass::SubmergedSurfaces,
         FramePass::GeometryPrepass,
         FramePass::AmbientOcclusion,
+        FramePass::CloudView,
+        FramePass::FogVolume,
         FramePass::Opaque,
         FramePass::ScreenReflections,
         FramePass::TemporalResolve,
@@ -73,6 +79,8 @@ impl FramePass {
             FramePass::SubmergedSurfaces => "submerged surfaces",
             FramePass::GeometryPrepass => "geometry prepass",
             FramePass::AmbientOcclusion => "ambient occlusion",
+            FramePass::CloudView => "cloud view",
+            FramePass::FogVolume => "fog volume",
             FramePass::Opaque => "opaque",
             FramePass::ScreenReflections => "screen reflections",
             FramePass::TemporalResolve => "temporal resolve",
@@ -88,7 +96,9 @@ impl FramePass {
             FramePass::LightClusters
             | FramePass::LocalShadows
             | FramePass::SunShadow
+            | FramePass::CloudView
             | FramePass::GeometryPrepass => &[],
+            FramePass::FogVolume => &[R::LightClusters, R::LocalShadowAtlas, R::SunDepth],
             FramePass::LightTransport => &[R::SunDepth, R::SunFlux],
             FramePass::IrradianceProbes => &[R::LightClusters, R::LocalShadowAtlas, R::SunDepth],
             FramePass::PoolReflection | FramePass::SubmergedSurfaces => &[
@@ -110,6 +120,8 @@ impl FramePass {
                 R::ProbeGrid,
                 R::Reflection,
                 R::Submerged,
+                R::CloudView,
+                R::FogVolume,
             ],
             FramePass::ScreenReflections => &[R::GeometryBuffer, R::SceneColor, R::SceneDepth],
             FramePass::TemporalResolve => &[R::SceneColor, R::GeometryBuffer],
@@ -131,6 +143,8 @@ impl FramePass {
             FramePass::SubmergedSurfaces => &[R::Submerged],
             FramePass::GeometryPrepass => &[R::GeometryBuffer],
             FramePass::AmbientOcclusion => &[R::Occlusion],
+            FramePass::CloudView => &[R::CloudView],
+            FramePass::FogVolume => &[R::FogVolume],
             FramePass::Opaque => &[R::SceneColor, R::SceneDepth],
             FramePass::ScreenReflections => &[R::SceneColor],
             FramePass::TemporalResolve => &[R::SceneColor],
@@ -157,6 +171,10 @@ pub enum FrameResource {
     GeometryBuffer,
     /// Ambient visibility per main-camera pixel.
     Occlusion,
+    /// Cloud radiance, transmittance and distance.
+    CloudView,
+    /// Fog radiance and transmittance integrated from the eye.
+    FogVolume,
     /// Shaded main view. Without a lens it is also the presented output.
     SceneColor,
     SceneDepth,
@@ -186,6 +204,10 @@ pub struct FramePassRequest {
     /// Adds screen-space reflections after the opaque pass. Implies the
     /// geometry prepass it reads.
     pub screen_reflections: bool,
+    /// Marches the clouds of the main view.
+    pub cloud_view: bool,
+    /// Lights and integrates the main view's fog froxels.
+    pub fog_volume: bool,
     /// Accumulates jittered frames before the lens. Implies the geometry
     /// prepass, whose motion and depth it reads, and is ignored without a lens.
     pub temporal_resolve: bool,
@@ -233,6 +255,8 @@ impl FramePassPlan {
             FramePass::IrradianceProbes => request.irradiance_probes,
             FramePass::PoolReflection => request.pool_reflection,
             FramePass::SubmergedSurfaces => request.submerged_surfaces,
+            FramePass::CloudView => request.cloud_view,
+            FramePass::FogVolume => request.fog_volume,
             FramePass::GeometryPrepass => {
                 request.geometry_prepass
                     || request.ambient_occlusion
@@ -330,6 +354,8 @@ mod tests {
             geometry_prepass: true,
             ambient_occlusion: true,
             screen_reflections: true,
+            cloud_view: true,
+            fog_volume: true,
             temporal_resolve: true,
             lens: true,
             annotations: true,
@@ -373,6 +399,8 @@ mod tests {
             geometry_prepass: true,
             ambient_occlusion: true,
             screen_reflections: true,
+            cloud_view: true,
+            fog_volume: true,
             temporal_resolve: true,
             lens: true,
             annotations: true,

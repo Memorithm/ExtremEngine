@@ -106,12 +106,27 @@ impl Target {
         }
     }
 }
+fn frame_bind(
+    device: &wgpu::Device,
+    pipeline: &wgpu::RenderPipeline,
+    camera: &wgpu::Buffer,
+    clusters: &crate::light_clusters::Clusters,
+    media: &crate::volumetric::gpu::MediaResources,
+    visibility: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Reflected frame"),
+        layout: &pipeline.get_bind_group_layout(0),
+        entries: &crate::light_clusters::frame_group(camera, clusters, media, visibility),
+    })
+}
 impl Mirror {
     pub fn new(
         device: &wgpu::Device,
         pipeline: &wgpu::RenderPipeline,
         format: wgpu::TextureFormat,
         clusters: &crate::light_clusters::Clusters,
+        media: &crate::volumetric::gpu::MediaResources,
         visibility: &wgpu::Buffer,
     ) -> Self {
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
@@ -120,11 +135,7 @@ impl Mirror {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Reflected frame"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &crate::light_clusters::frame_group(&camera, clusters, visibility),
-        });
+        let bind = frame_bind(device, pipeline, &camera, clusters, media, visibility);
         let volume = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Gas density and heat"),
             size: VOLUME,
@@ -166,6 +177,17 @@ impl Mirror {
             wet: 0.,
             enabled: true,
         }
+    }
+    /// Rebuilds the frame group after the participating media changed.
+    pub fn rebind(
+        &mut self,
+        device: &wgpu::Device,
+        pipeline: &wgpu::RenderPipeline,
+        clusters: &crate::light_clusters::Clusters,
+        media: &crate::volumetric::gpu::MediaResources,
+        visibility: &wgpu::Buffer,
+    ) {
+        self.bind = frame_bind(device, pipeline, &self.camera, clusters, media, visibility);
     }
     pub fn prepare(
         &mut self,

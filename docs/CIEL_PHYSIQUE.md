@@ -61,13 +61,16 @@ de diffusion multiple, et un échantillon des deux autres tables, à 3 % près.
 Le shader maillage reçoit la vue du ciel, la perspective aérienne et le bloc
 uniforme en groupe 1 (liaisons 8 à 11). Le ciel (`sky_color`) sert aussi aux
 reflets ; la perspective aérienne s'applique aux surfaces matérielles et au
-bassin. Les nuages, étoiles et la lune restent ceux du ciel artistique : en
-mode physique, la nuit est noire hormis le crépuscule.
+bassin. Les nuages 2D du ciel artistique ne s'y affichent pas ; les nuages
+volumétriques sont décrits dans [NUAGES_ET_BROUILLARD.md](NUAGES_ET_BROUILLARD.md).
+La nuit, `PhysicalSky::moonlit` éclaire la scène par la lune et ajoute des
+étoiles (`star_luminance`).
 
 ## Studio
 
 Panneau **Climat**, bouton **Physique** : le soleil suit l'horloge du
-calendrier, la brume règle la turbidité.
+calendrier puis, après le crépuscule civil, la lune ; la brume règle la
+turbidité.
 
 ## Preuves
 

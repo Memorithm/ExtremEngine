@@ -41,7 +41,7 @@ fn shade_main(input: VertexOutput) -> vec4<f32> {
     if frame.options.w>0.0 && (input.surface.w==6.0 || input.world_position.y<=frame.weather.w+0.0001){discard;}
     if input.surface.w==7.0 {
         let ray=safe_unit(input.world_position-frame.camera_position_specular.xyz);
-        return encode_target(through_gas(input.world_position,output_rgb(sky_color(ray))));
+        return encode_target(through_gas(input.world_position,output_rgb(media_dome(input.world_position,ray))));
     }
     if input.surface.w==6.0 {return encode_target(aerial_layer(input.world_position,through_gas(input.world_position,shade_pool(input))));}
     if input.surface.y>0.0 {return encode_target(aerial_layer(input.world_position,through_gas(input.world_position,shade_surface(input,span))));}
@@ -64,13 +64,16 @@ fn shade_main(input: VertexOutput) -> vec4<f32> {
         ambient = mix(ambient, gi_irradiance(grid, normal), grid.weight);
     }
     ambient *= diffuse_occlusion(ambient_visibility(input.clip_position), input.color.rgb);
+    // Clouds and fog above the surface dim the sun, not the sky.
+    let sunlight = media_sun(input.world_position);
     let illumination = ambient
-        + frame.light_color_ambient.xyz * diffuse
-        + frame.light_color_ambient.xyz * specular;
+        + frame.light_color_ambient.xyz * diffuse * sunlight
+        + frame.light_color_ambient.xyz * specular * sunlight;
     // Vertex-colour surfaces receive local lights as Lambertian reflectors.
     let eye = normalize(frame.camera_position_specular.xyz - input.world_position);
-    let lit = input.color.rgb * illumination
+    let shaded = input.color.rgb * illumination
         + local_radiance(input.world_position, normal, eye, input.color.rgb, 1.0, 0.0, false);
+    let lit = media_surface(input.world_position, shaded);
     if frame.options.y == 2.0 {
         return encode_target(vec4<f32>(lit, 1.0));
     }

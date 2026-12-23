@@ -109,8 +109,50 @@ pub(super) fn verify(path: &str) -> Result<()> {
             app.session.as_mut().unwrap().control(Action::Sky(undo));
             assert!(pixels(&mut app)? == frame);
         }
+        if i == 0 || i == 5 {
+            media(&mut app, path, i == 5, &changed)?;
+            assert!(pixels(&mut app)? == frame);
+        }
         previous = frame;
     }
+    Ok(())
+}
+
+/// Toggles the clouds, then the fog, from the panel at fixed time.
+fn media(
+    app: &mut App,
+    path: &str,
+    night: bool,
+    changed: &dyn Fn(&[u8], &[u8]) -> usize,
+) -> Result<()> {
+    app.session
+        .as_mut()
+        .ok_or("session absent")?
+        .control(Action::Sky(C::Physical));
+    let clear = pixels(app)?;
+    for (x, c, name) in [
+        (1250., C::Clouds, "clouds"),
+        (1360., C::Mist, "volumetric-fog"),
+    ] {
+        assert_eq!(app.ui.hit(Vec3::new(x, 593., 0.)), Some(Action::Sky(c)));
+        app.session.as_mut().unwrap().control(Action::Sky(c));
+        let variant = pixels(app)?;
+        let name = if night {
+            format!("night-{name}")
+        } else {
+            name.into()
+        };
+        save(path, &name, &variant)?;
+        let n = changed(&clear, &variant);
+        println!("Studio 15 {c:?} changes {n} world pixels at fixed time");
+        assert!(n > 10_000);
+        app.session.as_mut().unwrap().control(Action::Sky(c));
+        assert!(pixels(app)? == clear);
+    }
+    app.session
+        .as_mut()
+        .unwrap()
+        .control(Action::Sky(C::Physical));
     Ok(())
 }
 

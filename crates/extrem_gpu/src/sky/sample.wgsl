@@ -13,6 +13,7 @@ fn physical_sky(dir:vec3f,px:f32)->vec3f{
     let a=sky_frame_dir(sky_air,dir);
     let uv=view_uv(sky_air,sky_air.shell.z,a.x,a.y,vec2f(VIEW_SIZE));
     var l=textureSampleLevel(sky_view,sky_clamp,uv,0.0).rgb;
+    if sky_air.world.z>0.0 && dir.y>0.0 {l+=starlight(dir)*(sky_air.world.z*smoothstep(0.0,0.25,dir.y));}
     let alpha=sky_air.sun.w;
     let theta=length(dir-sky_air.sun.xyz);
     if theta<alpha+2.0*px {

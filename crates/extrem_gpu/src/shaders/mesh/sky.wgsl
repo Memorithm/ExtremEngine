@@ -187,12 +187,12 @@ fn landscape_color(dir:vec3f,discs:bool)->vec3f{
 }
 
 fn sky_color(dir:vec3f)->vec3f{
-    if physical_sky_enabled() {return physical_sky(dir,1./max(128.,frame.viewport.y));}
+    if physical_sky_enabled() {return media_environment(dir,physical_sky(dir,1./max(128.,frame.viewport.y)));}
     return landscape_color(dir,frame.options.w==0.0 || frame.optics.x>0.0);
 }
 
 fn aerial_layer(p:vec3f,layer:vec4f)->vec4f{
-    return vec4f(physical_aerial(p,layer.rgb),layer.a);
+    return vec4f(media_surface(p,physical_aerial(p,layer.rgb)),layer.a);
 }
 
 fn output_rgb(rgb:vec3f)->vec4f {

@@ -178,8 +178,12 @@ pub struct MeshRenderer {
     environment_stale: bool,
     /// Counts bakes, so that the probe grid notices a new environment.
     environment_version: u64,
+    /// Counts changes of the participating media, for the same purpose.
+    media_version: u64,
     probes: crate::gi::gpu::ProbeGrid,
     clusters: crate::light_clusters::Clusters,
+    media: crate::volumetric::gpu::MediaResources,
+    volumetrics: Option<crate::Volumetrics>,
     local: Option<crate::LocalLights>,
     /// Tile planner of the local shadow atlas and the side it plans for.
     shadow_atlas: Option<(u32, crate::ShadowAtlas)>,
@@ -385,10 +389,16 @@ impl MeshRenderer {
         });
         let clusters = crate::light_clusters::Clusters::new(device);
         let open_sky = crate::screen_space::blank_visibility(device);
+        let media = crate::volumetric::gpu::MediaResources::new(device);
         let frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ExtremEngine mesh frame binding"),
             layout: &pipeline.get_bind_group_layout(0),
-            entries: &crate::light_clusters::frame_group(&frame_uniforms, &clusters, &open_sky),
+            entries: &crate::light_clusters::frame_group(
+                &frame_uniforms,
+                &clusters,
+                &media,
+                &open_sky,
+            ),
         });
         let sun_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Sun uniforms"),
@@ -414,8 +424,22 @@ impl MeshRenderer {
             std::array::from_fn(|_| None),
             &cascades,
         );
-        let optics = pool::Optics::new(device, &pipeline, scene_format, &clusters, &open_sky);
-        let mirror = reflection::Mirror::new(device, &pipeline, scene_format, &clusters, &open_sky);
+        let optics = pool::Optics::new(
+            device,
+            &pipeline,
+            scene_format,
+            &clusters,
+            &media,
+            &open_sky,
+        );
+        let mirror = reflection::Mirror::new(
+            device,
+            &pipeline,
+            scene_format,
+            &clusters,
+            &media,
+            &open_sky,
+        );
         let instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ExtremEngine bounded mesh instances"),
             size: ((MAX_FRAME_DRAWS + 1) * INSTANCE_STRIDE) as u64,
@@ -485,8 +509,11 @@ impl MeshRenderer {
             environment: None,
             environment_stale: false,
             environment_version: 0,
+            media_version: 0,
             probes,
             clusters,
+            media,
+            volumetrics: None,
             local: None,
             shadow_atlas: None,
         })
@@ -648,7 +675,106 @@ impl MeshRenderer {
     /// Photometric state used by the latest physical frame at this eye height.
     pub fn physical_sky_state(&self, eye_y: f32) -> Option<crate::SkyState> {
         let (sky, tables) = (self.physical.as_ref()?, self.sky_tables.as_ref()?);
-        sky.evaluate_with(tables, eye_y).ok()
+        let state = sky.evaluate_with(tables, eye_y).ok()?;
+        Some(match self.clouds() {
+            Some(layer) => state.under_clouds(sky, layer, eye_y),
+            None => state,
+        })
+    }
+
+    /// Opt-in fog and clouds (see [`crate::volumetric`]). The fog scatters the
+    /// sun, its cascaded or scene-fitted shadows, the clouds' shadow and every
+    /// local light. Clouds need the physical sky and are ignored without it;
+    /// they shade surfaces, dim the frame light and appear in reflections and
+    /// in physical-sky environment lighting. Requires perspective cameras for
+    /// the fog volume and the cloud view. `None` restores every image exactly.
+    pub fn set_volumetrics(
+        &mut self,
+        volumetrics: Option<crate::Volumetrics>,
+    ) -> Result<(), MeshError> {
+        if let Some(v) = &volumetrics {
+            v.validate()?;
+        }
+        let active = volumetrics.filter(|v| v.fog.is_some() || v.clouds.is_some());
+        if active.is_none() && self.volumetrics.is_some() {
+            self.media.disable(self.context.queue());
+            self.environment_stale = true;
+        }
+        // The clock alone changes nothing until the maps are refreshed.
+        let still = |v: crate::Volumetrics| crate::Volumetrics { time_s: 0.0, ..v };
+        if active.map(still) != self.volumetrics.map(still) {
+            self.media_version += 1;
+        }
+        self.volumetrics = active;
+        Ok(())
+    }
+
+    fn clouds(&self) -> Option<&crate::CloudLayer> {
+        self.volumetrics
+            .as_ref()?
+            .active_clouds(self.physical.is_some())
+    }
+
+    /// Uploads the media of this frame, refreshes their maps and returns the
+    /// light with the diffuse part scattered by the fog.
+    fn prepare_media(
+        &mut self,
+        camera: [f32; 16],
+        eye: [f32; 3],
+        mut light: MeshLight,
+        ambient: Option<([f32; 3], [f32; 3])>,
+        sky_changed: bool,
+    ) -> Result<MeshLight, MeshError> {
+        let Some(settings) = &self.volumetrics else {
+            return Ok(light);
+        };
+        let d = light.direction_to_light;
+        let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-6);
+        let direction = d.map(|v| v / length);
+        let sky = self.physical.as_ref();
+        let metres = sky.map_or(1.0, |s| s.metres_per_unit);
+        // Without a photometric sky the ambient takes the authored sky tint.
+        let (above, under) = ambient.unwrap_or_else(|| {
+            let tint = [0.75, 0.88, 1.0].map(|t| t * light.ambient);
+            (tint, tint)
+        });
+        let inputs = crate::volumetric::FrameInputs {
+            camera,
+            eye,
+            extent: self.render_extent(),
+            light: (direction, light.color.map(|c| c * light.intensity)),
+            sky: above,
+            under,
+            metres_per_unit: metres,
+            origin_altitude_m: sky.map_or(0.0, |s| s.origin_altitude_m),
+            planet_radius_m: sky.map_or(6.36e6, |s| s.model.bottom_radius_km * 1e3),
+            physical: sky.is_some(),
+        };
+        light.ambient = (light.ambient
+            + settings.fog_fill((direction, light.intensity), eye[1] * metres))
+        .min(1.0);
+        let device = self.context.device();
+        let (replaced, refreshed) = self.media.prepare(
+            device,
+            self.context.queue(),
+            settings,
+            &inputs,
+            &self.sky,
+            sky_changed,
+        )?;
+        if replaced {
+            let (clusters, media) = (&self.clusters, &self.media);
+            self.mirror
+                .rebind(device, &self.pipeline, clusters, media, &self.open_sky);
+            self.optics
+                .rebind(device, &self.pipeline, clusters, media, &self.open_sky);
+            self.rebind_main_view();
+        }
+        if refreshed {
+            self.media_version += 1;
+            self.environment_stale = true;
+        }
+        Ok(light)
     }
 
     /// Set after atmosphere. Negative values advance a freezing front,
@@ -1092,23 +1218,29 @@ impl MeshRenderer {
         self.screen.reflections
     }
 
-    /// Points every main-camera frame group at the current visibility buffer.
-    fn rebind_visibility(&mut self) -> Result<(), MeshError> {
+    /// Points the main camera's frame groups at the current participating
+    /// media and visibility buffer.
+    fn rebind_main_view(&mut self) {
         let device = self.context.device();
         let visibility = self.screen.visibility().unwrap_or(&self.open_sky);
-        let scope = GpuScopes::new(device);
         self.frame_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("ExtremEngine mesh frame binding"),
             layout: &self.pipeline.get_bind_group_layout(0),
             entries: &crate::light_clusters::frame_group(
                 &self.frame_uniforms,
                 &self.clusters,
+                &self.media,
                 visibility,
             ),
         });
         if let Some(imported) = &mut self.imported {
-            imported.rebind_visibility(device, &self.frame_uniforms, visibility);
+            imported.rebind(device, &self.media, visibility);
         }
+    }
+
+    fn rebind_visibility(&mut self) -> Result<(), MeshError> {
+        let scope = GpuScopes::new(self.context.device());
+        self.rebind_main_view();
         scope.check()
     }
 
@@ -1189,6 +1321,7 @@ impl MeshRenderer {
                 self.context.device(),
                 self.context.queue(),
                 &self.frame_uniforms,
+                &self.media,
                 self.screen.visibility().unwrap_or(&self.open_sky),
                 self.scene_format,
                 &self.ibl,
@@ -1387,7 +1520,8 @@ impl MeshRenderer {
         }
         let scope = GpuScopes::new(device);
         if sky_source {
-            self.ibl.capture_sky(device, queue, &self.sky, 0);
+            self.ibl
+                .capture_sky(device, queue, &self.sky, &self.media, 0);
         }
         let probes: Vec<crate::ReflectionProbe> = lighting.probes.iter().map(|(p, _)| *p).collect();
         self.ibl.configure(queue, lighting.intensity, &probes);
@@ -1490,6 +1624,7 @@ impl MeshRenderer {
             shadows,
             self.environment.is_some(),
             self.environment_version,
+            self.media_version,
         )
             .hash(&mut hash);
         self.physical.is_some().hash(&mut hash);
@@ -1715,17 +1850,25 @@ impl MeshRenderer {
             _ => unjittered,
         };
         let mut sky_exposure = None;
+        let mut sky_ambient = None;
+        let mut sky_changed = false;
         let light = match (&self.physical, &self.sky_tables) {
             (Some(sky), Some(tables)) => {
-                let state = sky.evaluate_with(tables, camera_position[1])?;
+                let mut state = sky.evaluate_with(tables, camera_position[1])?;
+                let clear = state.sky_illuminance;
+                if let Some(layer) = self.clouds() {
+                    state = state.under_clouds(sky, layer, camera_position[1]);
+                }
+                let radiance = |e: [f32; 3]| e.map(|v| v / std::f32::consts::PI * state.exposure);
+                sky_ambient = Some((radiance(clear), radiance(state.sky_illuminance)));
                 let device = self.context.device();
                 let scope = GpuScopes::new(device);
-                let changed = self.sky.update(
+                sky_changed = self.sky.update(
                     device,
                     self.context.queue(),
                     state.uniforms(sky, camera_position[1]),
                 );
-                if changed {
+                if sky_changed {
                     self.environment_stale = true;
                 }
                 scope.check()?;
@@ -1733,6 +1876,11 @@ impl MeshRenderer {
                 state.light(sky, light)
             }
             _ => light,
+        };
+        let light = if self.width > 0 && self.height > 0 {
+            self.prepare_media(camera, camera_position, light, sky_ambient, sky_changed)?
+        } else {
+            light
         };
         self.refresh_environment()?;
         let mut kept_indices = crate::frustum::retain_materials(&camera, draws, materials)?;
@@ -2237,6 +2385,8 @@ impl MeshRenderer {
             irradiance_probes: !probe_batch.probes.is_empty(),
             pool_reflection: mirror.is_some(),
             submerged_surfaces: bottom.is_some(),
+            cloud_view: self.clouds().is_some(),
+            fog_volume: self.volumetrics.is_some_and(|v| v.fog.is_some()),
             geometry_prepass: self.geometry_requested,
             ambient_occlusion: self.screen.occlusion.is_some(),
             screen_reflections: reflective,
@@ -2404,6 +2554,20 @@ impl MeshRenderer {
                             .encode_occlusion(self.context.device(), &mut encoder, planes);
                     }
                 }
+                FramePass::CloudView => {
+                    self.media
+                        .encode_clouds(self.context.device(), &mut encoder, &self.sky)
+                }
+                FramePass::FogVolume => self.media.encode_fog(
+                    self.context.device(),
+                    &mut encoder,
+                    &crate::volumetric::gpu::FogScene {
+                        frame: &self.frame_uniforms,
+                        lights: self.clusters.frame_entries(),
+                        sun_depth: &self.maps.depth,
+                        cascades: &self.cascades,
+                    },
+                ),
                 FramePass::Opaque | FramePass::ScreenReflections => {
                     let color = jittered
                         .as_ref()
@@ -2633,14 +2797,18 @@ impl MeshRenderer {
         let Some(grid) = &self.probes.active else {
             return Ok(());
         };
-        let frame = crate::light_clusters::frame_group(
-            &self.frame_uniforms,
-            &self.clusters,
-            &self.open_sky,
-        );
+        let camera = wgpu::BindGroupEntry {
+            binding: 0,
+            resource: self.frame_uniforms.as_entire_binding(),
+        };
+        let mut frame = vec![camera.clone()];
+        frame.extend(self.clusters.frame_entries());
+        frame.extend(self.media.frame_entries());
+        let mut integration = vec![camera];
+        integration.extend(self.media.frame_entries());
         let inputs = crate::gi::gpu::CaptureInputs {
-            // Captures do not declare the screen visibility, bound last.
-            frame: &frame[..frame.len() - 1],
+            frame: &frame,
+            integration: &integration,
             maps: &self.maps.capture_entries(&self.cascades),
             sky: &self.maps.sky_entries(),
             instances: &self.instances,
@@ -3001,6 +3169,24 @@ impl MeshRenderer {
         consume: impl FnMut(&[u8]),
     ) -> Result<(), MeshError> {
         self.read_texels(texture, aspect, 4, consume)
+    }
+
+    /// Transmittance texels of the cloud shadow map.
+    #[cfg(test)]
+    pub(crate) fn cloud_shadow_map(&self) -> Result<Vec<f32>, MeshError> {
+        let mut values = Vec::new();
+        self.read_texels(
+            self.media.shadow_texture(),
+            wgpu::TextureAspect::All,
+            8,
+            |row| {
+                values.extend(
+                    row.chunks_exact(8)
+                        .map(|t| crate::geometry::half_to_f32(u16::from_le_bytes([t[0], t[1]]))),
+                );
+            },
+        )?;
+        Ok(values)
     }
 
     fn read_texels(

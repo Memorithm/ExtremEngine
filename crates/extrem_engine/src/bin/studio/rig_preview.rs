@@ -10,6 +10,7 @@ use super::{Result, projects::plain_project_entry};
 use extrem_animation::affine_skinning::AffinePalette;
 use extrem_animation::rig::{Rig, RigDefinition};
 use extrem_animation::{AnimationClip, LocalPose, ModelPose, sample_clip};
+use extrem_engine::get_up::GetUp;
 use extrem_engine::ragdoll_rig::{RagdollOptions, RigRagdoll};
 use extrem_math::{Quat, Transform, Vec3};
 use extrem_physics::rigid::{CollisionLayer, RagdollSettings};
@@ -118,6 +119,11 @@ impl LimpSkin {
             part.mass *= mass / RagdollOptions::default().mass;
         }
         Ok(settings)
+    }
+
+    /// The way back on their feet from the ragdoll made by [`Self::settings`].
+    pub(super) fn get_up(&self, settings: &RagdollSettings) -> GetUp {
+        GetUp::new(settings, &self.ragdoll.roles(&self.rig))
     }
 
     /// Model space placed so that a displayed mesh at `at` lands on it.

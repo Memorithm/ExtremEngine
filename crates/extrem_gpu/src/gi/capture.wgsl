@@ -59,6 +59,7 @@ fn fs_probe(input:VertexOutput)->@location(0) vec4f{
     // Materials reflect irradiance over pi; plain vertex colours do not.
     if input.surface.y>0.0 {sun/=3.14159265;}
     if frame.options.x>0.0 && nl>0.0 {sun*=fitted_visibility(p,nl);}
+    sun*=media_sun(p);
     var fill=vec3f(frame.light_color_ambient.w);
     if ibl_enabled() {fill=ibl_irradiance(p,n);}
     let grid=gi_sample(p,n);
@@ -113,7 +114,7 @@ fn gi_sky(d:vec3f)->vec3f{
     if physical_sky_enabled() {
         let a=sky_frame_dir(sky_air,d);
         let uv=view_uv(sky_air,sky_air.shell.z,a.x,a.y,vec2f(VIEW_SIZE));
-        return textureSampleLevel(sky_view,sky_clamp,uv,0.0).rgb;
+        return media_environment(d,textureSampleLevel(sky_view,sky_clamp,uv,0.0).rgb);
     }
     return vec3f(frame.light_color_ambient.w);
 }
