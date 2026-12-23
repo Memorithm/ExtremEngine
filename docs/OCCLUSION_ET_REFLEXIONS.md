@@ -129,7 +129,7 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 
 ### Image de référence
 
-`reference_compare --environment [--occlusion] [--reflections]`, 320×180,
+`reference_compare --environment [--probes] [--occlusion] [--reflections]`, 320×180,
 512 échantillons par pixel, rendu logiciel :
 
 | Mode | `terrasse` SSIM | ΔE moyen | ΔE p95 | PSNR | `alcove` SSIM | ΔE moyen | ΔE p95 | PSNR |
@@ -138,9 +138,13 @@ typique de son voisinage, sauf sur les miroirs, qui ne sont pas filtrés.
 | + occlusion | 0,9729 | 1,72 | 8,12 | 30,8 dB | 0,9508 | 4,20 | 10,77 | 27,7 dB |
 | + réflexions | 0,9810 | 1,23 | 6,15 | 33,4 dB | 0,9592 | 3,75 | 10,62 | 28,6 dB |
 | + les deux | 0,9809 | 1,29 | 6,29 | 33,6 dB | 0,9601 | 3,65 | 9,60 | 29,1 dB |
+| environnement et sondes | 0,9795 | 0,89 | 3,28 | 34,6 dB | 0,9645 | 1,47 | 4,67 | 33,2 dB |
+| environnement, sondes et les deux | 0,9847 | 0,69 | 2,69 | 36,7 dB | 0,9693 | 1,30 | 4,06 | 35,5 dB |
 
-Plancher de la CI pour les deux effets : SSIM ≥ 0,94 et ΔE moyen ≤ 4,5.
+Planchers de la CI : SSIM ≥ 0,94 et ΔE moyen ≤ 4,5 pour les deux effets, SSIM ≥ 0,95
+et ΔE moyen ≤ 2,5 avec les sondes.
 
-L'occlusion seule dégrade légèrement `terrasse` : elle retire de la lumière que
-les rebonds réels remplacent en partie, ce que l'éclairage global apportera.
-Avec les réflexions, les deux scènes se rapprochent de la référence.
+Sans sondes, l'occlusion seule dégrade légèrement `terrasse` : elle retire de la
+lumière que les rebonds réels remplacent en partie. Les sondes apportent ces
+rebonds, et la combinaison complète est la plus proche de la référence dans les
+deux scènes.
