@@ -54,7 +54,7 @@ impl GpuContext {
     }
 
     pub fn headless_with_options(options: GpuContextOptions) -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let instance = wgpu::Instance::default();
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: options.power_preference,
             ..Default::default()

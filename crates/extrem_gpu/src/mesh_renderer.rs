@@ -26,6 +26,9 @@ mod objective;
 mod pool;
 #[path = "reflection.rs"]
 mod reflection;
+/// Bound on a frame's completion. The first draw of a pipeline can include
+/// tens of seconds of shader compilation on software adapters.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(120);
 const IDENTITY: [f32; 16] = [
     1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
 ];
@@ -332,7 +335,7 @@ impl MeshRenderer {
         let scope = GpuScopes::new(device);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ExtremEngine lit indexed mesh shader"),
-            source: wgpu::ShaderSource::Wgsl(Cow::Owned(crate::mesh_shader::diag_forward())),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(crate::mesh_shader::FORWARD)),
         });
         let buffers = mesh_buffers();
         let targets = [Some(wgpu::ColorTargetState {
@@ -3402,11 +3405,11 @@ impl MeshRenderer {
         device
             .poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
-                timeout: Some(Duration::from_secs(400)),
+                timeout: Some(READBACK_TIMEOUT),
             })
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
         receiver
-            .recv_timeout(Duration::from_secs(400))
+            .recv_timeout(READBACK_TIMEOUT)
             .map_err(|error| MeshError::Gpu(error.to_string()))?
             .map_err(|error| MeshError::Gpu(error.to_string()))?;
         let mapped = buffer

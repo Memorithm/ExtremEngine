@@ -5,86 +5,39 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: diag-first-draw-k
+  group: diag-first-draw-l
   cancel-in-progress: true
 jobs:
-  build:
+  limit:
     runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with: { fetch-depth: 0 }
-      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
-        with: { toolchain: stable }
-      - run: cargo build --locked -p extrem_gpu --example first_draw
-      - shell: bash
-        run: mkdir -p out/new && cp target/debug/examples/first_draw.{exe,pdb} out/new/
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: probe
-          path: out
-  run:
-    needs: build
-    runs-on: windows-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - {"name": "base-dbg1", "v": "new", "dbg": 1, "edit": ""}
-          - {"name": "base-dbg0", "v": "new", "dbg": 0, "edit": ""}
-          - {"name": "base-dbg0-argpbr", "v": "new", "dbg": 0, "edit": "", "arg": "pbr"}
-          - {"name": "base-dbg1-argssr", "v": "new", "dbg": 1, "edit": "", "arg": "ssr"}
-          - {"name": "base-dbg0-argssr", "v": "new", "dbg": 0, "edit": "", "arg": "ssr"}
-          - {"name": "base-dbg0-cdb1", "v": "new", "dbg": 0, "edit": "", "cdb": "1"}
-          - {"name": "base-dbg0-cdb1-argssr", "v": "new", "dbg": 0, "edit": "", "cdb": "1", "arg": "ssr"}
-          - {"name": "weather-dbg0-argssr", "v": "new", "dbg": 0, "edit": "fn weathering(=>fn weathering(p:vec3f,n:vec3f,roughness:f32,tint:vec3f,mode:f32)->Weathering{return Weathering(tint,vec2f(0),roughness);} fn weathering_off(", "arg": "ssr"}
-          - {"name": "gas-dbg0-argssr", "v": "new", "dbg": 0, "edit": "fn through_gas(=>fn through_gas(point:vec3f,background:vec4f)->vec4f{return background;} fn through_gas_off(", "arg": "ssr"}
-          - {"name": "land-dbg0-argssr", "v": "new", "dbg": 0, "edit": "fn landscape_color(=>fn landscape_color(dir:vec3f,discs:bool)->vec3f{return vec3f(0);} fn landscape_color_off(", "arg": "ssr"}
-    name: ${{ matrix.name }}
+      matrix: { copy: [1, 2] }
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with: { name: probe, path: p }
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with: { toolchain: stable }
+      - run: cargo build --locked -p extrem_gpu --example limit
+      - run: cargo build --release --locked -p extrem_gpu --example limit
       - shell: pwsh
-        env:
-          CDB_CMDS: |
-            bu d3d10warp!ShaderJIT::ParseDclsDXIL ".printf \"COUNT %d\\n\", @$t0; r $t0=0; gc"
-            bu d3d10warp!ShaderJIT::ParseAllocaDecl+0xc2 "r $t0=@edx; .if (@edx > 0x1fff) {r rip=@rip+4}; gc"
-            g
-            .printf "COUNT %d\n", @$t0
-            kn 12
-            q
-          EE_EDIT: ${{ matrix.edit }}
-          ARG: ${{ matrix.arg }}
-          _NT_SYMBOL_PATH: srv*C:\sym*https://msdl.microsoft.com/download/symbols
-          RUST_BACKTRACE: 1
-          WGPU_DEBUG: ${{ matrix.dbg }}
+        continue-on-error: true
         run: |
-          $dir = 'p/${{ matrix.v }}'
-          Set-Location $dir
-          function Pkg($id, $files) {
-            $v = (Invoke-RestMethod "https://api.nuget.org/v3-flatcontainer/$id/index.json").versions | Where-Object { $_ -notmatch '-' } | Select-Object -Last 1
-            Write-Host "$id $v"
-            Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$id/$v/$id.$v.nupkg" -OutFile "$id.zip"
-            Expand-Archive "$id.zip" $id
-            Get-ChildItem $id -Recurse -Include $files | Where-Object { $_.FullName -match 'x64' } | ForEach-Object { Write-Host $_.FullName; Copy-Item $_.FullName . }
-          }
-          if ('${{ matrix.warp }}') { Pkg 'microsoft.direct3d.warp' @('d3d10warp.dll') }
-          if ('${{ matrix.dxc }}') { Pkg 'microsoft.direct3d.dxc' @('dxcompiler.dll','dxil.dll'); $env:WGPU_DX12_COMPILER = 'dxc' }
-          (Get-Item C:\Windows\System32\d3d10warp.dll).VersionInfo.FileVersion
-          (Get-Item C:\Windows\System32\d3dcompiler_47.dll).VersionInfo.FileVersion
-          if ('${{ matrix.heap }}') {
-            $k = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\first_draw.exe'
-            New-Item $k -Force | Out-Null
-            Set-ItemProperty $k GlobalFlag 0x02000000 -Type DWord
-            Set-ItemProperty $k PageHeapFlags 3 -Type DWord
-          }
-          if ('${{ matrix.cdb }}') {
-            $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
-            if (-not (Test-Path $cdb)) { Write-Host 'cdb missing'; Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10' ; exit 3 }
-            Set-Content cmds.txt $env:CDB_CMDS
-            & $cdb -cf cmds.txt .\first_draw.exe $env:ARG 2>&1 | Where-Object { $_ -notmatch 'WARNING: ID3D12' } | Select-Object -Last 120
-          } else {
-            & .\first_draw.exe $env:ARG
-            '{0:X8}' -f $LASTEXITCODE
-            exit $LASTEXITCODE
-          }
+          (Get-CimInstance Win32_Processor).Name
+          foreach ($m in 'debug','release') { foreach ($n in 1000,2000,3000,3500,3900,4000,4080,4110,4200,4500,5000,5500,6000,7000,8000,8150,8300,9000) {
+            $o = & "target/$m/examples/limit.exe" $n 2>&1 | Where-Object { "$_" -match 'LIMIT|panic' }
+            Write-Host "$m $o exit $('{0:X8}' -f $LASTEXITCODE)" } }
+          exit 0
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix: { mode: ['', '--release'], copy: [1, 2] }
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: dtolnay/rust-toolchain@d1031067263f94b142dd6c0ce24c5eb9d02d52a0
+        with: { toolchain: stable }
+      - shell: pwsh
+        run: (Get-CimInstance Win32_Processor).Name
+      - run: cargo test ${{ matrix.mode }} --locked -p extrem_gpu --test first_draw -- --nocapture

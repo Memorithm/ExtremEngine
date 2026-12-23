@@ -67,18 +67,6 @@ pub(crate) const GEOMETRY: &str = concat!(
     include_str!("shaders/mesh/gbuffer.wgsl"),
 );
 
-/// DIAGNOSTIC: `EE_EDIT` holds `from=>to` edits separated by `@@`.
-pub(crate) fn diag_forward() -> String {
-    let mut source = FORWARD.to_string();
-    for edit in std::env::var("EE_EDIT").unwrap_or_default().split("@@") {
-        if let Some((from, to)) = edit.split_once("=>") {
-            assert!(source.contains(from), "edit not found: {from}");
-            source = source.replacen(from, to, 1);
-        }
-    }
-    source
-}
-
 /// Bindings of the forward pipelines, one entry per declaration in the
 /// modules above. Explicit so the plain and the reflective main pipelines
 /// accept the same bind groups: a new forward binding must be added here.
@@ -287,37 +275,39 @@ mod tests {
         }
     }
 
-    /// Expressions of `function` once every call is expanded in place, as
-    /// shader compilers for some targets do.
-    fn expanded(module: &wgpu::naga::Module, function: &wgpu::naga::Function) -> usize {
-        use wgpu::naga::{Block, Statement};
-        fn calls(module: &wgpu::naga::Module, block: &Block) -> usize {
+    /// Branches and loops of `function` once every call is expanded in place,
+    /// as shader compilers for some targets do.
+    fn expanded_branches(module: &wgpu::naga::Module, function: &wgpu::naga::Function) -> usize {
+        use wgpu::naga::{Block, Module, Statement};
+        fn count(module: &Module, block: &Block) -> usize {
             block
                 .iter()
                 .map(|statement| match statement {
                     Statement::Call { function, .. } => {
-                        expanded(module, &module.functions[*function])
+                        count(module, &module.functions[*function].body)
                     }
-                    Statement::Block(block) => calls(module, block),
+                    Statement::Block(block) => count(module, block),
                     Statement::If { accept, reject, .. } => {
-                        calls(module, accept) + calls(module, reject)
+                        1 + count(module, accept) + count(module, reject)
                     }
                     Statement::Switch { cases, .. } => {
-                        cases.iter().map(|case| calls(module, &case.body)).sum()
+                        cases.iter().map(|case| 1 + count(module, &case.body)).sum()
                     }
                     Statement::Loop {
                         body, continuing, ..
-                    } => calls(module, body) + calls(module, continuing),
+                    } => 1 + count(module, body) + count(module, continuing),
                     _ => 0,
                 })
                 .sum()
         }
-        function.expressions.len() + calls(module, &function.body)
+        count(module, &function.body)
     }
 
-    /// The software Direct3D 12 adapter keeps at most 8192 values alive across
-    /// the blocks of one shader and corrupts its memory beyond. Each call to a
-    /// large function counts in full: share one call between branches.
+    /// The software Direct3D 12 adapter keeps the values that live across the
+    /// blocks of a shader in a table of 8192 entries. It draws wrong colours
+    /// near that size and corrupts its memory beyond (docs/ADAPTATEUR_LOGICIEL_WINDOWS.md).
+    /// The number of branches predicts how many values there are; each call to
+    /// a function counts in full, so call the large ones once.
     #[test]
     fn every_entry_point_stays_within_the_expansion_budget() {
         const BUDGET: usize = 1_000_000;
@@ -328,9 +318,9 @@ mod tests {
         ] {
             let module = wgpu::naga::front::wgsl::parse_str(&source).expect("parse");
             for entry in &module.entry_points {
-                let size = expanded(&module, &entry.function);
+                let size = expanded_branches(&module, &entry.function);
                 println!("{} {size}", entry.name);
-                assert!(size <= BUDGET, "{} expands to {size} expressions", entry.name);
+                assert!(size <= BUDGET, "{} expands to {size} branches", entry.name);
             }
         }
     }

@@ -184,14 +184,6 @@ mod in_engine {
             eprintln!("no GPU adapter: skipping the in-engine character check");
             return;
         };
-        let info = gpu.context().adapter().get_info();
-        if format!("{:?}/{:?}", info.backend, info.device_type) == "Dx12/Cpu" {
-            // The software Direct3D 12 adapter aborts the process on the first
-            // mesh draw of the renderer, even a lone unskinned triangle; this
-            // check runs on the other adapters until the renderer is fixed there.
-            eprintln!("software Direct3D 12 adapter: skipping the in-engine character check");
-            return;
-        }
         let config = EngineConfig {
             viewport_aspect: W as f32 / H as f32,
             ..EngineConfig::default()
