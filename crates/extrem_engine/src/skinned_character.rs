@@ -6,16 +6,22 @@
 //! poses. Morphing and skinning run in the same GPU pass. The skinned vertices stay on the
 //! GPU in [`GpuSkin::output`], with the previous frame in
 //! [`GpuSkin::previous_output`] for motion vectors.
+use crate::mesh::MeshInstance;
 use extrem_animation::dual_quat::DualQuat;
-use extrem_animation::gltf::SkinnedAsset;
+use extrem_animation::gltf::{GltfError, SkinnedAsset, import_skinned_glb};
 use extrem_animation::morph::MorphError;
 use extrem_animation::skin::SkinVertex;
 use extrem_animation::{AnimationClip, AnimationError, LocalPose, ModelPose, sample_clip};
+use extrem_app::Time;
+use extrem_character::RgbaImage;
+use extrem_ecs::{Entity, World, WorldError};
 use extrem_gpu::GpuContext;
 use extrem_gpu::skinning::{
     GpuSkin, MorphTargetData, SkinPalette, SkinVertexData, SkinningError, SkinningMethod,
 };
-use extrem_math::Vec3;
+use extrem_gpu::{Aabb, MeshData, MeshError, MeshVertex};
+use extrem_math::{Transform, Vec3};
+use std::sync::Arc;
 
 /// Reason a character cannot be played.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +31,23 @@ pub enum CharacterPlaybackError {
     Skinning(SkinningError),
     /// The pose holds scale or shear, which dual quaternions cannot carry.
     NonRigidPose,
+    Import(GltfError),
+    Mesh(MeshError),
+    /// An animator names a clip the asset does not have.
+    UnknownClip(usize),
+    World(WorldError),
+}
+
+impl From<GltfError> for CharacterPlaybackError {
+    fn from(e: GltfError) -> Self {
+        Self::Import(e)
+    }
+}
+
+impl From<MeshError> for CharacterPlaybackError {
+    fn from(e: MeshError) -> Self {
+        Self::Mesh(e)
+    }
 }
 
 impl From<AnimationError> for CharacterPlaybackError {
@@ -107,15 +130,20 @@ impl PosePalette {
 
 /// An imported character with its GPU skinning resources.
 pub struct SkinnedCharacter {
-    asset: SkinnedAsset,
+    asset: Arc<SkinnedAsset>,
     skin: GpuSkin,
     morph_weights: Vec<f32>,
 }
 
 impl SkinnedCharacter {
     /// Uploads the rest vertices and morph targets, with the asset's default
-    /// morph weights.
-    pub fn new(gpu: &GpuContext, asset: SkinnedAsset) -> Result<Self, CharacterPlaybackError> {
+    /// morph weights and the bind-pose palette, so the character can be drawn
+    /// at once.
+    pub fn new(
+        gpu: &GpuContext,
+        asset: impl Into<Arc<SkinnedAsset>>,
+    ) -> Result<Self, CharacterPlaybackError> {
+        let asset = asset.into();
         let morph_weights = asset.morph_weights.clone();
         let mut skin = GpuSkin::new(
             gpu.device(),
@@ -124,6 +152,12 @@ impl SkinnedCharacter {
         )?;
         skin.set_morph_targets(gpu.device(), &morph_target_data(&asset))?;
         skin.set_morph_weights(gpu.queue(), &morph_weights)?;
+        let bind = PosePalette::new(
+            &asset,
+            &LocalPose::from_bind_pose(&asset.skeleton),
+            SkinningMethod::Linear,
+        )?;
+        skin.upload(gpu.queue(), bind.as_skin_palette())?;
         Ok(Self {
             asset,
             skin,
@@ -131,7 +165,7 @@ impl SkinnedCharacter {
         })
     }
 
-    pub fn asset(&self) -> &SkinnedAsset {
+    pub fn asset(&self) -> &Arc<SkinnedAsset> {
         &self.asset
     }
 
@@ -234,4 +268,288 @@ pub fn morphed_vertices(
             influences: v.influences,
         })
         .collect())
+}
+
+/// An imported character ready to be placed in a world: the asset and the
+/// mesh the renderer draws with the GPU-skinned vertices.
+#[derive(Clone, Debug)]
+pub struct CharacterModel {
+    asset: Arc<SkinnedAsset>,
+    mesh: Arc<MeshData>,
+}
+
+impl CharacterModel {
+    /// Builds the drawable mesh: vertex colours from the base colour texture
+    /// (PNG, sampled at each vertex's texture coordinate and converted to
+    /// linear) times the base colour factor; bounds widened to the reach of
+    /// the skeleton (see [`character_envelope`]).
+    pub fn new(asset: impl Into<Arc<SkinnedAsset>>) -> Result<Self, CharacterPlaybackError> {
+        let asset = asset.into();
+        let colors = vertex_colors(&asset);
+        let vertices = asset
+            .vertices
+            .iter()
+            .zip(&colors)
+            .map(|(v, &color)| MeshVertex {
+                position: [v.position.x, v.position.y, v.position.z],
+                color,
+            })
+            .collect();
+        let normals = asset
+            .vertices
+            .iter()
+            .map(|v| [v.normal.x, v.normal.y, v.normal.z])
+            .collect();
+        let mesh = MeshData::new_with_normals(vertices, normals, asset.indices.clone())?
+            .with_envelope(character_envelope(&asset)?)?;
+        Ok(Self { asset, mesh })
+    }
+
+    /// Imports a GLB and builds its model.
+    pub fn from_glb(bytes: &[u8]) -> Result<Self, CharacterPlaybackError> {
+        Self::new(import_skinned_glb(bytes)?)
+    }
+
+    pub fn asset(&self) -> &Arc<SkinnedAsset> {
+        &self.asset
+    }
+
+    /// The template mesh. Each placed character draws its own copy (the
+    /// renderer binds one skin per mesh).
+    pub fn mesh(&self) -> &Arc<MeshData> {
+        &self.mesh
+    }
+}
+
+/// Object-space box that every vertex stays inside for any rotation of the
+/// joints: around the root joint, a sphere whose radius is the longest path
+/// from the root through a vertex's joints to the vertex, grown by the
+/// largest root translation of the asset's clips. Joint scale animation is
+/// not covered.
+pub fn character_envelope(asset: &SkinnedAsset) -> Result<Aabb, CharacterPlaybackError> {
+    let skeleton = &asset.skeleton;
+    let model = ModelPose::from_local_pose(&LocalPose::from_bind_pose(skeleton), skeleton)?;
+    let positions: Vec<Vec3> = model.transforms.iter().map(|t| t.translation).collect();
+    let mut depth = vec![0f32; skeleton.len()];
+    for (i, joint) in skeleton.joints().iter().enumerate() {
+        if let Some(p) = joint.parent {
+            depth[i] = depth[p.0] + (positions[i] - positions[p.0]).length();
+        }
+    }
+    let root = skeleton
+        .joints()
+        .iter()
+        .position(|j| j.parent.is_none())
+        .unwrap_or(0);
+    let mut radius = 0f32;
+    for v in &asset.vertices {
+        for (joint, weight) in v.influences {
+            if weight > 0. {
+                let reach = depth[joint.0] + (v.position - positions[joint.0]).length();
+                radius = radius.max(reach);
+            }
+        }
+    }
+    let mut travel = 0f32;
+    for clip in &asset.clips {
+        for track in &clip.translation_tracks {
+            let bind = skeleton.joints()[track.joint.0].bind_pose.translation;
+            for key in &track.keyframes {
+                travel = travel.max((key.value - bind).length());
+            }
+        }
+    }
+    let r = radius + travel;
+    let c = positions[root];
+    Aabb::from_min_max([c.x - r, c.y - r, c.z - r], [c.x + r, c.y + r, c.z + r])
+        .map_err(CharacterPlaybackError::Mesh)
+}
+
+fn srgb_to_linear(c: u8) -> f32 {
+    let c = f32::from(c) / 255.;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn vertex_colors(asset: &SkinnedAsset) -> Vec<[f32; 3]> {
+    let (factor, image) = match &asset.material {
+        Some(m) => (
+            m.base_color,
+            m.base_color_image
+                .as_ref()
+                .filter(|i| i.mime_type == "image/png")
+                .and_then(|i| RgbaImage::decode_png(&i.bytes).ok()),
+        ),
+        None => ([1.; 4], None),
+    };
+    asset
+        .vertices
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let texel = match (&image, asset.uvs.get(i)) {
+                (Some(img), Some(uv)) => {
+                    // Texture coordinates start at the top left; clamp to the edge.
+                    let x = (uv[0].clamp(0., 1.) * (img.width() - 1) as f32).round() as u32;
+                    let y = (uv[1].clamp(0., 1.) * (img.height() - 1) as f32).round() as u32;
+                    let p = img.pixel(x, y);
+                    [
+                        srgb_to_linear(p[0]),
+                        srgb_to_linear(p[1]),
+                        srgb_to_linear(p[2]),
+                    ]
+                }
+                _ => [1.; 3],
+            };
+            [0, 1, 2].map(|k| (texel[k] * factor[k]).clamp(0., 1.))
+        })
+        .collect()
+}
+
+/// A placed character. The renderer skins it on the GPU every frame from
+/// `pose` and `morph_weights`.
+#[derive(Clone, Debug)]
+pub struct CharacterInstance {
+    model: CharacterModel,
+    /// Local pose of the asset's skeleton.
+    pub pose: LocalPose,
+    /// One weight per morph target of the asset.
+    pub morph_weights: Vec<f32>,
+    pub method: SkinningMethod,
+}
+
+impl CharacterInstance {
+    /// At the bind pose with the asset's default morph weights, with its own
+    /// copy of the model's mesh.
+    pub fn new(model: &CharacterModel) -> Result<Self, CharacterPlaybackError> {
+        let asset = &model.asset;
+        Ok(Self {
+            model: CharacterModel {
+                asset: Arc::clone(asset),
+                mesh: model.mesh.with_envelope(model.mesh.local_aabb())?,
+            },
+            pose: LocalPose::from_bind_pose(&asset.skeleton),
+            morph_weights: asset.morph_weights.clone(),
+            method: SkinningMethod::Linear,
+        })
+    }
+
+    pub fn model(&self) -> &CharacterModel {
+        &self.model
+    }
+}
+
+/// Plays the asset's clips on a [`CharacterInstance`]; see
+/// [`animate_characters`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CharacterAnimator {
+    /// Index into the asset's joint clips.
+    pub clip: Option<usize>,
+    /// Index into the asset's morph weight clips.
+    pub morph_clip: Option<usize>,
+    pub time: f32,
+    pub speed: f32,
+    pub looping: bool,
+}
+
+impl Default for CharacterAnimator {
+    fn default() -> Self {
+        Self {
+            clip: None,
+            morph_clip: None,
+            time: 0.,
+            speed: 1.,
+            looping: true,
+        }
+    }
+}
+
+/// Places a character: transform, mesh instance (drawn by the mesh renderer
+/// with GPU-skinned vertices) and [`CharacterInstance`].
+pub fn spawn_character(
+    world: &mut World,
+    model: &CharacterModel,
+    transform: Transform,
+) -> Result<Entity, CharacterPlaybackError> {
+    let instance = CharacterInstance::new(model)?;
+    let entity = world.spawn(transform);
+    world
+        .insert(
+            entity,
+            MeshInstance {
+                geometry: Arc::clone(instance.model.mesh()),
+                color: [1.; 4],
+                shininess: 0.,
+            },
+        )
+        .map_err(CharacterPlaybackError::World)?;
+    world
+        .insert(entity, instance)
+        .map_err(CharacterPlaybackError::World)?;
+    Ok(entity)
+}
+
+/// Advances every [`CharacterAnimator`] by `dt` seconds and writes the
+/// sampled pose and morph weights into its [`CharacterInstance`]. An
+/// animator whose clip is missing or fails to sample leaves the pose as it
+/// was; the first error is returned after all characters are processed.
+pub fn animate_characters(world: &mut World, dt: f32) -> Result<(), CharacterPlaybackError> {
+    let entities: Vec<Entity> = world.iter::<CharacterAnimator>().map(|(e, _)| e).collect();
+    let mut first_error = None;
+    for entity in entities {
+        let Some(animator) = world.get_mut::<CharacterAnimator>(entity) else {
+            continue;
+        };
+        if dt.is_finite() && animator.speed.is_finite() {
+            animator.time += dt * animator.speed;
+        }
+        let animator = animator.clone();
+        let Some(instance) = world.get_mut::<CharacterInstance>(entity) else {
+            continue;
+        };
+        let asset = Arc::clone(&instance.model.asset);
+        let result = (|| -> Result<(), CharacterPlaybackError> {
+            if let Some(i) = animator.clip {
+                let clip = asset
+                    .clips
+                    .get(i)
+                    .ok_or(CharacterPlaybackError::UnknownClip(i))?;
+                instance.pose =
+                    sample_clip(clip, &asset.skeleton, animator.time, animator.looping)?;
+            }
+            if let Some(i) = animator.morph_clip {
+                let clip = asset
+                    .morph_clips
+                    .get(i)
+                    .ok_or(CharacterPlaybackError::UnknownClip(i))?;
+                instance.morph_weights = clip
+                    .bind(&asset.morphs)?
+                    .sample(animator.time, animator.looping)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+/// Resource holding the last error of [`character_animation_system`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CharacterAnimationStatus {
+    pub last_error: Option<CharacterPlaybackError>,
+}
+
+/// [`animate_characters`] as an application system, for
+/// `app.add_systems(Stage::Update, character_animation_system)`. Errors are
+/// kept in the [`CharacterAnimationStatus`] resource.
+pub fn character_animation_system(world: &mut World, time: Time) {
+    let result = animate_characters(world, time.delta_seconds);
+    world.insert_resource(CharacterAnimationStatus {
+        last_error: result.err(),
+    });
 }
