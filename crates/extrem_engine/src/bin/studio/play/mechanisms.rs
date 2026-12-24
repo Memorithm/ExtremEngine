@@ -134,15 +134,19 @@ impl Mechanisms {
             // Panels stop bodies only when they rest, open or closed: a box
             // aligned with the axes cannot follow a turning leaf.
             let solid = still && (time <= 0. || time >= end);
-            let blocked = m
+            let settled = m
                 .panels
                 .iter()
-                .any(|p| w.get::<BoxCollider>(p.id).is_some());
-            if still && solid == blocked {
+                .all(|p| w.get::<BoxCollider>(p.id).is_some() == solid);
+            if still && settled {
                 continue;
             }
             let pose = model.pose(clip, time, false)?;
             for p in &m.panels {
+                // A panel at rest keeps the collider it already has.
+                if still && solid && w.get::<BoxCollider>(p.id).is_some() {
+                    continue;
+                }
                 let b = p.world(m.place, &pose)?;
                 let d = b.center - player;
                 let clear = d.x.abs() > b.half.x + 0.25
@@ -274,6 +278,32 @@ mod tests {
         }
         assert_eq!(run.mechanisms.times(), [0.]);
         assert!(w.get::<BoxCollider>(leaf).is_some(), "closed again");
+        Ok(())
+    }
+
+    #[test]
+    fn a_panel_left_open_for_the_player_becomes_solid_once_they_leave() -> Result<()> {
+        let (mut run, mut w, _, _) = door_scene()?;
+        let idle = Input::default();
+        let y = run.test_position(&w).y;
+        // Inside the path of the leaf's free edge, clear of its hinge straps.
+        for _ in 0..200 {
+            w.get_mut::<Transform>(run.player).unwrap().translation = Vec3::new(-0.44, y, -0.87);
+            run.update(&mut w, &idle, STEP, false);
+        }
+        assert!(run.mechanisms.times()[0] >= 1.19);
+        let solid = |run: &Session, w: &World| {
+            let panels = &run.mechanisms.0[0].panels;
+            let count = panels
+                .iter()
+                .filter(|p| w.get::<BoxCollider>(p.id).is_some())
+                .count();
+            (count, panels.len())
+        };
+        assert_eq!(solid(&run, &w), (2, 3), "only the leaf waits");
+        w.get_mut::<Transform>(run.player).unwrap().translation = Vec3::new(0.8, y, 1.);
+        run.update(&mut w, &idle, STEP, false);
+        assert_eq!(solid(&run, &w), (3, 3));
         Ok(())
     }
 
