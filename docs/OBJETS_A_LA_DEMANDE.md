@@ -8,9 +8,10 @@ collisions et son déclencheur.
 
 ## Installation
 
-1. Installez Blender depuis <https://www.blender.org/download/>, version 4.0
-   ou plus récente. La version 5.2 LTS est celle que l’intégration continue
-   vérifie sous Windows. Studio ne l’embarque pas et ne le télécharge pas.
+1. Installez le modeleur 3D. `object_guide` donne son nom, son adresse de
+   téléchargement et la version minimale tant qu’il est absent. Studio ne
+   l’embarque pas et ne le télécharge pas. L’intégration continue vérifie la
+   chaîne complète sous Windows.
 2. Déclarez `studio --mcp` dans votre client MCP, comme indiqué dans
    [STUDIO_MONDES.md](STUDIO_MONDES.md). Tout client compatible convient,
    quel que soit le fournisseur du modèle.
